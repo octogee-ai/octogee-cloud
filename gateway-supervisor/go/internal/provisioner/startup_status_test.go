@@ -61,7 +61,14 @@ func TestPublishInitialRuntimeStatusAndAsyncProbeUpdatesStatusAndFleetState(t *t
 	openclawDir := t.TempDir()
 	missingBin := filepath.Join(t.TempDir(), "missing-openclaw")
 
-	ver, needsProbe := PublishInitialRuntimeStatus(openclawDir, missingBin, func(string) string { return "" }, time.Now)
+	buildInfo, needsProbe := PublishInitialRuntimeStatusWithOptions(InitialRuntimeStatusOptions{
+		OpenClawDir:        openclawDir,
+		BinaryPath:         missingBin,
+		LookupEnv:          func(string) string { return "" },
+		BuildMetadataPaths: []string{},
+		Now:                time.Now,
+	})
+	ver := buildInfo.Version
 	if ver != "unknown" || !needsProbe {
 		t.Fatalf("got ver=%q needsProbe=%v, want unknown / true", ver, needsProbe)
 	}
@@ -169,5 +176,39 @@ func TestPublishInitialRuntimeStatusAndAsyncProbeUpdatesStatusAndFleetState(t *t
 	}
 	if after["openclawVersion"] != "2026.12.30-probed" {
 		t.Fatalf("post-probe system_config.status.json openclawVersion = %v, want 2026.12.30-probed", after["openclawVersion"])
+	}
+}
+
+func TestPublishInitialRuntimeStatusUnknownVersionTriggersProbeAndRefreshKeepsCommit(t *testing.T) {
+	openclawDir := t.TempDir()
+	metaFile := filepath.Join(t.TempDir(), "build-info.json")
+	if err := os.WriteFile(metaFile, []byte(`{"version":"unknown","commit":"abcdef0123456789abcdef0123456789abcdef01"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	info, needsProbe := PublishInitialRuntimeStatusWithOptions(InitialRuntimeStatusOptions{
+		OpenClawDir:        openclawDir,
+		LookupEnv:          func(string) string { return "" },
+		BuildMetadataPaths: []string{metaFile},
+		Now:                time.Now,
+	})
+	if info.Version != "unknown" || !needsProbe {
+		t.Fatalf("expected unknown version to schedule async probe, got info=%+v needsProbe=%v", info, needsProbe)
+	}
+	if info.Commit != "abcdef0123456789abcdef0123456789abcdef01" {
+		t.Fatalf("unexpected commit: %q", info.Commit)
+	}
+
+	status, err := RefreshSystemConfigRuntimeHealth(context.Background(), RuntimeHealthOptions{
+		OpenClawDir:             openclawDir,
+		LookupEnv:               func(string) string { return "" },
+		FallbackOpenClawForkSha: info.Commit,
+		ProbeHealthy:            func(context.Context) bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("RefreshSystemConfigRuntimeHealth: %v", err)
+	}
+	if status["openclawForkSha"] != "abcdef0123456789abcdef0123456789abcdef01" {
+		t.Fatalf("openclawForkSha = %v, want retained commit", status["openclawForkSha"])
 	}
 }

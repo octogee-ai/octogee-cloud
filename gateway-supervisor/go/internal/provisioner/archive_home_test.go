@@ -172,3 +172,61 @@ func TestArchiveHomeEndpointAuthAndRoundTrip(t *testing.T) {
 		t.Fatal("expected .cache/tmp.bin excluded")
 	}
 }
+
+func TestArchiveHomeTrailingSlashAndEpochValidation(t *testing.T) {
+	gotHome := resolveArchiveHomeDir(ServerOptions{OpenClawDir: "/home/node/.openclaw/"}, func(string) string { return "" })
+	if gotHome != "/home/node" {
+		t.Fatalf("resolveArchiveHomeDir trailing slash = %q, want /home/node", gotHome)
+	}
+
+	homeDir := t.TempDir()
+	openclawDir := filepath.Join(homeDir, ".openclaw")
+	if err := os.MkdirAll(openclawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "data.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	uploadClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+	handler := NewHTTPHandler(ServerOptions{
+		GatewayID:          "gw-epoch-1",
+		OpenClawDir:        openclawDir,
+		InternalServiceKey: "internal-secret",
+		LookupEnv: func(k string) string {
+			if k == "HOME" {
+				return homeDir
+			}
+			return ""
+		},
+		SleepLifecycle: &SleepLifecycleOptions{HTTPClient: uploadClient},
+	})
+
+	for _, body := range []string{
+		`{"putUrl":"https://storage.googleapis.com/bucket/x.tar.zst","gatewayId":"gw-epoch-1"}`,
+		`{"putUrl":"https://storage.googleapis.com/bucket/x.tar.zst","gatewayId":"gw-epoch-1","epoch":null}`,
+		`{"putUrl":"https://storage.googleapis.com/bucket/x.tar.zst","gatewayId":"gw-epoch-1","epoch":-1}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, ArchiveHomePath, strings.NewReader(body))
+		req.Header.Set(InternalServiceKeyHeader, "internal-secret")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d, want 400", body, rec.Code)
+		}
+	}
+
+	zeroReq := httptest.NewRequest(http.MethodPost, ArchiveHomePath, strings.NewReader(`{"putUrl":"https://storage.googleapis.com/bucket/x.tar.zst","gatewayId":"gw-epoch-1","epoch":0}`))
+	zeroReq.Header.Set(InternalServiceKeyHeader, "internal-secret")
+	zeroRec := httptest.NewRecorder()
+	handler.ServeHTTP(zeroRec, zeroReq)
+	if zeroRec.Code != http.StatusOK {
+		t.Fatalf("explicit epoch 0 status=%d body=%s, want 200", zeroRec.Code, zeroRec.Body.String())
+	}
+}

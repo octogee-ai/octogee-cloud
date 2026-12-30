@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,7 +108,7 @@ func TestArchiveAndExtractRoundTripWithExclusions(t *testing.T) {
 		}),
 	}
 
-	res, err := UploadHomeArchive(context.Background(), srcHome, "https://storage.example/snap.tar.zst", client)
+	res, err := UploadHomeArchive(context.Background(), srcHome, "https://storage.googleapis.com/test-bucket/snap.tar.zst", client)
 	if err != nil {
 		t.Fatalf("UploadHomeArchive: %v", err)
 	}
@@ -137,7 +139,7 @@ func TestArchiveAndExtractRoundTripWithExclusions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := DownloadAndExtractHomeArchive(context.Background(), "https://storage.example/snap.tar.zst", dstHome, client); err != nil {
+	if err := DownloadAndExtractHomeArchive(context.Background(), "https://storage.googleapis.com/test-bucket/snap.tar.zst", dstHome, client); err != nil {
 		t.Fatalf("DownloadAndExtractHomeArchive: %v", err)
 	}
 
@@ -231,6 +233,25 @@ func TestExtractRejectsPathTraversalAndEscapeSymlinks(t *testing.T) {
 			},
 		},
 		{
+			name: "dir-then-symlink-then-file",
+			write: func(tw *tar.Writer) {
+				_ = tw.WriteHeader(&tar.Header{Name: "sub/", Mode: 0o755, Typeflag: tar.TypeDir})
+				_ = tw.WriteHeader(&tar.Header{Name: "sub", Linkname: ".", Mode: 0o777, Typeflag: tar.TypeSymlink})
+				body := []byte("via-symlink-dir")
+				_ = tw.WriteHeader(&tar.Header{Name: "sub/file.txt", Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg})
+				_, _ = tw.Write(body)
+			},
+		},
+		{
+			name: "chained-symlink-escape",
+			write: func(tw *tar.Writer) {
+				_ = tw.WriteHeader(&tar.Header{Name: "a", Linkname: "sub", Mode: 0o777, Typeflag: tar.TypeSymlink})
+				_ = tw.WriteHeader(&tar.Header{Name: "sub/", Mode: 0o755, Typeflag: tar.TypeDir})
+				_ = tw.WriteHeader(&tar.Header{Name: "sub/escape", Linkname: "../..", Mode: 0o777, Typeflag: tar.TypeSymlink})
+				_ = tw.WriteHeader(&tar.Header{Name: "b", Linkname: "a/escape/outside", Mode: 0o777, Typeflag: tar.TypeSymlink})
+			},
+		},
+		{
 			name: "hardlink-escape",
 			write: func(tw *tar.Writer) {
 				_ = tw.WriteHeader(&tar.Header{Name: "hl", Linkname: "../outside", Typeflag: tar.TypeLink})
@@ -267,5 +288,87 @@ func TestUploadRejectsInvalidScheme(t *testing.T) {
 	_, err := UploadHomeArchive(context.Background(), t.TempDir(), "file:///tmp/out.tar.zst", nil)
 	if err == nil || !strings.Contains(err.Error(), "scheme") {
 		t.Fatalf("expected scheme error, got %v", err)
+	}
+}
+
+func TestArchiveURLAllowlistAndLoopbackRules(t *testing.T) {
+	home := t.TempDir()
+	for _, bad := range []string{
+		"https://evil.example/snap.tar.zst",
+		"https://user:pass@" + "storage.googleapis.com/bucket/snap.tar.zst",
+		"https://storage.googleapis.com/bucket/snap.tar.zst#frag",
+		"http://storage.googleapis.com/bucket/snap.tar.zst",
+		"http://127.0.0.1:8080/snap.tar.zst", // disallowed when client == nil
+	} {
+		if _, err := UploadHomeArchive(context.Background(), home, bad, nil); err == nil {
+			t.Fatalf("expected disallowed URL %q to fail", bad)
+		}
+		if err := DownloadAndExtractHomeArchive(context.Background(), bad, t.TempDir(), nil); err == nil {
+			t.Fatalf("expected disallowed download URL %q to fail", bad)
+		}
+	}
+
+	// Loopback HTTP is permitted when the caller passes an explicit client (tests).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	if _, err := UploadHomeArchive(context.Background(), home, srv.URL+"/snap.tar.zst", srv.Client()); err != nil {
+		t.Fatalf("expected loopback upload with explicit client to succeed, got %v", err)
+	}
+}
+
+func TestArchiveErrorsRedactPresignedQueryParams(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("connection reset")
+		}),
+	}
+	secretURL := "https://storage.googleapis.com/bucket/home.tar.zst?X-Goog-Signature=TOP_SECRET_SIG&token=SECRET_TOK"
+	_, upErr := UploadHomeArchive(context.Background(), t.TempDir(), secretURL, client)
+	if upErr == nil {
+		t.Fatal("expected upload error")
+	}
+	if strings.Contains(upErr.Error(), "TOP_SECRET_SIG") || strings.Contains(upErr.Error(), "SECRET_TOK") {
+		t.Fatalf("upload error leaked query credentials: %v", upErr)
+	}
+
+	dlErr := DownloadAndExtractHomeArchive(context.Background(), secretURL, t.TempDir(), client)
+	if dlErr == nil {
+		t.Fatal("expected download error")
+	}
+	if strings.Contains(dlErr.Error(), "TOP_SECRET_SIG") || strings.Contains(dlErr.Error(), "SECRET_TOK") {
+		t.Fatalf("download error leaked query credentials: %v", dlErr)
+	}
+}
+
+func TestArchiveAndExtractBackslashFilenameAndStagingExclusion(t *testing.T) {
+	srcHome := t.TempDir()
+	backslashName := `notes\draft.txt`
+	if err := os.WriteFile(filepath.Join(srcHome, backslashName), []byte("backslash-ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stagingDir := filepath.Join(srcHome, ".octogee-restore-staging-abcd1234")
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "partial.txt"), []byte("must-exclude"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := ArchiveHome(context.Background(), srcHome, &buf); err != nil {
+		t.Fatalf("ArchiveHome: %v", err)
+	}
+	dstHome := t.TempDir()
+	if err := ExtractHomeArchive(context.Background(), bytes.NewReader(buf.Bytes()), dstHome); err != nil {
+		t.Fatalf("ExtractHomeArchive: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dstHome, backslashName))
+	if err != nil || string(got) != "backslash-ok" {
+		t.Fatalf("restored %q = %q err=%v", backslashName, string(got), err)
+	}
+	if _, err := os.Lstat(filepath.Join(dstHome, ".octogee-restore-staging-abcd1234")); !os.IsNotExist(err) {
+		t.Fatalf("expected staging dir excluded from archive, err=%v", err)
 	}
 }

@@ -117,11 +117,18 @@ func TestConfiguredBootstrapWarmPodBinding(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "claimed warm pod matching name with empty uid",
+			name:     "claimed warm pod matching name with empty caller uid rejected",
 			podName:  warmPod,
 			podUID:   "",
 			writer:   map[string]any{"podName": warmPod, "podUid": warmUID},
-			expected: true,
+			expected: false,
+		},
+		{
+			name:     "claimed warm pod with empty recorded writer uid rejected",
+			podName:  warmPod,
+			podUID:   warmUID,
+			writer:   map[string]any{"podName": warmPod},
+			expected: false,
 		},
 		{
 			name:     "claimed warm pod uid mismatch rejected",

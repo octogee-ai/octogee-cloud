@@ -70,7 +70,7 @@ FROM gateway-core-system AS gateway-workstation-system
 ARG FD_VERSION=10.5.2
 ARG BUILDER_DESKTOP_PROFILE=workstation
 
-RUN set -euo pipefail; \
+RUN set -eu; \
     case "$BUILDER_DESKTOP_PROFILE" in \
       workstation|headless) ;; \
       *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \

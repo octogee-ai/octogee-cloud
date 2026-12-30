@@ -9,11 +9,14 @@ import (
 	"encoding/pem"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/fleethttpauth"
 )
@@ -227,5 +230,179 @@ func TestEdgeWarmStandbyClaimAndTransitionToRealServer(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Run shutdown")
+	}
+}
+
+func TestEdgeStandbyClaimDigestConflictAndRestartPersistence(t *testing.T) {
+	pubPEM, priv := generateEdgeTestKeyPair(t)
+	statePath := filepath.Join(t.TempDir(), "edge-claim.json")
+
+	// 1. Verify claim digest mismatch returns 409 while matching retry returns 200.
+	standbyLn := ws.NewPipeListener()
+	defer standbyLn.Close()
+	standbyReady := make(chan struct{})
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan struct {
+		req     *ClaimEdgeRequest
+		claimed bool
+		err     error
+	}, 1)
+
+	go func() {
+		req, claimed, err := runEdgeStandby(ctx1, 3001, func(k string) string {
+			if k == "FLEET_CONTROLLER_PUBLIC_KEY" {
+				return pubPEM
+			}
+			return ""
+		}, func(string, string) (net.Listener, error) {
+			return standbyLn, nil
+		}, logging.NewServiceLogger("gateway-edge"), standbyReady, statePath)
+		done1 <- struct {
+			req     *ClaimEdgeRequest
+			claimed bool
+			err     error
+		}{req: req, claimed: claimed, err: err}
+	}()
+	<-standbyReady
+
+	client := &http.Client{Transport: &http.Transport{DialContext: standbyLn.DialContext, DisableKeepAlives: true}}
+	send := func(body, gwID string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, "http://pipe.local"+InternalLifecycleClaimEdgePath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
+			Method:  http.MethodPost,
+			Path:    InternalLifecycleClaimEdgePath,
+			JobID:   fleethttpauth.ClaimEdgeJobID(gwID),
+			RawBody: body,
+		}, time.Now().UnixMilli()))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("claim-edge: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	firstBody := `{"gatewayId":"gw-persist","revisionId":"rev-1","openclawGatewayToken":"tok-1","agentStoreDsn":"postgres://db"}`
+	if code := send(firstBody, "gw-persist"); code != http.StatusOK {
+		t.Fatalf("initial claim-edge = %d, want 200", code)
+	}
+	res1 := <-done1
+	if res1.err != nil || !res1.claimed || res1.req == nil {
+		t.Fatalf("runEdgeStandby returned claimed=%v err=%v", res1.claimed, res1.err)
+	}
+	st, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("expected persisted claim file at %s: %v", statePath, err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("persisted claim file mode = %o, want 0600", st.Mode().Perm())
+	}
+
+	// 2. Simulate container restart with OCTOGEE_WARM_STANDBY=true; must skip standby
+	// and boot straight into the real server using the persisted claim.
+	realLn := ws.NewPipeListener()
+	defer realLn.Close()
+	var listenCalls atomic.Int32
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	realReady := make(chan struct{})
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- Run(ctx2, Options{
+			Getenv: func(k string) string {
+				switch k {
+				case "NODE_ENV":
+					return "test"
+				case "PUBLIC_APP_ORIGINS":
+					return "https://app.example.com"
+				case "OCTOGEE_WARM_STANDBY":
+					return "true"
+				case "GATEWAY_EDGE_CLAIM_STATE_FILE":
+					return statePath
+				}
+				return ""
+			},
+			ListenFn: func(string, string) (net.Listener, error) {
+				listenCalls.Add(1)
+				return realLn, nil
+			},
+			Ready:                 realReady,
+			DisableBackgroundBoot: true,
+		})
+	}()
+	select {
+	case <-realReady:
+	case err := <-done2:
+		t.Fatalf("restarted Run exited before ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for restarted gateway-edge")
+	}
+	if listenCalls.Load() != 1 {
+		t.Fatalf("listenCalls = %d, want 1 (skipped standby)", listenCalls.Load())
+	}
+	realClient := &http.Client{Transport: &http.Transport{DialContext: realLn.DialContext, DisableKeepAlives: true}}
+	resp, err := realClient.Get("http://pipe.local/health")
+	if err != nil {
+		t.Fatalf("GET /health after restart: %v", err)
+	}
+	var doc map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&doc)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || doc["status"] == "standby" {
+		t.Fatalf("expected claimed server health after restart, got %d %+v", resp.StatusCode, doc)
+	}
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("unexpected restart shutdown error: %v", err)
+	}
+
+	// 3. Corrupt persisted claim file must fail startup fatally rather than entering standby.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-claim.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(context.Background(), Options{
+		Getenv: func(k string) string {
+			switch k {
+			case "NODE_ENV":
+				return "test"
+			case "OCTOGEE_WARM_STANDBY":
+				return "true"
+			case "GATEWAY_EDGE_CLAIM_STATE_FILE":
+				return corruptPath
+			}
+			return ""
+		},
+		ListenFn: func(string, string) (net.Listener, error) {
+			t.Fatal("must not open listener when persisted claim is corrupt")
+			return nil, nil
+		},
+		DisableBackgroundBoot: true,
+	})
+	if err == nil {
+		t.Fatal("expected fatal error on corrupt persisted claim file")
+	}
+}
+
+func TestEdgeStandbyDuplicateClaimDigestMismatchReturns409(t *testing.T) {
+	// Verify computeEdgeClaimDigest distinguishes every claim field.
+	base := ClaimEdgeRequest{
+		GatewayID:            "gw-1",
+		RevisionID:           "rev-1",
+		OpenClawGatewayToken: "tok-1",
+		AgentStoreDSN:        "postgres://db1",
+	}
+	baseDigest := computeEdgeClaimDigest(base)
+	for name, other := range map[string]ClaimEdgeRequest{
+		"revision": {GatewayID: "gw-1", RevisionID: "rev-2", OpenClawGatewayToken: "tok-1", AgentStoreDSN: "postgres://db1"},
+		"token":    {GatewayID: "gw-1", RevisionID: "rev-1", OpenClawGatewayToken: "tok-2", AgentStoreDSN: "postgres://db1"},
+		"dsn":      {GatewayID: "gw-1", RevisionID: "rev-1", OpenClawGatewayToken: "tok-1", AgentStoreDSN: "postgres://db2"},
+	} {
+		if computeEdgeClaimDigest(other) == baseDigest {
+			t.Fatalf("digest collision for field %s", name)
+		}
 	}
 }

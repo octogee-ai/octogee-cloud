@@ -176,12 +176,12 @@ func TestClaimDirectWarmPodAndAllocationTrigger(t *testing.T) {
 	}
 
 	result := map[string]any{"uid": "uid-bob", "gatewayId": "bob-s-12345678", "outcome": "allocated", "direct": true}
-	deps.claimDirectWarmPodForAllocation(context.Background(), "uid-bob", "bob-s-12345678", "lease-1", 1, "bob", payload, result)
+	deps.claimDirectWarmPodForAllocation(context.Background(), "uid-bob", "bob-s-12345678", "lease-1", 1, "bob", 3, payload, result)
 
 	if provisionedAuthGW != "bob-s-12345678" {
 		t.Fatalf("expected auth secret provisioned before warm claim, got %q", provisionedAuthGW)
 	}
-	if drv.restoreCalls != 1 || drv.lastTarget.WakeMode != platformstate.WakeModeColdBoot || drv.lastTarget.BuilderSlug != "bob" {
+	if drv.restoreCalls != 1 || drv.lastTarget.WakeMode != platformstate.WakeModeColdBoot || drv.lastTarget.BuilderSlug != "bob" || drv.lastTarget.Release != 3 {
 		t.Fatalf("unexpected direct warm claim call: calls=%d target=%+v", drv.restoreCalls, drv.lastTarget)
 	}
 	if result["warmClaimed"] != true || result["origin"] != "http://10.4.0.77:3001" || result["podName"] != "octogee-warm-slot77" {
@@ -189,6 +189,109 @@ func TestClaimDirectWarmPodAndAllocationTrigger(t *testing.T) {
 	}
 	if store.ensureAwakeCalls != 1 {
 		t.Fatalf("expected EnsureAwake called once, got %d", store.ensureAwakeCalls)
+	}
+
+	// Replaying ClaimDirectWarmPod when already awake under warm-pool-gcs reuses existing origin without claiming a second pod.
+	origin := "http://10.4.0.77:3001"
+	store.sleepState = &platformstate.GatewaySleepState{
+		GatewayID:            "bob-s-12345678",
+		SleepState:           platformstate.SleepStateAwake,
+		SleepDriver:          platformstate.SleepDriverWarmPoolGCS,
+		ActiveEndpointOrigin: &origin,
+	}
+	reused, err := orch.ClaimDirectWarmPod(context.Background(), platformstate.GatewayRoot{
+		GatewayID:       "bob-s-12345678",
+		DesiredRelease:  3,
+		EphemeralWriter: map[string]any{"podName": "octogee-warm-slot77", "podUid": "pod-uid-77"},
+	}, payload)
+	if err != nil {
+		t.Fatalf("ClaimDirectWarmPod replay: %v", err)
+	}
+	if drv.restoreCalls != 1 || reused.Origin != origin || reused.PodName != "octogee-warm-slot77" {
+		t.Fatalf("expected replay to reuse already-awake warm pod without second Restore, calls=%d res=%+v", drv.restoreCalls, reused)
+	}
+}
+
+func TestReleaseImagesFromPayloadDigestPinned(t *testing.T) {
+	payload := map[string]any{
+		"profileImages": map[string]any{
+			"isolated": map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+				"imageTag":        "sha256:aaaa1111",
+			},
+		},
+		"gatewayEdgeImage": map[string]any{
+			"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+			"imageTag":        "sha256:bbbb2222",
+		},
+	}
+	gw, edge := releaseImagesFromPayload(payload)
+	if gw != "us-docker.pkg.dev/proj/repo/octogee-gateway@sha256:aaaa1111" {
+		t.Fatalf("gateway image = %q, want digest ref with @", gw)
+	}
+	if edge != "us-docker.pkg.dev/proj/repo/gateway-edge@sha256:bbbb2222" {
+		t.Fatalf("edge image = %q, want digest ref with @", edge)
+	}
+}
+
+func TestWarmPoolGCSWakeDoesNotPreserveNonWarmDriverSnapshotOnColdUpgrade(t *testing.T) {
+	owner, slug := "uid-alice", "alice"
+	snapURI := "projects/p/locations/z/snapshots/s1"
+	relNum := int64(1)
+	liveRel := 2
+	payload := map[string]any{
+		"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		"imageTag":        "sha-v2",
+	}
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{
+			Root: platformstate.GatewayRoot{
+				GatewayID:      "gw-alice",
+				GatewayClass:   "isolated",
+				DesiredStatus:  "running",
+				DesiredRelease: 2,
+				LiveRelease:    &liveRel,
+				OwnerUID:       &owner,
+				BuilderSlug:    &slug,
+			},
+			Release: &platformstate.GatewayRelease{
+				GatewayID:   "gw-alice",
+				Release:     2,
+				Payload:     payload,
+				PayloadHash: helm.CanonicalFingerprint(payload),
+			},
+		},
+		sleepState: &platformstate.GatewaySleepState{
+			GatewayID:       "gw-alice",
+			SleepState:      platformstate.SleepStateSleeping,
+			SleepDriver:     platformstate.SleepDriverGKEPodSnapshot,
+			SleepEpoch:      5,
+			WakeMode:        platformstate.WakeModeColdUpgrade,
+			SnapshotRef:     &snapURI,
+			SnapshotRelease: &relNum,
+			LastSeenPosts:   map[string]string{},
+		},
+	}
+	drv := &stubWarmPoolDriver{
+		name: sleepdriver.WarmPoolGCSDriverName,
+		restoreResult: sleepdriver.WakeResult{
+			Origin:    "http://10.4.0.88:3001",
+			PodName:   "octogee-warm-slot88",
+			PodUID:    "pod-uid-88",
+			CacheTier: "warm",
+		},
+	}
+	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+		Store:     store,
+		Driver:    drv,
+		Namespace: "gw-ns",
+		Now:       func() time.Time { return time.UnixMilli(1798220001000) },
+	})
+	if _, status, err := orch.Wake(context.Background(), "gw-alice", WakeRequest{Reason: "http"}); err != nil || status != http.StatusOK {
+		t.Fatalf("Wake failed: status=%d err=%v", status, err)
+	}
+	if drv.lastRef.ID != "" {
+		t.Fatalf("non-warm-pool-gcs snapshot ref must be invalidated on cold_upgrade, got %q", drv.lastRef.ID)
 	}
 }
 

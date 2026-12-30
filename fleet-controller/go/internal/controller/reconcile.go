@@ -109,11 +109,59 @@ type deploymentReconciler struct {
 
 const defaultReconcileConcurrency = 8
 
-func (d *deploymentReconciler) isWarmPoolManaged(root platformstate.GatewayRoot) bool {
-	return d.sleepDriver != nil &&
-		d.sleepDriver.Name() == sleepdriver.WarmPoolGCSDriverName &&
-		root.GatewayClass == "isolated" &&
-		value(root.SizingTier) == "s"
+func (d *deploymentReconciler) isWarmPoolManaged(root platformstate.GatewayRoot, ss *platformstate.GatewaySleepState) bool {
+	if d.sleepDriver == nil || d.sleepDriver.Name() != sleepdriver.WarmPoolGCSDriverName {
+		return false
+	}
+	if root.GatewayClass != "isolated" || value(root.SizingTier) != "s" {
+		return false
+	}
+	if strings.HasPrefix(value(root.ServiceAccountName), sleepdriver.WarmSlotSAPrefix) {
+		return true
+	}
+	if root.EphemeralWriter != nil {
+		if podName, _ := root.EphemeralWriter["podName"].(string); strings.HasPrefix(strings.TrimSpace(podName), sleepdriver.WarmSlotPodPrefix) {
+			return true
+		}
+	}
+	return ss != nil && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS
+}
+
+func (d *deploymentReconciler) deletePausedWarmPods(ctx context.Context, targetNS, gatewayID string, pods []kube.K8sObject) error {
+	if d.k8s == nil {
+		return errors.New("kubernetes client unavailable to delete paused warm-pool pod")
+	}
+	var errs []error
+	for _, pod := range pods {
+		if strings.TrimSpace(pod.Metadata.DeletionTimestamp) != "" {
+			continue
+		}
+		if len(pod.Metadata.OwnerReferences) > 0 {
+			continue
+		}
+		if pod.Metadata.Labels["gateway-id"] != gatewayID || pod.Metadata.Labels[sleepdriver.WarmPoolStateLabelKey] != "claimed" {
+			continue
+		}
+		path, err := kube.ResourcePath("v1", "Pod", targetNS, pod.Metadata.Name)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		var deleteOpts any
+		if uid := strings.TrimSpace(pod.Metadata.UID); uid != "" {
+			deleteOpts = map[string]any{
+				"apiVersion": "v1",
+				"kind":       "DeleteOptions",
+				"preconditions": map[string]any{
+					"uid": uid,
+				},
+			}
+		}
+		if _, err := d.k8s.DeleteWithOptions(ctx, path, nil, deleteOpts); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
+			errs = append(errs, fmt.Errorf("delete paused warm-pool pod %s/%s: %w", targetNS, pod.Metadata.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (d *deploymentReconciler) gatewayNS() string {
@@ -303,7 +351,16 @@ func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, ro
 	if root.Allocation != nil {
 		opts.EphemeralHomeGiB = root.Allocation.EphemeralHomeGiB
 	}
-	opts.WarmPoolManaged = d.isWarmPoolManaged(root)
+	var sleepRec *platformstate.GatewaySleepState
+	if d.sleepDriver != nil && d.sleepDriver.Name() == sleepdriver.WarmPoolGCSDriverName &&
+		root.GatewayClass == "isolated" && value(root.SizingTier) == "s" &&
+		!d.isWarmPoolManaged(root, nil) {
+		sleepRec, err = d.readSleepState(ctx, root.GatewayID)
+		if err != nil {
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+		}
+	}
+	opts.WarmPoolManaged = d.isWarmPoolManaged(root, sleepRec)
 	opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
 	return opts, payload, nil
 }
@@ -499,6 +556,40 @@ func recordGatewayConvergenceError(logger *servicelogger.Logger, failedIDs *[]st
 	logger.Warn("gateway convergence failed", fields)
 }
 
+func forEachRootBounded(ctx context.Context, ordered []platformstate.GatewayRoot, concurrency int, fn func(platformstate.GatewayRoot)) error {
+	if concurrency <= 0 {
+		concurrency = defaultReconcileConcurrency
+	}
+	if len(ordered) > 0 && concurrency > len(ordered) {
+		concurrency = len(ordered)
+	}
+	sem := make(chan struct{}, max(1, concurrency))
+	var wg sync.WaitGroup
+rootLoop:
+	for _, root := range ordered {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break rootLoop
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(r platformstate.GatewayRoot) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			fn(r)
+		}(root)
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -535,13 +626,6 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		jFast := ordered[j].GatewayClass == "isolated" && value(ordered[j].SizingTier) == "s"
 		return iFast && !jFast
 	})
-	concurrency := d.reconcileConcurrency
-	if concurrency <= 0 {
-		concurrency = defaultReconcileConcurrency
-	}
-	if len(ordered) > 0 && concurrency > len(ordered) {
-		concurrency = len(ordered)
-	}
 
 	var failedMu sync.Mutex
 	failedIDs := []string{}
@@ -552,55 +636,32 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	}
 
 	var pendingMu sync.Mutex
-	sem := make(chan struct{}, max(1, concurrency))
-	var wg sync.WaitGroup
-
-	for _, root := range ordered {
-		if err := ctx.Err(); err != nil {
-			break
+	if err := forEachRootBounded(ctx, ordered, d.reconcileConcurrency, func(r platformstate.GatewayRoot) {
+		localCurrent := make(map[string]helm.HelmInstance, 1)
+		if inst, ok := current[r.GatewayID]; ok {
+			localCurrent[r.GatewayID] = inst
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break
+		localPending := make(pendingReleases, 1)
+		pendingMu.Lock()
+		if pr, ok := pending[r.GatewayID]; ok {
+			localPending[r.GatewayID] = pr
 		}
-		if ctx.Err() != nil {
-			<-sem
-			break
+		pendingMu.Unlock()
+
+		stage, rErr := d.convergeRoot(ctx, r, localCurrent, conflicts, localPending, keys)
+
+		pendingMu.Lock()
+		if pr, ok := localPending[r.GatewayID]; ok {
+			pending[r.GatewayID] = pr
+		} else {
+			delete(pending, r.GatewayID)
 		}
-		wg.Add(1)
-		go func(r platformstate.GatewayRoot) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		pendingMu.Unlock()
 
-			localCurrent := make(map[string]helm.HelmInstance, 1)
-			if inst, ok := current[r.GatewayID]; ok {
-				localCurrent[r.GatewayID] = inst
-			}
-			localPending := make(pendingReleases, 1)
-			pendingMu.Lock()
-			if pr, ok := pending[r.GatewayID]; ok {
-				localPending[r.GatewayID] = pr
-			}
-			pendingMu.Unlock()
-
-			stage, rErr := d.convergeRoot(ctx, r, localCurrent, conflicts, localPending, keys)
-
-			pendingMu.Lock()
-			if pr, ok := localPending[r.GatewayID]; ok {
-				pending[r.GatewayID] = pr
-			} else {
-				delete(pending, r.GatewayID)
-			}
-			pendingMu.Unlock()
-
-			if rErr != nil {
-				report(r.GatewayID, stage, rErr)
-			}
-		}(root)
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
+		if rErr != nil {
+			report(r.GatewayID, stage, rErr)
+		}
+	}); err != nil {
 		return err
 	}
 	sort.Strings(failedIDs)
@@ -768,8 +829,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if sleepState == platformstate.SleepStateSleeping || sleepState == platformstate.SleepStateWaking {
 		// Invalidate stale snapshot defensively if desired_release rolled past snapshot_release,
 		// except for warm-pool-gcs whose /home/node tar.zst archives are compatible across releases.
-		isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS ||
-			(d.sleepDriver != nil && d.sleepDriver.Name() == sleepdriver.WarmPoolGCSDriverName)
+		isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS
 		if !isWarmPoolGCS && ss.SnapshotRelease != nil && int64(root.DesiredRelease) != *ss.SnapshotRelease && d.store != nil && d.store.SleepState != nil {
 			_ = d.store.SleepState.InvalidateSnapshot(ctx, id, platformstate.WakeModeColdUpgrade, d.now().UnixMilli())
 		}
@@ -804,7 +864,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
-	warmManaged := d.isWarmPoolManaged(root)
+	warmManaged := d.isWarmPoolManaged(root, ss)
 	var desired, available int
 	var ready, ok bool
 	if !warmManaged {
@@ -812,6 +872,12 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		if err != nil {
 			return err
 		}
+	}
+	if root.DesiredStatus == "paused" && warmManaged && len(pods) > 0 {
+		if err := d.deletePausedWarmPods(ctx, targetNS, id, pods); err != nil {
+			return err
+		}
+		return convergenceWait("waiting for paused warm-pool pod to drain")
 	}
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 {
 		if warmManaged {

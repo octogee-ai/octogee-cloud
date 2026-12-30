@@ -817,6 +817,7 @@ type SleepWakeOrchestrator struct {
 	inFlight               map[string]*inFlightWake
 	pendingAnnotationClear map[string][]string
 	clearedAnnotation      map[string]map[string]bool
+	directClaimsInFlight   sync.Map
 }
 
 func NewSleepWakeOrchestrator(deps SleepWakeOrchestratorDeps) *SleepWakeOrchestrator {
@@ -1740,9 +1741,9 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	}
 	// If snapshot was invalidated for cold_upgrade or is absent, clear ref.ID so driver cold-boots.
 	// Unlike CRIU snapshots, warm-pool-gcs /home/node tar.zst archives are
-	// compatible across cold_upgrade release bumps, so preserve snapID.
-	isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS ||
-		(o.driver != nil && o.driver.Name() == sleepdriver.WarmPoolGCSDriverName)
+	// compatible across cold_upgrade release bumps, so preserve snapID only
+	// when the stored snapshot itself was produced by warm-pool-gcs.
+	isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS
 	if wakeMode == platformstate.WakeModeColdBoot || (wakeMode == platformstate.WakeModeColdUpgrade && !isWarmPoolGCS) {
 		snapID = ""
 	}
@@ -2632,26 +2633,14 @@ func releaseImagesFromPayload(payload map[string]any) (gwImage, edgeImage string
 			iso, _ = profiles["builder"].(map[string]any)
 		}
 		if iso != nil {
-			repo := asString(iso["imageRepository"])
-			tag := asString(iso["imageTag"])
-			if repo != "" && tag != "" {
-				gwImage = repo + ":" + tag
-			}
+			gwImage = sleepdriver.FormatImageRef(asString(iso["imageRepository"]), asString(iso["imageTag"]))
 		}
 	}
 	if gwImage == "" {
-		repo := asString(payload["imageRepository"])
-		tag := asString(payload["imageTag"])
-		if repo != "" && tag != "" {
-			gwImage = repo + ":" + tag
-		}
+		gwImage = sleepdriver.FormatImageRef(asString(payload["imageRepository"]), asString(payload["imageTag"]))
 	}
 	if edge, ok := payload["gatewayEdgeImage"].(map[string]any); ok {
-		repo := asString(edge["imageRepository"])
-		tag := asString(edge["imageTag"])
-		if repo != "" && tag != "" {
-			edgeImage = repo + ":" + tag
-		}
+		edgeImage = sleepdriver.FormatImageRef(asString(edge["imageRepository"]), asString(edge["imageTag"]))
 	}
 	return gwImage, edgeImage
 }
@@ -2663,6 +2652,30 @@ func (o *SleepWakeOrchestrator) ClaimDirectWarmPod(ctx context.Context, root pla
 	if o == nil || o.driver == nil || o.driver.Name() != sleepdriver.WarmPoolGCSDriverName {
 		return sleepdriver.WakeResult{}, errors.New("warm-pool-gcs driver is not active")
 	}
+	if _, busy := o.directClaimsInFlight.LoadOrStore(root.GatewayID, struct{}{}); busy {
+		return sleepdriver.WakeResult{}, fmt.Errorf("direct warm pod claim already in progress for gateway %s", root.GatewayID)
+	}
+	defer o.directClaimsInFlight.Delete(root.GatewayID)
+
+	if o.store != nil {
+		existingSS, err := o.store.GetSleepState(ctx, root.GatewayID)
+		if err != nil {
+			return sleepdriver.WakeResult{}, fmt.Errorf("check sleep state before direct warm claim for %s: %w", root.GatewayID, err)
+		}
+		if existingSS != nil &&
+			existingSS.SleepState == platformstate.SleepStateAwake &&
+			existingSS.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
+			existingSS.ActiveEndpointOrigin != nil &&
+			strings.TrimSpace(*existingSS.ActiveEndpointOrigin) != "" {
+			return sleepdriver.WakeResult{
+				Origin:    strings.TrimSpace(*existingSS.ActiveEndpointOrigin),
+				PodName:   asString(root.EphemeralWriter["podName"]),
+				PodUID:    asString(root.EphemeralWriter["podUid"]),
+				CacheTier: "warm",
+			}, nil
+		}
+	}
+
 	gwImg, edgeImg := releaseImagesFromPayload(relPayload)
 	target := sleepdriver.GatewaySleepTarget{
 		GatewayID:    root.GatewayID,

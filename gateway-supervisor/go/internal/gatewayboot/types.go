@@ -113,6 +113,8 @@ type BootPaths struct {
 	ScriptsEntrypointsDir   string
 	GitBinary               string
 	OpenClawBinary          string
+	ClaudeBinary            string
+	ClaudeConfigDir         string
 }
 
 type SpawnRunOptions struct {
@@ -233,6 +235,10 @@ func NewDefaultBootPaths(env map[string]string) BootPaths {
 	if homeDir != "/home/node" {
 		openclawDir = filepath.Join(homeDir, ".openclaw")
 	}
+	claudeBin := strings.TrimSpace(env["CLAUDE_BIN"])
+	if claudeBin == "" {
+		claudeBin = "claude"
+	}
 	return BootPaths{
 		OpenClawDir:             openclawDir,
 		HomeDir:                 homeDir,
@@ -246,6 +252,8 @@ func NewDefaultBootPaths(env map[string]string) BootPaths {
 		ScriptsEntrypointsDir:   DefaultScriptsEntrypointsDir,
 		GitBinary:               "git",
 		OpenClawBinary:          "openclaw",
+		ClaudeBinary:            claudeBin,
+		ClaudeConfigDir:         strings.TrimSpace(env["CLAUDE_CONFIG_DIR"]),
 	}
 }
 
@@ -459,6 +467,23 @@ func (s osBootSpawn) Run(command string, args []string, options SpawnRunOptions)
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func runInProcess(fn InProcessCommandFunc, args []string, options SpawnRunOptions) SpawnRunResult {
 	ctx := options.Ctx
 	if ctx == nil {
@@ -474,7 +499,7 @@ func runInProcess(fn InProcessCommandFunc, args []string, options SpawnRunOption
 	if env == nil {
 		env = environMap()
 	}
-	var stdoutBuf bytes.Buffer
+	var stdoutBuf lockedBuffer
 	var stdout io.Writer = os.Stdout
 	if options.CaptureStdout {
 		stdout = &stdoutBuf

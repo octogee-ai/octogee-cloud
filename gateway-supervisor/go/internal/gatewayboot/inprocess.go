@@ -68,16 +68,25 @@ func defaultInProcessCommands() map[string]InProcessCommandFunc {
 				Stderr:    os.Stderr,
 			})
 		},
-		"clean-user-project-placeholders": func(_ context.Context, _ []string, env map[string]string, _ io.Writer) int {
+		"clean-user-project-placeholders": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			return projectstorage.RunCleanPlaceholdersWithEnv(envLookup(env))
 		},
 		"claim-ephemeral-writer": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
 			return ephemeralwriter.RunWithEnv(ctx, envLookup(env))
 		},
-		"recover-restarted-gateway-container-locks": func(_ context.Context, _ []string, env map[string]string, _ io.Writer) int {
+		"recover-restarted-gateway-container-locks": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			return lockrecovery.RunWithEnv(env)
 		},
-		"system-config-restore": func(_ context.Context, _ []string, env map[string]string, _ io.Writer) int {
+		"system-config-restore": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			logger := servicelogger.New("system-config-restore")
 			if _, err := sysconfig.RunSystemConfigRestore(envLookup(env), logger.Info, sysconfig.RestoreSystemConfigForSlug); err != nil {
 				logger.Error(fmt.Sprintf("[system_config] Fatal: %v", err))
@@ -138,13 +147,22 @@ func defaultInProcessCommands() map[string]InProcessCommandFunc {
 			}
 			return 0
 		},
-		"ensure-configured-agent-runtime-dirs": func(_ context.Context, _ []string, env map[string]string, _ io.Writer) int {
+		"ensure-configured-agent-runtime-dirs": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			return agentruntimedirs.RunWithIO(envLookup(env), os.Stderr)
 		},
-		"user-claim": func(_ context.Context, args []string, env map[string]string, _ io.Writer) int {
+		"user-claim": func(ctx context.Context, args []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			return userclaim.Execute(args, envLookup(env), nil, nil)
 		},
-		"prepare-openclaw-sqlite-journals": func(_ context.Context, _ []string, env map[string]string, _ io.Writer) int {
+		"prepare-openclaw-sqlite-journals": func(ctx context.Context, _ []string, env map[string]string, _ io.Writer) int {
+			if ctx.Err() != nil {
+				return 1
+			}
 			return sqlitejournals.RunWithIO(envLookup(env), os.Stderr)
 		},
 		"openclaw-boot-sentinel": func(ctx context.Context, args []string, env map[string]string, _ io.Writer) int {

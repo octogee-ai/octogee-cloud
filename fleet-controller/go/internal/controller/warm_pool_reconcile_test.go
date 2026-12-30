@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,15 +77,39 @@ func TestReconcilePodSetsWarmPoolManagedForIsolatedTierS(t *testing.T) {
 	}
 
 	tierS := "s"
+	defaultSA := "octogee-gw-alice"
+	deploymentRoot := platformstate.GatewayRoot{
+		GatewayID:          "gw-deploy-alice",
+		Revision:           "r1",
+		DesiredRelease:     1,
+		LatestRelease:      1,
+		DesiredStatus:      "running",
+		GatewayClass:       "isolated",
+		ImageProfile:       "isolated",
+		SizingTier:         &tierS,
+		ServiceAccountName: &defaultSA,
+	}
+	if d.isWarmPoolManaged(deploymentRoot, nil) {
+		t.Fatal("pre-existing Deployment-backed tier s gateway must stay WarmPoolManaged=false until it enters warm-pool lifecycle")
+	}
+	if d.isWarmPoolManaged(deploymentRoot, &platformstate.GatewaySleepState{SleepDriver: platformstate.SleepDriverGKEPodSnapshot}) {
+		t.Fatal("tier s gateway previously managed by another sleep driver must stay WarmPoolManaged=false")
+	}
+	if !d.isWarmPoolManaged(deploymentRoot, &platformstate.GatewaySleepState{SleepDriver: platformstate.SleepDriverWarmPoolGCS}) {
+		t.Fatal("tier s gateway with warm-pool-gcs sleep state must be WarmPoolManaged=true")
+	}
+
+	slotSA := "octogee-slot-slot01"
 	root := platformstate.GatewayRoot{
-		GatewayID:      "gw-warm-alice",
-		Revision:       "r1",
-		DesiredRelease: 1,
-		LatestRelease:  1,
-		DesiredStatus:  "running",
-		GatewayClass:   "isolated",
-		ImageProfile:   "isolated",
-		SizingTier:     &tierS,
+		GatewayID:          "gw-warm-alice",
+		Revision:           "r1",
+		DesiredRelease:     1,
+		LatestRelease:      1,
+		DesiredStatus:      "running",
+		GatewayClass:       "isolated",
+		ImageProfile:       "isolated",
+		SizingTier:         &tierS,
+		ServiceAccountName: &slotSA,
 	}
 	const validTag = "abcdef1234"
 	payload := map[string]any{
@@ -138,10 +164,10 @@ func TestReconcilePodSetsWarmPoolManagedForIsolatedTierS(t *testing.T) {
 		t.Fatal("expected warmPoolManaged root with ready claimed pod to be marked live")
 	}
 
-	// Non-"s" isolated tier must NOT be warmPoolManaged.
+	// Non-"s" isolated tier must NOT be warmPoolManaged even with warm SA label.
 	tierM := "m"
 	root.SizingTier = &tierM
-	if d.isWarmPoolManaged(root) {
+	if d.isWarmPoolManaged(root, nil) {
 		t.Fatal("tier m isolated gateway must not be warmPoolManaged")
 	}
 }
@@ -265,5 +291,79 @@ func TestResolveCurrentWarmPoolImages(t *testing.T) {
 	}
 	if gwDigest != "us-docker.pkg.dev/proj/repo/octogee-gateway@sha256:2222" || edgeDigest != "us-docker.pkg.dev/proj/repo/gateway-edge@sha256:3333" {
 		t.Fatalf("unexpected digest resolved images: gw=%q edge=%q", gwDigest, edgeDigest)
+	}
+}
+
+type blockingWarmTransport struct {
+	mu           sync.Mutex
+	deletedPaths []string
+}
+
+func (b *blockingWarmTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req.Method == http.MethodDelete {
+		b.deletedPaths = append(b.deletedPaths, req.Path)
+		return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+	}
+	return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
+}
+
+func TestReconcilePauseDeletesClaimedWarmPod(t *testing.T) {
+	tr := &blockingWarmTransport{}
+	d := &deploymentReconciler{
+		sleepDriver:      stubControllerWarmDriver{},
+		k8s:              kube.NewClient("octogee-gateways", tr),
+		namespace:        "octogee",
+		gatewayNamespace: "octogee-gateways",
+	}
+	pods := []kube.K8sObject{
+		{
+			Metadata: kube.ObjectMeta{
+				Name: "octogee-warm-slot05",
+				UID:  "uid-5",
+				Labels: map[string]string{
+					"gateway-id":                      "gw-alice",
+					sleepdriver.WarmPoolStateLabelKey: "claimed",
+				},
+			},
+		},
+	}
+	if err := d.deletePausedWarmPods(context.Background(), "octogee-gateways", "gw-alice", pods); err != nil {
+		t.Fatalf("deletePausedWarmPods: %v", err)
+	}
+	if len(tr.deletedPaths) != 1 || tr.deletedPaths[0] != "/api/v1/namespaces/octogee-gateways/pods/octogee-warm-slot05" {
+		t.Fatalf("expected claimed bare warm pod deleted, got %v", tr.deletedPaths)
+	}
+}
+
+func TestReconcileTickCancelsWithoutSemaphoreDeadlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	roots := []platformstate.GatewayRoot{{GatewayID: "g1"}, {GatewayID: "g2"}, {GatewayID: "g3"}}
+
+	done := make(chan error, 1)
+	go func() {
+		var once sync.Once
+		done <- forEachRootBounded(ctx, roots, 1, func(_ platformstate.GatewayRoot) {
+			once.Do(func() { close(entered) })
+			<-release
+		})
+	}()
+
+	<-entered
+	cancel()
+	// Give the loop goroutine a moment to block inside select on ctx.Done() before releasing the sole worker.
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("forEachRootBounded deadlocked on cancellation")
 	}
 }

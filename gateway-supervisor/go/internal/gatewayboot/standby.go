@@ -2,14 +2,20 @@ package gatewayboot
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +30,156 @@ const (
 	defaultStandbyPort     = 3003
 	maxStandbyClaimBytes   = 1 << 20
 	standbyShutdownTimeout = 5 * time.Second
+	standbyRestoreTimeout  = 5 * time.Minute
+	standbyStagingPrefix   = ".octogee-restore-staging-"
 )
+
+var (
+	standbyIdentRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	protectedEnvKeys = []string{
+		"HOME",
+		"PATH",
+		"CLAUDE_BIN",
+		"CLAUDE_CONFIG_DIR",
+		"OPENCLAW_DIR",
+		"OPENCLAW_STATE_DIR",
+		"OPENCLAW_CONFIG_PATH",
+		"OPENCLAW_BOOTSTRAP_TOKEN_FILE",
+		"NODE_OPTIONS",
+		"LD_PRELOAD",
+	}
+)
+
+func isValidStandbyIdent(s string) bool {
+	return standbyIdentRe.MatchString(s) && !strings.Contains(s, "..")
+}
+
+func normalizeSnapshotIdentity(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.EscapedPath()
+}
+
+func computeStandbyClaimDigest(req StandbyClaimRequest) [32]byte {
+	h := sha256.New()
+	writeField := func(k, v string) {
+		fmt.Fprintf(h, "%s:%d:%s\n", k, len(v), v)
+	}
+	writeField("gatewayId", req.GatewayID)
+	writeField("revisionId", req.RevisionID)
+	writeField("ownerUid", req.OwnerUID)
+	writeField("builderSlug", req.BuilderSlug)
+	writeField("openclawGatewayToken", req.OpenClawGatewayToken)
+	writeField("agentStoreDsn", req.AgentStoreDSN)
+	writeField("mmInteractionsCallbackBaseUrl", req.MMInteractionsCallbackBaseURL)
+	writeField("snapshotIdentity", normalizeSnapshotIdentity(req.SnapshotDownloadURL))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+type stagedDirMeta struct {
+	path    string
+	mode    fs.FileMode
+	modTime time.Time
+}
+
+// commitStagedHome merges all entries from stageDir (already fully extracted
+// on the same filesystem as homeDir) into homeDir, cleaning stale SQLite
+// WAL/SHM files before replacing any .sqlite file.
+func commitStagedHome(stageDir, homeDir string) error {
+	var dirs []stagedDirMeta
+	var moveDir func(srcDir, dstDir string) error
+	moveDir = func(srcDir, dstDir string) error {
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			srcPath := filepath.Join(srcDir, name)
+			dstPath := filepath.Join(dstDir, name)
+			srcInfo, err := os.Lstat(srcPath)
+			if err != nil {
+				return err
+			}
+			dstInfo, dstErr := os.Lstat(dstPath)
+			if dstErr != nil && !errors.Is(dstErr, os.ErrNotExist) {
+				return dstErr
+			}
+
+			if srcInfo.IsDir() && srcInfo.Mode()&os.ModeSymlink == 0 {
+				if errors.Is(dstErr, os.ErrNotExist) {
+					if err := os.Rename(srcPath, dstPath); err != nil {
+						return err
+					}
+					continue
+				}
+				if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.IsDir() {
+					return fmt.Errorf("staged directory %q collides with non-directory %q", name, dstPath)
+				}
+				if err := moveDir(srcPath, dstPath); err != nil {
+					return err
+				}
+				dirs = append(dirs, stagedDirMeta{
+					path:    dstPath,
+					mode:    srcInfo.Mode().Perm(),
+					modTime: srcInfo.ModTime(),
+				})
+				continue
+			}
+
+			if dstErr == nil && dstInfo.IsDir() && dstInfo.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("staged non-directory %q cannot replace directory %q", name, dstPath)
+			}
+			if srcInfo.Mode().IsRegular() && strings.HasSuffix(name, ".sqlite") {
+				_ = os.Remove(dstPath + "-wal")
+				_ = os.Remove(dstPath + "-shm")
+			}
+			if err := os.Rename(srcPath, dstPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := moveDir(stageDir, homeDir); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		if d.mode != 0 {
+			_ = os.Chmod(d.path, d.mode)
+		}
+		if !d.modTime.IsZero() {
+			_ = os.Chtimes(d.path, d.modTime, d.modTime)
+		}
+	}
+	return nil
+}
+
+type claimAttempt struct {
+	gwID   string
+	digest [32]byte
+	done   chan struct{}
+	ok     bool
+	status int
+	errMsg string
+}
 
 type StandbyClaimRequest struct {
 	GatewayID                     string `json:"gatewayId"`
@@ -128,6 +283,14 @@ func buildClaimedEnv(base map[string]string, req StandbyClaimRequest) map[string
 	if req.BuilderSlug != "" {
 		out["OCTOGEE_BUILDER_SLUG"] = req.BuilderSlug
 	}
+	// Always preserve trusted startup path, binary, and loader variables verbatim.
+	for _, key := range protectedEnvKeys {
+		if val, ok := base[key]; ok {
+			out[key] = val
+		} else {
+			delete(out, key)
+		}
+	}
 	return out
 }
 
@@ -190,11 +353,13 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 
 	var (
 		mu             sync.Mutex
-		claiming       bool
-		claimingGWID   string
-		claimDone      chan struct{}
-		claimErr       error
+		activeAttempt  *claimAttempt
+		claimedGWID    string
+		claimedDigest  [32]byte
 		claimedEnv     map[string]string
+		shuttingDown   bool
+		poisoned       bool
+		poisonErr      error
 		shutdownOnce   sync.Once
 		shutdownSignal = make(chan struct{})
 	)
@@ -203,15 +368,35 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 			close(shutdownSignal)
 		})
 	}
+	isUnavailable := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return poisoned || shuttingDown
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if isUnavailable() {
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":      "unavailable",
+				"warmStandby": true,
+			})
+			return
+		}
 		writeStandbyJSON(w, http.StatusOK, map[string]any{
 			"status":      "standby",
 			"warmStandby": true,
 		})
 	})
 	mux.HandleFunc("GET /startup-ready", func(w http.ResponseWriter, _ *http.Request) {
+		if isUnavailable() {
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ready":       false,
+				"status":      "unavailable",
+				"warmStandby": true,
+			})
+			return
+		}
 		writeStandbyJSON(w, http.StatusOK, map[string]any{
 			"ready":       true,
 			"status":      "standby",
@@ -219,6 +404,14 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 		})
 	})
 	mux.HandleFunc("GET /surge-ready", func(w http.ResponseWriter, _ *http.Request) {
+		if isUnavailable() {
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ready":       false,
+				"status":      "unavailable",
+				"warmStandby": true,
+			})
+			return
+		}
 		writeStandbyJSON(w, http.StatusOK, map[string]any{
 			"ready":       true,
 			"status":      "standby",
@@ -257,6 +450,18 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 			writeStandbyJSON(w, http.StatusBadRequest, map[string]any{"error": "gatewayId and openclawGatewayToken are required"})
 			return
 		}
+		if !isValidStandbyIdent(req.GatewayID) {
+			writeStandbyJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid gatewayId format"})
+			return
+		}
+		if req.RevisionID != "" && !isValidStandbyIdent(req.RevisionID) {
+			writeStandbyJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid revisionId format"})
+			return
+		}
+		if req.BuilderSlug != "" && !isValidStandbyIdent(req.BuilderSlug) {
+			writeStandbyJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid builderSlug format"})
+			return
+		}
 
 		reqPath := r.URL.RequestURI()
 		if reqPath == "" {
@@ -276,81 +481,152 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 			return
 		}
 
+		digest := computeStandbyClaimDigest(req)
+
 		// Single-flight & idempotency guard.
 		mu.Lock()
-		if claimedEnv != nil {
-			alreadyGW := claimingGWID
+		if poisoned {
 			mu.Unlock()
-			if alreadyGW == req.GatewayID {
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "standby pod home state unavailable"})
+			return
+		}
+		if shuttingDown {
+			mu.Unlock()
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "standby shutting down"})
+			return
+		}
+		if claimedEnv != nil {
+			match := claimedGWID == req.GatewayID && claimedDigest == digest
+			mu.Unlock()
+			if match {
 				writeStandbyJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
 			}
-			writeStandbyJSON(w, http.StatusConflict, map[string]any{"error": "standby pod already claimed by another gateway"})
+			writeStandbyJSON(w, http.StatusConflict, map[string]any{"error": "standby pod already claimed with different parameters"})
 			return
 		}
-		if claiming {
-			inFlightGW := claimingGWID
-			waitCh := claimDone
+		if activeAttempt != nil {
+			att := activeAttempt
 			mu.Unlock()
-			if inFlightGW != req.GatewayID {
-				writeStandbyJSON(w, http.StatusConflict, map[string]any{"error": "standby pod claim in progress for another gateway"})
+			if att.gwID != req.GatewayID || att.digest != digest {
+				writeStandbyJSON(w, http.StatusConflict, map[string]any{"error": "standby pod claim in progress with different parameters"})
 				return
 			}
 			select {
-			case <-waitCh:
+			case <-att.done:
 			case <-r.Context().Done():
 				writeStandbyJSON(w, http.StatusRequestTimeout, map[string]any{"error": "claim canceled"})
 				return
 			}
-			mu.Lock()
-			ok := claimedEnv != nil
-			prevErr := claimErr
-			mu.Unlock()
-			if ok {
+			if att.ok {
 				writeStandbyJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
 			}
-			errMsg := "claim failed"
-			if prevErr != nil {
-				errMsg = prevErr.Error()
+			status := att.status
+			if status == 0 {
+				status = http.StatusBadGateway
 			}
-			writeStandbyJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": errMsg})
+			errMsg := att.errMsg
+			if errMsg == "" {
+				errMsg = "claim failed"
+			}
+			writeStandbyJSON(w, status, map[string]any{"ok": false, "error": errMsg})
 			return
 		}
 
-		claiming = true
-		claimingGWID = req.GatewayID
-		claimDone = make(chan struct{})
-		claimErr = nil
-		currentDone := claimDone
+		att := &claimAttempt{
+			gwID:   req.GatewayID,
+			digest: digest,
+			done:   make(chan struct{}),
+		}
+		activeAttempt = att
 		mu.Unlock()
 
 		var restoreErr error
+		var commitErr error
 		if req.SnapshotDownloadURL != "" {
 			homeDir := deps.Paths.HomeDir
 			if homeDir == "" {
 				homeDir = "/home/node"
 			}
-			deps.Log(fmt.Sprintf("standby: restoring home snapshot for gatewayId=%s", req.GatewayID))
-			restoreErr = homearchive.DownloadAndExtractHomeArchive(r.Context(), req.SnapshotDownloadURL, homeDir, opts.HTTPClient)
+			token, tokErr := randomHex(8)
+			if tokErr != nil {
+				restoreErr = fmt.Errorf("create staging dir suffix: %w", tokErr)
+			} else {
+				stageDir := filepath.Join(homeDir, standbyStagingPrefix+token)
+				if mkErr := os.Mkdir(stageDir, 0o700); mkErr != nil {
+					restoreErr = fmt.Errorf("create staging dir: %w", mkErr)
+				} else {
+					restoreCtx, cancelRestore := context.WithTimeout(ctx, standbyRestoreTimeout)
+					deps.Log(fmt.Sprintf("standby: restoring home snapshot for gatewayId=%s", req.GatewayID))
+					restoreErr = homearchive.DownloadAndExtractHomeArchive(restoreCtx, req.SnapshotDownloadURL, stageDir, opts.HTTPClient)
+					cancelRestore()
+					if restoreErr != nil {
+						// Live homeDir was never modified; deleting stageDir leaves the pod pristine.
+						_ = os.RemoveAll(stageDir)
+					} else {
+						commitErr = commitStagedHome(stageDir, homeDir)
+						_ = os.RemoveAll(stageDir)
+					}
+				}
+			}
 		}
 
 		if restoreErr != nil {
 			deps.Log(fmt.Sprintf("standby: snapshot restore failed for gatewayId=%s: %v", req.GatewayID, restoreErr))
 			mu.Lock()
-			claimErr = restoreErr
-			claiming = false
-			claimingGWID = ""
-			close(currentDone)
+			status := http.StatusBadGateway
+			errMsg := restoreErr.Error()
+			if shuttingDown || ctx.Err() != nil {
+				status = http.StatusServiceUnavailable
+				errMsg = "standby shutting down"
+			}
+			att.ok = false
+			att.status = status
+			att.errMsg = errMsg
+			activeAttempt = nil
+			close(att.done)
 			mu.Unlock()
-			writeStandbyJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": restoreErr.Error()})
+			writeStandbyJSON(w, status, map[string]any{"ok": false, "error": errMsg})
+			return
+		}
+
+		if commitErr != nil {
+			// Home directory may be partially mutated; poison this standby pod permanently.
+			deps.Log(fmt.Sprintf("standby: snapshot commit failed for gatewayId=%s: %v", req.GatewayID, commitErr))
+			mu.Lock()
+			poisoned = true
+			poisonErr = fmt.Errorf("standby snapshot commit failed: %w", commitErr)
+			att.ok = false
+			att.status = http.StatusServiceUnavailable
+			att.errMsg = "standby pod home state corrupted during restore"
+			activeAttempt = nil
+			close(att.done)
+			mu.Unlock()
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": att.errMsg})
+			triggerShutdown()
 			return
 		}
 
 		nextEnv := buildClaimedEnv(deps.Env, req)
 		mu.Lock()
+		if shuttingDown {
+			att.ok = false
+			att.status = http.StatusServiceUnavailable
+			att.errMsg = "standby shutting down"
+			activeAttempt = nil
+			close(att.done)
+			mu.Unlock()
+			writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "standby shutting down"})
+			return
+		}
 		claimedEnv = nextEnv
-		close(currentDone)
+		claimedGWID = req.GatewayID
+		claimedDigest = digest
+		att.ok = true
+		att.status = http.StatusOK
+		activeAttempt = nil
+		close(att.done)
 		mu.Unlock()
 
 		deps.Log(fmt.Sprintf("standby: claimed for gatewayId=%s revisionId=%s builderSlug=%s", req.GatewayID, nextEnv["GATEWAY_REVISION_ID"], req.BuilderSlug))
@@ -389,16 +665,22 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 		_ = srv.Shutdown(shutCtx)
 		<-errCh
 	case <-ctx.Done():
+		mu.Lock()
+		shuttingDown = true
+		mu.Unlock()
 		shutCtx, cancel := context.WithTimeout(context.Background(), standbyShutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		<-errCh
-		return nil, false, nil
 	}
 
 	mu.Lock()
+	finalPoisonErr := poisonErr
 	finalEnv := claimedEnv
 	mu.Unlock()
+	if finalPoisonErr != nil {
+		return nil, false, finalPoisonErr
+	}
 	if finalEnv == nil {
 		return nil, false, nil
 	}

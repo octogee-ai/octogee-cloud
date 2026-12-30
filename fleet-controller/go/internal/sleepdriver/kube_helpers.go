@@ -362,12 +362,18 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
-func isClaimedBareWarmPod(pod kube.K8sObject) bool {
-	return len(pod.Metadata.OwnerReferences) == 0 && pod.Metadata.Labels["octogee.ai/pool-state"] == "claimed"
+func isClaimedBareWarmPod(pod kube.K8sObject, gatewayID string) bool {
+	gwID := strings.TrimSpace(gatewayID)
+	return gwID != "" &&
+		len(pod.Metadata.OwnerReferences) == 0 &&
+		pod.Metadata.Labels[WarmPoolStateLabelKey] == "claimed" &&
+		pod.Metadata.Labels["octogee.ai/warm-pool"] == "s" &&
+		strings.TrimSpace(pod.Metadata.Labels[WarmSlotLabelKey]) != "" &&
+		pod.Metadata.Labels["gateway-id"] == gwID
 }
 
 func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {
-	if isClaimedBareWarmPod(pod) {
+	if isClaimedBareWarmPod(pod, gatewayID) {
 		return true, nil
 	}
 	if !status.DeploymentExists || status.DeploymentUID == "" {

@@ -325,9 +325,27 @@ func readJSONBuildMetadata(filePath string) (version, commit string) {
 	return version, commit
 }
 
+// OpenClawBuildInfoOptions configures on-disk build metadata lookup.
+// When BuildMetadataPaths is nil, standard OpenClaw install locations are checked.
+type OpenClawBuildInfoOptions struct {
+	BinaryPath         string
+	LookupEnv          func(string) string
+	BuildMetadataPaths []string
+}
+
 // ReadFastOpenClawBuildInfo resolves OpenClaw version and commit from env vars
 // and on-disk build-info.json / package.json metadata without spawning a subprocess.
 func ReadFastOpenClawBuildInfo(binaryPath string, lookup func(string) string) OpenClawBuildInfo {
+	return ReadFastOpenClawBuildInfoWithOptions(OpenClawBuildInfoOptions{
+		BinaryPath: binaryPath,
+		LookupEnv:  lookup,
+	})
+}
+
+// ReadFastOpenClawBuildInfoWithOptions resolves OpenClaw version and commit using
+// the configured metadata candidate paths when non-nil.
+func ReadFastOpenClawBuildInfoWithOptions(opts OpenClawBuildInfoOptions) OpenClawBuildInfo {
+	lookup := opts.LookupEnv
 	if lookup == nil {
 		lookup = os.Getenv
 	}
@@ -339,26 +357,31 @@ func ReadFastOpenClawBuildInfo(binaryPath string, lookup func(string) string) Op
 		return info
 	}
 
-	candidates := []string{
-		"/opt/openclaw-aot/runtime/dist/build-info.json",
-		"/opt/openclaw-aot/dist/build-info.json",
-	}
-	if strings.TrimSpace(binaryPath) != "" {
-		resolved := binaryPath
-		if realPath, err := filepath.EvalSymlinks(binaryPath); err == nil && realPath != "" {
-			resolved = realPath
+	var candidates []string
+	if opts.BuildMetadataPaths != nil {
+		candidates = append(candidates, opts.BuildMetadataPaths...)
+	} else {
+		candidates = []string{
+			"/opt/openclaw-aot/runtime/dist/build-info.json",
+			"/opt/openclaw-aot/dist/build-info.json",
 		}
-		dir := filepath.Dir(resolved)
+		if strings.TrimSpace(opts.BinaryPath) != "" {
+			resolved := opts.BinaryPath
+			if realPath, err := filepath.EvalSymlinks(opts.BinaryPath); err == nil && realPath != "" {
+				resolved = realPath
+			}
+			dir := filepath.Dir(resolved)
+			candidates = append(candidates,
+				filepath.Join(dir, "runtime", "dist", "build-info.json"),
+				filepath.Join(dir, "dist", "build-info.json"),
+				filepath.Join(dir, "package.json"),
+			)
+		}
 		candidates = append(candidates,
-			filepath.Join(dir, "runtime", "dist", "build-info.json"),
-			filepath.Join(dir, "dist", "build-info.json"),
-			filepath.Join(dir, "package.json"),
+			"/usr/local/lib/node_modules/openclaw/dist/build-info.json",
+			"/usr/local/lib/node_modules/openclaw/package.json",
 		)
 	}
-	candidates = append(candidates,
-		"/usr/local/lib/node_modules/openclaw/dist/build-info.json",
-		"/usr/local/lib/node_modules/openclaw/package.json",
-	)
 
 	seen := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {

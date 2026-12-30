@@ -18,12 +18,16 @@ import (
 )
 
 type fakeWarmPoolTransport struct {
-	mu             sync.Mutex
-	pods           map[string]map[string]any
-	serviceAccts   map[string]map[string]any
-	secrets        map[string]map[string]any
-	deletedPaths   []string
-	failPodCreateN int
+	mu                sync.Mutex
+	pods              map[string]map[string]any
+	serviceAccts      map[string]map[string]any
+	secrets           map[string]map[string]any
+	deletedPaths      []string
+	failPodCreateN    int
+	failSecretDeleteN int
+	onPodDelete       func(name string, obj map[string]any, body []byte) *kube.HTTPResponse
+	onPodCreateCtx    func()
+	rvSeq             int
 }
 
 func newFakeWarmPoolTransport() *fakeWarmPoolTransport {
@@ -34,39 +38,45 @@ func newFakeWarmPoolTransport() *fakeWarmPoolTransport {
 	}
 }
 
+func matchWarmSelector(obj map[string]any, sel string) bool {
+	meta, _ := obj["metadata"].(map[string]any)
+	labels, _ := meta["labels"].(map[string]any)
+	for _, part := range strings.Split(sel, ",") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
+			if fmt.Sprint(labels[strings.TrimSpace(k)]) != strings.TrimSpace(v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (f *fakeWarmPoolTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	switch req.Method {
 	case http.MethodGet:
-		if strings.HasSuffix(req.Path, "/pods") {
-			sel := req.Query["labelSelector"]
-			want := map[string]string{}
-			for _, part := range strings.Split(sel, ",") {
-				if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
-					want[strings.TrimSpace(k)] = strings.TrimSpace(v)
-				}
-			}
-			items := []map[string]any{}
-			for _, pod := range f.pods {
-				meta, _ := pod["metadata"].(map[string]any)
-				labels, _ := meta["labels"].(map[string]any)
-				match := true
-				for k, v := range want {
-					if fmt.Sprint(labels[k]) != v {
-						match = false
-						break
-					}
-				}
-				if match {
-					items = append(items, pod)
-				}
-			}
-			raw, _ := json.Marshal(map[string]any{"items": items})
-			return &kube.HTTPResponse{Status: http.StatusOK, Body: raw}, nil
+		sel := req.Query["labelSelector"]
+		var src map[string]map[string]any
+		switch {
+		case strings.HasSuffix(req.Path, "/pods"):
+			src = f.pods
+		case strings.HasSuffix(req.Path, "/serviceaccounts"):
+			src = f.serviceAccts
+		case strings.HasSuffix(req.Path, "/secrets"):
+			src = f.secrets
+		default:
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"reason":"NotFound"}`)}, nil
 		}
-		return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"reason":"NotFound"}`)}, nil
+		items := []map[string]any{}
+		for _, obj := range src {
+			if matchWarmSelector(obj, sel) {
+				items = append(items, obj)
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"items": items})
+		return &kube.HTTPResponse{Status: http.StatusOK, Body: raw}, nil
 
 	case http.MethodPost:
 		var obj map[string]any
@@ -75,22 +85,37 @@ func (f *fakeWarmPoolTransport) Request(_ context.Context, req kube.HTTPRequest)
 		name, _ := meta["name"].(string)
 		switch {
 		case strings.HasSuffix(req.Path, "/pods"):
+			if f.onPodCreateCtx != nil {
+				fn := f.onPodCreateCtx
+				f.onPodCreateCtx = nil
+				fn()
+			}
 			if f.failPodCreateN > 0 {
 				f.failPodCreateN--
+				// Simulate ambiguous pod create failure (leave pod persisted on -1? handled separately).
 				return &kube.HTTPResponse{Status: http.StatusInternalServerError, Body: []byte(`{"message":"pod create boom"}`)}, nil
 			}
 			if _, exists := f.pods[name]; exists {
 				return &kube.HTTPResponse{Status: http.StatusConflict, Body: []byte(`{"reason":"AlreadyExists"}`)}, nil
 			}
+			f.rvSeq++
+			meta["uid"] = fmt.Sprintf("uid-%s", name)
+			meta["resourceVersion"] = fmt.Sprintf("%d", f.rvSeq)
 			obj["status"] = map[string]any{"phase": "Running"}
 			f.pods[name] = obj
 			raw, _ := json.Marshal(obj)
 			return &kube.HTTPResponse{Status: http.StatusCreated, Body: raw}, nil
 		case strings.HasSuffix(req.Path, "/serviceaccounts"):
+			if _, exists := f.serviceAccts[name]; exists {
+				return &kube.HTTPResponse{Status: http.StatusConflict, Body: []byte(`{"reason":"AlreadyExists"}`)}, nil
+			}
 			f.serviceAccts[name] = obj
 			raw, _ := json.Marshal(obj)
 			return &kube.HTTPResponse{Status: http.StatusCreated, Body: raw}, nil
 		case strings.HasSuffix(req.Path, "/secrets"):
+			if _, exists := f.secrets[name]; exists {
+				return &kube.HTTPResponse{Status: http.StatusConflict, Body: []byte(`{"reason":"AlreadyExists"}`)}, nil
+			}
 			f.secrets[name] = obj
 			raw, _ := json.Marshal(obj)
 			return &kube.HTTPResponse{Status: http.StatusCreated, Body: raw}, nil
@@ -111,10 +136,19 @@ func (f *fakeWarmPoolTransport) Request(_ context.Context, req kube.HTTPRequest)
 		name := req.Path[strings.LastIndex(req.Path, "/")+1:]
 		switch {
 		case strings.Contains(req.Path, "/pods/"):
+			if f.onPodDelete != nil {
+				if resp := f.onPodDelete(name, f.pods[name], req.Body); resp != nil {
+					return resp, nil
+				}
+			}
 			delete(f.pods, name)
 		case strings.Contains(req.Path, "/serviceaccounts/"):
 			delete(f.serviceAccts, name)
 		case strings.Contains(req.Path, "/secrets/"):
+			if f.failSecretDeleteN > 0 {
+				f.failSecretDeleteN--
+				return &kube.HTTPResponse{Status: http.StatusInternalServerError, Body: []byte(`{"message":"secret delete boom"}`)}, nil
+			}
 			delete(f.secrets, name)
 		}
 		return &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
@@ -347,42 +381,42 @@ func TestParseWarmPoolReplicas(t *testing.T) {
 
 func TestWarmPoolControllerGatewayValuesComputeClassAndEnvParity(t *testing.T) {
 	tr := newFakeWarmPoolTransport()
-	client := kube.NewClient("octogee-test-gateways", tr)
+	client := kube.NewClient("example-gateways", tr)
 
 	valuesPath := filepath.Join(t.TempDir(), "gateway-values.yaml")
 	const testValuesYAML = `
 allowOlderOpenclawMainBuilds: true
-computeClass: octogee-gateway-test
+computeClass: octogee-gateway-example
 env:
   platformMetaEnabled: "true"
   platformVertexEnabled: "true"
-  gcloudProject: "octogee-test"
-  firebaseProjectId: "octogee-test"
+  gcloudProject: "example-project"
+  firebaseProjectId: "example-project"
   githubOrg: "octogee"
-  mmInternalUrl: "http://mattermost.octogee-test.svc.cluster.local:8065"
-  mmSiteUrl: "https://mattermost-test.octogee.com"
+  mmInternalUrl: "http://mattermost.example-project.svc.cluster.local:8065"
+  mmSiteUrl: "https://mattermost.example.test"
   mmReplyToMode: "all"
   mmStreamingMode: "progress"
-  apiPublicUrl: "https://api-test.octogee.com"
-  giteaPublicBaseUrl: "https://git-test.octogee.com"
+  apiPublicUrl: "https://api.example.test"
+  giteaPublicBaseUrl: "https://git.example.test"
   openclawLogLevel: "info"
   logLevel: "info"
   logKeepLongIdentifiers: true
-  allowedWsOrigins: "https://app-test.octogee.com,https://app-octogee-test.web.app"
+  allowedWsOrigins: "https://app.example.test,https://app-example.web.app"
 gatewayEdge:
   publicAppOrigins:
-    - https://octogee-test.web.app
-    - https://app-test.octogee.com
+    - https://example-project.web.app
+    - https://app.example.test
   env:
-    FIREBASE_PROJECT_ID: "octogee-test"
-    GCLOUD_PROJECT: "octogee-test"
-    GCP_PROJECT_ID: "octogee-test"
-    APP_URL: "https://app-test.octogee.com"
-    API_PUBLIC_URL: "https://api-test.octogee.com"
-    SITE_URL: "https://octogee-test.web.app"
-    GATEWAY_SERVICE_ACCOUNT: "octogee-gateway@octogee-test.iam.gserviceaccount.com"
+    FIREBASE_PROJECT_ID: "example-project"
+    GCLOUD_PROJECT: "example-project"
+    GCP_PROJECT_ID: "example-project"
+    APP_URL: "https://app.example.test"
+    API_PUBLIC_URL: "https://api.example.test"
+    SITE_URL: "https://example-project.web.app"
+    GATEWAY_SERVICE_ACCOUNT: "octogee-gateway@example.iam.gserviceaccount.com"
     GATEWAY_AGENT_PROFILE_ENABLED: "true"
-    OCTOGEE_KMS_KEY_NAME: "projects/octogee-test/locations/us-central1/keyRings/octogee-creds/cryptoKeys/integrations-at-rest"
+    OCTOGEE_KMS_KEY_NAME: "projects/example-project/locations/us-central1/keyRings/octogee-creds/cryptoKeys/integrations-at-rest"
 `
 	if err := os.WriteFile(valuesPath, []byte(testValuesYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -390,18 +424,18 @@ gatewayEdge:
 
 	ctrl := NewWarmPoolController(WarmPoolConfig{
 		Client:                client,
-		Namespace:             "octogee-test-gateways",
-		ControlPlaneNamespace: "octogee-test",
+		Namespace:             "example-gateways",
+		ControlPlaneNamespace: "example-project",
 		TargetReplicas:        1,
 		Env: map[string]string{
 			"GATEWAY_VALUES_FILE":     valuesPath,
-			"DEPLOYMENT_TARGET_ID":    "test-central",
-			"GCP_PROJECT_ID":          "octogee-test",
-			"GATEWAY_SERVICE_ACCOUNT": "octogee-gateway@octogee-test.iam.gserviceaccount.com",
+			"DEPLOYMENT_TARGET_ID":    "example-central",
+			"GCP_PROJECT_ID":          "example-project",
+			"GATEWAY_SERVICE_ACCOUNT": "octogee-gateway@example.iam.gserviceaccount.com",
 		},
 		ResolveCurrentImages: func(context.Context) (string, string, error) {
-			return "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/octogee-gateway:2026.12.27-main.1@sha256:aaaa",
-				"us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/gateway-edge:abc@sha256:bbbb",
+			return "us-central1-docker.pkg.dev/example/octogee-gateway-runtime/octogee-gateway:2026.12.27-main.1@sha256:aaaa",
+				"us-central1-docker.pkg.dev/example/octogee-gateway-runtime/gateway-edge:abc@sha256:bbbb",
 				nil
 		},
 		SlotIDGen: func() (string, error) { return "test01", nil },
@@ -417,7 +451,7 @@ gatewayEdge:
 	}
 	spec, _ := pod["spec"].(map[string]any)
 	ns, _ := spec["nodeSelector"].(map[string]any)
-	if ns["cloud.google.com/compute-class"] != "octogee-gateway-test" || ns["kubernetes.io/arch"] != "amd64" {
+	if ns["cloud.google.com/compute-class"] != "octogee-gateway-example" || ns["kubernetes.io/arch"] != "amd64" {
 		t.Fatalf("expected Autopilot computeClass nodeSelector, got %+v", ns)
 	}
 	if _, hasRawSpot := ns["cloud.google.com/gke-spot"]; hasRawSpot {
@@ -447,19 +481,19 @@ gatewayEdge:
 
 	gwEnv := envMapFor("gateway")
 	wantGW := map[string]string{
-		"PUBLIC_APP_ORIGINS":        "https://octogee-test.web.app,https://app-test.octogee.com",
-		"GCLOUD_PROJECT":            "octogee-test",
-		"CLOUDSDK_CORE_PROJECT":     "octogee-test",
-		"GCP_PROJECT_ID":            "octogee-test",
-		"FIREBASE_PROJECT_ID":       "octogee-test",
+		"PUBLIC_APP_ORIGINS":        "https://example-project.web.app,https://app.example.test",
+		"GCLOUD_PROJECT":            "example-project",
+		"CLOUDSDK_CORE_PROJECT":     "example-project",
+		"GCP_PROJECT_ID":            "example-project",
+		"FIREBASE_PROJECT_ID":       "example-project",
 		"GITHUB_ORG":                "octogee",
-		"PLATFORM_VERTEX_BASE_URL":  "http://llm-broker.octogee-test.svc.cluster.local:3010",
-		"PLATFORM_META_BASE_URL":    "http://llm-broker.octogee-test.svc.cluster.local:3010/v1",
-		"MM_SITE_URL":               "https://mattermost-test.octogee.com",
+		"PLATFORM_VERTEX_BASE_URL":  "http://llm-broker.example-project.svc.cluster.local:3010",
+		"PLATFORM_META_BASE_URL":    "http://llm-broker.example-project.svc.cluster.local:3010/v1",
+		"MM_SITE_URL":               "https://mattermost.example.test",
 		"MM_REPLY_TO_MODE":          "all",
 		"MM_STREAMING_MODE":         "progress",
-		"API_PUBLIC_URL":            "https://api-test.octogee.com",
-		"APP_URL":                   "https://app-test.octogee.com",
+		"API_PUBLIC_URL":            "https://api.example.test",
+		"APP_URL":                   "https://app.example.test",
 		"LOG_KEEP_LONG_IDENTIFIERS": "true",
 		"GATEWAY_IMAGE_TAG":         "2026.12.27-main.1@sha256:aaaa",
 		"OPENCLAW_ALLOW_OLDER_BINARY_DESTRUCTIVE_ACTIONS": "1",
@@ -472,20 +506,20 @@ gatewayEdge:
 
 	edgeEnv := envMapFor("gateway-edge")
 	wantEdge := map[string]string{
-		"PUBLIC_APP_ORIGINS":            "https://octogee-test.web.app,https://app-test.octogee.com",
-		"FIREBASE_PROJECT_ID":           "octogee-test",
-		"GCLOUD_PROJECT":                "octogee-test",
-		"GCP_PROJECT_ID":                "octogee-test",
-		"APP_URL":                       "https://app-test.octogee.com",
-		"API_PUBLIC_URL":                "https://api-test.octogee.com",
-		"SITE_URL":                      "https://octogee-test.web.app",
-		"GITEA_PUBLIC_BASE_URL":         "https://git-test.octogee.com",
-		"OCTOGEE_ALLOWED_WS_ORIGINS":    "https://app-test.octogee.com,https://app-octogee-test.web.app",
-		"GATEWAY_SERVICE_ACCOUNT":       "octogee-gateway@octogee-test.iam.gserviceaccount.com",
+		"PUBLIC_APP_ORIGINS":            "https://example-project.web.app,https://app.example.test",
+		"FIREBASE_PROJECT_ID":           "example-project",
+		"GCLOUD_PROJECT":                "example-project",
+		"GCP_PROJECT_ID":                "example-project",
+		"APP_URL":                       "https://app.example.test",
+		"API_PUBLIC_URL":                "https://api.example.test",
+		"SITE_URL":                      "https://example-project.web.app",
+		"GITEA_PUBLIC_BASE_URL":         "https://git.example.test",
+		"OCTOGEE_ALLOWED_WS_ORIGINS":    "https://app.example.test,https://app-example.web.app",
+		"GATEWAY_SERVICE_ACCOUNT":       "octogee-gateway@example.iam.gserviceaccount.com",
 		"GATEWAY_AGENT_PROFILE_ENABLED": "true",
-		"DEPLOYMENT_TARGET_ID":          "test-central",
-		"PLATFORM_VERTEX_BASE_URL":      "http://llm-broker.octogee-test.svc.cluster.local:3010",
-		"PLATFORM_META_BASE_URL":        "http://llm-broker.octogee-test.svc.cluster.local:3010/v1",
+		"DEPLOYMENT_TARGET_ID":          "example-central",
+		"PLATFORM_VERTEX_BASE_URL":      "http://llm-broker.example-project.svc.cluster.local:3010",
+		"PLATFORM_META_BASE_URL":        "http://llm-broker.example-project.svc.cluster.local:3010/v1",
 	}
 	for k, want := range wantEdge {
 		if got := edgeEnv[k]; got != want {
@@ -494,5 +528,246 @@ gatewayEdge:
 	}
 	if _, leakedKMS := edgeEnv["OCTOGEE_KMS_KEY_NAME"]; leakedKMS {
 		t.Fatal("gateway-edge must omit OCTOGEE_KMS_KEY_NAME matching deployment.yaml")
+	}
+}
+
+func TestWarmPoolControllerPreservesConcurrentlyClaimedSlotOnDeleteConflict(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	gwImg := "repo/gw:v1"
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return gwImg, "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) { return "race1", nil },
+	})
+	if _, err := ctrl.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	tr.onPodDelete = func(name string, obj map[string]any, body []byte) *kube.HTTPResponse {
+		if name == "octogee-warm-race1" {
+			// Verify UID and resourceVersion preconditions were supplied.
+			var opts map[string]any
+			_ = json.Unmarshal(body, &opts)
+			pc, _ := opts["preconditions"].(map[string]any)
+			if pc["uid"] == "" || pc["resourceVersion"] == "" {
+				t.Errorf("expected uid and resourceVersion preconditions on pod delete, got %+v", opts)
+			}
+			// Simulate concurrent Restore claiming the pod -> 409 Conflict.
+			return &kube.HTTPResponse{Status: http.StatusConflict, Body: []byte(`{"reason":"Conflict"}`)}
+		}
+		return nil
+	}
+	gwImg = "repo/gw:v2"
+	if _, err := ctrl.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected conflict error when standby pod delete loses race")
+	}
+	if tr.pods["octogee-warm-race1"] == nil || tr.serviceAccts["octogee-slot-race1"] == nil || tr.secrets["gateway-turn-capability-slot-race1"] == nil {
+		t.Fatal("409 Conflict on standby pod delete must preserve pod, KSA, and turn-cap secret")
+	}
+}
+
+func TestWarmPoolControllerSlotIDCollisionRetriesWithoutDeletingExistingSlot(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	// Pre-populate an occupied slot "dup1".
+	tr.serviceAccts["octogee-slot-dup1"] = map[string]any{
+		"metadata": map[string]any{"name": "octogee-slot-dup1", "labels": map[string]any{warmPoolTierLabelKey: "s", warmPoolSlotLabelKey: "dup1"}},
+	}
+	tr.secrets["gateway-turn-capability-slot-dup1"] = map[string]any{
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-dup1", "labels": map[string]any{warmPoolTierLabelKey: "s", warmPoolSlotLabelKey: "dup1"}},
+	}
+	tr.pods["octogee-warm-dup1"] = map[string]any{
+		"metadata": map[string]any{"name": "octogee-warm-dup1", "labels": map[string]any{warmPoolTierLabelKey: "s", warmPoolStateLabelKey: "claimed", warmPoolSlotLabelKey: "dup1"}},
+	}
+	ids := []string{"dup1", "fresh2"}
+	i := 0
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return "repo/gw:v1", "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) {
+			id := ids[i]
+			i++
+			return id, nil
+		},
+	})
+	res, err := ctrl.ReconcileOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if res.Created != 1 || tr.pods["octogee-warm-fresh2"] == nil {
+		t.Fatalf("expected retry to create fresh2, got %+v", res)
+	}
+	if tr.serviceAccts["octogee-slot-dup1"] == nil || tr.secrets["gateway-turn-capability-slot-dup1"] == nil {
+		t.Fatal("existing occupied slot dup1 resources must never be deleted on collision")
+	}
+}
+
+func TestWarmPoolControllerCleanupRunsWithCanceledContext(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	tr.failPodCreateN = 1
+	tr.onPodCreateCtx = cancel
+
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return "repo/gw:v1", "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) { return "cancel1", nil },
+	})
+	if err := ctrl.createStandbySlot(ctx, "repo/gw:v1", "repo/edge:v1"); err == nil {
+		t.Fatal("expected pod create failure")
+	}
+	if len(tr.serviceAccts) != 0 || len(tr.secrets) != 0 {
+		t.Fatalf("cleanup must run with WithoutCancel after pod create failure, remaining sa=%d sec=%d", len(tr.serviceAccts), len(tr.secrets))
+	}
+}
+
+func TestWarmPoolControllerSweepsOrphanedSlotResourcesOnNextTick(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	gwImg := "repo/gw:v1"
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return gwImg, "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) {
+			if len(tr.pods) == 0 && len(tr.secrets) == 0 {
+				return "s1", nil
+			}
+			return "s2", nil
+		},
+	})
+	if _, err := ctrl.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	tr.failSecretDeleteN = 1
+	gwImg = "repo/gw:v2"
+	if _, err := ctrl.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected transient secret delete error on pass 1")
+	}
+	if tr.secrets["gateway-turn-capability-slot-s1"] == nil {
+		t.Fatal("expected orphaned s1 secret still present after failed delete on pass 1")
+	}
+	if _, err := ctrl.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("pass 2 reconcile failed: %v", err)
+	}
+	if tr.secrets["gateway-turn-capability-slot-s1"] != nil {
+		t.Fatal("expected orphaned s1 secret swept automatically on pass 2")
+	}
+}
+
+func TestWarmPoolControllerRecyclesStandbyPodWithTerminatedContainer(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	seq := 0
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return "repo/gw:v1", "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) {
+			seq++
+			return fmt.Sprintf("term%d", seq), nil
+		},
+	})
+	if _, err := ctrl.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	tr.pods["octogee-warm-term1"]["status"] = map[string]any{
+		"phase": "Running",
+		"containerStatuses": []any{
+			map[string]any{"name": "gateway-edge", "state": map[string]any{"running": map[string]any{}}},
+			map[string]any{"name": "gateway", "state": map[string]any{"terminated": map[string]any{"exitCode": float64(137)}}},
+		},
+	}
+	res, err := ctrl.ReconcileOnce(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if res.CleanedFailed != 1 || res.Created != 1 || tr.pods["octogee-warm-term1"] != nil || tr.pods["octogee-warm-term2"] == nil {
+		t.Fatalf("expected terminated gateway container pod recycled, got %+v", res)
+	}
+}
+
+func TestWarmPoolControllerDrainsStandbyOnSpecHashChange(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	client := kube.NewClient("octogee-gateways", tr)
+	env := map[string]string{"LLM_BROKER_URL": "http://broker-v1:3010"}
+	seq := 0
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		Env:                   env,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return "repo/gw:v1", "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) {
+			seq++
+			return fmt.Sprintf("cfg%d", seq), nil
+		},
+	})
+	if _, err := ctrl.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	// Change config env while keeping images identical.
+	env["LLM_BROKER_URL"] = "http://broker-v2:3010"
+	res, err := ctrl.ReconcileOnce(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile after config change: %v", err)
+	}
+	if res.DrainedOutdated != 1 || res.Created != 1 || tr.pods["octogee-warm-cfg1"] != nil || tr.pods["octogee-warm-cfg2"] == nil {
+		t.Fatalf("expected standby drained on spec-hash change, got %+v", res)
+	}
+}
+
+func TestWarmPoolControllerAmbiguousPodCreateCleansUpPersistedPod(t *testing.T) {
+	tr := newFakeWarmPoolTransport()
+	// Simulate an ambiguous timeout: the pod WAS persisted server-side before returning 500.
+	tr.onPodCreateCtx = func() {
+		tr.pods["octogee-warm-ambig1"] = map[string]any{
+			"metadata": map[string]any{"name": "octogee-warm-ambig1", "labels": map[string]any{warmPoolTierLabelKey: "s", warmPoolSlotLabelKey: "ambig1"}},
+		}
+	}
+	tr.failPodCreateN = 1
+	client := kube.NewClient("octogee-gateways", tr)
+	ctrl := NewWarmPoolController(WarmPoolConfig{
+		Client:                client,
+		Namespace:             "octogee-gateways",
+		ControlPlaneNamespace: "octogee",
+		TargetReplicas:        1,
+		ResolveCurrentImages: func(context.Context) (string, string, error) {
+			return "repo/gw:v1", "repo/edge:v1", nil
+		},
+		SlotIDGen: func() (string, error) { return "ambig1", nil },
+	})
+	if err := ctrl.createStandbySlot(context.Background(), "repo/gw:v1", "repo/edge:v1"); err == nil {
+		t.Fatal("expected error from ambiguous pod create failure")
+	}
+	if len(tr.pods) != 0 || len(tr.serviceAccts) != 0 || len(tr.secrets) != 0 {
+		t.Fatalf("expected persisted pod + SA + Secret deleted after ambiguous create failure, got pods=%d sa=%d sec=%d", len(tr.pods), len(tr.serviceAccts), len(tr.secrets))
 	}
 }

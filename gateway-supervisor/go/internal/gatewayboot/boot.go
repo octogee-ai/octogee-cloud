@@ -142,8 +142,8 @@ func Run(args []string) int {
 			return 0
 		}
 		applyClaimedEnvToProcess(claimedEnv)
-		deps.Env = claimedEnv
-		deps.Paths = NewDefaultBootPaths(claimedEnv)
+		deps.Env = environMap()
+		// Keep deps.Paths immutable from the trusted container startup environment.
 	}
 	code, err := RunGatewayBoot(deps)
 	if err != nil {

@@ -211,7 +211,7 @@ func TestStandbyClaimHealthAuthSnapshotExtractAndEnvHandoff(t *testing.T) {
 	}
 
 	// 3. Unsigned claim is rejected with 401.
-	claimBody := `{"gatewayId":"gw-alice","revisionId":"rev-7","ownerUid":"uid-alice","builderSlug":"alice","openclawGatewayToken":"tok-abc","agentStoreDsn":"postgres://db","mmInteractionsCallbackBaseUrl":"https://cb.example","snapshotDownloadUrl":"https://storage.example/good.tar.zst"}`
+	claimBody := `{"gatewayId":"gw-alice","revisionId":"rev-7","ownerUid":"uid-alice","builderSlug":"alice","openclawGatewayToken":"tok-abc","agentStoreDsn":"postgres://db","mmInteractionsCallbackBaseUrl":"https://cb.example","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/good.tar.zst"}`
 	unsignedResp, err := client.Post("http://standby.local"+StandbyClaimPath, "application/json", strings.NewReader(claimBody))
 	if err != nil {
 		t.Fatalf("unsigned claim: %v", err)
@@ -222,7 +222,7 @@ func TestStandbyClaimHealthAuthSnapshotExtractAndEnvHandoff(t *testing.T) {
 	}
 
 	// 4. Signed claim pointing to a path-traversal archive fails and does NOT claim the pod.
-	evilBody := `{"gatewayId":"gw-alice","revisionId":"rev-7","ownerUid":"uid-alice","builderSlug":"alice","openclawGatewayToken":"tok-abc","snapshotDownloadUrl":"https://storage.example/evil.tar.zst"}`
+	evilBody := `{"gatewayId":"gw-alice","revisionId":"rev-7","ownerUid":"uid-alice","builderSlug":"alice","openclawGatewayToken":"tok-abc","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/evil.tar.zst"}`
 	evilReq, _ := http.NewRequest(http.MethodPost, "http://standby.local"+StandbyClaimPath, strings.NewReader(evilBody))
 	evilReq.Header.Set("Content-Type", "application/json")
 	evilReq.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
@@ -360,7 +360,7 @@ func TestStandbyClaimSingleFlightAndConflict(t *testing.T) {
 
 	client := &http.Client{Transport: &http.Transport{DialContext: ln.DialContext, DisableKeepAlives: true}}
 	sendSigned := func(gwID string) (*http.Response, error) {
-		body := `{"gatewayId":"` + gwID + `","revisionId":"rev-1","openclawGatewayToken":"tok-1","snapshotDownloadUrl":"https://storage.example/s.tar.zst"}`
+		body := `{"gatewayId":"` + gwID + `","revisionId":"rev-1","openclawGatewayToken":"tok-1","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst"}`
 		req, _ := http.NewRequest(http.MethodPost, "http://standby.local"+StandbyClaimPath, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
@@ -423,5 +423,325 @@ func TestStandbyClaimSingleFlightAndConflict(t *testing.T) {
 	defer dlMu.Unlock()
 	if downloadCount != 1 {
 		t.Fatalf("expected single-flight snapshot download count = 1, got %d", downloadCount)
+	}
+}
+
+func TestStandbyClaimFailedSnapshotLeavesHomePristineForNextGateway(t *testing.T) {
+	pubPEM, priv := generateTestEd25519KeyPair(t)
+	homeDir := t.TempDir()
+
+	// Gateway A's archive writes a private file BEFORE hitting a traversal entry.
+	var partialBadBuf bytes.Buffer
+	zw, _ := zstd.NewWriter(&partialBadBuf)
+	tw := tar.NewWriter(zw)
+	secret := []byte("gateway-a-private-secret")
+	_ = tw.WriteHeader(&tar.Header{Name: "workspace/", Mode: 0o755, Typeflag: tar.TypeDir})
+	_ = tw.WriteHeader(&tar.Header{Name: "workspace/secret-a.txt", Mode: 0o600, Size: int64(len(secret)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write(secret)
+	bad := []byte("escape")
+	_ = tw.WriteHeader(&tar.Header{Name: "../outside.txt", Mode: 0o600, Size: int64(len(bad)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write(bad)
+	_ = tw.Close()
+	_ = zw.Close()
+
+	// Gateway B's archive is clean.
+	srcB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcB, "hello-b.txt"), []byte("gateway-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var goodBBuf bytes.Buffer
+	if _, err := homearchive.ArchiveHome(context.Background(), srcB, &goodBBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	downloadClient := &http.Client{
+		Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "gw-a") {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(partialBadBuf.Bytes()))}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(goodBBuf.Bytes()))}, nil
+		}),
+	}
+
+	ln := newPipeListener()
+	defer ln.Close()
+	deps := NewDefaultBootDeps()
+	deps.Env = map[string]string{
+		"HOME":                        homeDir,
+		"OPENCLAW_DIR":                filepath.Join(homeDir, ".openclaw"),
+		"OCTOGEE_WARM_STANDBY":        "true",
+		"FLEET_CONTROLLER_PUBLIC_KEY": pubPEM,
+	}
+	deps.Paths = NewDefaultBootPaths(deps.Env)
+	deps.Paths.OpenClawDir = filepath.Join(homeDir, ".openclaw")
+	deps.Paths.HomeDir = homeDir
+	deps.Paths.OpenClawBinary = filepath.Join(homeDir, "missing-openclaw")
+	deps.Log = func(string) {}
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := RunStandbyClaim(context.Background(), deps, StandbyClaimOptions{
+			ListenFn:   func(string, string) (net.Listener, error) { return ln, nil },
+			HTTPClient: downloadClient,
+			Ready:      ready,
+		})
+		done <- err
+	}()
+	<-ready
+
+	client := &http.Client{Transport: &http.Transport{DialContext: ln.DialContext, DisableKeepAlives: true}}
+	send := func(gwID, objPath string) int {
+		t.Helper()
+		body := `{"gatewayId":"` + gwID + `","revisionId":"rev-1","openclawGatewayToken":"tok-` + gwID + `","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/` + objPath + `"}`
+		req, _ := http.NewRequest(http.MethodPost, "http://standby.local"+StandbyClaimPath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
+			Method:  http.MethodPost,
+			Path:    StandbyClaimPath,
+			JobID:   fleethttpauth.ClaimJobID(gwID),
+			RawBody: body,
+		}, time.Now().UnixMilli()))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("claim %s: %v", gwID, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := send("gw-a", "gw-a.tar.zst"); code != http.StatusBadGateway {
+		t.Fatalf("gateway A failed archive status = %d, want 502", code)
+	}
+	if _, err := os.Lstat(filepath.Join(homeDir, "workspace", "secret-a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("gateway A private file leaked into homeDir after failed restore: err=%v", err)
+	}
+	entries, err := os.ReadDir(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), standbyStagingPrefix) {
+			t.Fatalf("staging directory was not cleaned up: %s", e.Name())
+		}
+	}
+
+	if code := send("gw-b", "gw-b.tar.zst"); code != http.StatusOK {
+		t.Fatalf("gateway B claim status = %d, want 200", code)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunStandbyClaim error: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(homeDir, "workspace", "secret-a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("gateway B sees gateway A secret file!")
+	}
+	gotB, err := os.ReadFile(filepath.Join(homeDir, "hello-b.txt"))
+	if err != nil || string(gotB) != "gateway-b" {
+		t.Fatalf("hello-b.txt = %q err=%v", string(gotB), err)
+	}
+}
+
+func TestStandbyClaimDigestConflictAndCallerCancelResilience(t *testing.T) {
+	pubPEM, priv := generateTestEd25519KeyPair(t)
+	homeDir := t.TempDir()
+
+	var snapBuf bytes.Buffer
+	if _, err := homearchive.ArchiveHome(context.Background(), t.TempDir(), &snapBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	downloadClient := &http.Client{
+		Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-downloadStarted:
+			default:
+				close(downloadStarted)
+			}
+			<-releaseDownload
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(snapBuf.Bytes()))}, nil
+		}),
+	}
+
+	ln := newPipeListener()
+	defer ln.Close()
+	deps := NewDefaultBootDeps()
+	deps.Env = map[string]string{
+		"HOME":                        homeDir,
+		"OPENCLAW_DIR":                filepath.Join(homeDir, ".openclaw"),
+		"OCTOGEE_WARM_STANDBY":        "true",
+		"FLEET_CONTROLLER_PUBLIC_KEY": pubPEM,
+	}
+	deps.Paths = NewDefaultBootPaths(deps.Env)
+	deps.Paths.OpenClawDir = filepath.Join(homeDir, ".openclaw")
+	deps.Paths.HomeDir = homeDir
+	deps.Paths.OpenClawBinary = filepath.Join(homeDir, "missing-openclaw")
+	deps.Log = func(string) {}
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := RunStandbyClaim(context.Background(), deps, StandbyClaimOptions{
+			ListenFn:   func(string, string) (net.Listener, error) { return ln, nil },
+			HTTPClient: downloadClient,
+			Ready:      ready,
+		})
+		done <- err
+	}()
+	<-ready
+
+	client := &http.Client{Transport: &http.Transport{DialContext: ln.DialContext, DisableKeepAlives: true}}
+	makeReq := func(ctx context.Context, body, gwID string) *http.Request {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://standby.local"+StandbyClaimPath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
+			Method:  http.MethodPost,
+			Path:    StandbyClaimPath,
+			JobID:   fleethttpauth.ClaimJobID(gwID),
+			RawBody: body,
+		}, time.Now().UnixMilli()))
+		return req
+	}
+
+	// Caller 1 starts the claim with a cancellable request context.
+	caller1Ctx, cancelCaller1 := context.WithCancel(context.Background())
+	body1 := `{"gatewayId":"gw-same","revisionId":"rev-1","openclawGatewayToken":"tok-1","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=sig1"}`
+	caller1Done := make(chan struct{})
+	go func() {
+		defer close(caller1Done)
+		resp, err := client.Do(makeReq(caller1Ctx, body1, "gw-same"))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	<-downloadStarted
+
+	// Same gatewayId with a DIFFERENT revisionId must return 409 Conflict immediately.
+	diffRevBody := `{"gatewayId":"gw-same","revisionId":"rev-2","openclawGatewayToken":"tok-1","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=sig1"}`
+	diffRevResp, err := client.Do(makeReq(context.Background(), diffRevBody, "gw-same"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffRevResp.Body.Close()
+	if diffRevResp.StatusCode != http.StatusConflict {
+		t.Fatalf("same gatewayId different revisionId status = %d, want 409", diffRevResp.StatusCode)
+	}
+
+	// Same gatewayId with a DIFFERENT token must return 409 Conflict immediately.
+	diffTokBody := `{"gatewayId":"gw-same","revisionId":"rev-1","openclawGatewayToken":"tok-other","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=sig1"}`
+	diffTokResp, err := client.Do(makeReq(context.Background(), diffTokBody, "gw-same"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffTokResp.Body.Close()
+	if diffTokResp.StatusCode != http.StatusConflict {
+		t.Fatalf("same gatewayId different token status = %d, want 409", diffTokResp.StatusCode)
+	}
+
+	// Coalesced caller 2 sends the same claim with a re-signed query string.
+	body2 := `{"gatewayId":"gw-same","revisionId":"rev-1","openclawGatewayToken":"tok-1","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=sig2"}`
+	caller2Status := make(chan int, 1)
+	go func() {
+		resp, err := client.Do(makeReq(context.Background(), body2, "gw-same"))
+		if err != nil {
+			caller2Status <- 0
+			return
+		}
+		resp.Body.Close()
+		caller2Status <- resp.StatusCode
+	}()
+
+	// Wait briefly for caller 2 to attach, then cancel caller 1's HTTP context.
+	time.Sleep(25 * time.Millisecond)
+	cancelCaller1()
+	<-caller1Done
+
+	// Release the download; restore context is tied to standby lifecycle, so caller 2 gets 200 OK.
+	close(releaseDownload)
+	if code := <-caller2Status; code != http.StatusOK {
+		t.Fatalf("coalesced caller 2 after caller 1 cancel status = %d, want 200", code)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunStandbyClaim error: %v", err)
+	}
+}
+
+func TestStandbyClaimRejectsInvalidIdentifiersAndPreservesProtectedEnv(t *testing.T) {
+	pubPEM, priv := generateTestEd25519KeyPair(t)
+	homeDir := t.TempDir()
+	ln := newPipeListener()
+	defer ln.Close()
+
+	deps := NewDefaultBootDeps()
+	deps.Env = map[string]string{
+		"HOME":                        homeDir,
+		"PATH":                        "/usr/bin:/bin",
+		"CLAUDE_BIN":                  "/usr/local/bin/claude",
+		"CLAUDE_CONFIG_DIR":           filepath.Join(homeDir, ".claude"),
+		"OPENCLAW_DIR":                filepath.Join(homeDir, ".openclaw"),
+		"OCTOGEE_WARM_STANDBY":        "true",
+		"FLEET_CONTROLLER_PUBLIC_KEY": pubPEM,
+	}
+	deps.Paths = NewDefaultBootPaths(deps.Env)
+	deps.Paths.OpenClawDir = filepath.Join(homeDir, ".openclaw")
+	deps.Paths.HomeDir = homeDir
+	deps.Paths.OpenClawBinary = filepath.Join(homeDir, "missing-openclaw")
+	deps.Log = func(string) {}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := RunStandbyClaim(ctx, deps, StandbyClaimOptions{
+			ListenFn: func(string, string) (net.Listener, error) { return ln, nil },
+			Ready:    ready,
+		})
+		done <- err
+	}()
+	<-ready
+
+	client := &http.Client{Transport: &http.Transport{DialContext: ln.DialContext, DisableKeepAlives: true}}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"traversal-gateway-id", `{"gatewayId":"../evil","openclawGatewayToken":"tok"}`},
+		{"slash-revision-id", `{"gatewayId":"gw-ok","revisionId":"rev/1","openclawGatewayToken":"tok"}`},
+		{"space-builder-slug", `{"gatewayId":"gw-ok","builderSlug":"bad slug","openclawGatewayToken":"tok"}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "http://standby.local"+StandbyClaimPath, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(fleethttpauth.SignatureHeader, fleethttpauth.SignFleetHTTPRequest(priv, fleethttpauth.FleetHTTPRequest{
+			Method:  http.MethodPost,
+			Path:    StandbyClaimPath,
+			JobID:   fleethttpauth.ClaimJobID("gw-ok"),
+			RawBody: tc.body,
+		}, time.Now().UnixMilli()))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+
+	built := buildClaimedEnv(deps.Env, StandbyClaimRequest{
+		GatewayID:            "gw-ok",
+		RevisionID:           "rev-1",
+		BuilderSlug:          "alice",
+		OpenClawGatewayToken: "tok",
+	})
+	if built["HOME"] != homeDir || built["PATH"] != "/usr/bin:/bin" || built["CLAUDE_BIN"] != "/usr/local/bin/claude" {
+		t.Fatalf("protected env keys altered: %+v", built)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("RunStandbyClaim shutdown error: %v", err)
 	}
 }

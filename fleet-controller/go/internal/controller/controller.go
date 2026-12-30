@@ -1492,15 +1492,7 @@ func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, g
 }
 
 func formatWarmImageRef(repo, tag string) string {
-	repo = strings.TrimSpace(repo)
-	tag = strings.TrimSpace(tag)
-	if repo == "" || tag == "" {
-		return ""
-	}
-	if strings.HasPrefix(tag, "sha256:") {
-		return repo + "@" + tag
-	}
-	return repo + ":" + tag
+	return sleepdriver.FormatImageRef(repo, tag)
 }
 
 func resolveCurrentWarmPoolImages(ctx context.Context, store *platformstate.Store, platformArtifact map[string]any) (string, string, error) {

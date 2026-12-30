@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,8 @@ const (
 	InternalLifecycleClaimEdgePath = "/internal/lifecycle/claim-edge"
 	maxClaimEdgeBodyBytes          = 1 << 20
 	edgeStandbyShutdownTimeout     = 5 * time.Second
+	defaultEdgeClaimStateDir       = "/var/run/octogee/openclaw-device-auth"
+	defaultEdgeClaimStateFile      = "/var/run/octogee/openclaw-device-auth/edge-claim.json"
 )
 
 type ClaimEdgeRequest struct {
@@ -28,6 +32,98 @@ type ClaimEdgeRequest struct {
 	RevisionID           string `json:"revisionId"`
 	OpenClawGatewayToken string `json:"openclawGatewayToken"`
 	AgentStoreDSN        string `json:"agentStoreDsn"`
+}
+
+func computeEdgeClaimDigest(req ClaimEdgeRequest) [32]byte {
+	h := sha256.New()
+	writeField := func(k, v string) {
+		fmt.Fprintf(h, "%s:%d:%s\n", k, len(v), v)
+	}
+	writeField("gatewayId", req.GatewayID)
+	writeField("revisionId", req.RevisionID)
+	writeField("openclawGatewayToken", req.OpenClawGatewayToken)
+	writeField("agentStoreDsn", req.AgentStoreDSN)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func resolveEdgeClaimStatePath(getenv func(string) string) string {
+	if explicit := strings.TrimSpace(getenv("GATEWAY_EDGE_CLAIM_STATE_FILE")); explicit != "" {
+		return explicit
+	}
+	if info, err := os.Stat(defaultEdgeClaimStateDir); err == nil && info.IsDir() {
+		return defaultEdgeClaimStateFile
+	}
+	return ""
+}
+
+func persistEdgeClaim(statePath string, req ClaimEdgeRequest) error {
+	if statePath == "" {
+		return nil
+	}
+	dir := filepath.Dir(statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create edge claim state dir: %w", err)
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("encode edge claim state: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".edge-claim-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp edge claim file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp edge claim file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write temp edge claim file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync temp edge claim file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp edge claim file: %w", err)
+	}
+	if err := os.Rename(tmpPath, statePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("commit edge claim state: %w", err)
+	}
+	return nil
+}
+
+func loadPersistedEdgeClaim(statePath string) (*ClaimEdgeRequest, error) {
+	if statePath == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read persisted edge claim %s: %w", statePath, err)
+	}
+	var req ClaimEdgeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, fmt.Errorf("invalid persisted edge claim %s: %w", statePath, err)
+	}
+	req.GatewayID = strings.TrimSpace(req.GatewayID)
+	req.RevisionID = strings.TrimSpace(req.RevisionID)
+	req.OpenClawGatewayToken = strings.TrimSpace(req.OpenClawGatewayToken)
+	req.AgentStoreDSN = strings.TrimSpace(req.AgentStoreDSN)
+	if req.GatewayID == "" || req.OpenClawGatewayToken == "" {
+		return nil, fmt.Errorf("invalid persisted edge claim %s: missing gatewayId or openclawGatewayToken", statePath)
+	}
+	return &req, nil
 }
 
 func writeEdgeStandbyJSON(w http.ResponseWriter, status int, payload any) {
@@ -47,6 +143,7 @@ func runEdgeStandby(
 	listenFn func(network, address string) (net.Listener, error),
 	logger *logging.Logger,
 	standbyReady chan<- struct{},
+	claimStatePath string,
 ) (*ClaimEdgeRequest, bool, error) {
 	publicKey := strings.TrimSpace(getenv("FLEET_CONTROLLER_PUBLIC_KEY"))
 	ln, err := listenFn("tcp", fmt.Sprintf(":%d", port))
@@ -57,6 +154,8 @@ func runEdgeStandby(
 	var (
 		mu             sync.Mutex
 		claimed        *ClaimEdgeRequest
+		claimedDigest  [32]byte
+		shuttingDown   bool
 		shutdownOnce   sync.Once
 		shutdownSignal = make(chan struct{})
 	)
@@ -124,19 +223,32 @@ func runEdgeStandby(
 			return
 		}
 
+		digest := computeEdgeClaimDigest(req)
 		mu.Lock()
-		if claimed != nil {
-			existingGW := claimed.GatewayID
+		if shuttingDown {
 			mu.Unlock()
-			if existingGW == req.GatewayID {
+			writeEdgeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "standby shutting down"})
+			return
+		}
+		if claimed != nil {
+			match := claimed.GatewayID == req.GatewayID && claimedDigest == digest
+			mu.Unlock()
+			if match {
 				writeEdgeStandbyJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
 			}
 			writeEdgeStandbyJSON(w, http.StatusConflict, map[string]any{"error": "gateway-edge standby already claimed"})
 			return
 		}
+		if err := persistEdgeClaim(claimStatePath, req); err != nil {
+			mu.Unlock()
+			logger.Error("failed to persist standby edge claim", map[string]any{"gatewayId": req.GatewayID, "error": err.Error()})
+			writeEdgeStandbyJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist claim state"})
+			return
+		}
 		cp := req
 		claimed = &cp
+		claimedDigest = digest
 		mu.Unlock()
 
 		logger.Info("gateway-edge standby claimed", map[string]any{
@@ -180,6 +292,9 @@ func runEdgeStandby(
 		_ = httpSrv.Shutdown(shutCtx)
 		<-errCh
 	case <-ctx.Done():
+		mu.Lock()
+		shuttingDown = true
+		mu.Unlock()
 		shutCtx, cancel := context.WithTimeout(context.Background(), edgeStandbyShutdownTimeout)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)

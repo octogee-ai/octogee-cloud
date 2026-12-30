@@ -62,12 +62,28 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	if strings.EqualFold(strings.TrimSpace(getenv("OCTOGEE_WARM_STANDBY")), "true") {
-		claimReq, claimed, err := runEdgeStandby(ctx, port, getenv, listenFn, logger, opts.StandbyReady)
+		claimStatePath := resolveEdgeClaimStatePath(getenv)
+		persisted, err := loadPersistedEdgeClaim(claimStatePath)
 		if err != nil {
+			logger.Error(fmt.Sprintf("FATAL: %s", err.Error()), map[string]any{"path": claimStatePath})
 			return err
 		}
-		if !claimed {
-			return nil
+		var claimReq *ClaimEdgeRequest
+		if persisted != nil {
+			logger.Info("resuming gateway-edge from persisted standby claim", map[string]any{
+				"gatewayId":  persisted.GatewayID,
+				"revisionId": persisted.RevisionID,
+			})
+			claimReq = persisted
+		} else {
+			var claimed bool
+			claimReq, claimed, err = runEdgeStandby(ctx, port, getenv, listenFn, logger, opts.StandbyReady, claimStatePath)
+			if err != nil {
+				return err
+			}
+			if !claimed {
+				return nil
+			}
 		}
 		getenv = overlayClaimedEdgeEnv(getenv, claimReq, syncProcessEnv)
 	}

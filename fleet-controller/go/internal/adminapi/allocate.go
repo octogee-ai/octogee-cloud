@@ -81,6 +81,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 		var directPayload map[string]any
 		var directCreated bool
 		var directSlug string
+		var directRelease int
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
 			current, err := tx.Users.Get(ctx, q.uid)
 			if err != nil {
@@ -90,7 +91,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 				return errSizingChanged
 			}
 			if q.source == "" {
-				result, directPayload, directCreated, directSlug, err = q.allocateDirect(ctx, tx, deps, current, *key, deps.Now().UnixMilli(), dry)
+				result, directPayload, directCreated, directSlug, directRelease, err = q.allocateDirect(ctx, tx, deps, current, *key, deps.Now().UnixMilli(), dry)
 				return err
 			}
 			result, err = q.allocate(ctx, tx, deps, current, *key, verifiedComputer, deps.Now().UnixMilli(), dry)
@@ -100,7 +101,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 			if err == nil && !dry && directCreated && q.source == "" {
 				gwID := asString(result["gatewayId"])
 				if gwID != "" {
-					deps.claimDirectWarmPodForAllocation(ctx, q.uid, gwID, q.lease, q.generation, directSlug, directPayload, result)
+					deps.claimDirectWarmPodForAllocation(ctx, q.uid, gwID, q.lease, q.generation, directSlug, directRelease, directPayload, result)
 				}
 			}
 			return result, err
@@ -351,9 +352,9 @@ func (q allocationRequest) allocateDirect(
 	key string,
 	now int64,
 	dry bool,
-) (map[string]any, map[string]any, bool, string, error) {
-	conflict := func(msg string) (map[string]any, map[string]any, bool, string, error) {
-		return nil, nil, false, "", leaseConflict(msg)
+) (map[string]any, map[string]any, bool, string, int, error) {
+	conflict := func(msg string) (map[string]any, map[string]any, bool, string, int, error) {
+		return nil, nil, false, "", 0, leaseConflict(msg)
 	}
 	res := func(outcome, id string) map[string]any {
 		return map[string]any{"uid": q.uid, "gatewayId": id, "outcome": outcome, "direct": true}
@@ -366,7 +367,7 @@ func (q allocationRequest) allocateDirect(
 	}
 	profile, err := tx.Config.GetSizingProfile(ctx, key)
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	tier := asString(profile["sizingTier"])
 	computer, _ := profile["computer"].(map[string]any)
@@ -375,23 +376,23 @@ func (q allocationRequest) allocateDirect(
 	}
 	id, err := isolatedID(slug, q.tier, q.lease, q.generation)
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	// Idempotent replay when already allocated directly to this gateway.
 	if (l["status"] == "provisioning" || l["status"] == "active") && asString(l["targetGatewayId"]) == id && u.Gateway != nil && u.Gateway.GatewayID == id {
 		existing, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		if existing == nil {
 			return conflict("allocation changed before replay")
 		}
 		release, err := tx.Gateways.GetRelease(ctx, id, existing.DesiredRelease)
 		if err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		if existing.GatewayClass == "isolated" && existing.DesiredStatus == "running" && existing.RetirementClaim == nil && ptrStringValue(existing.OwnerUID) == q.uid && ptrStringValue(existing.BuilderSlug) == slug && existing.Allocation != nil && existing.Allocation.ClaimedByUID == q.uid && existing.Allocation.Generation == q.generation && existing.Allocation.LeaseID == q.lease && release != nil && release.PayloadHash == helm.CanonicalFingerprint(release.Payload) && key == q.key && tier == q.tier {
-			return res("allocated", id), release.Payload, l["status"] == "provisioning", slug, nil
+			return res("allocated", id), release.Payload, l["status"] == "provisioning", slug, existing.DesiredRelease, nil
 		}
 		return conflict("allocation changed before replay")
 	}
@@ -406,14 +407,14 @@ func (q allocationRequest) allocateDirect(
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, q.uid)
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	if len(assignments) > 0 {
 		return conflict("user already has placement authority")
 	}
 	owned, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: q.uid, GatewayClass: "isolated"})
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	for _, r := range owned {
 		if r.DesiredStatus != "retired" {
@@ -421,7 +422,7 @@ func (q allocationRequest) allocateDirect(
 		}
 		rt, err := tx.FleetRegistry.Get(ctx, r.GatewayID)
 		if err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		if rt != nil {
 			return conflict("isolated gateway " + r.GatewayID + " is still retiring")
@@ -429,14 +430,14 @@ func (q allocationRequest) allocateDirect(
 	}
 	ops, err := tx.Journal.ListOperationsForUID(ctx, q.uid, "", []string{"running", "pending"})
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	if len(ops) > 0 {
 		return conflict("owner operation is still active")
 	}
 	payload, err := q.resolveDirectPayload(ctx, tx, deps)
 	if err != nil {
-		return nil, nil, false, "", err
+		return nil, nil, false, "", 0, err
 	}
 	if payload == nil {
 		return conflict("isolated release payload unavailable")
@@ -449,7 +450,7 @@ func (q allocationRequest) allocateDirect(
 	if shard == nil && deps != nil && deps.SelectAdmissionCell != nil {
 		selected, selErr := deps.SelectAdmissionCell(ctx, tx)
 		if selErr != nil {
-			return nil, nil, false, "", selErr
+			return nil, nil, false, "", 0, selErr
 		}
 		shard = selected
 	}
@@ -464,7 +465,7 @@ func (q allocationRequest) allocateDirect(
 	}
 	if !dry {
 		if err := plan.create(ctx, tx, id, "glm-controller-disposable-gateway", q.lease, q.generation, now); err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
 			UID:       q.uid,
@@ -476,7 +477,7 @@ func (q allocationRequest) allocateDirect(
 			CreatedAt: now,
 			UpdatedAt: now,
 		}); err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		userPatch := map[string]any{
 			"gateway": map[string]any{
@@ -490,21 +491,24 @@ func (q allocationRequest) allocateDirect(
 			userPatch["agentStoreShardId"] = *shard
 		}
 		if err := tx.Users.Patch(ctx, q.uid, userPatch, &platformstate.UserFence{Revision: u.Revision}); err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 		fence := platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &q.lease, HasGeneration: true, Generation: &q.generation, Statuses: []string{"requested"}}
 		next := leaseSnapshot(u)
 		next["status"], next["targetGatewayId"], next["provisionedAt"] = "provisioning", id, now
 		if err := tx.Users.SetActivationLease(ctx, q.uid, next, fence); err != nil {
-			return nil, nil, false, "", err
+			return nil, nil, false, "", 0, err
 		}
 	}
-	return res("allocated", id), payload, true, slug, nil
+	return res("allocated", id), payload, true, slug, 1, nil
 }
 
-func (deps *ServerDeps) claimDirectWarmPodForAllocation(ctx context.Context, uid, gwID, lease string, generation int, slug string, payload, result map[string]any) {
+func (deps *ServerDeps) claimDirectWarmPodForAllocation(ctx context.Context, uid, gwID, lease string, generation int, slug string, desiredRelease int, payload, result map[string]any) {
 	if deps == nil || deps.SleepDriver == nil || deps.SleepDriver.Name() != sleepdriver.WarmPoolGCSDriverName || deps.SleepOrchestrator == nil {
 		return
+	}
+	if desiredRelease <= 0 {
+		desiredRelease = 1
 	}
 	if deps.ProvisionGatewayAuthSecret != nil {
 		if err := deps.ProvisionGatewayAuthSecret(ctx, gwID, "octogee-gw-"+gwID); err != nil {
@@ -519,7 +523,7 @@ func (deps *ServerDeps) claimDirectWarmPodForAllocation(ctx context.Context, uid
 	slugCopy := slug
 	root := platformstate.GatewayRoot{
 		GatewayID:      gwID,
-		DesiredRelease: 1,
+		DesiredRelease: desiredRelease,
 		DesiredStatus:  "running",
 		GatewayClass:   "isolated",
 		OwnerUID:       &ownerCopy,
@@ -540,21 +544,40 @@ func (deps *ServerDeps) claimDirectWarmPodForAllocation(ctx context.Context, uid
 	}
 	if deps.Store != nil && deps.Store.Pool() != nil {
 		now := deps.Now().UnixMilli()
-		_ = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.direct-warm-activate"}, func(tx *platformstate.Store) error {
+		txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.direct-warm-activate"}, func(tx *platformstate.Store) error {
 			curRoot, err := tx.Gateways.GetRoot(ctx, gwID)
-			if err == nil && curRoot != nil && curRoot.LiveRelease == nil && curRoot.DesiredRelease == 1 {
-				_ = tx.Gateways.PatchRoot(ctx, gwID, map[string]any{"liveRelease": 1}, &platformstate.GatewayRootFence{Revision: curRoot.Revision})
+			if err != nil {
+				return err
+			}
+			if curRoot == nil || curRoot.DesiredStatus != "running" || curRoot.RetirementClaim != nil {
+				return nil
+			}
+			if curRoot.LiveRelease == nil && curRoot.DesiredRelease == desiredRelease {
+				if err := tx.Gateways.PatchRoot(ctx, gwID, map[string]any{"liveRelease": desiredRelease}, &platformstate.GatewayRootFence{Revision: curRoot.Revision}); err != nil {
+					return err
+				}
 			}
 			curUser, err := tx.Users.Get(ctx, uid)
-			if err == nil && curUser != nil && curUser.ActivationLease != nil && curUser.ActivationLease["status"] == "provisioning" && curUser.ActivationLease["targetGatewayId"] == gwID {
+			if err != nil {
+				return err
+			}
+			if curUser != nil && curUser.ActivationLease != nil && curUser.ActivationLease["status"] == "provisioning" && curUser.ActivationLease["targetGatewayId"] == gwID {
 				next := leaseSnapshot(curUser)
 				next["status"] = "active"
 				next["activatedAt"] = now
 				fence := platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &lease, HasGeneration: true, Generation: &generation, Statuses: []string{"provisioning"}}
-				_ = tx.Users.SetActivationLease(ctx, uid, next, fence)
+				if err := tx.Users.SetActivationLease(ctx, uid, next, fence); err != nil {
+					return err
+				}
 			}
 			return nil
 		})
+		if txErr != nil {
+			if deps.Log != nil {
+				deps.Log("[direct-allocate] direct warm activation pending for " + gwID + ": " + txErr.Error())
+			}
+			result["activationPending"] = true
+		}
 	}
 }
 

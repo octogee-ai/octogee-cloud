@@ -121,3 +121,33 @@ func TestDefaultBootSpawnExecutesSqliteJournalsInProcess(t *testing.T) {
 		t.Fatalf("expected in-process prepare-openclaw-sqlite-journals status 0, got %+v err=%v", res, err)
 	}
 }
+
+func TestInProcessBootSpawnTimeoutStdoutIsRaceFree(t *testing.T) {
+	doneWriter := make(chan struct{})
+	spawn := NewBootSpawnWithInProcess(map[string]InProcessCommandFunc{
+		"chatty-slow": func(ctx context.Context, _ []string, _ map[string]string, stdout io.Writer) int {
+			defer close(doneWriter)
+			for i := 0; i < 200; i++ {
+				_, _ = fmt.Fprintf(stdout, "line-%d\n", i)
+				if i == 10 {
+					time.Sleep(30 * time.Millisecond)
+				}
+			}
+			return 0
+		},
+	})
+
+	runner := filepath.Join(t.TempDir(), "missing", "bundled-entrypoint-runner.sh")
+	res, err := spawn.Run(runner, []string{"/octogee/scripts/entrypoints/chatty-slow.ts"}, SpawnRunOptions{
+		CaptureStdout: true,
+		Timeout:       10 * time.Millisecond,
+		Ctx:           context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if !res.TimedOut || res.Status != 124 {
+		t.Fatalf("expected timeout status 124, got %+v", res)
+	}
+	<-doneWriter
+}

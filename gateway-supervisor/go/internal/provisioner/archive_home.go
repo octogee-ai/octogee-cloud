@@ -17,7 +17,7 @@ const ArchiveHomePath = "/internal/lifecycle/archive-home"
 type ArchiveHomeRequest struct {
 	PutURL    string `json:"putUrl"`
 	GatewayID string `json:"gatewayId"`
-	Epoch     int64  `json:"epoch"`
+	Epoch     *int64 `json:"epoch"`
 }
 
 type ArchiveHomeResponse struct {
@@ -30,13 +30,13 @@ func resolveArchiveHomeDir(opts ServerOptions, lookup func(string) string) strin
 	if h := strings.TrimSpace(lookup("HOME")); h != "" {
 		return h
 	}
-	if strings.TrimSpace(opts.OpenClawDir) != "" {
-		return filepath.Dir(opts.OpenClawDir)
+	if raw := strings.TrimSpace(opts.OpenClawDir); raw != "" {
+		return filepath.Dir(filepath.Clean(raw))
 	}
 	return "/home/node"
 }
 
-func verifyArchiveHomeAuth(w http.ResponseWriter, r *http.Request, opts ServerOptions, req ArchiveHomeRequest, rawBody string, nowMs int64, logFn func(string)) bool {
+func verifyArchiveHomeAuth(w http.ResponseWriter, r *http.Request, opts ServerOptions, req ArchiveHomeRequest, epoch int64, rawBody string, nowMs int64, logFn func(string)) bool {
 	hasPub := strings.TrimSpace(opts.PublicKey) != ""
 	hasKey := strings.TrimSpace(opts.InternalServiceKey) != ""
 	if !hasPub && !hasKey {
@@ -45,7 +45,7 @@ func verifyArchiveHomeAuth(w http.ResponseWriter, r *http.Request, opts ServerOp
 	}
 	if sig := r.Header.Get(SignatureHeader); sig != "" {
 		jobIDs := []string{
-			ArchiveHomeJobID(req.Epoch, req.GatewayID),
+			ArchiveHomeJobID(epoch, req.GatewayID),
 			GatewayScopedJobID("archive-home", req.GatewayID),
 		}
 		if hasPub && fleethttpauth.VerifyFleetHTTPRequestAnyJobID(opts.PublicKey, FleetHTTPRequest{
@@ -55,7 +55,7 @@ func verifyArchiveHomeAuth(w http.ResponseWriter, r *http.Request, opts ServerOp
 		}, jobIDs, sig, nowMs) {
 			return true
 		}
-		logFn(fmt.Sprintf("[archive-home] bad signature path=%s gatewayId=%s epoch=%d", requestPathForSignature(r), req.GatewayID, req.Epoch))
+		logFn(fmt.Sprintf("[archive-home] bad signature path=%s gatewayId=%s epoch=%d", requestPathForSignature(r), req.GatewayID, epoch))
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid signature"})
 		return false
 	}
@@ -93,12 +93,13 @@ func mountArchiveHomeRoute(mux *http.ServeMux, opts ServerOptions, lookup func(s
 		}
 		req.GatewayID = strings.TrimSpace(req.GatewayID)
 		req.PutURL = strings.TrimSpace(req.PutURL)
-		if req.GatewayID == "" || req.PutURL == "" || req.Epoch < 0 {
+		if req.GatewayID == "" || req.PutURL == "" || req.Epoch == nil || *req.Epoch < 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "putUrl, gatewayId, and non-negative epoch are required"})
 			return
 		}
+		epoch := *req.Epoch
 		nowMs := nowFn().UnixMilli()
-		if !verifyArchiveHomeAuth(w, r, opts, req, rawBody, nowMs, logFn) {
+		if !verifyArchiveHomeAuth(w, r, opts, req, epoch, rawBody, nowMs, logFn) {
 			return
 		}
 		if opts.GatewayID != "" && req.GatewayID != opts.GatewayID {
@@ -109,11 +110,11 @@ func mountArchiveHomeRoute(mux *http.ServeMux, opts ServerOptions, lookup func(s
 		homeDir := resolveArchiveHomeDir(opts, lookup)
 		res, err := homearchive.UploadHomeArchive(r.Context(), homeDir, req.PutURL, httpClient)
 		if err != nil {
-			logFn(fmt.Sprintf("[archive-home] upload failed gatewayId=%s epoch=%d: %v", req.GatewayID, req.Epoch, err))
+			logFn(fmt.Sprintf("[archive-home] upload failed gatewayId=%s epoch=%d: %v", req.GatewayID, epoch, err))
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		logFn(fmt.Sprintf("[archive-home] archived home gatewayId=%s epoch=%d sizeBytes=%d sha256=%s", req.GatewayID, req.Epoch, res.SizeBytes, res.SHA256))
+		logFn(fmt.Sprintf("[archive-home] archived home gatewayId=%s epoch=%d sizeBytes=%d sha256=%s", req.GatewayID, epoch, res.SizeBytes, res.SHA256))
 		writeJSON(w, http.StatusOK, ArchiveHomeResponse{
 			OK:        true,
 			SizeBytes: res.SizeBytes,

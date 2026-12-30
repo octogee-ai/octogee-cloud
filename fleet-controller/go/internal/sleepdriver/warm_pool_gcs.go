@@ -350,6 +350,20 @@ type WarmPoolGCSConfig struct {
 	Now                       func() time.Time
 }
 
+// FormatImageRef formats a container image reference, joining digest tags
+// ("sha256:...") with '@' and ordinary tags with ':'.
+func FormatImageRef(repo, tag string) string {
+	repo = strings.TrimSpace(repo)
+	tag = strings.TrimSpace(tag)
+	if repo == "" || tag == "" {
+		return ""
+	}
+	if strings.HasPrefix(tag, "sha256:") {
+		return repo + "@" + tag
+	}
+	return repo + ":" + tag
+}
+
 // WarmPoolGCSDriver implements SandboxSleepDriver by archiving /home/node to
 // GCS on Freeze and atomically claiming pre-warmed bare "S" standby pods on
 // Restore.
@@ -364,6 +378,7 @@ type WarmPoolGCSDriver struct {
 	supervisorPort    int
 	controlPlaneNS    string
 	httpClient        *http.Client
+	archiveHTTPClient *http.Client
 	pollInterval      time.Duration
 	signedURLTTL      time.Duration
 	now               func() time.Time
@@ -376,6 +391,9 @@ type WarmPoolGCSDriver struct {
 func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
 	if cfg.Client == nil {
 		return nil, errors.New("warm-pool-gcs driver requires a Kubernetes client")
+	}
+	if cfg.PreBindHook != nil && cfg.PostFreezeHook == nil {
+		return nil, errors.New("warm-pool-gcs driver requires PostFreezeHook when PreBindHook is configured")
 	}
 	edgePort := cfg.EdgePort
 	if edgePort <= 0 {
@@ -406,6 +424,12 @@ func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
 			},
 		}
 	}
+	archiveHTTPClient := &http.Client{
+		Transport:     httpClient.Transport,
+		CheckRedirect: httpClient.CheckRedirect,
+		Jar:           httpClient.Jar,
+		Timeout:       signedTTL + 30*time.Second,
+	}
 	minter := cfg.URLMinter
 	if minter == nil {
 		defaultMinter, err := NewGCSV4URLMinter(GCSV4URLMinterConfig{
@@ -432,6 +456,7 @@ func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
 		supervisorPort:    supPort,
 		controlPlaneNS:    strings.TrimSpace(cfg.ControlPlaneNamespace),
 		httpClient:        httpClient,
+		archiveHTTPClient: archiveHTTPClient,
 		pollInterval:      pollInterval,
 		signedURLTTL:      signedTTL,
 		now:               nowFn,
@@ -565,6 +590,13 @@ func serviceAccountPath(namespace, saName string) string {
 }
 
 func (d *WarmPoolGCSDriver) signedLifecyclePost(ctx context.Context, baseURL, routePath, gatewayID, opID string, body any) (int, []byte, error) {
+	return d.signedLifecyclePostWithClient(ctx, d.httpClient, baseURL, routePath, gatewayID, opID, body)
+}
+
+func (d *WarmPoolGCSDriver) signedLifecyclePostWithClient(ctx context.Context, client *http.Client, baseURL, routePath, gatewayID, opID string, body any) (int, []byte, error) {
+	if client == nil {
+		client = d.httpClient
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return 0, nil, err
@@ -592,7 +624,7 @@ func (d *WarmPoolGCSDriver) signedLifecyclePost(ctx context.Context, baseURL, ro
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(heartbeat.SignatureHeader, sig)
-			resp, doErr := d.httpClient.Do(req)
+			resp, doErr := client.Do(req)
 			if doErr != nil {
 				return 0, respRes{}, nil, doErr
 			}
@@ -610,18 +642,87 @@ func (d *WarmPoolGCSDriver) signedLifecyclePost(ctx context.Context, baseURL, ro
 	return res.status, res.body, nil
 }
 
-func (d *WarmPoolGCSDriver) deleteSlotResources(ctx context.Context, ns, slotID string) error {
+func (d *WarmPoolGCSDriver) deleteWithUID(ctx context.Context, path, uid string) (bool, error) {
+	if uid = strings.TrimSpace(uid); uid != "" {
+		return d.client.DeleteWithOptions(ctx, path, nil, deleteOptionsWithUID(uid))
+	}
+	return d.client.Delete(ctx, path, nil)
+}
+
+func (d *WarmPoolGCSDriver) objectUID(ctx context.Context, path string) (uid string, found bool, err error) {
+	var obj kube.K8sObject
+	found, err = d.client.Get(ctx, path, &obj)
+	if err != nil || !found {
+		return "", found, err
+	}
+	return strings.TrimSpace(obj.Metadata.UID), true, nil
+}
+
+func (d *WarmPoolGCSDriver) headArchiveObject(ctx context.Context, object string) (exists bool, sizeBytes int64, err error) {
+	headURL, err := d.urlMinter.SignURL(ctx, http.MethodHead, d.bucket, object, d.signedURLTTL)
+	if err != nil {
+		return false, 0, fmt.Errorf("mint archive-home HEAD URL: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, headURL, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return false, 0, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, 0, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, 0, fmt.Errorf("archive-home HEAD returned HTTP %d", resp.StatusCode)
+	}
+	if rawLen := strings.TrimSpace(resp.Header.Get("Content-Length")); rawLen != "" {
+		if parsed, parseErr := strconv.ParseInt(rawLen, 10, 64); parseErr == nil && parsed >= 0 {
+			sizeBytes = parsed
+		}
+	}
+	return true, sizeBytes, nil
+}
+
+func (d *WarmPoolGCSDriver) deleteSlotResources(ctx context.Context, ns, slotID, saUID, secUID string) error {
 	if strings.TrimSpace(slotID) == "" {
 		return nil
 	}
 	var errs []error
-	if _, err := d.client.Delete(ctx, serviceAccountPath(ns, WarmSlotSAPrefix+slotID), nil); err != nil && !kube.IsNotFoundError(err) {
+	saPath := serviceAccountPath(ns, WarmSlotSAPrefix+slotID)
+	if strings.TrimSpace(saUID) == "" {
+		if uid, found, err := d.objectUID(ctx, saPath); err != nil {
+			errs = append(errs, fmt.Errorf("read slot service account %s/%s: %w", ns, WarmSlotSAPrefix+slotID, err))
+		} else if found {
+			saUID = uid
+		}
+	}
+	if _, err := d.deleteWithUID(ctx, saPath, saUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
 		errs = append(errs, fmt.Errorf("delete slot service account %s/%s: %w", ns, WarmSlotSAPrefix+slotID, err))
 	}
-	if _, err := d.client.Delete(ctx, secretPath(ns, WarmSlotTurnCapPrefix+slotID), nil); err != nil && !kube.IsNotFoundError(err) {
+	secPath := secretPath(ns, WarmSlotTurnCapPrefix+slotID)
+	if strings.TrimSpace(secUID) == "" {
+		if uid, found, err := d.objectUID(ctx, secPath); err != nil {
+			errs = append(errs, fmt.Errorf("read slot turn capability secret %s/%s: %w", ns, WarmSlotTurnCapPrefix+slotID, err))
+		} else if found {
+			secUID = uid
+		}
+	}
+	if _, err := d.deleteWithUID(ctx, secPath, secUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
 		errs = append(errs, fmt.Errorf("delete slot turn capability secret %s/%s: %w", ns, WarmSlotTurnCapPrefix+slotID, err))
 	}
 	return errors.Join(errs...)
+}
+
+func podHasControllerOwner(pod kube.K8sObject) bool {
+	for _, ref := range pod.Metadata.OwnerReferences {
+		if ref.Controller != nil && *ref.Controller {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarget) (SnapshotRef, error) {
@@ -632,9 +733,28 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		return SnapshotRef{}, errors.New("warm-pool-gcs Freeze requires configured GCS bucket")
 	}
 	ns := defaultNamespace(target.Namespace)
+	object := warmHomeArchiveObject(target.GatewayID, target.SleepEpoch)
+	_, postFreeze, _ := d.hooks()
 
 	podInfo, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, target.PodName, target.PodUID)
 	if err != nil {
+		// If a previous Freeze already uploaded the archive and deleted the pod
+		// before postFreeze or slot cleanup completed, resume and finish cleanly.
+		if exists, sizeBytes, headErr := d.headArchiveObject(ctx, object); headErr == nil && exists {
+			if postFreeze != nil {
+				if pfErr := postFreeze(ctx, target.GatewayID, ""); pfErr != nil {
+					return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
+				}
+			}
+			return SnapshotRef{
+				Driver:      WarmPoolGCSDriverName,
+				ID:          fmt.Sprintf("gs://%s/%s", d.bucket, object),
+				PayloadHash: target.PayloadHash,
+				Release:     target.Release,
+				CreatedAt:   d.now().UnixMilli(),
+				SizeBytes:   sizeBytes,
+			}, nil
+		}
 		return SnapshotRef{}, fmt.Errorf("resolve active pod for freeze %s: %w", target.GatewayID, err)
 	}
 	if podInfo.PodIP == "" {
@@ -646,8 +766,14 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		return SnapshotRef{}, fmt.Errorf("read active pod %s/%s: %w", ns, podInfo.Name, err)
 	}
 	slotID := ""
+	podUID := strings.TrimSpace(podInfo.UID)
+	deploymentOwned := false
 	if found {
 		slotID = slotIDFromPod(fullPod)
+		if uid := strings.TrimSpace(fullPod.Metadata.UID); uid != "" {
+			podUID = uid
+		}
+		deploymentOwned = podHasControllerOwner(fullPod)
 	} else {
 		slotID = strings.TrimPrefix(podInfo.Name, WarmSlotPodPrefix)
 		if slotID == podInfo.Name {
@@ -655,7 +781,6 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		}
 	}
 
-	object := warmHomeArchiveObject(target.GatewayID, target.SleepEpoch)
 	putURL, err := d.urlMinter.SignURL(ctx, http.MethodPut, d.bucket, object, d.signedURLTTL)
 	if err != nil {
 		return SnapshotRef{}, fmt.Errorf("mint archive-home PUT URL for %s: %w", target.GatewayID, err)
@@ -663,11 +788,13 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 
 	supBase := "http://" + net.JoinHostPort(podInfo.PodIP, strconv.Itoa(d.supervisorPort))
 	opID := fmt.Sprintf("archive-home-%d", target.SleepEpoch)
-	status, body, err := d.signedLifecyclePost(ctx, supBase, archiveHomeLifecyclePath, target.GatewayID, opID, map[string]any{
+	archiveCtx, archiveCancel := context.WithTimeout(ctx, d.signedURLTTL)
+	status, body, err := d.signedLifecyclePostWithClient(archiveCtx, d.archiveHTTPClient, supBase, archiveHomeLifecyclePath, target.GatewayID, opID, map[string]any{
 		"putUrl":    putURL,
 		"gatewayId": target.GatewayID,
 		"epoch":     target.SleepEpoch,
 	})
+	archiveCancel()
 	if err != nil {
 		return SnapshotRef{}, fmt.Errorf("archive-home call to %s: %w", podInfo.Name, err)
 	}
@@ -686,17 +813,32 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		return SnapshotRef{}, errors.New("archive-home reported ok=false")
 	}
 
-	if _, err := d.client.Delete(ctx, podPath(ns, podInfo.Name), nil); err != nil && !kube.IsNotFoundError(err) {
+	// If freezing an awake Deployment-backed "s" gateway on its first sleep
+	// under warm-pool-gcs, scale its Deployment to 0 first so the ReplicaSet
+	// does not spawn a replacement pod before reconcile deletes the Deployment.
+	if deploymentOwned {
+		var dep kube.K8sObject
+		depFound, depErr := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
+		if depErr != nil {
+			return SnapshotRef{}, fmt.Errorf("read deployment %s/%s for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), depErr)
+		}
+		if depFound {
+			if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, dep.Metadata.UID, dep.Metadata.ResourceVersion, nil); err != nil && !kube.IsNotFoundError(err) {
+				return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0 for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+			}
+		}
+	}
+
+	if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
 		return SnapshotRef{}, fmt.Errorf("delete claimed warm pod %s/%s: %w", ns, podInfo.Name, err)
 	}
 
-	_, postFreeze, _ := d.hooks()
 	if postFreeze != nil {
 		if err := postFreeze(ctx, target.GatewayID, slotID); err != nil {
 			return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, err)
 		}
 	}
-	if err := d.deleteSlotResources(ctx, ns, slotID); err != nil {
+	if err := d.deleteSlotResources(ctx, ns, slotID, "", ""); err != nil {
 		return SnapshotRef{}, err
 	}
 
@@ -817,29 +959,22 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	if strings.TrimSpace(target.GatewayID) == "" {
 		return WakeResult{}, errors.New("warm-pool-gcs Restore requires gatewayId")
 	}
+	preBind, postFreeze, controlNS := d.hooks()
+	if preBind != nil && postFreeze == nil {
+		return WakeResult{}, errors.New("warm-pool-gcs Restore refuses pre-bind without post-freeze rollback hook")
+	}
+	if strings.TrimSpace(ref.ID) != "" {
+		_, object, ok := parseGCSURI(ref.ID, d.bucket)
+		if !ok {
+			return WakeResult{}, fmt.Errorf("invalid warm-pool-gcs archive URI %q", ref.ID)
+		}
+		expectedPrefix := "homes/" + strings.TrimSpace(target.GatewayID) + "/"
+		if !strings.HasPrefix(object, expectedPrefix) {
+			return WakeResult{}, fmt.Errorf("archive object %q does not belong to gateway %q", object, target.GatewayID)
+		}
+	}
 	started := d.now()
 	ns := defaultNamespace(target.Namespace)
-
-	var list kube.K8sList[kube.K8sObject]
-	if err := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
-		"labelSelector": WarmPoolStandbySelector,
-	}, &list); err != nil {
-		return WakeResult{}, fmt.Errorf("list standby warm pods: %w", err)
-	}
-
-	candidates := make([]kube.K8sObject, 0, len(list.Items))
-	for _, item := range list.Items {
-		if _, ready := isPodReady(item); !ready {
-			continue
-		}
-		if !podMatchesTargetImages(item, target) {
-			continue
-		}
-		candidates = append(candidates, item)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Metadata.Name < candidates[j].Metadata.Name
-	})
 
 	revisionID := strings.TrimSpace(target.RevisionID)
 	if revisionID == "" {
@@ -848,57 +983,141 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 
 	var claimedPod *kube.K8sObject
 	var claimedInfo GatewayPodInfo
-	for i := range candidates {
-		cand := candidates[i]
-		meta := map[string]any{
-			"resourceVersion": cand.Metadata.ResourceVersion,
-			"labels": map[string]any{
-				"app":                 "octogee-gateway",
-				"gateway-id":          target.GatewayID,
-				"gateway-instance":    revisionID,
-				"gateway-class":       "isolated",
-				"tier":                "s",
-				WarmPoolStateLabelKey: "claimed",
-			},
-		}
-		if strings.TrimSpace(cand.Metadata.UID) != "" {
-			meta["uid"] = cand.Metadata.UID
-		}
-		patch := map[string]any{"metadata": meta}
-		var updated kube.K8sObject
-		err := d.client.PatchJSONMerge(ctx, podPath(ns, cand.Metadata.Name), patch, &updated)
-		if err != nil {
-			if kube.IsConflictError(err) || kube.IsNotFoundError(err) {
+	alreadyPromoted := false
+
+	// Check if a prior interrupted Restore already reserved or claimed a ready
+	// pod for this exact (gateway-id, gateway-instance) so retries reuse it
+	// instead of claiming a second standby pod.
+	var existingList kube.K8sList[kube.K8sObject]
+	if err := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
+		"labelSelector": "gateway-id=" + target.GatewayID + ",gateway-instance=" + revisionID,
+	}, &existingList); err == nil {
+		for i := range existingList.Items {
+			cand := existingList.Items[i]
+			if strings.TrimSpace(cand.Metadata.DeletionTimestamp) != "" {
 				continue
 			}
-			return WakeResult{}, fmt.Errorf("claim standby pod %s/%s: %w", ns, cand.Metadata.Name, err)
+			state := cand.Metadata.Labels[WarmPoolStateLabelKey]
+			if state != "claiming" && state != "claimed" {
+				continue
+			}
+			if _, ready := isPodReady(cand); !ready || !podMatchesTargetImages(cand, target) {
+				continue
+			}
+			cp := cand
+			claimedPod = &cp
+			claimedInfo = extractPodInfo(cp)
+			alreadyPromoted = state == "claimed"
+			break
 		}
-		if updated.Metadata.Name == "" {
-			updated = cand
-		}
-		claimedPod = &updated
-		claimedInfo = extractPodInfo(updated)
-		if claimedInfo.PodIP == "" {
-			claimedInfo = extractPodInfo(cand)
-		}
-		break
 	}
+
+	if claimedPod != nil && alreadyPromoted {
+		edgeOrigin := edgeOriginForPodIP(claimedInfo.PodIP, d.edgePort)
+		supOrigin := "http://" + net.JoinHostPort(claimedInfo.PodIP, strconv.Itoa(d.supervisorPort))
+		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+		edgeErr := d.waitForNonStandbyHealth(probeCtx, edgeOrigin+DefaultEdgeHealthPath)
+		supErr := d.waitForNonStandbyHealth(probeCtx, supOrigin+defaultSupervisorHealthURL)
+		probeCancel()
+		if edgeErr == nil && supErr == nil {
+			return WakeResult{
+				Origin:        edgeOrigin,
+				PodName:       claimedInfo.Name,
+				PodUID:        claimedInfo.UID,
+				WakeLatencyMs: d.now().Sub(started).Milliseconds(),
+				CacheTier:     "warm",
+			}, nil
+		}
+		// Existing claimed pod is not healthy/ready; fall through to re-drive claim on it.
+	}
+
 	if claimedPod == nil {
-		return WakeResult{}, fmt.Errorf("no ready standby warm pod available for gateway %s in namespace %s", target.GatewayID, ns)
+		var list kube.K8sList[kube.K8sObject]
+		if err := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
+			"labelSelector": WarmPoolStandbySelector,
+		}, &list); err != nil {
+			return WakeResult{}, fmt.Errorf("list standby warm pods: %w", err)
+		}
+
+		candidates := make([]kube.K8sObject, 0, len(list.Items))
+		for _, item := range list.Items {
+			if _, ready := isPodReady(item); !ready {
+				continue
+			}
+			if !podMatchesTargetImages(item, target) {
+				continue
+			}
+			candidates = append(candidates, item)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Metadata.Name < candidates[j].Metadata.Name
+		})
+
+		for i := range candidates {
+			cand := candidates[i]
+			// Reserve into intermediate "claiming" state WITHOUT app=octogee-gateway
+			// so workload observation never treats a standby 503 pod as serving.
+			meta := map[string]any{
+				"resourceVersion": cand.Metadata.ResourceVersion,
+				"labels": map[string]any{
+					"gateway-id":          target.GatewayID,
+					"gateway-instance":    revisionID,
+					WarmPoolStateLabelKey: "claiming",
+				},
+			}
+			if strings.TrimSpace(cand.Metadata.UID) != "" {
+				meta["uid"] = cand.Metadata.UID
+			}
+			patch := map[string]any{"metadata": meta}
+			var updated kube.K8sObject
+			err := d.client.PatchJSONMerge(ctx, podPath(ns, cand.Metadata.Name), patch, &updated)
+			if err != nil {
+				if kube.IsConflictError(err) || kube.IsNotFoundError(err) {
+					continue
+				}
+				return WakeResult{}, fmt.Errorf("claim standby pod %s/%s: %w", ns, cand.Metadata.Name, err)
+			}
+			if updated.Metadata.Name == "" {
+				updated = cand
+			}
+			claimedPod = &updated
+			claimedInfo = extractPodInfo(updated)
+			if claimedInfo.PodIP == "" {
+				claimedInfo = extractPodInfo(cand)
+			}
+			break
+		}
+		if claimedPod == nil {
+			return WakeResult{}, fmt.Errorf("no ready standby warm pod available for gateway %s in namespace %s", target.GatewayID, ns)
+		}
 	}
 
 	slotID := slotIDFromPod(*claimedPod)
+	var slotSAUID, slotSecUID string
+	if slotID != "" {
+		if uid, found, err := d.objectUID(ctx, serviceAccountPath(ns, WarmSlotSAPrefix+slotID)); err == nil && found {
+			slotSAUID = uid
+		}
+		if uid, found, err := d.objectUID(ctx, secretPath(ns, WarmSlotTurnCapPrefix+slotID)); err == nil && found {
+			slotSecUID = uid
+		}
+	}
 	rollbackClaim := func(unbind bool) {
 		rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, _ = d.client.Delete(rbCtx, podPath(ns, claimedInfo.Name), nil)
-		if unbind {
-			_, postFreeze, _ := d.hooks()
-			if postFreeze != nil {
-				_ = postFreeze(rbCtx, target.GatewayID, slotID)
+		if _, err := d.deleteWithUID(rbCtx, podPath(ns, claimedInfo.Name), claimedInfo.UID); err != nil && !kube.IsNotFoundError(err) {
+			if kube.IsConflictError(err) {
+				// Pod ownership/UID changed concurrently; do not tear down its KSA or Secret.
+				return
 			}
 		}
-		_ = d.deleteSlotResources(rbCtx, ns, slotID)
+		if unbind {
+			_, pf, _ := d.hooks()
+			if pf != nil {
+				_ = pf(rbCtx, target.GatewayID, slotID)
+			}
+		}
+		_ = d.deleteSlotResources(rbCtx, ns, slotID, slotSAUID, slotSecUID)
 	}
 
 	turnSecretName := WarmSlotTurnCapPrefix + slotID
@@ -919,7 +1138,6 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	// Commit service_account_name, ephemeralWriter, and turn capability key in
 	// Postgres BEFORE calling the pod so TokenReview-authenticated requests to
 	// platform-api succeed immediately on claim.
-	preBind, _, controlNS := d.hooks()
 	if preBind != nil {
 		saName := WarmSlotSAPrefix + slotID
 		if slotID == "" {
@@ -1048,6 +1266,30 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	if err := errors.Join(edgeHealthErr, supHealthErr); err != nil {
 		rollbackClaim(true)
 		return WakeResult{}, err
+	}
+
+	if !alreadyPromoted {
+		promoteMeta := map[string]any{
+			"labels": map[string]any{
+				"app":                 "octogee-gateway",
+				"gateway-id":          target.GatewayID,
+				"gateway-instance":    revisionID,
+				"gateway-class":       "isolated",
+				"tier":                "s",
+				WarmPoolStateLabelKey: "claimed",
+			},
+		}
+		if strings.TrimSpace(claimedPod.Metadata.ResourceVersion) != "" {
+			promoteMeta["resourceVersion"] = claimedPod.Metadata.ResourceVersion
+		}
+		if strings.TrimSpace(claimedInfo.UID) != "" {
+			promoteMeta["uid"] = claimedInfo.UID
+		}
+		var promoted kube.K8sObject
+		if err := d.client.PatchJSONMerge(ctx, podPath(ns, claimedInfo.Name), map[string]any{"metadata": promoteMeta}, &promoted); err != nil {
+			rollbackClaim(true)
+			return WakeResult{}, fmt.Errorf("promote claimed warm pod %s/%s: %w", ns, claimedInfo.Name, err)
+		}
 	}
 
 	return WakeResult{

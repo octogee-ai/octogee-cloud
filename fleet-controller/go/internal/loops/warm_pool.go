@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -33,9 +35,11 @@ const (
 	warmPoolTierLabelKey           = "octogee.ai/warm-pool"
 	warmPoolStateLabelKey          = "octogee.ai/pool-state"
 	warmPoolSlotLabelKey           = "octogee.ai/warm-slot"
+	warmPoolSpecHashAnnotationKey  = "octogee.ai/warm-spec-hash"
 	warmPoolStandbyState           = "standby"
 	warmPoolDefaultPreStopTimeoutS = 20
 	warmPoolDefaultGracePeriodS    = 30
+	maxWarmSlotCreateAttempts      = 5
 )
 
 // ParseWarmPoolReplicas parses WARM_POOL_S_REPLICAS from env, defaulting to
@@ -213,17 +217,108 @@ func warmPodSlotID(pod kube.K8sObject) string {
 	return ""
 }
 
-func (c *WarmPoolController) deleteStandbySlot(ctx context.Context, podName, slotID string) error {
+func hasTerminatedContainer(pod kube.K8sObject) bool {
+	checkStatuses := func(key string, onlyNonZero bool) bool {
+		rawList, _ := pod.Status[key].([]any)
+		for _, raw := range rawList {
+			cs, _ := raw.(map[string]any)
+			if cs == nil {
+				continue
+			}
+			for _, stateKey := range []string{"state", "lastState"} {
+				st, _ := cs[stateKey].(map[string]any)
+				if st == nil {
+					continue
+				}
+				term, _ := st["terminated"].(map[string]any)
+				if term == nil {
+					continue
+				}
+				if !onlyNonZero {
+					return true
+				}
+				if code, ok := term["exitCode"].(float64); ok && code != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return checkStatuses("containerStatuses", false) || checkStatuses("initContainerStatuses", true)
+}
+
+func computeWarmSpecHash(podSpec map[string]any) string {
+	raw, err := json.Marshal(podSpec)
+	if err != nil {
+		return ""
+	}
+	var cloned map[string]any
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		return ""
+	}
+	cloned["serviceAccountName"] = ""
+	if containers, ok := cloned["containers"].([]any); ok {
+		for _, rawC := range containers {
+			c, _ := rawC.(map[string]any)
+			if c == nil {
+				continue
+			}
+			envs, _ := c["env"].([]any)
+			for _, rawE := range envs {
+				e, _ := rawE.(map[string]any)
+				if e == nil {
+					continue
+				}
+				switch e["name"] {
+				case "K8S_SERVICE_ACCOUNT_NAME":
+					e["value"] = ""
+				case "TURN_CAPABILITY_SIGNING_KEY":
+					if vf, ok := e["valueFrom"].(map[string]any); ok {
+						if ref, ok := vf["secretKeyRef"].(map[string]any); ok {
+							ref["name"] = ""
+						}
+					}
+				}
+			}
+		}
+	}
+	norm, err := json.Marshal(cloned)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(norm)
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *WarmPoolController) deleteStandbySlot(ctx context.Context, podName, podUID, podRV, slotID string) error {
 	ns := c.cfg.Namespace
-	var errs []error
 	if podName != "" {
 		podPath, err := kube.ResourcePath("v1", "Pod", ns, podName)
 		if err != nil {
-			errs = append(errs, err)
-		} else if _, err := c.cfg.Client.Delete(ctx, podPath, nil); err != nil && !kube.IsNotFoundError(err) {
-			errs = append(errs, fmt.Errorf("delete standby pod %s/%s: %w", ns, podName, err))
+			return err
+		}
+		var deleteOpts any
+		precond := map[string]any{}
+		if strings.TrimSpace(podUID) != "" {
+			precond["uid"] = strings.TrimSpace(podUID)
+		}
+		if strings.TrimSpace(podRV) != "" {
+			precond["resourceVersion"] = strings.TrimSpace(podRV)
+		}
+		if len(precond) > 0 {
+			deleteOpts = map[string]any{
+				"apiVersion":    "v1",
+				"kind":          "DeleteOptions",
+				"preconditions": precond,
+			}
+		}
+		if _, err := c.cfg.Client.DeleteWithOptions(ctx, podPath, nil, deleteOpts); err != nil && !kube.IsNotFoundError(err) {
+			// Stop immediately on any pod delete failure (including 409 Conflict
+			// from a concurrent claim) so we never destroy an active slot's KSA/Secret.
+			return fmt.Errorf("delete standby pod %s/%s: %w", ns, podName, err)
 		}
 	}
+	var errs []error
 	if slotID != "" {
 		saPath, err := kube.ResourcePath("v1", "ServiceAccount", ns, sleepdriver.WarmSlotSAPrefix+slotID)
 		if err != nil {
@@ -242,113 +337,148 @@ func (c *WarmPoolController) deleteStandbySlot(ctx context.Context, podName, slo
 }
 
 func (c *WarmPoolController) createStandbySlot(ctx context.Context, gatewayImage, edgeImage string) error {
-	slotID, err := c.cfg.SlotIDGen()
-	if err != nil {
-		return fmt.Errorf("generate warm slot ID: %w", err)
-	}
-	slotID = strings.TrimSpace(slotID)
-	if slotID == "" {
-		return errors.New("empty warm slot ID")
-	}
 	ns := c.cfg.Namespace
-	saName := sleepdriver.WarmSlotSAPrefix + slotID
-	secretName := sleepdriver.WarmSlotTurnCapPrefix + slotID
-	podName := sleepdriver.WarmSlotPodPrefix + slotID
+	for attempt := 0; attempt < maxWarmSlotCreateAttempts; attempt++ {
+		slotID, err := c.cfg.SlotIDGen()
+		if err != nil {
+			return fmt.Errorf("generate warm slot ID: %w", err)
+		}
+		slotID = strings.TrimSpace(slotID)
+		if slotID == "" {
+			return errors.New("empty warm slot ID")
+		}
+		saName := sleepdriver.WarmSlotSAPrefix + slotID
+		secretName := sleepdriver.WarmSlotTurnCapPrefix + slotID
+		podName := sleepdriver.WarmSlotPodPrefix + slotID
 
-	// 1. Create per-slot ServiceAccount.
-	saManifest := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ServiceAccount",
-		"metadata": map[string]any{
-			"name":      saName,
-			"namespace": ns,
-			"labels": map[string]string{
-				"app.kubernetes.io/part-of":    "octogee-gateway",
-				"app.kubernetes.io/managed-by": "glm-controller",
-				warmPoolTierLabelKey:           "s",
-				warmPoolSlotLabelKey:           slotID,
+		createdSA := false
+		createdSecret := false
+		cleanup := func(deletePod bool) {
+			if !deletePod && !createdSA && !createdSecret {
+				return
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if deletePod {
+				podPath, pathErr := kube.ResourcePath("v1", "Pod", ns, podName)
+				if pathErr == nil {
+					if _, delErr := c.cfg.Client.Delete(cleanupCtx, podPath, nil); delErr != nil && !kube.IsNotFoundError(delErr) {
+						return
+					}
+				}
+			}
+			if createdSecret {
+				if secPath, pathErr := kube.ResourcePath("v1", "Secret", ns, secretName); pathErr == nil {
+					_, _ = c.cfg.Client.Delete(cleanupCtx, secPath, nil)
+				}
+			}
+			if createdSA {
+				if saPath, pathErr := kube.ResourcePath("v1", "ServiceAccount", ns, saName); pathErr == nil {
+					_, _ = c.cfg.Client.Delete(cleanupCtx, saPath, nil)
+				}
+			}
+		}
+
+		// 1. Create per-slot ServiceAccount.
+		saManifest := map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ServiceAccount",
+			"metadata": map[string]any{
+				"name":      saName,
+				"namespace": ns,
+				"labels": map[string]string{
+					"app.kubernetes.io/part-of":    "octogee-gateway",
+					"app.kubernetes.io/managed-by": "glm-controller",
+					warmPoolTierLabelKey:           "s",
+					warmPoolSlotLabelKey:           slotID,
+				},
 			},
-		},
-	}
-	saPath, err := kube.ResourcePath("v1", "ServiceAccount", ns, "")
-	if err != nil {
-		return err
-	}
-	if err := c.cfg.Client.Create(ctx, saPath, saManifest, nil); err != nil && !kube.IsAlreadyExistsError(err) {
-		return fmt.Errorf("create warm slot ServiceAccount %s/%s: %w", ns, saName, err)
-	}
+		}
+		saPath, err := kube.ResourcePath("v1", "ServiceAccount", ns, "")
+		if err != nil {
+			return err
+		}
+		if err := c.cfg.Client.Create(ctx, saPath, saManifest, nil); err != nil {
+			if kube.IsAlreadyExistsError(err) {
+				continue
+			}
+			return fmt.Errorf("create warm slot ServiceAccount %s/%s: %w", ns, saName, err)
+		}
+		createdSA = true
 
-	cleanupOnErr := func() {
-		_ = c.deleteStandbySlot(ctx, "", slotID)
-	}
+		// 2. Create edge-only Ed25519 turn-capability signing Secret.
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			cleanup(false)
+			return fmt.Errorf("generate Ed25519 turn capability key: %w", err)
+		}
+		privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+		if err != nil {
+			cleanup(false)
+			return err
+		}
+		pubDER, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			cleanup(false)
+			return err
+		}
+		privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+		pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+		kid := turncap.KeyIDFromPublicKey(pub)
 
-	// 2. Create edge-only Ed25519 turn-capability signing Secret.
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		cleanupOnErr()
-		return fmt.Errorf("generate Ed25519 turn capability key: %w", err)
-	}
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		cleanupOnErr()
-		return err
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		cleanupOnErr()
-		return err
-	}
-	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
-	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
-	kid := turncap.KeyIDFromPublicKey(pub)
-
-	secManifest := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"type":       "Opaque",
-		"metadata": map[string]any{
-			"name":      secretName,
-			"namespace": ns,
-			"labels": map[string]string{
-				"app.kubernetes.io/part-of":    "octogee-gateway",
-				"app.kubernetes.io/managed-by": "glm-controller",
-				"octogee.io/secret-role":       "turn-capability",
-				warmPoolTierLabelKey:           "s",
-				warmPoolSlotLabelKey:           slotID,
+		secManifest := map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"type":       "Opaque",
+			"metadata": map[string]any{
+				"name":      secretName,
+				"namespace": ns,
+				"labels": map[string]string{
+					"app.kubernetes.io/part-of":    "octogee-gateway",
+					"app.kubernetes.io/managed-by": "glm-controller",
+					"octogee.io/secret-role":       "turn-capability",
+					warmPoolTierLabelKey:           "s",
+					warmPoolSlotLabelKey:           slotID,
+				},
+				"annotations": map[string]string{
+					"octogee.ai/public-key": pubPEM,
+					"octogee.ai/kid":        kid,
+				},
 			},
-			"annotations": map[string]string{
-				"octogee.ai/public-key": pubPEM,
-				"octogee.ai/kid":        kid,
+			"data": map[string]string{
+				"private-key": base64.StdEncoding.EncodeToString([]byte(privPEM)),
+				"public-key":  base64.StdEncoding.EncodeToString([]byte(pubPEM)),
+				"kid":         base64.StdEncoding.EncodeToString([]byte(kid)),
 			},
-		},
-		"data": map[string]string{
-			"private-key": base64.StdEncoding.EncodeToString([]byte(privPEM)),
-			"public-key":  base64.StdEncoding.EncodeToString([]byte(pubPEM)),
-			"kid":         base64.StdEncoding.EncodeToString([]byte(kid)),
-		},
-	}
-	secPath, err := kube.ResourcePath("v1", "Secret", ns, "")
-	if err != nil {
-		cleanupOnErr()
-		return err
-	}
-	if err := c.cfg.Client.Create(ctx, secPath, secManifest, nil); err != nil && !kube.IsAlreadyExistsError(err) {
-		cleanupOnErr()
-		return fmt.Errorf("create warm slot turn capability secret %s/%s: %w", ns, secretName, err)
-	}
+		}
+		secPath, err := kube.ResourcePath("v1", "Secret", ns, "")
+		if err != nil {
+			cleanup(false)
+			return err
+		}
+		if err := c.cfg.Client.Create(ctx, secPath, secManifest, nil); err != nil {
+			cleanup(false)
+			if kube.IsAlreadyExistsError(err) {
+				continue
+			}
+			return fmt.Errorf("create warm slot turn capability secret %s/%s: %w", ns, secretName, err)
+		}
+		createdSecret = true
 
-	// 3. Create bare "S" Spot gVisor standby Pod.
-	podManifest := c.buildStandbyPodManifest(podName, slotID, saName, secretName, gatewayImage, edgeImage)
-	podCollPath, err := kube.ResourcePath("v1", "Pod", ns, "")
-	if err != nil {
-		cleanupOnErr()
-		return err
+		// 3. Create bare "S" Spot gVisor standby Pod.
+		podManifest := c.buildStandbyPodManifest(podName, slotID, saName, secretName, gatewayImage, edgeImage)
+		podCollPath, err := kube.ResourcePath("v1", "Pod", ns, "")
+		if err != nil {
+			cleanup(false)
+			return err
+		}
+		if err := c.cfg.Client.Create(ctx, podCollPath, podManifest, nil); err != nil {
+			cleanup(true)
+			return fmt.Errorf("create warm standby pod %s/%s: %w", ns, podName, err)
+		}
+		return nil
 	}
-	if err := c.cfg.Client.Create(ctx, podCollPath, podManifest, nil); err != nil {
-		cleanupOnErr()
-		return fmt.Errorf("create warm standby pod %s/%s: %w", ns, podName, err)
-	}
-	return nil
+	return fmt.Errorf("exhausted %d attempts generating unique warm slot ID", maxWarmSlotCreateAttempts)
 }
 
 func (c *WarmPoolController) envOr(key, fallback string) string {
@@ -807,6 +937,7 @@ done`, warmPoolDefaultPreStopTimeoutS+2),
 		},
 	}
 
+	specHash := computeWarmSpecHash(podSpec)
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
@@ -823,14 +954,17 @@ done`, warmPoolDefaultPreStopTimeoutS+2),
 				"gateway-class":                "isolated",
 				"tier":                         "s",
 			},
+			"annotations": map[string]string{
+				warmPoolSpecHashAnnotationKey: specHash,
+			},
 		},
 		"spec": podSpec,
 	}
 }
 
 // ReconcileOnce drains unclaimed standby pods from older releases or terminal
-// phases, trims excess standby pods, and replenishes the warm pool up to
-// TargetReplicas.
+// phases, trims excess standby pods, sweeps orphaned slot SAs/Secrets, and
+// replenishes the warm pool up to TargetReplicas.
 func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickResult, error) {
 	res := WarmPoolTickResult{TargetReplicas: c.cfg.TargetReplicas}
 	if c == nil || c.cfg.Client == nil {
@@ -854,12 +988,65 @@ func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickRes
 		}
 	}
 
+	templatePod := c.buildStandbyPodManifest("", "", "", "", gwImg, edgeImg)
+	templateSpec, _ := templatePod["spec"].(map[string]any)
+	desiredSpecHash := computeWarmSpecHash(templateSpec)
+
+	allWarmPods, err := c.cfg.Client.ListResources(ctx, "v1", "Pod", c.cfg.Namespace, warmPoolTierLabelKey+"=s")
+	if err != nil {
+		return res, fmt.Errorf("list warm pool pods: %w", err)
+	}
+	liveSlots := map[string]bool{}
+	for _, pod := range allWarmPods.Items {
+		if slotID := warmPodSlotID(pod); slotID != "" {
+			liveSlots[slotID] = true
+		}
+	}
+
+	var errs []error
+	// Sweep orphaned slot SAs and turn-capability Secrets whose pod no longer exists.
+	if saList, saErr := c.cfg.Client.ListResources(ctx, "v1", "ServiceAccount", c.cfg.Namespace, warmPoolTierLabelKey+"=s"); saErr == nil && saList != nil {
+		for _, sa := range saList.Items {
+			slotID := strings.TrimSpace(sa.Metadata.Labels[warmPoolSlotLabelKey])
+			if slotID == "" || liveSlots[slotID] {
+				continue
+			}
+			saPath, pErr := kube.ResourcePath("v1", "ServiceAccount", c.cfg.Namespace, sa.Metadata.Name)
+			if pErr != nil {
+				errs = append(errs, pErr)
+				continue
+			}
+			if _, delErr := c.cfg.Client.Delete(ctx, saPath, nil); delErr != nil && !kube.IsNotFoundError(delErr) {
+				errs = append(errs, fmt.Errorf("sweep orphaned slot SA %s/%s: %w", c.cfg.Namespace, sa.Metadata.Name, delErr))
+			}
+		}
+	} else if saErr != nil && !kube.IsNotFoundError(saErr) {
+		errs = append(errs, fmt.Errorf("list warm slot ServiceAccounts: %w", saErr))
+	}
+	if secList, secErr := c.cfg.Client.ListResources(ctx, "v1", "Secret", c.cfg.Namespace, warmPoolTierLabelKey+"=s"); secErr == nil && secList != nil {
+		for _, sec := range secList.Items {
+			slotID := strings.TrimSpace(sec.Metadata.Labels[warmPoolSlotLabelKey])
+			if slotID == "" || liveSlots[slotID] {
+				continue
+			}
+			secPath, pErr := kube.ResourcePath("v1", "Secret", c.cfg.Namespace, sec.Metadata.Name)
+			if pErr != nil {
+				errs = append(errs, pErr)
+				continue
+			}
+			if _, delErr := c.cfg.Client.Delete(ctx, secPath, nil); delErr != nil && !kube.IsNotFoundError(delErr) {
+				errs = append(errs, fmt.Errorf("sweep orphaned slot secret %s/%s: %w", c.cfg.Namespace, sec.Metadata.Name, delErr))
+			}
+		}
+	} else if secErr != nil && !kube.IsNotFoundError(secErr) {
+		errs = append(errs, fmt.Errorf("list warm slot Secrets: %w", secErr))
+	}
+
 	list, err := c.cfg.Client.ListResources(ctx, "v1", "Pod", c.cfg.Namespace, sleepdriver.WarmPoolStandbySelector)
 	if err != nil {
 		return res, fmt.Errorf("list warm pool standby pods: %w", err)
 	}
 
-	var errs []error
 	var current []kube.K8sObject
 	for _, pod := range list.Items {
 		if strings.TrimSpace(pod.Metadata.DeletionTimestamp) != "" {
@@ -870,8 +1057,8 @@ func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickRes
 		}
 		phase, _ := pod.Status["phase"].(string)
 		slotID := warmPodSlotID(pod)
-		if phase == "Failed" || phase == "Succeeded" {
-			if delErr := c.deleteStandbySlot(ctx, pod.Metadata.Name, slotID); delErr != nil {
+		if phase == "Failed" || phase == "Succeeded" || hasTerminatedContainer(pod) {
+			if delErr := c.deleteStandbySlot(ctx, pod.Metadata.Name, pod.Metadata.UID, pod.Metadata.ResourceVersion, slotID); delErr != nil {
 				errs = append(errs, delErr)
 			} else {
 				res.CleanedFailed++
@@ -879,8 +1066,12 @@ func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickRes
 			continue
 		}
 		gotGW, gotEdge := warmPodImages(pod)
-		if gotGW != gwImg || gotEdge != edgeImg {
-			if delErr := c.deleteStandbySlot(ctx, pod.Metadata.Name, slotID); delErr != nil {
+		gotSpecHash := ""
+		if pod.Metadata.Annotations != nil {
+			gotSpecHash = pod.Metadata.Annotations[warmPoolSpecHashAnnotationKey]
+		}
+		if gotGW != gwImg || gotEdge != edgeImg || gotSpecHash != desiredSpecHash {
+			if delErr := c.deleteStandbySlot(ctx, pod.Metadata.Name, pod.Metadata.UID, pod.Metadata.ResourceVersion, slotID); delErr != nil {
 				errs = append(errs, delErr)
 			} else {
 				res.DrainedOutdated++
@@ -897,7 +1088,7 @@ func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickRes
 	for len(current) > c.cfg.TargetReplicas {
 		victim := current[len(current)-1]
 		current = current[:len(current)-1]
-		if delErr := c.deleteStandbySlot(ctx, victim.Metadata.Name, warmPodSlotID(victim)); delErr != nil {
+		if delErr := c.deleteStandbySlot(ctx, victim.Metadata.Name, victim.Metadata.UID, victim.Metadata.ResourceVersion, warmPodSlotID(victim)); delErr != nil {
 			errs = append(errs, delErr)
 		} else {
 			res.TrimmedExcess++

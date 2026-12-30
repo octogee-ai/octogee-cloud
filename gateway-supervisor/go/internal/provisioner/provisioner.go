@@ -91,7 +91,13 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		revisionID = cfg.GatewayID
 	}
 
-	openclawVersion, needsAsyncVersionProbe := PublishInitialRuntimeStatus(openclawDir, "/usr/local/bin/openclaw", lookup, time.Now)
+	openclawBuildInfo, needsAsyncVersionProbe := PublishInitialRuntimeStatusWithOptions(InitialRuntimeStatusOptions{
+		OpenClawDir: openclawDir,
+		BinaryPath:  "/usr/local/bin/openclaw",
+		LookupEnv:   lookup,
+		Now:         time.Now,
+	})
+	openclawVersion := openclawBuildInfo.Version
 	var liveOpenClawVersion atomic.Value
 	liveOpenClawVersion.Store(openclawVersion)
 	getOpenClawVersion := func() string {
@@ -314,9 +320,10 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	if cfg.BuilderSlug != "" {
 		publisher = StartSystemConfigStatusPublisher(ctx, openclawDir, func(callCtx context.Context) (map[string]any, error) {
 			return RefreshSystemConfigRuntimeHealth(callCtx, RuntimeHealthOptions{
-				OpenClawDir:       openclawDir,
-				LookupEnv:         lookup,
-				OpenClawVersionFn: getOpenClawVersion,
+				OpenClawDir:             openclawDir,
+				LookupEnv:               lookup,
+				OpenClawVersionFn:       getOpenClawVersion,
+				FallbackOpenClawForkSha: openclawBuildInfo.Commit,
 				ProbeHealthy: func(pCtx context.Context) bool {
 					return ProbeOpenClawHealth(pCtx, nil, lookup("OPENCLAW_HEALTH_URL"), 2*time.Second)
 				},

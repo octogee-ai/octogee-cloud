@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,28 +56,95 @@ func zstdConcurrency() int {
 	return n
 }
 
-func validateHTTPURL(raw string) error {
+func redactURLQuery(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.User = nil
+	return u.String()
+}
+
+func sanitizeHTTPError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s %s: %w", urlErr.Op, redactURLQuery(urlErr.URL), urlErr.Err)
+	}
+	return err
+}
+
+func newValidatedArchiveRequest(ctx context.Context, method, raw string, body io.Reader, client *http.Client) (*http.Request, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return errors.New("archive URL is required")
+		return nil, errors.New("archive URL is required")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid archive URL: %w", err)
+		return nil, fmt.Errorf("invalid archive URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("unsupported archive URL scheme %q", u.Scheme)
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported archive URL scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return errors.New("archive URL host is required")
+		return nil, errors.New("archive URL host is required")
 	}
-	return nil
+	if u.User != nil {
+		return nil, errors.New("archive URL must not contain userinfo")
+	}
+	if u.Fragment != "" {
+		return nil, errors.New("archive URL must not contain a fragment")
+	}
+
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	var baseOrigin string
+	switch {
+	case scheme == "https" && port == "" && host == "storage.googleapis.com":
+		baseOrigin = "https://storage.googleapis.com"
+	case scheme == "https" && port == "443" && host == "storage.googleapis.com":
+		baseOrigin = "https://storage.googleapis.com:443"
+	case client != nil && scheme == "http" && host == "127.0.0.1" && port != "":
+		parsedPort, pErr := strconv.Atoi(port)
+		if pErr != nil || parsedPort <= 0 || parsedPort > 65535 {
+			return nil, errors.New("archive URL port is invalid")
+		}
+		baseOrigin = fmt.Sprintf("http://127.0.0.1:%d", parsedPort)
+	case client != nil && scheme == "http" && host == "::1" && port != "":
+		parsedPort, pErr := strconv.Atoi(port)
+		if pErr != nil || parsedPort <= 0 || parsedPort > 65535 {
+			return nil, errors.New("archive URL port is invalid")
+		}
+		baseOrigin = fmt.Sprintf("http://[::1]:%d", parsedPort)
+	default:
+		return nil, fmt.Errorf("disallowed archive URL host %q", host)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, baseOrigin, body)
+	if err != nil {
+		return nil, sanitizeHTTPError(err)
+	}
+	reqPath := u.Path
+	if reqPath == "" {
+		reqPath = "/"
+	} else if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	req.URL.Path = reqPath
+	req.URL.RawPath = u.RawPath
+	req.URL.RawQuery = u.RawQuery
+	return req, nil
 }
 
 // shouldExcludeRel returns true for transient caches, projected secrets, and
 // ephemeral runtime markers that must never be archived into a home snapshot.
 func shouldExcludeRel(rel string, absPath string) bool {
-	cleaned := path.Clean(filepath.ToSlash(rel))
+	cleaned := path.Clean(rel)
 	if cleaned == "." || cleaned == "" {
 		return false
 	}
@@ -90,6 +158,9 @@ func shouldExcludeRel(rel string, absPath string) bool {
 		return true
 	}
 	if cleaned == ".openclaw/prestop-finished" || strings.HasPrefix(cleaned, ".openclaw/prestop-finished/") {
+		return true
+	}
+	if strings.HasPrefix(cleaned, ".octogee-restore-staging-") {
 		return true
 	}
 	segments := strings.Split(cleaned, "/")
@@ -274,14 +345,17 @@ func ArchiveHome(ctx context.Context, homeDir string, w io.Writer) (ArchiveResul
 
 // UploadHomeArchive streams homeDir as tar.zst directly via HTTP PUT to putURL.
 func UploadHomeArchive(ctx context.Context, homeDir, putURL string, client *http.Client) (ArchiveResult, error) {
-	if err := validateHTTPURL(putURL); err != nil {
+	pr, pw := io.Pipe()
+	req, err := newValidatedArchiveRequest(ctx, http.MethodPut, putURL, pr, client)
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return ArchiveResult{}, err
 	}
 	if client == nil {
 		client = &http.Client{Timeout: defaultUploadTimeout}
 	}
 
-	pr, pw := io.Pipe()
 	type archiveOutcome struct {
 		res ArchiveResult
 		err error
@@ -297,22 +371,17 @@ func UploadHomeArchive(ctx context.Context, homeDir, putURL string, client *http
 		doneCh <- archiveOutcome{res: res, err: err}
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, pr)
-	if err != nil {
-		_ = pr.CloseWithError(err)
-		<-doneCh
-		return ArchiveResult{}, err
-	}
 	req.Header.Set("Content-Type", "application/zstd")
 
 	resp, doErr := client.Do(req)
 	if doErr != nil {
-		_ = pr.CloseWithError(doErr)
+		safeErr := sanitizeHTTPError(doErr)
+		_ = pr.CloseWithError(safeErr)
 		outcome := <-doneCh
-		if outcome.err != nil && !errors.Is(outcome.err, io.ErrClosedPipe) && !errors.Is(outcome.err, doErr) {
+		if outcome.err != nil && !errors.Is(outcome.err, io.ErrClosedPipe) && !errors.Is(outcome.err, safeErr) && !errors.Is(outcome.err, doErr) {
 			return ArchiveResult{}, outcome.err
 		}
-		return ArchiveResult{}, doErr
+		return ArchiveResult{}, safeErr
 	}
 	bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	_ = resp.Body.Close()
@@ -330,19 +399,16 @@ func UploadHomeArchive(ctx context.Context, homeDir, putURL string, client *http
 // DownloadAndExtractHomeArchive fetches a tar.zst archive from downloadURL and
 // safely extracts it into destDir.
 func DownloadAndExtractHomeArchive(ctx context.Context, downloadURL, destDir string, client *http.Client) error {
-	if err := validateHTTPURL(downloadURL); err != nil {
+	req, err := newValidatedArchiveRequest(ctx, http.MethodGet, downloadURL, nil, client)
+	if err != nil {
 		return err
 	}
 	if client == nil {
 		client = &http.Client{Timeout: defaultUploadTimeout}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return err
-	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -358,7 +424,7 @@ func validateCleanRelPath(raw string) (string, error) {
 	if trimmed == "" || trimmed == "." {
 		return "", nil
 	}
-	if strings.ContainsRune(raw, '\x00') || strings.Contains(raw, "\\") || strings.HasPrefix(raw, "/") {
+	if strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("invalid archive path %q", raw)
 	}
 	parts := strings.Split(trimmed, "/")
@@ -375,51 +441,111 @@ func validateCleanRelPath(raw string) (string, error) {
 }
 
 func symlinkTargetWithinRoot(realRoot, relLinkPath, linkTarget string) bool {
-	if linkTarget == "" || filepath.IsAbs(linkTarget) || strings.ContainsRune(linkTarget, '\x00') || strings.Contains(linkTarget, "\\") {
+	if linkTarget == "" || strings.HasPrefix(linkTarget, "/") || filepath.IsAbs(linkTarget) || strings.ContainsRune(linkTarget, '\x00') {
 		return false
 	}
-	linkDir := filepath.Dir(filepath.Join(realRoot, filepath.FromSlash(relLinkPath)))
-	resolved := filepath.Clean(filepath.Join(linkDir, filepath.FromSlash(linkTarget)))
-	rel, err := filepath.Rel(realRoot, resolved)
-	if err != nil {
+	sep := string(os.PathSeparator)
+	rootPrefix := realRoot
+	if !strings.HasSuffix(rootPrefix, sep) {
+		rootPrefix += sep
+	}
+	linkDir := filepath.Dir(filepath.Join(realRoot, relLinkPath))
+	resolved := filepath.Clean(filepath.Join(linkDir, linkTarget))
+	if resolved != realRoot && !strings.HasPrefix(resolved, rootPrefix) {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return symlinkChainStaysWithinRoot(realRoot, relLinkPath, linkTarget)
+}
+
+// symlinkChainStaysWithinRoot resolves linkTarget relative to relLinkPath one
+// path component at a time inside realRoot, following any existing symlinks on
+// disk (up to maxDepth) so chained symlinks cannot escape realRoot even when
+// the final target does not yet exist.
+func symlinkChainStaysWithinRoot(realRoot, relLinkPath, linkTarget string) bool {
+	const maxDepth = 40
+	relDir := path.Dir(relLinkPath)
+	if relDir == "." {
+		relDir = ""
+	}
+	var queue []string
+	if relDir != "" {
+		queue = append(queue, strings.Split(relDir, "/")...)
+	}
+	queue = append(queue, strings.Split(linkTarget, "/")...)
+
+	var resolved []string
+	symlinksFollowed := 0
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(resolved) == 0 {
+				return false
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+		candidate := append(append([]string(nil), resolved...), seg)
+		relCandidate := strings.Join(candidate, "/")
+		absCandidate := filepath.Join(realRoot, relCandidate)
+		info, err := os.Lstat(absCandidate)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			symlinksFollowed++
+			if symlinksFollowed > maxDepth {
+				return false
+			}
+			nextTarget, readErr := os.Readlink(absCandidate)
+			if readErr != nil || nextTarget == "" || strings.HasPrefix(nextTarget, "/") || filepath.IsAbs(nextTarget) || strings.ContainsRune(nextTarget, '\x00') {
+				return false
+			}
+			expanded := strings.Split(nextTarget, "/")
+			queue = append(expanded, queue...)
+			continue
+		}
+		resolved = candidate
+	}
+	return true
 }
 
 type dirMeta struct {
-	absPath string
+	relPath string
 	mode    fs.FileMode
 	modTime time.Time
 }
 
-func ensureSafeParentDirs(realDest, rel string, seenDirs map[string]struct{}) (string, error) {
+func ensureSafeParentDirsInRoot(root *os.Root, rel string) error {
 	parts := strings.Split(rel, "/")
-	cur := realDest
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := ""
 	for _, part := range parts[:len(parts)-1] {
-		cur = filepath.Join(cur, part)
-		if _, ok := seenDirs[cur]; ok {
-			continue
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
 		}
-		info, err := os.Lstat(cur)
+		info, err := root.Lstat(cur)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return "", err
+				return err
 			}
-			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				return "", mkErr
+			if mkErr := root.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return mkErr
 			}
-			info, err = os.Lstat(cur)
+			info, err = root.Lstat(cur)
 			if err != nil {
-				return "", err
+				return err
 			}
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", fmt.Errorf("archive target parent is not a real directory: %s", cur)
+			return fmt.Errorf("archive target parent is not a real directory: %s", cur)
 		}
-		seenDirs[cur] = struct{}{}
 	}
-	return filepath.Join(cur, parts[len(parts)-1]), nil
+	return nil
 }
 
 // ExtractHomeArchive streams zstd decompression and safe tar extraction into
@@ -443,6 +569,11 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 	if destInfo.Mode()&os.ModeSymlink != 0 || !destInfo.IsDir() {
 		return errors.New("destination is not a directory")
 	}
+	root, err := os.OpenRoot(realDest)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	zw, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(zstdConcurrency()))
 	if err != nil {
@@ -453,7 +584,6 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 	tr := tar.NewReader(zw)
 	buf := make([]byte, copyBufferSize)
 	var dirs []dirMeta
-	seenDirs := map[string]struct{}{realDest: {}}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -477,48 +607,63 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 			continue
 		}
 
-		target, err := ensureSafeParentDirs(realDest, cleaned, seenDirs)
-		if err != nil {
+		if err := ensureSafeParentDirsInRoot(root, cleaned); err != nil {
 			return err
 		}
-		relCheck, err := filepath.Rel(realDest, target)
-		if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		target := filepath.Clean(filepath.Join(realDest, cleaned))
+		if target == realDest || !strings.HasPrefix(target, realDest+string(os.PathSeparator)) {
 			return fmt.Errorf("archive path escapes destination: %q", hdr.Name)
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if info, err := os.Lstat(target); err == nil {
+			if info, err := root.Lstat(cleaned); err == nil {
 				if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 					return fmt.Errorf("archive directory collides with non-directory: %s", cleaned)
 				}
 			} else if errors.Is(err, os.ErrNotExist) {
-				if err := os.Mkdir(target, 0o755); err != nil {
+				if err := root.Mkdir(cleaned, 0o755); err != nil {
 					return err
 				}
 			} else {
 				return err
 			}
-			seenDirs[target] = struct{}{}
 			dirs = append(dirs, dirMeta{
-				absPath: target,
+				relPath: cleaned,
 				mode:    fs.FileMode(hdr.Mode) & 0o777,
 				modTime: hdr.ModTime,
 			})
 
 		case tar.TypeSymlink:
+			resolvedLink := filepath.Clean(filepath.Join(filepath.Dir(target), hdr.Linkname))
+			if resolvedLink != realDest && !strings.HasPrefix(resolvedLink, realDest+string(os.PathSeparator)) {
+				return fmt.Errorf("archive symlink escapes destination: %q -> %q", cleaned, hdr.Linkname)
+			}
 			if !symlinkTargetWithinRoot(realDest, cleaned, hdr.Linkname) {
 				return fmt.Errorf("archive symlink escapes destination: %q -> %q", cleaned, hdr.Linkname)
 			}
-			if _, err := os.Lstat(target); err == nil {
-				if err := os.Remove(target); err != nil {
+			safeRelLink, relErr := filepath.Rel(filepath.Dir(target), resolvedLink)
+			if relErr != nil {
+				return relErr
+			}
+			if info, err := root.Lstat(cleaned); err == nil {
+				if info.IsDir() {
+					return fmt.Errorf("cannot replace directory %q with symlink", cleaned)
+				}
+				if err := root.Remove(cleaned); err != nil {
 					return err
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := root.Symlink(safeRelLink, cleaned); err != nil {
 				return err
+			}
+			if evaled, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
+				if evaled != realDest && !strings.HasPrefix(evaled, realDest+string(os.PathSeparator)) {
+					_ = root.Remove(cleaned)
+					return fmt.Errorf("archive symlink escapes destination: %q -> %q", cleaned, hdr.Linkname)
+				}
 			}
 
 		case tar.TypeReg, tar.TypeRegA:
@@ -526,47 +671,47 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 				return fmt.Errorf("invalid negative size for %s", cleaned)
 			}
 			// Remove stale SQLite WAL/SHM journals before writing any .sqlite file.
-			if strings.HasSuffix(target, ".sqlite") {
-				_ = os.Remove(target + "-wal")
-				_ = os.Remove(target + "-shm")
+			if strings.HasSuffix(cleaned, ".sqlite") {
+				_ = root.Remove(cleaned + "-wal")
+				_ = root.Remove(cleaned + "-shm")
 			}
-			if info, err := os.Lstat(target); err == nil {
+			if info, err := root.Lstat(cleaned); err == nil {
 				if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
 					return fmt.Errorf("cannot overwrite non-regular target %s", cleaned)
 				}
-				if err := os.Remove(target); err != nil {
+				if err := root.Remove(cleaned); err != nil {
 					return err
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+			out, err := root.OpenFile(cleaned, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if err != nil {
 				return err
 			}
 			written, copyErr := io.CopyBuffer(out, io.LimitReader(tr, hdr.Size+1), buf)
 			closeErr := out.Close()
 			if copyErr != nil {
-				_ = os.Remove(target)
+				_ = root.Remove(cleaned)
 				return copyErr
 			}
 			if closeErr != nil {
-				_ = os.Remove(target)
+				_ = root.Remove(cleaned)
 				return closeErr
 			}
 			if written != hdr.Size {
-				_ = os.Remove(target)
+				_ = root.Remove(cleaned)
 				return fmt.Errorf("archive entry %s truncated", cleaned)
 			}
 			mode := fs.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o600
 			}
-			if err := os.Chmod(target, mode); err != nil {
+			if err := root.Chmod(cleaned, mode); err != nil {
 				return err
 			}
 			if !hdr.ModTime.IsZero() {
-				_ = os.Chtimes(target, hdr.ModTime, hdr.ModTime)
+				_ = root.Chtimes(cleaned, hdr.ModTime, hdr.ModTime)
 			}
 
 		default:
@@ -581,10 +726,10 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
 		if d.mode != 0 {
-			_ = os.Chmod(d.absPath, d.mode)
+			_ = root.Chmod(d.relPath, d.mode)
 		}
 		if !d.modTime.IsZero() {
-			_ = os.Chtimes(d.absPath, d.modTime, d.modTime)
+			_ = root.Chtimes(d.relPath, d.modTime, d.modTime)
 		}
 	}
 	return nil

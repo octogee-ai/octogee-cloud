@@ -753,7 +753,7 @@ func podBelongsToGateway(root *platformstate.GatewayRoot, gatewayID, podName, po
 	if root != nil && root.EphemeralWriter != nil && root.EphemeralWriter["exclusion"] == nil {
 		wPodName, _ := root.EphemeralWriter["podName"].(string)
 		wPodUID, _ := root.EphemeralWriter["podUid"].(string)
-		if wPodName != "" && wPodName == podName && (podUID == "" || wPodUID == podUID) {
+		if wPodName != "" && wPodName == podName && podUID != "" && wPodUID != "" && wPodUID == podUID {
 			return true
 		}
 	}
