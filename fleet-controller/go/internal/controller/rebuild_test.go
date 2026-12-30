@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -394,7 +395,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	defer func() { d.surge = prev }()
 	unmounted, stillMounted := false, shared
 	stale := true
-	flushCalls, resumed := 0, false
+	flushCalls, unreserves, resumed := 0, 0, false
 	activated, reserved, wrongTarget := false, false, true
 	d.surge = &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 		if strings.HasPrefix(req.URL.Path, "/fleet-state/") && shared {
@@ -484,12 +485,15 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				delete(response, "workspaceCheckpoint")
 			}
 		case "unreserve-surge-openclaw":
-			if b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID || machine.schedulerResumes != 0 {
+			if b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID || b["receivingPodUid"] != b["targetPodUid"] || machine.schedulerResumes != unreserves {
 				t.Fatal("target release must precede source resume")
 			}
-			reserved = false
-			report["openclawProcess"] = map[string]any{"state": "held"}
-			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+			unreserves++
+			if reserved {
+				reserved = false
+				report["openclawProcess"] = map[string]any{"state": "held"}
+				check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+			}
 			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"] = b["targetPodUid"], "unreserve", "normal", "held", "held"
 		case "hold-surge-openclaw":
 			if b["reserveTarget"] != true || b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID {
@@ -547,10 +551,16 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			report["openclawProcess"], report["configStatus"] = map[string]any{"state": "serving", "migrationId": mig}, map[string]any{"runtimeReady": true}
 			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report, "openclawHealthyBuild": build}, nil))
 		case "resume":
-			if mode == "flush-refused" && (reserved || machine.schedulerResumes == 0 || !strings.HasSuffix(req.URL.Path, "/"+id)) {
-				t.Fatal("source ingress resumed before target release and scheduler")
+			if mode == "flush-refused" {
+				if reserved || machine.schedulerResumes != unreserves || !strings.HasSuffix(req.URL.Path, "/"+id) {
+					t.Fatal("source ingress resumed before target release and scheduler")
+				}
+				if !resumed {
+					resumed = true
+					return nil, io.ErrUnexpectedEOF // Ingress resumed, but its reply was lost.
+				}
 			}
-			resumed, response["resumed"] = true, true
+			response["resumed"] = true
 		case "verify":
 			response["ready"] = true
 			if !activated {
@@ -632,30 +642,71 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"output": proof}, opFence(*journal)))
 			journal, err = db.Journal.GetOperation(ctx, opID)
 			check(err)
+			at = at.Add(time.Second)
+			if err := d.runOperation(ctx, *journal); !errors.Is(err, io.ErrUnexpectedEOF) || !resumed || reserved {
+				t.Fatalf("expected a lost acknowledgement after source ingress resumed: %v", err)
+			}
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			owner, err := db.Users.Get(ctx, uid)
+			check(err)
+			source, err := db.Gateways.GetAssignment(ctx, id, uid)
+			check(err)
+			if journal.Status != "running" || journal.CompletedAt != nil || journal.RolledBack != nil || journal.Output["durableRebuildFlushDeclineCompleted"] != nil ||
+				owner.Fences.Migration["operationId"] != opID || source.State != "quiescing" {
+				t.Fatal("lost acknowledgement prematurely released the migration or published a receipt")
+			}
+			// Even after the candidate's TTL it must remain protected until
+			// source resumption is confirmed by a worker with a fresh journal.
+			rt, err = db.FleetRegistry.Get(ctx, candidate)
+			check(err)
+			expiry := &deploymentReconciler{store: db, namespace: "fixture", releaseEnvironment: "test", now: func() time.Time { return at.Add(time.Hour) }}
+			claimed, err := expiry.maybeRetireRebuildCandidate(ctx, *root, rt)
+			check(err)
+			if claimed {
+				t.Fatal("retired the candidate before receiving the source acknowledgement")
+			}
+			at = at.Add(time.Second)
 			selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli())
 			if len(selected) != 1 {
 				t.Fatal("restarted worker did not select the pending source resume")
 			}
-			at = at.Add(time.Second)
-			check(d.runOperation(ctx, selected[0]))
+			restarted := &deploymentReconciler{store: db, now: d.now, vm: machine, surge: d.surge, releaseEnvironment: "test"}
+			check(restarted.runOperation(ctx, selected[0]))
 			journal, err = db.Journal.GetOperation(ctx, opID)
 			check(err)
-			if journal.Status != "failed" || !strings.Contains(value(journal.Error), "source flush failed") || journal.CutoverCommittedAt != nil || journal.RestoreAttempt != nil || activated || !resumed || flushCalls != 4 {
+			if journal.Status != "failed" || !strings.Contains(value(journal.Error), "source flush failed") || journal.CutoverCommittedAt != nil || journal.RestoreAttempt != nil || activated || unreserves != 2 || machine.schedulerResumes != 2 || flushCalls != 4 {
 				t.Fatalf("failed to resume original Builder after flush refusal: %+v", journal)
 			}
-			owner, err := db.Users.Get(ctx, uid)
+			owner, err = db.Users.Get(ctx, uid)
 			check(err)
-			source, err := db.Gateways.GetAssignment(ctx, id, uid)
+			source, err = db.Gateways.GetAssignment(ctx, id, uid)
 			check(err)
 			if owner.Fences.Migration != nil || owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID || source.State != "serving" || source.Epoch != 3 || machine.source.Status != "RUNNING" {
 				t.Fatal("source was not restored with its original home and assignment")
 			}
 			rt, err = db.FleetRegistry.Get(ctx, candidate)
 			check(err)
-			eligible, err := retirableRebuildCandidate(ctx, db, root, rt, owner, nestedMap(rt.VMHome, "durableRebuildCandidate"), uid)
+			claimed, err = expiry.maybeRetireRebuildCandidate(ctx, *root, rt)
 			check(err)
-			if !eligible {
+			if !claimed {
 				t.Fatal("unused destination cannot be retired")
+			}
+			retire, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(candidate))
+			check(err)
+			if retire == nil || retire.Status != "pending" || value(retire.GatewayID) != candidate {
+				t.Fatal("expected a retirement claim for the unreserved candidate")
+			}
+			guest := &candidateCleanupVM{testVM: testVM{state: machine.state}, disks: compute.GuestDisks{Home: machine.home}}
+			k := &noopRetireKube{}
+			expiry.vm, expiry.runner, expiry.k8s = guest, k, kube.NewClient("fixture", k)
+			dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+			expiry.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}
+			check(expiry.advanceOperation(ctx, *retire))
+			retire, err = db.Journal.GetOperation(ctx, retire.ID)
+			check(err)
+			if retire.Status != "succeeded" || len(guest.deletedVMs) != 1 || guest.deletedVMs[0] != machine.state.Zone+"/"+machine.state.Name || len(guest.erasedDisks) != 1 || guest.erasedDisks[0] != machine.home["source"] {
+				t.Fatalf("candidate cleanup after lost acknowledgement: %s %s", retire.Status, value(retire.Error))
 			}
 			return
 		}
