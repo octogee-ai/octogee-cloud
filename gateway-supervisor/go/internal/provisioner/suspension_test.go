@@ -18,7 +18,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 		"missing-receipt", "no-epoch", "old-pod", "uid-in-flight", "bad-channel", "bad-agents", "wrong-gateway", "in-flight", "runtime-mount", "customer", "git", "activating",
 		"incoming.json", "pre.json", "publishing", "cancelled.json", verifiedExportFile, "receiving", "exporting", "agent", "account", "binding", "disk-config",
 		"fence-snapshot", "fence-closed", "fence-other-gateway", "fence-other-move", "fence-other-claim", "fence-bad-claim", "fence-other-agent",
-		"fence-orphan-pause", "fence-releasing", "fence-malformed", "fence-duplicate", "fence-incomplete", "fence-symlink", "fence-extra-file", "fence-assigned",
+		"fence-orphan-pause", "fence-releasing", "fence-partial", "fence-malformed", "fence-duplicate", "fence-incomplete", "fence-symlink", "fence-extra-file", "fence-assigned",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +165,8 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 				case "fence-orphan-pause":
 					fenceData = strings.Replace(fenceData, "job", "other", 1)
 				case "fence-releasing":
+					fenceData = claim + `"Enabled":{},"Paused":null,"Releasing":{"job":1798636989694}}`
+				case "fence-partial":
 					fenceData = strings.Replace(fenceData, "null", `{"job":1798636989694}`, 1)
 				case "fence-malformed":
 					fenceData = claim
@@ -173,7 +175,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 				case "fence-incomplete":
 					fenceData = claim + `"Enabled":{}}`
 				case "fence-extra-file":
-					put(filepath.Join(publicationRoot, "alice", "incoming.json"), "{}")
+					put(filepath.Join(publicationRoot, "alice", "unexpected.json"), "{}")
 				}
 				if mode == "fence-symlink" {
 					if err := os.Symlink(put("elsewhere", fenceData), fencePath); err != nil {
