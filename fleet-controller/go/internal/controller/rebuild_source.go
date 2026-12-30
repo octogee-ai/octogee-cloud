@@ -220,15 +220,19 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 			return rebuildAck("workspace checkpoint is not from this flush")
 		}
 		plan, err := r.plan(ctx, tx, snap)
+		if errors.Is(err, errRebuildApproval) && !r.automatic && r.sourcePodUID == "" {
+			plan, departed, err = r.isolatedDeparturePlan(ctx, tx, snap)
+		}
 		if err != nil {
 			return err
 		}
+		snap = plan.Snapshot
 		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": r.sourceWriter(), "target": rebuildWriter(r.dr), "disks": disks}
 		if r.automatic {
 			saved = map[string]any{"kind": "durable-rebuild", "sourceEpoch": r.epoch, "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "flushStartedAt": started, "savedAt": at}
-			if len(departed) > 0 {
-				saved["departedAgentIds"] = departed
-			}
+		}
+		if len(departed) > 0 {
+			saved["departedAgentIds"] = departed
 		}
 		for _, id := range forgotten {
 			if err := tx.AgentStores.Delete(ctx, r.uid, id); err != nil {

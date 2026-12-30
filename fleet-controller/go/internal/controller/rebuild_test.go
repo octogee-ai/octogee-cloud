@@ -29,7 +29,7 @@ import (
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
 	t.Run("paused-candidate", func(t *testing.T) { testPausedRebuildCandidate(t, d) })
-	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate", "flush-refused"} {
+	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate", "flush-refused", "closed-project"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
@@ -145,6 +145,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
+	if mode == "closed-project" {
+		uid, slug, id, srcID, vmID, home = "u-closed", "closed", "gw-closed", "767659", "71811", "71812"
+	}
 	if mode == "flush-refused" {
 		uid, slug, id, srcID, vmID, home = "u-flush", "flush", "gw-flush", "767658", "71711", "71712"
 	}
@@ -180,6 +183,13 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	}
 	if recreate {
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": map[string]any{"durableRebuildCandidate": map[string]any{"phase": "promoted", "uid": uid, "sourceGatewayId": "gw-earlier", "home": map[string]any{"id": "456"}, "instanceId": srcID}}}, nil))
+	}
+	deletedAgent := projectCoachID(slug, "removed")
+	hasDeletedProject := mode == "closed-project" || mode == "rollback"
+	if hasDeletedProject {
+		check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.remove-project"}, func(tx *platformstate.Store) error {
+			return tx.AgentStores.RetireProject(ctx, uid, deletedAgent)
+		}))
 	}
 	mutate, review := false, true
 	calls := 0
@@ -460,6 +470,18 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			if b["phase"] == "export" {
 				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
 			}
+			if hasDeletedProject && b["phase"] == "export" {
+				// Export includes old on-disk directories, but the regular
+				// schedule checkpoint only names configured agents.
+				response["agentIds"] = []any{agent, deletedAgent}
+				snapshot := nestedMap(response, "snapshot")
+				snapshot["agentIds"], snapshot["retainedJobIds"] = response["agentIds"], []any{}
+			}
+			if mode == "closed-project" && b["phase"] == "stage" {
+				if !sameAgentSet([]any{agent}, b["agentIds"]) || !sameAgentSet([]any{agent}, nestedMap(b, "snapshot")["agentIds"]) {
+					t.Fatal("staged an agent outside the approved checkpoint")
+				}
+			}
 			if shared && b["phase"] == "export" {
 				nestedMap(response, "snapshot")["jobs"] = []any{}
 			}
@@ -637,6 +659,30 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
+		if mode == "closed-project" && phase == "quiescing" {
+			testRejectedIsolatedDepartures(t, d.rebuildRun(*journal), deletedAgent)
+		}
+		if mode == "closed-project" && phase == "saved" {
+			transfer, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+opID)
+			check(err)
+			if !sameAgentSet(journal.SourceRuntimeRecovery["departedAgentIds"], []any{deletedAgent}) ||
+				transfer == nil || !sameAgentSet(transfer.NativeExport["agentIds"], []any{agent}) {
+				t.Fatal("did not separate the deleted agent from the transfer")
+			}
+			hash := transfer.NativeExport["departedAgentIdsHash"]
+			transfer.NativeExport["departedAgentIdsHash"] = helm.CanonicalFingerprint([]string{projectCoachID(slug, "other")})
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildOwner) || machine.source.Status != "RUNNING" {
+				t.Fatalf("mismatched departure fingerprint did not block source exclusion: %v", err)
+			}
+			transfer.NativeExport["departedAgentIdsHash"] = hash
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
+			check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) || machine.source.Status != "RUNNING" {
+				t.Fatalf("re-registered project did not block source exclusion: %v", err)
+			}
+			check(db.Users.RemoveAgents(ctx, uid, []string{deletedAgent}))
+		}
 		if mode == "flush-refused" && phase == "quiescing" {
 			// A wake lease is valid only on a Shared source. A native VM
 			// with that contradictory input cannot even attempt a flush.
@@ -753,6 +799,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			return
 		}
 		if rollback && phase == "holding" {
+			if hasDeletedProject {
+				// Re-registration must not prevent recovery while the original
+				// stores are intact and the target has no fresh-store receipt.
+				if !sameAgentSet(journal.SourceRuntimeRecovery["departedAgentIds"], []any{deletedAgent}) {
+					t.Fatal("rollback did not start with a saved departure")
+				}
+				check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+			}
 			testRebuildRollback(t, d, handler, machine, journal, checks, &at, recreate)
 			return
 		}
@@ -794,6 +848,26 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		recovery := d.rebuildRun(*journal)
 		check(recovery.tx(ctx, nil))
 		checkRecoveryObservationOrder(t, recovery, machine)
+	}
+	if mode == "closed-project" {
+		for _, want := range []string{"restored", "staged"} {
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != want {
+				t.Fatalf("wanted %s before cutover, got %v", want, journal.Output)
+			}
+		}
+		check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+		if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) {
+			t.Fatalf("re-registered project did not block staged cutover: %v", err)
+		}
+		journal, err = db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if journal.CutoverCommittedAt != nil || journal.Output["phase"] != "staged" {
+			t.Fatal("a blocked cutover advanced the operation")
+		}
+		check(db.Users.RemoveAgents(ctx, uid, []string{deletedAgent}))
 	}
 	if mode == "late-report" {
 		gen, epoch := 2, 4
