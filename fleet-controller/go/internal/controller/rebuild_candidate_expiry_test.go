@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -69,6 +71,30 @@ func (v *candidateCleanupVM) EraseDetachedOwnerHome(_ context.Context, home map[
 	}
 	v.erasedDisks = append(v.erasedDisks, textField(home, "source"))
 	return nil
+}
+
+// Interrupt the real journal worker across both external effects. The fake
+// models an absent disk on retry after a lost deletion acknowledgement.
+type interruptedCleanupVM struct {
+	*candidateCleanupVM
+	afterDelete func()
+}
+
+func (v *interruptedCleanupVM) Delete(ctx context.Context, zone, name string) error {
+	if err := v.candidateCleanupVM.Delete(ctx, zone, name); err != nil {
+		return err
+	}
+	v.afterDelete()
+	return nil
+}
+func (v *interruptedCleanupVM) EraseDetachedOwnerHome(ctx context.Context, home map[string]any, uid string, check func() error) error {
+	if len(v.erasedDisks) > 0 && v.erasedDisks[0] == textField(home, "source") {
+		return check()
+	}
+	if err := v.candidateCleanupVM.EraseDetachedOwnerHome(ctx, home, uid, check); err != nil {
+		return err
+	}
+	return errors.New("lost disk deletion acknowledgement")
 }
 
 type noopRetireKube struct {
@@ -545,6 +571,113 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	check(err)
 	if op9.Status != "succeeded" || len(vm9.deletedVMs) != 1 {
 		t.Fatalf("failed candidate cleanup incomplete: status=%s err=%s vms=%v", op9.Status, value(op9.Error), vm9.deletedVMs)
+	}
+	// Settle both earlier moves so the real deletion transaction is admitted.
+	for _, moveID := range []string{"builder-return-unrelated-7", "mig-targets-cand-8"} {
+		check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "failed", "completedAt": nowMs - 2}, nil))
+	}
+	// Deletion can cancel a queued operation before the first worker claim.
+	// Its empty VM has no rollback receipt because the source never yielded.
+	root, rt, vm, disk := seedCandidate("expcand-m-cancel10", "5369097349434514291", "octogee-computer-test-rebuild-exp10", "530293816876931955", "paused", nowMs-60000, 66, "preparing")
+	d.vm = vm
+	const id = "rebuild-deleting-10"
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": id, "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "op", "inputUid": uid, "gatewayId": root.GatewayID, "createdAt": nowMs - 1, "steps": []any{},
+		"input": map[string]any{"uid": uid, "userSlug": slug, "source": "operator-durable-rebuild", "fromGatewayId": srcID, "toGatewayId": root.GatewayID, "expectedSourceEpoch": 66, "durableRebuild": true, "targetInstanceId": "5369097349434514291"},
+	}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "op", Now: nowMs, EraseNow: true})
+	check(err)
+	cancelled, err := db.Journal.GetOperation(ctx, id)
+	check(err)
+	if cancelled == nil || value(cancelled.CancelledByDeletionID) != plan.DeletionID || cancelled.Status != "failed" {
+		t.Fatal("expected queued rebuild cancelled by erasure")
+	}
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	cand := nestedMap(rt.VMHome, "durableRebuildCandidate")
+	canRetire := func() (bool, error) { return retirableRebuildCandidate(ctx, db, root, rt, owner, cand, uid) }
+	ok, err := canRetire()
+	check(err)
+	if !ok {
+		t.Fatal("deletion could not retire the unused candidate")
+	}
+	if ok, err := retirableRebuildCandidate(ctx, db, root, rt, nil, cand, uid); err != nil || ok {
+		t.Fatalf("candidate without owner: ok=%t error=%v", ok, err)
+	}
+	for name, change := range map[string]func(*platformstate.OperationRecord){
+		"claimed":         func(o *platformstate.OperationRecord) { o.FirstStartedAt = &nowMs },
+		"changed target":  func(o *platformstate.OperationRecord) { o.Input["targetInstanceId"] = "other" },
+		"changed source":  func(o *platformstate.OperationRecord) { o.Input["fromGatewayId"] = "other" },
+		"later epoch":     func(o *platformstate.OperationRecord) { o.Input["expectedSourceEpoch"] = 67 },
+		"different owner": func(o *platformstate.OperationRecord) { o.Input["uid"] = "other" },
+		"restoring":       func(o *platformstate.OperationRecord) { o.RestoreAttempt = map[string]any{"phase": "dispatched"} },
+		"scheduler claim": func(o *platformstate.OperationRecord) { o.SchedulerHandoff = map[string]any{"migrationId": id} },
+		"cutover":         func(o *platformstate.OperationRecord) { o.CutoverCommittedAt = &nowMs },
+		"no cancellation": func(o *platformstate.OperationRecord) { o.CancelledByDeletionID = nil },
+	} {
+		changed := *cancelled
+		changed.Input = maps.Clone(cancelled.Input)
+		change(&changed)
+		if cancelledBeforeRebuild(changed, owner, root.GatewayID, cand) {
+			t.Errorf("%s allowed retirement", name)
+		}
+	}
+	nowMs += (31 * time.Minute).Milliseconds()
+	check(d.observeVM(ctx, *root, rt))
+	cleanup, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(root.GatewayID))
+	check(err)
+	if cleanup == nil {
+		t.Fatal("missing candidate retirement")
+	}
+	// Change persisted authority between scheduling and execution.
+	setDeletion := func(deletionID string) {
+		lc := owner.AccountLifecycle
+		check(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{
+			"deletionId": deletionID, "status": lc.Status, "suspendedAt": *lc.SuspendedAt, "eraseAfter": *lc.EraseAfter,
+		}}, nil))
+	}
+	advance := func(op *platformstate.OperationRecord, wantStatus, reason string) *platformstate.OperationRecord {
+		t.Helper()
+		check(d.advanceOperation(ctx, *op))
+		result, err := db.Journal.GetOperation(ctx, op.ID)
+		check(err)
+		if result == nil || result.Status != wantStatus || !strings.Contains(value(result.Error), reason) {
+			t.Fatalf("expected %s %q, got %+v", wantStatus, reason, result)
+		}
+		return result
+	}
+	retry := func(failed *platformstate.OperationRecord) *platformstate.OperationRecord {
+		t.Helper()
+		check(db.Journal.PatchOperation(ctx, failed.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: failed.Revision, Statuses: []string{"failed"}}))
+		next, err := db.Journal.GetOperation(ctx, failed.ID)
+		check(err)
+		return next
+	}
+	setDeletion("another-deletion")
+	failed := advance(cleanup, "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 0 || len(vm.erasedDisks) != 0 {
+		t.Fatal("stale deletion removed a resource")
+	}
+	setDeletion(plan.DeletionID)
+	d.vm = &interruptedCleanupVM{vm, func() { setDeletion("changed-after-vm") }}
+	failed = advance(retry(failed), "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 0 {
+		t.Fatal("disk erased after deletion changed")
+	}
+	setDeletion(plan.DeletionID)
+	failed = advance(retry(failed), "failed", "lost disk deletion acknowledgement")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 {
+		t.Fatal("expected both resources gone before final retry")
+	}
+	setDeletion("changed-after-disk")
+	failed = advance(retry(failed), "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 {
+		t.Fatal("stale retry repeated deletion")
+	}
+	setDeletion(plan.DeletionID)
+	advance(retry(failed), "succeeded", "")
+	if len(vm.deletedVMs) != 1 || vm.deletedVMs[0] != "us-central1-b/octogee-computer-test-rebuild-exp10" || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
+		t.Fatal("expected only the candidate VM and its disk to be removed")
 	}
 }
 

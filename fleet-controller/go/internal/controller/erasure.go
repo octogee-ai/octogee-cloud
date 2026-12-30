@@ -139,7 +139,11 @@ func unstartedOperatorMove(op platformstate.OperationRecord) bool {
 		len(op.Input) == 5 && value(op.InputUID) != "" && op.Input["uid"] == value(op.InputUID) &&
 		value(op.GatewayID) != "" && op.Input["toGatewayId"] == value(op.GatewayID) &&
 		strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") && textField(op.Input, "userSlug") != "" &&
-		op.StartedAt == nil && op.FirstStartedAt == nil && op.LastResumedAt == nil &&
+		hasNoMoveExecution(op)
+}
+
+func hasNoMoveExecution(op platformstate.OperationRecord) bool {
+	return op.StartedAt == nil && op.FirstStartedAt == nil && op.LastResumedAt == nil &&
 		(op.Attempts == nil || *op.Attempts == 0) && (op.ResumeCount == nil || *op.ResumeCount == 0) &&
 		len(op.Steps) == 0 && len(op.AttemptHistory) == 0 && len(op.Progress) == 0 && len(op.Output) == 0 &&
 		op.CancellationRequestedAt == nil && op.RetryRequestedAt == nil &&
