@@ -32,6 +32,7 @@ import {
   SessionContextError,
   type SessionContextReadInput,
 } from "./session-context-client.js";
+import type { RunContext } from "./native-turn.js";
 import { fetchTurnCapabilityToken } from "./turn-token.js";
 
 // ── Plugin config ──────────────────────────────────────────────────────────
@@ -61,17 +62,10 @@ interface ToolCtx {
   };
 }
 
-interface PluginHookContext {
-  runId?: unknown;
-  agentId?: unknown;
+interface PluginHookContext extends RunContext {
   channelId?: unknown;
-  chatId?: unknown;
-  channel?: unknown;
-  messageProvider?: unknown;
   accountId?: unknown;
   conversationId?: unknown;
-  senderId?: unknown;
-  sessionKey?: unknown;
 }
 
 type PluginHookResult =
@@ -308,6 +302,8 @@ function mattermostRunCandidate(event: Record<string, unknown>, ctx: PluginHookC
 }
 
 function runIdentityConflict(event: Record<string, unknown>, ctx: PluginHookContext): string | null {
+  if (typeof event.senderId === "string" && typeof ctx.senderId === "string" &&
+      event.senderId !== ctx.senderId) return "sender identity";
   if (typeof event.accountId === "string" && typeof ctx.accountId === "string" &&
       event.accountId !== ctx.accountId) return "account identity";
   if (typeof event.channelId === "string" && typeof ctx.channelId === "string" &&
@@ -376,11 +372,11 @@ async function verifiedRun(
   client: SessionContextClient,
   logger: PluginLogger,
   identity: SessionContextReadInput,
-  onVerified?: () => void,
+  registration?: { verified(): void | Promise<void>; release(): void },
 ): Promise<PluginHookResult> {
   try {
     await client.read(identity);
-    onVerified?.();
+    await registration?.verified();
     return undefined;
   } catch (error) {
     return blockedMattermostRun(
@@ -389,6 +385,8 @@ async function verifiedRun(
         error instanceof Error ? error.message : String(error)
       }`,
     );
+  } finally {
+    registration?.release();
   }
 }
 
@@ -396,7 +394,7 @@ function beforeAgentRunHandler(
   client: SessionContextClient,
   logger: PluginLogger,
   readBindings: () => unknown,
-  recordRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
+  prepareRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
 ): (event: unknown, ctx: PluginHookContext) => Promise<PluginHookResult> {
   return async (event, ctx) => {
     const runEvent = eventRecord(event);
@@ -422,11 +420,13 @@ function beforeAgentRunHandler(
       );
     }
     const direct = directSessionMetadata(ctx);
+    // Leave room for the hook to settle inside its three-second budget.
+    const deadline = performance.now() + 2_500;
     return verifiedRun(
       client,
       logger,
       { agentId: ctx.agentId, accountId: ctx.accountId, channelId: ctx.chatId, ...(direct ?? {}) },
-      () => recordRunOrigin?.({ ...ctx, senderId: ctx.senderId ?? runEvent.senderId }),
+      prepareRunOrigin?.(ctx, deadline, runEvent.senderId),
     );
   };
 }
@@ -471,8 +471,8 @@ export default definePluginEntry({
     const readBindings = () => api.runtime.config.current().bindings;
     api.on("before_dispatch", beforeDispatchHandler(sessionContextClient, api.logger, readBindings));
     api.on("before_prompt_build", beforePromptBuildHandler(sessionContextClient, api.logger));
-    const recordRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
-    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, recordRunOrigin));
+    const prepareRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
+    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, prepareRunOrigin));
 
     // ── octogee_chat_search ──────────────────────────────────────────────────
     // OpenClaw calls the factory `(ctx) => tool` per-invocation, so each

@@ -33,6 +33,7 @@ const (
 	VoiceEventRelayPath      = "/internal/openclaw/voice/v1/events"
 	VoiceMigrationPath       = "/internal/openclaw/voice/v1/migration"
 	ActivityIntakePath       = "/internal/openclaw/activity/v1/events"
+	NativeTurnPath           = "/internal/openclaw/activity/v1/native-turn"
 	DirectActivityTargetPath = "/internal/openclaw/activity/v1/direct-target"
 	DefaultWSTicketTTL       = 30 * time.Second
 	MMWSReconnectCloseCode   = 1001
@@ -94,7 +95,7 @@ func OwnsHTTPPath(strippedPath, originalPath string) bool {
 	}
 	if originalPath == strippedPath {
 		switch strippedPath {
-		case FinalReplyIntakePath, ActivityIntakePath, DirectActivityTargetPath, VoiceMigrationPath, VoiceEventRelayPath:
+		case FinalReplyIntakePath, ActivityIntakePath, DirectActivityTargetPath, NativeTurnPath, VoiceMigrationPath, VoiceEventRelayPath:
 			return true
 		}
 	}
@@ -1170,8 +1171,8 @@ func (b *HTTPRuntimeBroker) ResolveOctogeeUIDByMMUser(ctx context.Context, mmUse
 	var res struct {
 		UID string `json:"uid"`
 	}
-	if json.Unmarshal(raw, &res) != nil || res.UID == "" {
-		return "", false, nil
+	if json.Unmarshal(raw, &res) != nil || strings.TrimSpace(res.UID) == "" {
+		return "", false, &BrokerError{Status: http.StatusBadGateway, Message: "malformed user lookup response"}
 	}
 	return res.UID, true, nil
 }
@@ -1415,7 +1416,7 @@ func (p *ChatProxy) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {
 	if !OwnsHTTPPath(stripped, origPath) {
 		return false
 	}
-	if origPath == FinalReplyIntakePath || origPath == DirectActivityTargetPath || origPath == ActivityIntakePath {
+	if origPath == FinalReplyIntakePath || origPath == DirectActivityTargetPath || origPath == ActivityIntakePath || origPath == NativeTurnPath {
 		p.handleNative(w, r)
 		return true
 	}
