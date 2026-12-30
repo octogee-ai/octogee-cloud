@@ -754,6 +754,9 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.model_broker_balances(owner_uid,balance_usd,updated_at) SELECT uid,5.0,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_balance_adjustments(idempotency_key,owner_uid,delta_usd,created_at) SELECT 'adj-'||uid,uid,5.0,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_funded_budgets(ledger_key,owner_uid,binding,updated_at,expires_at) SELECT 'fb-'||uid,uid,'{}',1,2 FROM $schema.users;
+		INSERT INTO $schema.model_broker_spend_leases(lease_id,lease_key,amount_usd,expires_at_ms)
+		SELECT prefix||uid,prefix||uid,1,2 FROM $schema.users CROSS JOIN (VALUES ('balance:model_broker_balances/'),('funded:fb-'),('spend:')) AS keys(prefix);
+		INSERT INTO $schema.model_broker_metering_holds(owner_id,expires_at_ms) SELECT uid,2 FROM $schema.users;
 		INSERT INTO $schema.user_agent_identities(uid) SELECT uid FROM $schema.users;
 		INSERT INTO $schema.retired_project_stores(uid,store_id) SELECT uid,'11111111-aaaa-bbbb-cccc-dddddddddddd' FROM $schema.users;
 		INSERT INTO $schema.project_store_births(uid,agent_id) SELECT uid,'octogee-'||slug||'-proj-app-coach' FROM $schema.users;
@@ -829,6 +832,10 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	count("migration_transfer_tasks", "true", 2)
 	count("model_broker_rate_windows", "owner_key IN ('u10','u10:model')", 2)
 	count("model_broker_rate_windows", "true", 2)
+	count("model_broker_spend_leases", "lease_key IN ('balance:model_broker_balances/u10','funded:fb-u10','spend:u10')", 3)
+	count("model_broker_spend_leases", "true", 3)
+	count("model_broker_metering_holds", "owner_id='u10'", 1)
+	count("model_broker_metering_holds", "true", 1)
 	for _, table := range []string{
 		"users", "user_secrets", "user_agent_identities", "gateway_assignments", "retired_project_stores", "project_store_births",
 		"workspace_members", "workspace_project_members", "gateway_tickets",

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
@@ -33,12 +34,15 @@ func asText(v any) string { s, _ := v.(string); return s }
 // A previous live release is reusable only after the exact completed owner
 // operation detached that guest. Ordinary missing VM records are not proof.
 func verifiedDisposal(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) error {
-	pin := nestedMap(u.Home.HomeDisk, "bootImage")
-	source := nestedMap(pin, "sourceComputer")
-	id, gw, action := textField(pin, "operationId"), textField(source, "gatewayId"), "replace"
-	if a := u.Home.HomeArchive; a != nil {
-		id, gw, action = textField(a, "operationId"), textField(a, "gatewayId"), "archive"
+	a := u.Home.HomeArchive
+	if a == nil {
+		replaced, e := adminapi.ReplacedComputer(ctx, tx, root.GatewayID, u)
+		if e == nil && !replaced {
+			e = errComputerChanged
+		}
+		return e
 	}
+	id, gw := textField(a, "operationId"), textField(a, "gatewayId")
 	if id == "" || gw != root.GatewayID {
 		return errComputerChanged
 	}
@@ -46,10 +50,7 @@ func verifiedDisposal(ctx context.Context, tx *platformstate.Store, root platfor
 	if e != nil {
 		return e
 	}
-	if op == nil || op.Status != "succeeded" || op.Kind != "gateway-vm" || op.Input["uid"] != u.UID || value(op.GatewayID) != gw || op.Input["action"] != action {
-		return errComputerChanged
-	}
-	if action == "archive" && op.Output["zeroProvisionedDisks"] != true || action == "replace" && (op.Output["bootDeleted"] != true || pin["homeId"] != u.Home.HomeDisk["id"]) {
+	if op == nil || op.Status != "succeeded" || op.Kind != "gateway-vm" || op.Input["uid"] != u.UID || value(op.GatewayID) != gw || op.Input["action"] != "archive" || op.Output["zeroProvisionedDisks"] != true {
 		return errComputerChanged
 	}
 	return nil

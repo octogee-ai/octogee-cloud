@@ -1,5 +1,5 @@
 {
-  "sourceSha": "8b43a65cd9d1b2d3ceddcea07841363b6750af5a",
+  "sourceSha": "3e5b88ccb17247d204df5b2ceea0258452250185",
   "routines": {
     "memory_index_chunks_fold_sync": [
       "acb5058d81c33c6db68b55ea8da55cbde0c7756bff5366b97bcdec39073ae3f7"
@@ -254,17 +254,17 @@
     "constraint:memory_index_chunk_recall_metadata:memory_index_chunk_recall_metadata_pkey": [
       "86005732ffe2a874ca9dc9197db000ba3e5133dd9c5a4728e93f9f7445194396"
     ],
-    "constraint:memory_index_chunks_vec:memory_index_chunks_vec_id_fkey": [
-      "789d3f2d83416f064720c4c4ae08cef8f1cf77f37c1655b9532afb8986c64d54"
-    ],
-    "constraint:memory_index_chunks_vec:memory_index_chunks_vec_pkey": [
-      "6ff928e8eb5fcfdb3160aae3853d42810e2a94a9acd2869ee0a080705c97eed5"
-    ],
     "constraint:memory_index_chunks:memory_index_chunks_id_key": [
       "8c78c19dfe36deaae21611175b3d87058fd315cc7b1314d955266efbf1584bf5"
     ],
     "constraint:memory_index_chunks:memory_index_chunks_pkey": [
       "53164ee5ad24cca4251a34c31442f8f0691377076e68d8168e435e91e6e60cd5"
+    ],
+    "constraint:memory_index_chunks_vec:memory_index_chunks_vec_id_fkey": [
+      "789d3f2d83416f064720c4c4ae08cef8f1cf77f37c1655b9532afb8986c64d54"
+    ],
+    "constraint:memory_index_chunks_vec:memory_index_chunks_vec_pkey": [
+      "6ff928e8eb5fcfdb3160aae3853d42810e2a94a9acd2869ee0a080705c97eed5"
     ],
     "constraint:memory_index_meta:memory_index_meta_pkey": [
       "62433100002f0a3b2e67810c088dc85727e97bbb0c3bbdf3f07781ee04e83b6d"
@@ -524,14 +524,14 @@
     "constraint:session_transcript_cold_archives:session_transcript_cold_archives_storage_check": [
       "d5c1c1884f6a02f38ca0ca91756d797a003916aec5ffd4dcfb098b5820d3e408"
     ],
-    "constraint:session_transcript_fts_rows:session_transcript_fts_rows_pkey": [
-      "707846a1ecb0c69db2fa8a05105a891b42c96a43a41851ed4686d84483a6f448"
-    ],
     "constraint:session_transcript_fts:session_transcript_fts_pkey": [
       "6a2866b6c3c42ba99e9d8a516d9cdf5466428d24ee7f54c7d81d81a0ebfb5b50"
     ],
     "constraint:session_transcript_fts:session_transcript_fts_rowid_fkey": [
       "e54848c20428f01e97a21a2083ab85d2a5b5bdd07f904e61e0cb90e4f2d27580"
+    ],
+    "constraint:session_transcript_fts_rows:session_transcript_fts_rows_pkey": [
+      "707846a1ecb0c69db2fa8a05105a891b42c96a43a41851ed4686d84483a6f448"
     ],
     "constraint:session_transcript_index_state:session_transcript_index_state_pkey": [
       "6d025ef4431a30644e350bc7a77aa76723a7d94cde638118708b8217992abc5a"
@@ -651,14 +651,14 @@
     "default:context_engine_turn_outbox:attempt_count": [
       "a7c2898edc89413fb2280bd3718fe35acb37d72f0ef7b867fe123061581bda53"
     ],
-    "default:memory_index_chunks_vec:embedding_bits": [
-      "0a8ee6bfc28b1a53e3317f1e4cdcbdcbd9cbd5f1e978826c6aeca8790cae5a74"
-    ],
     "default:memory_index_chunks:openclaw_search": [
       "bfc3529148db7767c4bc0d6e8dfd5a09fca059a1ef114df17cfc1780bda1c042"
     ],
     "default:memory_index_chunks:source": [
       "c2a32639047387503fa0010f848657f5d7bfd62362071eb8922f02096d2b9bcd"
+    ],
+    "default:memory_index_chunks_vec:embedding_bits": [
+      "0a8ee6bfc28b1a53e3317f1e4cdcbdcbd9cbd5f1e978826c6aeca8790cae5a74"
     ],
     "default:memory_index_sources:openclaw_search": [
       "e45e6b36df5f07991109084d0c0cb5197c275182f92eda309c2c23363c812374"
@@ -831,9 +831,6 @@
     "index:memory_index_chunk_recall_metadata:memory_index_chunk_recall_metadata_pkey": [
       "1c504a0c4e597adea2ea719c9e129df1ccf9f32186746c2101fad3f154451353"
     ],
-    "index:memory_index_chunks_vec:memory_index_chunks_vec_pkey": [
-      "c70474d2fe25a33924eaf0d1e791a69b01cbfb1537e0f3e51053a8a0a710e3ad"
-    ],
     "index:memory_index_chunks:idx_memory_index_chunks_path_source": [
       "85d9d0cc194abd17604b711adb652f2281c47fb226fe6363b36c12652bfd8525",
       "026241caceaacf5e5e4a582e00f2e01547fe810e5035cdd14511dad439ec5da4"
@@ -856,6 +853,9 @@
     ],
     "index:memory_index_chunks:memory_index_chunks_trgm_gin": [
       "65c8906ca281c03575d60ec05f83cc119c2cc6f45cdb57eb7c59edb5cfe69d6f"
+    ],
+    "index:memory_index_chunks_vec:memory_index_chunks_vec_pkey": [
+      "c70474d2fe25a33924eaf0d1e791a69b01cbfb1537e0f3e51053a8a0a710e3ad"
     ],
     "index:memory_index_meta:memory_index_meta_pkey": [
       "9588159d810acca433c91ed8d0658722401ef1e50d7ac56e37a3ba0497b81430"
@@ -1083,13 +1083,6 @@
     "index:session_transcript_cold_archives:session_transcript_cold_archives_pkey": [
       "0ce04489aba2ce69d592387bda0059bf2cb8ecff789b76cc51314fe04d390b19"
     ],
-    "index:session_transcript_fts_rows:idx_session_transcript_fts_rows_session_message": [
-      "a734e056ac3e6e5b7ab47ec00921231b927144afaf86258cdb8b31632100157a",
-      "f9a3546332efa92f84836d77fcf0e00054f060de2411e933e9bdc5b8f271c5f5"
-    ],
-    "index:session_transcript_fts_rows:session_transcript_fts_rows_pkey": [
-      "304e2c8520d3a73eee60122a3819cbe1a6aae7b3493bf5855095001843767ba8"
-    ],
     "index:session_transcript_fts:session_transcript_fts_fold_gin": [
       "f3ae3b103cdac6cc6fade3078459c5ef1d94caf2b3d922531877b07c22275297"
     ],
@@ -1098,6 +1091,13 @@
     ],
     "index:session_transcript_fts:session_transcript_fts_search_gin": [
       "e73192d46ddbde466917a393f6dca840986e7fde1836b638e696e5698b603235"
+    ],
+    "index:session_transcript_fts_rows:idx_session_transcript_fts_rows_session_message": [
+      "a734e056ac3e6e5b7ab47ec00921231b927144afaf86258cdb8b31632100157a",
+      "f9a3546332efa92f84836d77fcf0e00054f060de2411e933e9bdc5b8f271c5f5"
+    ],
+    "index:session_transcript_fts_rows:session_transcript_fts_rows_pkey": [
+      "304e2c8520d3a73eee60122a3819cbe1a6aae7b3493bf5855095001843767ba8"
     ],
     "index:session_transcript_index_state:session_transcript_index_state_pkey": [
       "8836d609587286ad7f0e61019dd697da6cde242cc579a5efbe03e8986b53e180"

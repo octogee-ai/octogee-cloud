@@ -312,6 +312,17 @@ func sameAgentSet(a, b any) bool {
 	}
 	return len(seen) == 0
 }
+func agentSubset(part, whole []any) bool {
+	seen := map[string]bool{}
+	for _, raw := range part {
+		id, ok := raw.(string)
+		if !ok || seen[id] || !slices.Contains(whole, raw) {
+			return false
+		}
+		seen[id] = true
+	}
+	return len(part) > 0
+}
 func (r *rebuildRun) milestone(ctx context.Context, phase, key string) error {
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		if err := r.freshStores(ctx, tx); err != nil {

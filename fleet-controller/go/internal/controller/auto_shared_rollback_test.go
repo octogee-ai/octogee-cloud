@@ -239,10 +239,14 @@ func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
 }
 
 func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+	return postOperatorAction(srv, id, "retry-shared-rebuild"+query, "retry-"+id, `{"reason":"verified original source restored"}`)
+}
+
+func postOperatorAction(srv *adminapi.Server, id, action, key, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/"+action, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Internal-Service-Key", "fixture")
-	r.Header.Set("Idempotency-Key", "retry-"+id)
+	r.Header.Set("Idempotency-Key", key)
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, r)
 	return rec

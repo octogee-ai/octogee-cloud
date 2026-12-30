@@ -91,6 +91,61 @@ func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
 	publish(digest("2")).Refused(t, "Unexpected digest file")
 }
 
+func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
+	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/build-main-images.yml"))
+	var lanes [][]string
+	for _, line := range strings.Split(workflow, "\n") {
+		if list, ok := strings.CutPrefix(strings.TrimSpace(line), "images: "); ok {
+			lanes = append(lanes, strings.Split(strings.TrimSpace(list), ","))
+		}
+	}
+	if len(lanes) != 2 {
+		t.Fatalf("build-main-images.yml defines %d image lanes, want 2", len(lanes))
+	}
+	var partitioned []string
+	expected := map[string]string{}
+	directory := t.TempDir()
+	seq := 0
+	for i, names := range lanes {
+		partitioned = append(partitioned, names...)
+		laneDigests := map[string]string{}
+		for _, name := range names {
+			seq++
+			d := digest(strconv.FormatInt(int64(seq), 16))
+			laneDigests[name] = d
+			expected[name] = d
+		}
+		nodetest.Write(t, filepath.Join(directory, "amd64-lane-"+strconv.Itoa(i)+".json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": laneDigests}), 0o600)
+	}
+	wantImages := slices.Sorted(slices.Values(everyImage()))
+	if got := slices.Sorted(slices.Values(partitioned)); !slices.Equal(got, wantImages) {
+		t.Fatalf("build-main-images.yml lanes cover %q, want exact partition %q", got, wantImages)
+	}
+	publish := func() scripttest.Result {
+		return cloud(t, func(call scripttest.Call) scripttest.Reply {
+			if call.Has("inspect") {
+				return scripttest.Out(`{"digest":"` + digest("f") + `"}`)
+			}
+			return scripttest.Reply{}
+		}, "publish", "--registry="+registry, "--sha="+commit, "--digests="+directory)
+	}
+	result := publish().Succeeded(t)
+	manifest := nodetest.Decode[published](t, result.Stdout)
+	if len(manifest.Images) != len(everyImage()) {
+		t.Errorf("merged manifest has %d images, want %d", len(manifest.Images), len(everyImage()))
+	}
+	for name, wantDigest := range expected {
+		if got := manifest.Images[name].Platforms["linux/amd64"]; got != wantDigest {
+			t.Errorf("%s published platform digest %q, want %q", name, got, wantDigest)
+		}
+		if len(result.Matching("imagetools create", registry+"/"+name+"@"+wantDigest)) != 1 {
+			t.Errorf("%s was not tagged from its lane digest %s", name, wantDigest)
+		}
+	}
+	nodetest.Write(t, filepath.Join(directory, "amd64-dup.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"gateway-edge": digest("3")}}), 0o600)
+	publish().Refused(t, "Duplicate linux/amd64 digest for gateway-edge")
+}
+
 func TestInstallsThePublishedImagesOfACommit(t *testing.T) {
 	index := `{"manifests":[{"digest":"` + digest("3") + `","platform":{"os":"linux","architecture":"amd64"}}]}`
 	from := func(command, answer, failure string, args ...string) scripttest.Result {

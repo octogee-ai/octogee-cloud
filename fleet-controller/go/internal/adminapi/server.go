@@ -27,6 +27,7 @@ type ServerDeps struct {
 	QuarantineOrphanedAgentsRPC    func(context.Context, QuarantineOrphanedAgentsRequest) (map[string]any, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
+	SharedTargetHolds              func(ctx context.Context, gatewayID, podUID, slug string) (bool, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
 	Store                          *platformstate.Store
 	UsageLedger                    *usageledger.PostgresUsageLedger
@@ -267,7 +268,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail", handleLeaseCommand(&deps, "fail"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail-and-park", handleIsolatedRepair(&deps, "rollback"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleLeaseCommand(&deps, "sizing-transition"))
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return", handleLeaseReturn(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return/retry", handleReturnRetry(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleAllocate(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleIsolatedRepair(&deps, "repark"))
@@ -385,7 +385,6 @@ func loopsForWritePath(path string) []string {
 		strings.HasSuffix(path, "/desired-status"),
 		strings.HasSuffix(path, "/roll-recovery"),
 		strings.HasSuffix(path, "/recover-unreachable"),
-		strings.HasSuffix(path, "/activation-lease/return"),
 		strings.HasSuffix(path, "/activation-lease/fail-and-park"),
 		strings.HasSuffix(path, "/vm/replace"),
 		strings.HasSuffix(path, "/vm/archive"),

@@ -44,8 +44,8 @@ func TestVmRuntimeObservations(t *testing.T) {
 	rt.VMHome = map[string]any{"checkpointRequestedAt": 100, "lastCheckpoint": map[string]any{"completedAt": 200}}
 	postFleet(t, d, b, "/vm-runtime", "{}", 404)
 	s.bundle = map[string]any{"gatewayId": "gw1", "version": "v1", "revision": "5"}
-	body := `{"images":{"containers":[{"name":"gateway","running":true,"imageReference":"repo:latest","digests":["repo@sha256:` + strings.Repeat("a", 64) + `"]},{"name":"gateway-edge","running":false,"imageReference":"","digests":[]}]},"disk":{"sizeBytes":100,"freeBytes":90},"preempted":true,"bootRecovery":{"currentPointId":null,"ready":true,"retainedPoints":0,"freeBytes":90,"bundleVersion":"v1"}}`
-	for _, bad := range []string{strings.Replace(body, "gateway-edge", "gateway", 1), strings.Replace(body, "repo@sha256:", "bad:", 1), strings.Replace(body, "100", "0", 1)} {
+	body := `{"images":{"containers":[{"name":"gateway","running":true,"imageReference":"repo:latest","digests":["repo@sha256:` + strings.Repeat("a", 64) + `"]},{"name":"gateway-edge","running":false,"imageReference":"","digests":[]}]},"disk":{"sizeBytes":100,"freeBytes":90,"bootSizeBytes":50,"bootFreeBytes":4},"preempted":true,"bootRecovery":{"currentPointId":null,"ready":true,"retainedPoints":0,"freeBytes":90,"bundleVersion":"v1"}}`
+	for _, bad := range []string{strings.Replace(body, "gateway-edge", "gateway", 1), strings.Replace(body, "repo@sha256:", "bad:", 1), strings.Replace(body, "100", "0", 1), strings.Replace(body, `"bootFreeBytes":4`, `"bootFreeBytes":51`, 1), strings.Replace(body, `"bootSizeBytes":50,`, "", 1)} {
 		postFleet(t, d, b, "/vm-runtime", bad, 400)
 	}
 	output := postFleet(t, d, b, "/vm-runtime", body, 200)
@@ -59,6 +59,15 @@ func TestVmRuntimeObservations(t *testing.T) {
 	}
 	if len(rt.VMImages["containers"].([]any)) != 2 {
 		t.Fatal("missing images")
+	}
+	if rt.VMDisk["bootSizeBytes"] != int64(50) || rt.VMDisk["bootFreeBytes"] != int64(4) {
+		t.Errorf("boot disk space was not recorded: %#v", rt.VMDisk)
+	}
+	// An agent from an older image reports the state disk alone.
+	rt.VMDisk = nil
+	postFleet(t, d, b, "/vm-runtime", `{"disk":{"sizeBytes":100,"freeBytes":90}}`, 200)
+	if _, reported := rt.VMDisk["bootFreeBytes"]; rt.VMDisk["freeBytes"] != int64(90) || reported {
+		t.Errorf("state disk report from an older agent: %#v", rt.VMDisk)
 	}
 	cursor := VmCheckpointCursor(rt, "123")
 	rt.VMHome["checkpointAcknowledgedAt"] = 300

@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -472,6 +473,47 @@ func TestAgentRuntimeReplacementHoldNormal(t *testing.T) {
 				t.Fatal("expected old container preserved on refusal")
 			}
 
+			// A gateway whose supervisor never started, or left a dead socket
+			// behind, has no process to hold. It is replaced once it has stayed
+			// that way; a supervisor that answers with a refusal never is.
+			sockDir, err := os.MkdirTemp("", "hold")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+			dead := filepath.Join(sockDir, "dead.sock")
+			ln, err := net.Listen("unix", dead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+			_ = ln.Close()
+			for _, sock := range []string{filepath.Join(sockDir, "absent.sock"), dead} {
+				hDeaf, _, _, applyDeaf := setup()
+				clock := hDeaf.clock
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				image := func() any { return hDeaf.docker.containers["octogee-gateway"].Config["Image"] }
+				for _, wait := range []int64{0, 59_000} {
+					clock.Add(wait)
+					if err := applyDeaf(); err == nil || image() != "old" {
+						t.Fatalf("%s: gateway replaced %dms after its first unanswered hold: %v", sock, clock.Now(), err)
+					}
+				}
+				hDeaf.d.HoldOpenClaw = func(context.Context, string) error { return errors.New("migration owns Native process") }
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: a refused hold replaced the gateway: %v", sock, err)
+				}
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				clock.Add(60_000)
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: unanswered time was not counted afresh after an answer: %v", sock, err)
+				}
+				clock.Add(60_000)
+				if err := applyDeaf(); err != nil || image() == "old" || !hDeaf.logs.contains("replacing it without a hold") {
+					t.Fatalf("%s: gateway not replaced after a minute of unanswered holds: %v", sock, err)
+				}
+			}
+
 			hStop, bStop, pStop, applyStop := setup()
 			holdCount := 0
 			hStop.d.HoldOpenClaw = func(context.Context, string) error {
@@ -806,6 +848,31 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 		}
 		if !hDiskErr.logs.contains("disk usage unavailable for /srv/octogee: ENOENT: statfs") {
 			t.Fatal("expected disk usage unavailable log")
+		}
+
+		// Images are pulled to the boot disk and the home is kept on the state
+		// disk. A full boot disk must be visible while the home has room.
+		boot := GatewayVmDiskSample{SizeBytes: 42_949_672_960, FreeBytes: 3_221_225_472}
+		for _, tc := range []struct {
+			name string
+			root func() (GatewayVmDiskSample, error)
+			want string
+		}{
+			{"both disks", func() (GatewayVmDiskSample, error) { return boot, nil }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720,"bootSizeBytes":42949672960,"bootFreeBytes":3221225472}`},
+			{"unreadable boot disk", func() (GatewayVmDiskSample, error) { return boot, errors.New("EIO: statfs") }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720}`},
+		} {
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, func(p string) (GatewayVmDiskSample, error) {
+				if p == "/" {
+					return tc.root()
+				}
+				return agentTestDisk, nil
+			}, "")
+			if _, err := FetchRuntimeBundle(context.Background(), h.d, false); err != nil {
+				t.Fatal(err)
+			}
+			if body := h.callsBySuffix("/internal/fleet/vm-runtime")[0].Body; !strings.Contains(body, tc.want) {
+				t.Fatalf("%s: disk report %s", tc.name, body)
+			}
 		}
 	})
 
@@ -4212,7 +4279,7 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	})
 
 	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4603,7 +4670,7 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 		b.Containers[1].Mounts = edgeMounts
 
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4858,7 +4925,7 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 	image := strings.TrimPrefix(parsed.Path, "/images/")
 	missing := &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}
 	switch {
-	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0:
+	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0 && !strings.Contains(parsed.Path, "/"+EdgeViewContainer+"/"):
 		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
 	case strings.HasSuffix(parsed.Path, "/logs"):
 		return &DockerResponse{Status: 200, Body: ""}, true, nil

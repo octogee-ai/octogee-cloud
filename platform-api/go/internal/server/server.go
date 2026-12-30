@@ -346,7 +346,7 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 				h.Set("Access-Control-Allow-Origin", origin)
 				h.Set("Access-Control-Allow-Credentials", "true")
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Firebase-AppCheck, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
 				h.Add("Vary", "Origin")
 				if r.Method == http.MethodOptions {
 					h.Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
@@ -362,6 +362,28 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 	})
 }
 
+func matchSingleSegmentPath(path, prefix, suffix string) bool {
+	rest, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return false
+	}
+	seg, ok := strings.CutSuffix(rest, suffix)
+	return ok && seg != "" && !strings.Contains(seg, "/")
+}
+
+func matchProjectPath(path, suffix string) bool {
+	rest, ok := strings.CutPrefix(path, "/internal/platform/workspaces/")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutSuffix(rest, suffix)
+	if !ok {
+		return false
+	}
+	slug, pid, ok := strings.Cut(rest, "/projects/")
+	return ok && slug != "" && pid != "" && !strings.Contains(slug, "/") && !strings.Contains(pid, "/")
+}
+
 func DefaultMaxBodyBytes(r *http.Request) int64 {
 	path := r.URL.Path
 	switch {
@@ -375,19 +397,26 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 100 * 1024 * 1024
 	case strings.HasPrefix(path, "/internal/chat-artifacts/"):
 		return 8 * 1024 * 1024
+	case matchSingleSegmentPath(path, "/internal/platform/mattermost/users/", "/avatar"),
+		matchSingleSegmentPath(path, "/internal/platform/users/", "/agent-identity"),
+		matchProjectPath(path, "/agent/sync"):
+		// Avatar and agent-identity routes accept up to 5 MiB raw images encoded as base64 (~6.67 MiB) plus metadata.
+		return 8 << 20
 	case path == "/internal/fleet/blob/workspace/upload", path == "/api/workspace/upload-blob",
 		path == "/api/v4/files", path == "/api/mm/files":
 		// Each accepts a 100 MiB file plus multipart framing.
 		return 101 << 20
 	case path == "/api/workspace/upload":
 		return LargeUploadBodyBytes
-	case path == "/api/workspace/save":
+	case path == "/api/workspace/save", matchProjectPath(path, "/files"):
 		return 2 << 20
 	case strings.HasPrefix(path, "/api/workspace/issues/") && strings.HasSuffix(path, "/attachments"):
 		return 26 << 20
 	case strings.HasPrefix(path, "/api/projects"),
-		strings.HasPrefix(path, "/internal/platform/workspaces/") && strings.HasSuffix(path, "/projects/provision"):
-		// Project creation carries up to 2 MiB of base64 starter files.
+		matchSingleSegmentPath(path, "/internal/platform/workspaces/", "/projects/provision"),
+		path == "/internal/fleet/agent/set-coach-identity",
+		path == "/internal/agent-projects/identity":
+		// Project creation and agent identity routes carry up to 2 MiB raw base64 payloads plus JSON metadata.
 		return 4 * 1024 * 1024
 	default:
 		return DefaultMaxJSONBodyBytes

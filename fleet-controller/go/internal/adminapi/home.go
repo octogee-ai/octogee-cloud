@@ -60,7 +60,7 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 				return nil, leaseConflict("home inventory unavailable")
 			}
 			if err := deps.VerifyHome(ctx, *u, computer); err != nil {
-				return nil, leaseConflict("home requires storage reconciliation before activation")
+				return nil, homeRefusal(err, "home requires storage reconciliation before activation")
 			}
 		}
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "builder-home-migration.prepared", ReadOnly: dry}, func(tx *platformstate.Store) error {
@@ -98,6 +98,17 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 		}
 	}
 	return conflict()
+}
+
+// ErrRetainedComputerPlanMismatch reports a retained computer whose machine or
+// home disk the requested plan cannot reuse. Waiting does not resolve it.
+var ErrRetainedComputerPlanMismatch = errors.New("the retained computer does not fit the requested plan")
+
+func homeRefusal(err error, msg string) error {
+	if errors.Is(err, ErrRetainedComputerPlanMismatch) {
+		return ownedRefusal("retained-computer-plan-mismatch", err.Error())
+	}
+	return leaseConflict(msg)
 }
 
 func handlePrepareHome(deps *ServerDeps) http.HandlerFunc {

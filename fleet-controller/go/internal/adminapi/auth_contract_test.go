@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
@@ -162,5 +163,22 @@ func TestAdminCORSAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
 			t.Errorf("local origins %t, origin %s: allows %q", tc.local, tc.origin, got)
 		}
+	}
+}
+
+func TestAdminCORSAllowsFirebaseAppCheckHeader(t *testing.T) {
+	h := CORSMiddleware([]string{"https://app.example.com"}, false, http.NotFoundHandler())
+	req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type,x-firebase-appcheck")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", rec.Code)
+	}
+	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHeaders, "X-Firebase-AppCheck") {
+		t.Fatalf("Access-Control-Allow-Headers missing X-Firebase-AppCheck: %q", allowHeaders)
 	}
 }

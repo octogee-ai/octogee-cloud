@@ -128,7 +128,11 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 			return nil, err
 		}
 	}
-	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
+	stale, err := adminapi.ReplacedHomeBackup(ctx, tx, user)
+	if err != nil {
+		return nil, err
+	}
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil && !stale) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -577,6 +581,14 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 				}
 				home["homeArchive"] = restored
 				home["homeCheckpoint"] = platformstate.Clear
+			} else if owner.Gateway != nil && owner.Gateway.GatewayID != id {
+				stale, e := adminapi.ReplacedHomeBackup(ctx, tx, owner)
+				if e != nil {
+					return e
+				}
+				if stale {
+					home["homeCheckpoint"] = platformstate.Clear
+				}
 			}
 			volumes, _ := bundle["volumes"].([]any)
 			for _, item := range volumes {
@@ -588,16 +600,29 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			instance := deploymentInstance(opts, root)
 			patch := map[string]any{"vmInstance": instance, "vm": state}
 			// Only this transaction can attest that the operator move
-			// provisioned a new disk, before persisting it as the owner's home.
-			if root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
-				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && owner.Home.HomeDisk == nil &&
-				owner.Home.Computer == nil && owner.Home.HomeMigration == nil && owner.Home.HomeArchive == nil &&
-				owner.Home.HomeCheckpoint == nil && owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
-				move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
-				if err != nil {
-					return err
+			// provisioned this computer, on a new disk or on the disk that a
+			// replacement kept, before persisting it as the owner's home.
+			if h := owner.Home; root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
+				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && h.Computer == nil && h.HomeArchive == nil &&
+				owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				previous := nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer")
+				attested := h.HomeDisk == nil && h.HomeMigration == nil && h.HomeCheckpoint == nil
+				if !attested {
+					if attested, err = adminapi.ReplacedComputer(ctx, tx, textField(previous, "gatewayId"), owner); err != nil {
+						return err
+					}
 				}
-				instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+				if attested {
+					move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
+					if err != nil {
+						return err
+					}
+					receipt := firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+					if h.HomeDisk != nil {
+						receipt["replacedInstanceId"] = textField(previous, "instanceId")
+					}
+					instance["firstOperatorHome"] = receipt
+				}
 			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)

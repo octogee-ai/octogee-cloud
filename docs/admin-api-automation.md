@@ -516,6 +516,8 @@ client treats an absent or unknown `reasonCode` as an unclassified refusal.
 | `gateway-not-owned` | The gateway is not owned by the user. | `retire-owned`, `recover-unreachable` |
 | `retirement-blocked` | A retirement fence failed; `error` says which. | `retire-owned` |
 | `isolated-fence` | A lease or isolated gateway fence changed. | isolated verbs |
+| `retained-computer-plan-mismatch` | The user's retained computer does not fit the requested sizing key: the home size, machine type, provisioning model or desktop differs. The answer stays the same until the user's sizing key changes. | `home/prepare`, `isolated-gateway/allocate` |
+| `scheduler-retirement-pending` | The user's retained computer was powered off and must start once more before the user can run on a profile without a home disk. The answer stays the same until that computer has started on its own sizing key. | `isolated-gateway/allocate` |
 | `source-not-stranded` | The user has no quiescing assignment left by a failed move of that user out of that gateway. | `restore-serving` |
 | `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving`, `schedule-restore` |
 | `restore-in-progress` | A restore for the user has not settled, even if its operation ended, so the user's gateway cannot be cleared. Let the restore finish. If a schedule restore retry left the fence, confirm its result and call `schedule-restore/release`. | `unassign`, `PATCH /users/<uid>/placement` when parking |
@@ -659,9 +661,12 @@ target and the user's current source assignment epoch. Any other id answers
 - for a drain, the source is still draining and its replacement pairing is
   unchanged;
 - for a return, both gateways' desired releases use the same guest images and
-  OpenClaw source. Otherwise the verb answers `precondition-failed` with
-  "migration endpoints not settled" and leaves the lease unchanged, because a
-  `returning` lease stops the source from taking the release it needs. Send the
+  OpenClaw source (except ephemeral-home builders, which cannot upgrade in
+  place and require only that each desired release carries verified guest
+  images and a valid OpenClaw source SHA, which may differ between the two
+  gateways). Otherwise the verb answers `precondition-failed` with "migration
+  endpoints not settled" and leaves the lease unchanged, because a `returning`
+  lease stops a persistent source from taking the release it needs. Send the
   return again after the releases match.
 
 When the operation exists, the verb does one of three things:
@@ -911,6 +916,18 @@ writes that record; a fleet controller without it refuses every user whose
 profile needs a virtual machine home. A record that names no lease is
 prepared again once for the first lease. Profiles that run as pods need no
 preparation.
+
+A user can hold a retained computer: the virtual machine and home disk kept
+when their last virtual machine gateway was retired. A lease on the sizing
+key that computer was built for attaches both again. A lease on a profile
+that runs as pods leaves both unused and unchanged, so the user's files on
+that home disk are not in the new gateway; they come back with a later lease
+on the first sizing key. That lease is refused with `reasonCode`
+`scheduler-retirement-pending` while the retained computer is powered off
+rather than suspended. A lease on a virtual machine profile with another home
+size, machine type, provisioning model or desktop is refused with
+`reasonCode` `retained-computer-plan-mismatch`, here and in `home/prepare`.
+Neither refusal changes the computer, the home disk or the lease.
 
 Then it allocates. A parked gateway of the same sizing key that runs
 the shared gateway's current artifact is resumed and the answer is
@@ -1368,21 +1385,18 @@ identifies one attempt, as for `restore-serving`.
 
 ### Retained Builder diagnostics
 
-Authenticated operators can read `GET /users/:uid/retained-release` for one
-customer's placement, lease, snapshot custody, owned Builder assignments,
-VM identity and installed image observations. The `installed` field uses the
-same live guest checks as the fleet assessment. The optional `prewarm` receipt
-reports the most recent environment guest update only if it succeeded and
-parked the current lease's VM. Compare its generation, release, instance and
-disks with the observed machine before relying on that receipt. Add `?targetSourceSha=<full SHA>`
-to resolve the immutable target in the same response. The snapshot includes
-the customer's current Shared gateway without other customers' assignments.
+Authenticated operators can read `GET /users/:uid/retained-release` to see the
+Builder a customer has parked while a Shared gateway serves them. It returns:
 
-`POST /users/:uid/activation-lease/return` takes `{"leaseId":"…","generation":7}`.
-The journal records the operator. A matching active, serving Builder owned by
-the customer receives a normal return request (202, or 200 if already requested).
-A stale lease or mismatched allocation returns 409. Wait for placement to move
-to Shared and the Builder to park before counting a successful return.
+- `user`: the customer's `uid`, current `gateway.gatewayId` and
+  `activationLease` (`targetGatewayId`, `leaseId`, `generation`, `status`).
+- `gateways`: each isolated gateway the customer owns that is not retired, with
+  its `gatewayId`, `gatewayClass`, `desiredStatus`, `ownerUid`, `liveRelease`,
+  `assignmentCount` and `allocation` (`leaseId`, `generation`, `claimedByUid`).
+- `runtimes`: the `gatewayId` and `vm` (`instanceName`, `status`) of each of
+  those gateways.
+
+An unknown user returns 404.
 
 An assigned Builder can return to a replacement Shared gateway when both
 gateways verify the same full OpenClaw source revision. Each gateway must

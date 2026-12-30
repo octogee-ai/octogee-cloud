@@ -80,13 +80,22 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 	return ids, nil
 }
 
+// Use fixed step and check names only. Restore errors can include customer data.
+func restoreFailureLine(step string, cause error) string {
+	line := "[fresh-restore] failed step=" + step
+	var named *storeRefusal
+	if errors.As(cause, &named) {
+		line += " reason=" + named.check
+	}
+	return line
+}
+
 func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispatch) (map[string]any, error) {
 	l := m.Lifecycle
 	a := d.authority
-	// Use fixed step names only. Restore errors can include customer data.
 	fail := func(step string, cause error) (map[string]any, error) {
 		if a.FreshRuntimeStores && m.Log != nil {
-			m.Log("[fresh-restore] failed step=" + step)
+			m.Log(restoreFailureLine(step, cause))
 		}
 		return nil, cause
 	}

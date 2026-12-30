@@ -97,6 +97,10 @@ function cacheFor(cache, name, platform, registry) {
     const extraFrom = name === GATEWAY_BASE ? [ref("installer")] : [];
     return { "cache-from": [ref(name), ...extraFrom], "cache-to": [`${ref(name)},mode=max`] };
   }
+  if (cache === "registry-main") {
+    const ref = target => `type=registry,ref=${registry}/cache/${CACHE_PREFIX}-${target}-${suffix}:buildcache`;
+    return { "cache-from": [ref(name)], "cache-to": [`${ref(name)},mode=max`] };
+  }
   return {};
 }
 
@@ -216,8 +220,14 @@ export function readDigestDirectory(directory) {
   const digests = {};
   for (const file of readdirSync(directory).filter(entry => entry.endsWith(".json"))) {
     const { platform, images } = JSON.parse(readFileSync(join(directory, file), "utf8"));
-    if (!PUBLISHED_PLATFORMS.includes(platform) || digests[platform]) throw new Error(`Unexpected digest file ${file}`);
-    digests[platform] = images;
+    if (!PUBLISHED_PLATFORMS.includes(platform) || !images || typeof images !== "object" || Array.isArray(images)) {
+      throw new Error(`Unexpected digest file ${file}`);
+    }
+    const existing = (digests[platform] ??= {});
+    for (const [name, digest] of Object.entries(images)) {
+      if (Object.hasOwn(existing, name)) throw new Error(`Duplicate ${platform} digest for ${name} in ${file}`);
+      existing[name] = digest;
+    }
   }
   return digests;
 }

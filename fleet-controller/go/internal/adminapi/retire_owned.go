@@ -221,7 +221,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		}
 	}
 	options := map[string]any{"uid": q.uid, "userSlug": q.slug, "reason": q.reason}
-	if err := claimRetirement(ctx, tx, root, id, placementActor, now, options, dry); err != nil {
+	if err := claimRetirement(ctx, tx, root, id, placementActor, now, options, dry, ""); err != nil {
 		if _, ok := err.(retirementRefusal); ok {
 			return block(err.Error())
 		}

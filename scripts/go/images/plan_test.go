@@ -151,6 +151,13 @@ func TestCachesSharedLayersButNotTheIsolatedImages(t *testing.T) {
 	if base := refresh.Target["octogee-gateway-base"]; !slices.Equal(base.CacheFrom, []string{ref("octogee-gateway-base"), ref("installer")}) {
 		t.Errorf("the gateway base does not reuse the installer qualification: %q", base.CacheFrom)
 	}
+	registryMain := plan(t, "--platform=linux/amd64", "--cache=registry-main")
+	for name, image := range registryMain.Target {
+		ref := "type=registry,ref=" + registry + "/cache/octogee-cloud-" + name + "-linux-amd64:buildcache"
+		if !slices.Equal(image.CacheFrom, []string{ref}) || !slices.Equal(image.CacheTo, []string{ref + ",mode=max"}) {
+			t.Errorf("%s caches from %q to %q", name, image.CacheFrom, image.CacheTo)
+		}
+	}
 	for name, image := range plan(t, "--platform=linux/amd64").Target {
 		if len(image.CacheFrom)+len(image.CacheTo) > 0 {
 			t.Errorf("%s is cached without --cache", name)

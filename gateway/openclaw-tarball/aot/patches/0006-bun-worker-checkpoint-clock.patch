@@ -1,370 +1,175 @@
-diff --git a/src/entry.ts b/src/entry.ts
-index 3745e5a670213760bab9030a5c68d47f2a9ef9f5..4e2a4d9ca08ace8a168adc28f41cb51031e95c67 100644
---- a/src/entry.ts
-+++ b/src/entry.ts
-@@ -1,4 +1,6 @@
- #!/usr/bin/env node
-+// Select the worker clock before loading code that can create a worker.
-+import "./infra/process-clock.js";
- import process from "node:process";
- import { fileURLToPath } from "node:url";
- import { format } from "node:util";
-diff --git a/src/infra/process-clock-fallback.bun.test-support.ts b/src/infra/process-clock-fallback.bun.test-support.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..5d7bcbe96112944b3333d728a23fb52a03e4f5fa
---- /dev/null
-+++ b/src/infra/process-clock-fallback.bun.test-support.ts
-@@ -0,0 +1,83 @@
-+import assert from "node:assert/strict";
-+import { once } from "node:events";
-+import { createRequire } from "node:module";
-+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-+
-+const wall = 10_000;
-+Date.now = () => wall;
-+const expected = BigInt(wall) * 1_000_000n;
-+const linux = process.platform === "linux" && process.arch === "x64";
-+
-+function disableNativeClock() {
-+  if (!linux) {
-+    return () => {};
-+  }
+diff --git a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test-support.ts b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test-support.ts
+index 3f3c97f831a1548a86e32673cc1bec1b8c8d294f..2d4568f699f4060b9db0a6760e3fd9b85177d3df 100644
+--- a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test-support.ts
++++ b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test-support.ts
+@@ -11,6 +11,7 @@ type CommitFixture = {
+   gate: SharedArrayBuffer;
+   progress: SharedArrayBuffer;
+   holdAfterApproval?: boolean;
++  failWait?: boolean;
+   outcome?: "rollback" | "exit-before-commit";
+ };
+ 
+@@ -27,9 +28,19 @@ await admitted;
+ const database = openNodeSqliteDatabase(fixture.databasePath);
+ database.exec("BEGIN IMMEDIATE; UPDATE proof SET value = 2");
+ try {
+-  waitForSqliteReclamationCommit(fixture.gate, () =>
+-    port.postMessage({ type: "commit-request", operationId: 1 }),
+-  );
++  const wait = Atomics.wait;
 +  try {
-+    const ffi = createRequire(import.meta.url)("bun:ffi") as {
-+      dlopen: (...args: unknown[]) => unknown;
-+    };
-+    const original = ffi.dlopen;
-+    ffi.dlopen = () => {
-+      throw new Error("simulated unavailable libc.so.6");
-+    };
-+    return () => {
-+      ffi.dlopen = original;
-+    };
-+  } catch {
-+    // Bun installations without bun:ffi already exercise the unsupported path.
-+    return () => {};
-+  }
-+}
-+
-+if (isMainThread) {
-+  const early = new Worker(new URL(import.meta.url), { workerData: "early" });
-+  try {
-+    await once(early, "message");
-+    const restore = disableNativeClock();
-+    const clock = await import("./process-clock.js").finally(restore);
-+    const start = clock.readLocalElapsedNs();
-+    const shared = !clock.usesWallClockFallback();
-+    if (!shared) {
-+      assert.equal(clock.readProcessClockNs(), expected);
-+    }
-+    assert.ok(clock.readLocalElapsedNs() >= start);
-+    const reply = once(early, "message");
-+    early.postMessage("go", []);
-+    const [outcome] = await reply;
-+    assert.equal(outcome, linux && !shared ? "refused" : "available");
-+    // This child can load libc again. It must still use the owner's epoch.
-+    const worker = new Worker(new URL(import.meta.url));
-+    try {
-+      const [value] = await once(worker, "message");
-+      if (!shared) {
-+        assert.equal(value, expected);
-+      } else {
-+        assert.ok(value <= clock.readProcessClockNs());
++    waitForSqliteReclamationCommit(fixture.gate, () => {
++      port.postMessage({ type: "commit-request", operationId: 1 });
++      if (fixture.failWait) {
++        Atomics.wait = () => {
++          throw new Error("injected commit wait failure");
++        };
 +      }
-+    } finally {
-+      await worker.terminate();
-+    }
++    });
 +  } finally {
-+    await early.terminate();
++    Atomics.wait = wait;
 +  }
-+} else if (workerData === "early") {
-+  const go = once(parentPort!, "message");
-+  parentPort!.postMessage("ready", []);
-+  await go;
-+  const clock = await import("./process-clock.js");
-+  assert.ok(clock.readLocalElapsedNs() > 0n);
-+  if (linux && clock.usesWallClockFallback()) {
-+    throw new Error("Uninitialized worker selected its own wall clock");
-+  }
-+  try {
-+    clock.readProcessClockNs();
-+    parentPort!.postMessage("available", []);
-+  } catch (error) {
-+    assert.match(String(error), /did not inherit/);
-+    assert.throws(clock.readProcessTimeMs, /did not inherit/);
-+    parentPort!.postMessage("refused", []);
-+  }
-+} else {
-+  const clock = await import("./process-clock.js");
-+  parentPort!.postMessage(clock.readProcessClockNs(), []);
-+}
-diff --git a/src/infra/process-clock-order.bun.test-support.ts b/src/infra/process-clock-order.bun.test-support.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..4e72659fbad982af7f1ee7adde6493dafb4f5085
---- /dev/null
-+++ b/src/infra/process-clock-order.bun.test-support.ts
-@@ -0,0 +1,64 @@
-+import assert from "node:assert/strict";
-+import { once } from "node:events";
-+import { setTimeout as sleep } from "node:timers/promises";
-+import { isMainThread, parentPort, Worker } from "node:worker_threads";
-+
-+// Simulate equal wall timestamps and a clock correction in each subprocess thread.
-+// Keep timers and the actual monotonic clocks running.
-+let wallMs = 10_000;
-+Date.now = () => wallMs;
-+const { usesWallClockFallback, readProcessClockNs, readProcessTimeMs, readLocalElapsedNs } =
-+  await import("./process-clock.js");
-+
-+function sample() {
-+  return { ns: readProcessClockNs(), ms: readProcessTimeMs() };
-+}
-+
-+if (isMainThread) {
-+  if (!usesWallClockFallback()) {
-+    const workers = [0, 1].map(
-+      () => new Worker(new URL(import.meta.url), { execArgv: process.execArgv }),
-+    );
-+    try {
-+      await Promise.all(workers.map((worker) => once(worker, "message")));
-+      sample();
-+      let lower = sample();
-+      for (let i = 0; i < 64; i++) {
-+        if (i === 32) {
-+          wallMs -= 5_000;
-+        }
-+        const worker = workers[i % 2]!;
-+        const reply = once(worker, "message");
-+        worker.postMessage(wallMs, []);
-+        const [observed] = (await reply) as [ReturnType<typeof sample>];
-+        const upper = sample();
-+        assert.ok(
-+          lower.ns <= observed.ns && observed.ns <= upper.ns,
-+          "checkpoint outside owner interval",
-+        );
-+        assert.ok(
-+          lower.ms <= observed.ms && observed.ms <= upper.ms,
-+          "worker timing outside owner interval",
-+        );
-+        lower = upper;
-+      }
-+    } finally {
-+      await Promise.all(workers.map((worker) => worker.terminate()));
-+    }
-+  }
-+
-+  if (usesWallClockFallback()) {
-+    assert.equal(readProcessClockNs() / 1_000_000n, BigInt(wallMs));
-+  }
-+  const deadline = readLocalElapsedNs() + 5_000_000n;
-+  wallMs -= 5_000;
-+  await sleep(25);
-+  assert.ok(readLocalElapsedNs() >= deadline, "wall clock rollback extended a local grant");
-+} else {
-+  const port = parentPort!;
-+  port.on("message", (stamp: number) => {
-+    wallMs = stamp;
-+    port.postMessage(sample());
-+  });
-+  port.postMessage("ready");
-+}
-diff --git a/src/infra/process-clock.bun.test.ts b/src/infra/process-clock.bun.test.ts
-index e9da3391ee7421c1d511a577447c4ba388b409c9..d2b1489d4c20c1de22bd11c29ec65f6046a2ffda 100644
---- a/src/infra/process-clock.bun.test.ts
-+++ b/src/infra/process-clock.bun.test.ts
-@@ -7,6 +7,14 @@ const temp = useAutoCleanupTempDirTracker(afterEach);
- 
- it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1").each([
-   ["gives every Bun thread the same process clock", "./process-clock.bun.test-support.ts"],
-+  [
-+    "orders interleaved Linux checkpoints and expires local grants during rollback",
-+    "./process-clock-order.bun.test-support.ts",
-+  ],
-+  [
-+    "keeps fallback clocks consistent and refuses uninitialized workers",
-+    "./process-clock-fallback.bun.test-support.ts",
-+  ],
-   [
-     "expires cross-store writes after delayed Bun worker startup without losing settlement",
-     "./sqlite-source-fence.bun.test-support.ts",
-diff --git a/src/infra/process-clock.ts b/src/infra/process-clock.ts
-index 6c51b36addd82b96183f158ef31b471f646a98c7..dabc6affb9c18efabdc1c139a16e3f05dc693938 100644
---- a/src/infra/process-clock.ts
-+++ b/src/infra/process-clock.ts
-@@ -1,5 +1,8 @@
-+import { createRequire } from "node:module";
-+import { getEnvironmentData, isMainThread, setEnvironmentData } from "node:worker_threads";
-+
- // Stock Bun (including 1.4.4) restarts hrtime and performance.now in each worker.
--// Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
-+// Only the verified fork in scripts/lib/openclaw-bun.json shares Bun hrtime across threads.
- function hasSharedBunClock(runtime: unknown): boolean {
-   if (typeof runtime !== "object" || runtime === null || !("Bun" in runtime)) {
-     return false;
-@@ -15,13 +18,91 @@ function hasSharedBunClock(runtime: unknown): boolean {
- 
- const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
- const hostClock = process.hrtime;
-+
-+function linuxMonotonicReader(): () => bigint {
-+  // SAFETY: Linux x64 glibc clock_gettime writes two signed 64-bit longs.
-+  // Each worker owns its output buffer. The kernel supplies the common timeline.
-+  const ffi = createRequire(import.meta.url)("bun:ffi") as {
-+    dlopen(
-+      path: string,
-+      symbols: Record<string, { args: string[]; returns: string }>,
-+    ): {
-+      symbols: { clock_gettime(id: number, time: BigInt64Array): number };
-+    };
-+  };
-+  const libc = ffi.dlopen("libc.so.6", {
-+    clock_gettime: { args: ["i32", "ptr"], returns: "i32" },
-+  });
-+  const clockMonotonic = 1;
-+  const time = new BigInt64Array(2);
-+  return () => {
-+    // Switching clock origins after a failed read would invalidate outstanding grants.
-+    if (libc.symbols.clock_gettime(clockMonotonic, time) !== 0) {
-+      throw new Error("Cannot read CLOCK_MONOTONIC for worker deadlines");
-+    }
-+    return time[0]! * 1_000_000_000n + time[1]!;
-+  };
-+}
-+
-+// Workers created after clock selection must keep the same epoch, even
-+// when their own FFI permissions differ from the parent.
-+function selectLinuxClock(): (() => bigint) | undefined {
-+  if (threadsShareHostClock || process.platform !== "linux" || process.arch !== "x64") {
-+    return undefined;
-+  }
-+  const key = "openclaw.clock.linux-monotonic.v1";
-+  const inherited = getEnvironmentData(key);
-+  if (!isMainThread && typeof inherited !== "boolean") {
-+    // Environment data is copied at worker construction. A worker started
-+    // before selection cannot safely infer the owner's epoch from its own FFI.
-+    return () => {
-+      throw new Error("Worker did not inherit a process clock");
-+    };
-+  }
-+  if (inherited === false) {
-+    return undefined;
-+  }
-+  try {
-+    const read = linuxMonotonicReader();
-+    read();
-+    setEnvironmentData(key, true);
-+    return read;
-+  } catch (error) {
-+    if (inherited === true) {
-+      // Local timers remain usable. Never compare a wall timestamp to
-+      // an existing native deadline when a worker loses access to libc.
-+      return () => {
-+        throw new Error("Inherited CLOCK_MONOTONIC unavailable", { cause: error });
-+      };
-+    }
-+    setEnvironmentData(key, false);
-+    return undefined;
-+  }
-+}
-+
-+const readLinuxNs = selectLinuxClock();
-+
-+export function usesWallClockFallback(): boolean {
-+  return !threadsShareHostClock && readLinuxNs === undefined;
-+}
-+
-+// Preserve the upstream fallback on other Bun targets.
- const readWallMs = Date.now;
- let wallMs = 0;
- let tick = 0n;
- 
-+// Only compare samples in the same thread. Even when stock Bun starts a
-+// separate clock in each worker, its local elapsed time survives wall jumps.
-+export function readLocalElapsedNs(): bigint {
-+  return hostClock.bigint();
-+}
-+
- export function readProcessClockNs(): bigint {
-   if (threadsShareHostClock) {
--    return hostClock.bigint();
-+    return readLocalElapsedNs();
-+  }
-+  if (readLinuxNs) {
-+    return readLinuxNs();
+   if (fixture.holdAfterApproval) {
+     Atomics.wait(progress, 0, 0, 1_500);
    }
-   const now = readWallMs();
-   tick = now === wallMs ? tick + 1n : 0n;
-@@ -33,6 +114,9 @@ const MAX_CLOCK_DRIFT_MS = 2;
- let offsetMs = 0;
- 
- export function readProcessTimeMs(): number {
-+  if (readLinuxNs) {
-+    return Number(readLinuxNs()) / 1_000_000;
+@@ -40,10 +51,19 @@ try {
+     throw new Error("injected worker transaction failure");
+   }
+   database.exec("COMMIT");
+-} catch {
++} catch (error) {
++  if (fixture.failWait) {
++    // Let the owner handle the queued message after withdrawal but before rollback.
++    Atomics.store(progress, 0, 1);
++    Atomics.notify(progress, 0);
++    Atomics.wait(progress, 0, 1, 5_000);
 +  }
-   const threadMs = performance.now();
-   if (threadsShareHostClock) {
-     return threadMs;
+   if (database.isTransaction) {
+     database.exec("ROLLBACK");
+   }
++  if (fixture.failWait) {
++    throw error;
++  }
+ } finally {
+   database.close();
+   markSqliteReclamationSettled(fixture.gate);
 diff --git a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
-index 4083fc00172309c93dfe97c703600bde1d793ed6..03b0d6d968188b1b3d16e8ffaee3c6ec9fe31a2a 100644
+index 4083fc00172309c93dfe97c703600bde1d793ed6..f48fb5f36e543a9401b750bd89fe112f326b99a0 100644
 --- a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
 +++ b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
-@@ -6,6 +6,7 @@ import { Worker } from "node:worker_threads";
+@@ -1,4 +1,3 @@
+-import { once } from "node:events";
+ import fs from "node:fs";
+ import path from "node:path";
+ import { setImmediate, setTimeout as delay } from "node:timers/promises";
+@@ -6,6 +5,7 @@ import { Worker } from "node:worker_threads";
  import { afterEach, expect, test, vi } from "vitest";
  import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
  import { openNodeSqliteDatabase } from "../../infra/node-sqlite.js";
-+import * as clock from "../../infra/process-clock.js";
++import { readProcessClockNs } from "../../infra/process-clock.js";
  import { createDeferredCore } from "../../shared/deferred.js";
  import {
    runOpenClawAgentWorkerWrite,
-@@ -76,7 +77,7 @@ function createCommitFixture(options: CommitOptions = {}) {
+@@ -23,6 +23,7 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+ 
+ type CommitOptions = {
+   holdAfterApproval?: boolean;
++  failWait?: boolean;
+   expireBeforeDecision?: boolean;
+   decisionDelayMs?: number;
+   commitBudgetMs?: number;
+@@ -46,10 +47,12 @@ function createCommitFixture(options: CommitOptions = {}) {
+       execArgv: ["--import", `data:text/javascript,${encodeURIComponent(register)}`],
+     },
+   );
+-  const exited = once(worker, "exit");
++  const exited = new Promise<[number]>((resolve) => {
++    worker.once("exit", (code) => resolve([code]));
++  });
+   const accepted = createDeferredCore();
+   const release = () => {
+-    Atomics.store(progress, 0, 1);
++    Atomics.store(progress, 0, 2);
+     Atomics.notify(progress, 0);
+   };
+   const databaseOptions = { agentId: "main", path: databasePath };
+@@ -76,7 +79,7 @@ function createCommitFixture(options: CommitOptions = {}) {
                Atomics.store(
                  new BigInt64Array(gate, 8, 1),
                  0,
 -                process.hrtime.bigint() + BigInt(options.commitBudgetMs) * 1_000_000n,
-+                clock.readProcessClockNs() + BigInt(options.commitBudgetMs) * 1_000_000n,
++                readProcessClockNs() + BigInt(options.commitBudgetMs) * 1_000_000n,
                );
              }
              if (options.revokeBeforeDecision) {
-@@ -86,7 +87,7 @@ function createCommitFixture(options: CommitOptions = {}) {
+@@ -86,10 +89,19 @@ function createCommitFixture(options: CommitOptions = {}) {
                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, options.decisionDelayMs);
              }
              if (options.expireBeforeDecision) {
 -              Atomics.store(new BigInt64Array(gate, 8, 1), 0, process.hrtime.bigint() - 1n);
-+              Atomics.store(new BigInt64Array(gate, 8, 1), 0, clock.readProcessClockNs() - 1n);
++              Atomics.store(new BigInt64Array(gate, 8, 1), 0, readProcessClockNs() - 1n);
++            }
++            if (options.failWait) {
++              Atomics.wait(progress, 0, 0, 5_000);
              }
              gateStateBeforeDecision = Atomics.load(new Int32Array(gate), 0);
-             authorize();
-@@ -198,7 +199,7 @@ test("does not authorize a cancelled request within the decision budget", async
+-            authorize();
++            try {
++              authorize();
++            } finally {
++              if (options.failWait) {
++                release();
++              }
++            }
+             accepted.resolve();
+           },
+           withWriteAdmission: async (run) => {
+@@ -168,6 +180,13 @@ test.each(["authority", "revocation"])(
+   },
+ );
+ 
++test("preserves the worker wait failure when the owner handles an abandoned commit", async () => {
++  await using fixture = createCommitFixture({ failWait: true });
++  await expect(fixture.run()).rejects.toThrow("injected commit wait failure");
++  expect(fixture.gateStateBeforeDecision()).toBe(2);
++  expect(fixture.value()).toBe(1);
++});
++
+ test("refuses an expired commit while the worker gate is still REQUESTED", async () => {
+   await using fixture = createCommitFixture({ expireBeforeDecision: true });
+   await expect(fixture.run()).rejects.toThrow("checkpoint expired");
+@@ -198,7 +217,7 @@ test("does not authorize a cancelled request within the decision budget", async
  });
  
  test("keeps an absolute request cap through queued preparation and bounds the worker wait", () => {
 -  const deadline = process.hrtime.bigint() + 80_000_000n;
-+  const deadline = clock.readProcessClockNs() + 80_000_000n;
++  const deadline = readProcessClockNs() + 80_000_000n;
    const gate = createSqliteReclamationCommitGate(deadline);
    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
    const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
-@@ -213,7 +214,7 @@ test("keeps an absolute request cap through queued preparation and bounds the wo
+@@ -213,7 +232,7 @@ test("keeps an absolute request cap through queued preparation and bounds the wo
  });
  
  test("refuses an already expired cap without requesting or waiting for authority", () => {
 -  const gate = createSqliteReclamationCommitGate(process.hrtime.bigint() - 1n);
-+  const gate = createSqliteReclamationCommitGate(clock.readProcessClockNs() - 1n);
++  const gate = createSqliteReclamationCommitGate(readProcessClockNs() - 1n);
    const request = vi.fn();
    const wait = vi.spyOn(Atomics, "wait");
    try {
-@@ -227,16 +228,41 @@ test("refuses an already expired cap without requesting or waiting for authority
+@@ -227,16 +246,43 @@ test("refuses an already expired cap without requesting or waiting for authority
  
  test("bounds an uncapped commit decision by one five-second shared monotonic deadline", () => {
    const gate = createSqliteReclamationCommitGate();
 -  const before = process.hrtime.bigint();
-+  const before = clock.readProcessClockNs();
++  const before = readProcessClockNs();
    const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
    try {
      expect(() => waitForSqliteReclamationCommit(gate, () => {})).toThrow("not authorized");
      const deadline = Atomics.load(new BigInt64Array(gate, 8, 1), 0);
      expect(deadline).toBeGreaterThan(before);
 -    expect(deadline - process.hrtime.bigint()).toBeLessThanOrEqual(5_000_000_000n);
-+    expect(deadline - clock.readProcessClockNs()).toBeLessThanOrEqual(5_000_000_000n);
++    expect(deadline - readProcessClockNs()).toBeLessThanOrEqual(5_000_000_000n);
      expect(wait.mock.calls[0]?.[3]).toBeGreaterThan(0);
      expect(wait.mock.calls[0]?.[3]).toBeLessThanOrEqual(5_000);
    } finally {
@@ -372,35 +177,57 @@ index 4083fc00172309c93dfe97c703600bde1d793ed6..03b0d6d968188b1b3d16e8ffaee3c6ec
    }
  });
 +
-+test("revokes the requested gate when the next clock read fails", async () => {
-+  const gate = createSqliteReclamationCommitGate();
-+  const spy = vi.spyOn(clock, "readProcessClockNs");
-+  try {
-+    await withSqliteReclamationAuthorization(
-+      gate,
-+      "proof.sqlite",
-+      () => {},
-+      async (authorize) => {
-+        expect(() =>
-+          waitForSqliteReclamationCommit(gate, () => {
-+            spy.mockImplementationOnce(() => {
-+              throw new Error("clock unavailable");
-+            });
-+          }),
-+        ).toThrow("clock unavailable");
-+        expect(authorize).toThrow("checkpoint expired");
-+        expect(Atomics.load(new Int32Array(gate), 0)).toBe(2);
-+      },
-+    );
-+  } finally {
-+    spy.mockRestore();
-+  }
-+});
++test.each(["request", "wait"])(
++  "withdraws a pending commit if the worker's %s throws",
++  async (step) => {
++    const gate = createSqliteReclamationCommitGate();
++    const failure = new Error("worker stopped waiting");
++    const fail = () => {
++      throw failure;
++    };
++    const wait = vi.spyOn(Atomics, "wait").mockImplementationOnce(fail);
++    try {
++      await withSqliteReclamationAuthorization(
++        gate,
++        "proof.sqlite",
++        () => {},
++        async (authorize) => {
++          const request = step === "request" ? fail : () => {};
++          expect(() => waitForSqliteReclamationCommit(gate, request)).toThrow(failure);
++          expect(wait).toHaveBeenCalledTimes(step === "request" ? 0 : 1);
++          expect(authorize).toThrow("checkpoint expired");
++        },
++      );
++    } finally {
++      wait.mockRestore();
++    }
++  },
++);
 diff --git a/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts b/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
-index 4eeedc59e63181c0674130e868f6e9769b84f163..2a276878adeb51c98652b5b0faf5fedf718d2e92 100644
+index 4eeedc59e63181c0674130e868f6e9769b84f163..7a0c413dd156515e084cb72d6a4df154d15da619 100644
 --- a/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
 +++ b/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
-@@ -113,13 +113,19 @@ export function waitForSqliteReclamationCommit(
+@@ -28,6 +28,8 @@ export function createSqliteReclamationCommitGate(deadlineNs?: bigint): SharedAr
+ 
+ export class SqliteReclamationRequestRefusedError extends Error {}
+ 
++export class SqliteReclamationCommitNotPendingError extends Error {}
++
+ export async function withSqliteReclamationAuthorization<T>(
+   buffer: SharedArrayBuffer,
+   database: EngineConnection | string,
+@@ -54,7 +56,9 @@ export async function withSqliteReclamationAuthorization<T>(
+           throw new Error("SQLite session reclamation commit checkpoint expired");
+         }
+         if (Atomics.compareExchange(shared, 0, REQUESTED, COMMITTING) !== REQUESTED) {
+-          throw new Error("SQLite session reclamation commit checkpoint expired");
++          throw new SqliteReclamationCommitNotPendingError(
++            "SQLite session reclamation commit checkpoint expired",
++          );
+         }
+         Atomics.notify(shared, 0);
+       });
+@@ -113,13 +117,18 @@ export function waitForSqliteReclamationCommit(
    if (Atomics.compareExchange(shared, 0, WAITING, REQUESTED) !== WAITING) {
      throw new SqliteReclamationRequestRefusedError("SQLite session reclamation commit was revoked");
    }
@@ -420,7 +247,6 @@ index 4eeedc59e63181c0674130e868f6e9769b84f163..2a276878adeb51c98652b5b0faf5fedf
 +      Math.max(0, Number(deadline - readProcessClockNs()) / 1_000_000),
 +    );
 +  } catch (error) {
-+    // A delayed owner must not authorize a worker that has already left.
 +    rejectCommit(shared);
 +    throw error;
 +  }
@@ -428,12 +254,12 @@ index 4eeedc59e63181c0674130e868f6e9769b84f163..2a276878adeb51c98652b5b0faf5fedf
      rejectCommit(shared);
      throw new SqliteReclamationRequestRefusedError(
 diff --git a/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts b/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
-index 2842b8a55b93949c275330c42c4918c3b68e0cec..a479edaa1d2c40d2cd9c022fb96cf4800a5c13fb 100644
+index 2842b8a55b93949c275330c42c4918c3b68e0cec..cefb307a3a47a61b606e8b79dbcf160df5c68f0f 100644
 --- a/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
 +++ b/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
 @@ -1,4 +1,5 @@
  import { afterEach, expect, it, vi } from "vitest";
-+import * as clock from "../../infra/process-clock.js";
++import { readProcessClockNs } from "../../infra/process-clock.js";
  import { createDeferredCore } from "../../shared/deferred.js";
  import { waitForSqliteReclamationCommit } from "./session-accessor.sqlite-reclamation-commit.js";
  import {
@@ -442,10 +268,74 @@ index 2842b8a55b93949c275330c42c4918c3b68e0cec..a479edaa1d2c40d2cd9c022fb96cf480
      const release = createDeferredCore();
      const caller = new AbortController();
 -    const deadline = process.hrtime.bigint() + 1_000_000_000n;
-+    const deadline = clock.readProcessClockNs() + 1_000_000_000n;
++    const deadline = readProcessClockNs() + 1_000_000_000n;
      const callerReason = new Error("caller cancelled the mutation");
      const operation = withSqliteMutationWorkerLifetime(
        { agentId: "main", path: "/synthetic/agent.sqlite", env: {}, commitDeadlineNs: deadline },
+diff --git a/src/config/sessions/session-accessor.sqlite-worker-request.ts b/src/config/sessions/session-accessor.sqlite-worker-request.ts
+index 06d12123122222a040b08f7772ea970278e0baa3..9fe00e648b01d6418c68c2e1555931676ffdae03 100644
+--- a/src/config/sessions/session-accessor.sqlite-worker-request.ts
++++ b/src/config/sessions/session-accessor.sqlite-worker-request.ts
+@@ -38,6 +38,7 @@ import type { SqliteSessionReclamationAdmissionDiagnostics } from "./session-acc
+ import {
+   createSqliteReclamationCommitGate,
+   revokeSqliteReclamationCommit,
++  SqliteReclamationCommitNotPendingError,
+ } from "./session-accessor.sqlite-reclamation-commit.js";
+ import {
+   observeSqliteMutationWorkerEnd,
+@@ -232,6 +233,12 @@ export function runSqliteMutationWorkerRequest<Result>(params: {
+     let validation: OpenClawAgentDatabaseValidation | undefined;
+     let workerError: Error | undefined;
+     let transportError: Error | undefined;
++    // A queued commit request can outlive the worker's wait. Its failed gate transition
++    // is secondary to the worker's actual failure. Keep genuine owner refusals first.
++    const requestFailure = () =>
++      workerError instanceof SqliteReclamationCommitNotPendingError
++        ? (transportError ?? workerError)
++        : (workerError ?? transportError);
+     let admission:
+       | {
+           released: Deferred;
+@@ -245,7 +252,7 @@ export function runSqliteMutationWorkerRequest<Result>(params: {
+     const terminate = () => {
+       void terminateSqliteMutationWorker(transport).catch((failure: unknown) => {
+         workerError = new AggregateError(
+-          [workerError ?? transportError, failure].filter((error) => error !== undefined),
++          [requestFailure(), failure].filter((error) => error !== undefined),
+           "SQLite mutation Worker termination failed",
+           { cause: failure },
+         );
+@@ -272,9 +279,7 @@ export function runSqliteMutationWorkerRequest<Result>(params: {
+       settlement.resolve({
+         kind: "unknown",
+         error:
+-          workerError ??
+-          transportError ??
+-          new Error("SQLite reclamation ended without a settlement receipt"),
++          requestFailure() ?? new Error("SQLite reclamation ended without a settlement receipt"),
+       });
+       if (admission) {
+         admission.diagnostics.releaseCause = code === undefined ? "worker-release" : "worker-exit";
+@@ -286,7 +291,7 @@ export function runSqliteMutationWorkerRequest<Result>(params: {
+       worker.off("messageerror", messageError);
+       void Promise.all(admissionTasks)
+         .then(() => {
+-          const failure = workerError ?? transportError ?? params.getFailure?.();
++          const failure = requestFailure() ?? params.getFailure?.();
+           if (failure) {
+             reject(settledRefusal ? new SqliteMutationWorkerSettledRefusal(failure) : failure);
+           } else if (code !== undefined && code !== 0) {
+diff --git a/src/entry.ts b/src/entry.ts
+index 3745e5a670213760bab9030a5c68d47f2a9ef9f5..62542d8028a1213e2749934aacfdb652000c0045 100644
+--- a/src/entry.ts
++++ b/src/entry.ts
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env node
++import "./infra/process-clock.js";
+ import process from "node:process";
+ import { fileURLToPath } from "node:url";
+ import { format } from "node:util";
 diff --git a/src/gateway/github-publication-source.ts b/src/gateway/github-publication-source.ts
 index e498221c21aa02da02fb81bba7aa18fa8d5f6724..7f7fef8839f9573fc9c207299e0f957afb7927c2 100644
 --- a/src/gateway/github-publication-source.ts
@@ -468,6 +358,277 @@ index e498221c21aa02da02fb81bba7aa18fa8d5f6724..7f7fef8839f9573fc9c207299e0f957a
        })(operation);
      }) satisfies SqliteWorkerAdmissionFactory,
    };
+diff --git a/src/infra/bun-linux-process-clock.ts b/src/infra/bun-linux-process-clock.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c535496c71d94735986c1d4a2dcb46c1ffd6eaf8
+--- /dev/null
++++ b/src/infra/bun-linux-process-clock.ts
+@@ -0,0 +1,57 @@
++import { createRequire } from "node:module";
++import { getEnvironmentData, isMainThread, setEnvironmentData } from "node:worker_threads";
++
++const key = "openclaw.bun.linux-process-clock.v1";
++
++function monotonicReader(): () => bigint {
++  // SAFETY: On Linux x64 clock_gettime writes two signed 64-bit longs to the caller's timespec.
++  const ffi = createRequire(import.meta.url)("bun:ffi") as {
++    dlopen(
++      path: string,
++      symbols: Record<string, { args: string[]; returns: string }>,
++    ): { symbols: { clock_gettime(id: number, time: BigInt64Array): number } };
++  };
++  const libc = ffi.dlopen("libc.so.6", {
++    clock_gettime: { args: ["i32", "ptr"], returns: "i32" },
++  });
++  const CLOCK_MONOTONIC = 1;
++  const time = new BigInt64Array(2);
++  return () => {
++    if (libc.symbols.clock_gettime(CLOCK_MONOTONIC, time) !== 0) {
++      throw new Error("Cannot read CLOCK_MONOTONIC for Bun workers");
++    }
++    return time[0]! * 1_000_000_000n + time[1]!;
++  };
++}
++
++export function selectBunLinuxProcessClock(): (() => bigint) | undefined {
++  if (process.platform !== "linux" || process.arch !== "x64") {
++    return undefined;
++  }
++  const inherited: unknown = getEnvironmentData(key);
++  if (inherited === "wall") {
++    return undefined;
++  }
++  const owner = isMainThread && inherited === undefined;
++  if (!owner && inherited !== "monotonic") {
++    return () => {
++      throw new Error("Bun worker did not inherit a process clock");
++    };
++  }
++  try {
++    const read = monotonicReader();
++    read();
++    if (owner) {
++      setEnvironmentData(key, "monotonic");
++    }
++    return read;
++  } catch (cause) {
++    if (!owner) {
++      return () => {
++        throw new Error("Inherited CLOCK_MONOTONIC is unavailable", { cause });
++      };
++    }
++    setEnvironmentData(key, "wall");
++    return undefined;
++  }
++}
+diff --git a/src/infra/process-clock-linux.bun.test-support.ts b/src/infra/process-clock-linux.bun.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fd1675a213188df71eb4e401373633ee767fd68
+--- /dev/null
++++ b/src/infra/process-clock-linux.bun.test-support.ts
+@@ -0,0 +1,117 @@
++import assert from "node:assert/strict";
++import { once } from "node:events";
++import { createRequire } from "node:module";
++import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
++import bunPin from "../../scripts/lib/openclaw-bun.json" with { type: "json" };
++
++const host: object = globalThis;
++const runtime = "Bun" in host ? host.Bun : undefined;
++if (
++  process.platform !== "linux" ||
++  process.arch !== "x64" ||
++  !runtime ||
++  typeof runtime !== "object" ||
++  !("revision" in runtime) ||
++  runtime.revision === bunPin.commit
++) {
++  process.exit(0);
++}
++
++let wallMs = 10_000;
++Date.now = () => wallMs;
++
++function loadFfi() {
++  try {
++    return createRequire(import.meta.url)("bun:ffi") as {
++      dlopen(
++        path: string,
++        symbols: Record<string, { args: string[]; returns: string }>,
++      ): {
++        symbols: { clock_gettime(id: number, time: BigInt64Array): number };
++        close(): void;
++      };
++    };
++  } catch {
++    return undefined;
++  }
++}
++
++function canReadMonotonicClock() {
++  try {
++    const libc = loadFfi()?.dlopen("libc.so.6", {
++      clock_gettime: { args: ["i32", "ptr"], returns: "i32" },
++    });
++    if (!libc) {
++      return false;
++    }
++    try {
++      return libc.symbols.clock_gettime(1, new BigInt64Array(2)) === 0;
++    } finally {
++      libc.close();
++    }
++  } catch {
++    return false;
++  }
++}
++
++function blockLibc() {
++  const ffi = loadFfi();
++  if (ffi) {
++    ffi.dlopen = () => {
++      throw new Error("simulated unavailable libc");
++    };
++  }
++}
++
++async function sampleWorker(mode: string) {
++  const worker = new Worker(new URL(import.meta.url), { workerData: mode });
++  try {
++    const [value]: unknown[] = await once(worker, "message");
++    return value;
++  } finally {
++    await worker.terminate();
++  }
++}
++
++if (!isMainThread) {
++  if (workerData === "blocked") {
++    blockLibc();
++  }
++  const clock = await import("./process-clock.js");
++  if (workerData === "blocked" || workerData === "early") {
++    const reason = workerData === "early" ? /did not inherit/ : /Inherited CLOCK_MONOTONIC/;
++    assert.throws(clock.readProcessClockNs, reason);
++    assert.throws(clock.readProcessTimeMs, reason);
++    parentPort!.postMessage("refused", []);
++  } else {
++    parentPort!.postMessage({ ns: clock.readProcessClockNs(), ms: clock.readProcessTimeMs() }, []);
++  }
++} else if (process.argv.includes("without-libc") || !canReadMonotonicClock()) {
++  assert.equal(await sampleWorker("early"), "refused");
++  if (process.argv.includes("without-libc")) {
++    blockLibc();
++  }
++  const clock = await import("./process-clock.js");
++  assert.equal(clock.readProcessClockNs(), 10_000_000_000n);
++  const observed = await sampleWorker("fallback");
++  assert.ok(observed && typeof observed === "object" && "ns" in observed);
++  assert.equal(observed.ns, 10_000_000_000n);
++} else {
++  const clock = await import("./process-clock.js");
++  const lower = clock.readProcessClockNs();
++  const lowerMs = clock.readProcessTimeMs();
++  clock.readProcessClockNs();
++  const observed = await sampleWorker("later");
++  assert.ok(
++    observed &&
++      typeof observed === "object" &&
++      "ns" in observed &&
++      typeof observed.ns === "bigint" &&
++      "ms" in observed &&
++      typeof observed.ms === "number",
++  );
++  wallMs -= 5_000;
++  assert.ok(lower < observed.ns && observed.ns < clock.readProcessClockNs(), "checkpoint ordering");
++  assert.ok(lowerMs < observed.ms && observed.ms < clock.readProcessTimeMs(), "worker timing");
++  assert.equal(await sampleWorker("blocked"), "refused");
++}
+diff --git a/src/infra/process-clock.bun.test.ts b/src/infra/process-clock.bun.test.ts
+index e9da3391ee7421c1d511a577447c4ba388b409c9..717afc9abef46df3b64a5e00ae58b7f088a03d07 100644
+--- a/src/infra/process-clock.bun.test.ts
++++ b/src/infra/process-clock.bun.test.ts
+@@ -7,11 +7,24 @@ const temp = useAutoCleanupTempDirTracker(afterEach);
+ 
+ it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1").each([
+   ["gives every Bun thread the same process clock", "./process-clock.bun.test-support.ts"],
++  [
++    "keeps SQLite admission deadlines when the wall clock moves forward or backward",
++    "./sqlite-worker-deadline.bun.test-support.ts",
++  ],
+   [
+     "expires cross-store writes after delayed Bun worker startup without losing settlement",
+     "./sqlite-source-fence.bun.test-support.ts",
+   ],
+-])("%s", (_name, fixture) => {
++  [
++    "orders stock Bun checkpoints across a Linux clock correction",
++    "./process-clock-linux.bun.test-support.ts",
++  ],
++  [
++    "keeps the selected epoch without Linux FFI",
++    "./process-clock-linux.bun.test-support.ts",
++    "without-libc",
++  ],
++])("%s", (_name, fixture, mode?: string) => {
+   const home = temp.make("process-clock-bun-");
+   const result = spawnSync(
+     process.env.BUN_BIN ?? "bun",
+@@ -20,6 +33,7 @@ it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1").each([
+       "--conditions=openclaw-custom",
+       fileURLToPath(new URL(fixture, import.meta.url)),
+       home,
++      ...(mode ? [mode] : []),
+     ],
+     {
+       cwd: process.cwd(),
+diff --git a/src/infra/process-clock.ts b/src/infra/process-clock.ts
+index 6c51b36addd82b96183f158ef31b471f646a98c7..997a502e489ecfabef59b1483d10a2f6b2abe7ce 100644
+--- a/src/infra/process-clock.ts
++++ b/src/infra/process-clock.ts
+@@ -1,5 +1,7 @@
++import { selectBunLinuxProcessClock } from "./bun-linux-process-clock.js";
++
+ // Stock Bun (including 1.4.4) restarts hrtime and performance.now in each worker.
+-// Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
++// Only the verified fork in scripts/lib/openclaw-bun.json shares native clocks across Bun workers.
+ function hasSharedBunClock(runtime: unknown): boolean {
+   if (typeof runtime !== "object" || runtime === null || !("Bun" in runtime)) {
+     return false;
+@@ -14,14 +16,22 @@ function hasSharedBunClock(runtime: unknown): boolean {
+ }
+ 
+ const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
++const readLinuxNs = threadsShareHostClock ? undefined : selectBunLinuxProcessClock();
+ const hostClock = process.hrtime;
+ const readWallMs = Date.now;
+ let wallMs = 0;
+ let tick = 0n;
+ 
++export function readLocalElapsedNs(): bigint {
++  return hostClock.bigint();
++}
++
+ export function readProcessClockNs(): bigint {
+   if (threadsShareHostClock) {
+-    return hostClock.bigint();
++    return readLocalElapsedNs();
++  }
++  if (readLinuxNs) {
++    return readLinuxNs();
+   }
+   const now = readWallMs();
+   tick = now === wallMs ? tick + 1n : 0n;
+@@ -33,6 +43,9 @@ const MAX_CLOCK_DRIFT_MS = 2;
+ let offsetMs = 0;
+ 
+ export function readProcessTimeMs(): number {
++  if (readLinuxNs) {
++    return Number(readLinuxNs()) / 1_000_000;
++  }
+   const threadMs = performance.now();
+   if (threadsShareHostClock) {
+     return threadMs;
 diff --git a/src/infra/sqlite-source-fence-admission.ts b/src/infra/sqlite-source-fence-admission.ts
 index 8c7370c2cf366708a76c81de3aa0b5910860953b..1a8a0ca6b0b2826654515cadef759f87c708a900 100644
 --- a/src/infra/sqlite-source-fence-admission.ts
@@ -632,39 +793,68 @@ index b3f1d55216171f19606110d74c5bf877fb9624f9..e0ed4e3707e6cae1a26f25868ccb4321
      if (remainingMs <= 0) {
        throw new SqliteDatabaseAdmissionTimeoutError();
      }
+diff --git a/src/infra/sqlite-worker-deadline.bun.test-support.ts b/src/infra/sqlite-worker-deadline.bun.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8be73feab11d848cd4254cf1a2124360a1c497fb
+--- /dev/null
++++ b/src/infra/sqlite-worker-deadline.bun.test-support.ts
+@@ -0,0 +1,31 @@
++import assert from "node:assert/strict";
++
++let elapsedMs = 0;
++let wallMs = 10_000;
++Date.now = () => wallMs;
++process.hrtime.bigint = () => BigInt(elapsedMs) * 1_000_000n;
++const { readSqliteWorkerAdmissionDecision } = await import("./sqlite-worker-contract.js");
++
++function request() {
++  const admission = readSqliteWorkerAdmissionDecision({
++    stage: "commit",
++    deadlineMs: 1_000,
++    decision: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
++  });
++  assert.ok(admission);
++  return admission;
++}
++
++const forward = request();
++const backward = request();
++wallMs += 5_000;
++elapsedMs = 999;
++const expiredEarly = forward.expired();
++wallMs -= 10_000;
++elapsedMs = 1_000;
++const expiredAtDeadline = backward.expired();
++assert.deepEqual(
++  { expiredEarly, expiredAtDeadline },
++  { expiredEarly: false, expiredAtDeadline: true },
++);
++assert.notEqual(Atomics.compareExchange(backward.decision, 0, 0, 1), 0);
 diff --git a/src/infra/sqlite-worker-operation-admission.timeout.test.ts b/src/infra/sqlite-worker-operation-admission.timeout.test.ts
-index dc7433080e2fa26f1c84fa387972e3b5ead8423d..7cde52dd7832a7789e7d6ca84a98d7a1b5d1814d 100644
+index dc7433080e2fa26f1c84fa387972e3b5ead8423d..9720f39cc25f1226bc77d39eb6401c5973700df9 100644
 --- a/src/infra/sqlite-worker-operation-admission.timeout.test.ts
 +++ b/src/infra/sqlite-worker-operation-admission.timeout.test.ts
-@@ -2,6 +2,7 @@ import path from "node:path";
- import { DatabaseSync } from "node:sqlite";
- import { afterEach, expect, it, onTestFinished, vi } from "vitest";
- import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+import * as clock from "./process-clock.js";
- import { withSqlitePostCommitPublications } from "./sqlite-post-commit.js";
- import { runSqliteImmediateTransactionSync } from "./sqlite-transaction.js";
- import {
-@@ -214,3 +215,18 @@ it.each(["fake timers", "thread origin"] as const)(
+@@ -214,3 +214,18 @@ it.each(["fake timers", "thread origin"] as const)(
      }
    },
  );
 +
-+it("withdraws a posted request on a clock failure before a delayed grant", () => {
-+  const { admission, admit, request } = admissionFixture();
-+  const post = vi.spyOn(admission.port, "postMessage");
-+  vi.spyOn(clock, "readLocalElapsedNs")
-+    .mockReturnValueOnce(1n)
-+    .mockImplementationOnce(() => {
-+      throw new Error("clock unavailable");
-+    });
-+  expect(() => request("commit")).toThrow("clock unavailable");
-+  expect(post).toHaveBeenCalledOnce();
++it("withdraws a posted commit request if the worker wait throws", () => {
++  const { admission, admit, database, write } = writerFixture();
++  const failure = new Error("worker stopped waiting");
++  vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
++    throw failure;
++  });
++  expect(() =>
++    write(() => requestSqliteWorkerOperationAdmission({ stage: "commit", facts: undefined })),
++  ).toThrow(failure);
++  expect(database.prepare("SELECT * FROM proof").all()).toEqual([]);
 +  admission.service();
 +  expect(admit).not.toHaveBeenCalled();
 +  expect(admission.failure).toBeUndefined();
 +});
 diff --git a/src/infra/sqlite-writer-admission-client.ts b/src/infra/sqlite-writer-admission-client.ts
-index ecd414f7da8481389009da4eb81e4871ce9f718e..42b741bcad45189aa23a704fd3c194d672d28a35 100644
+index ecd414f7da8481389009da4eb81e4871ce9f718e..cfcca650971b8712c65cce32c6630be768ee89b3 100644
 --- a/src/infra/sqlite-writer-admission-client.ts
 +++ b/src/infra/sqlite-writer-admission-client.ts
 @@ -2,7 +2,7 @@ import { MessagePort, type Transferable } from "node:worker_threads";
@@ -685,7 +875,7 @@ index ecd414f7da8481389009da4eb81e4871ce9f718e..42b741bcad45189aa23a704fd3c194d6
    scope.port.postMessage(
      {
        ...request,
-@@ -84,14 +84,20 @@ export function requestSqliteWorkerOperationAdmission(
+@@ -84,14 +84,19 @@ export function requestSqliteWorkerOperationAdmission(
      },
      transferList,
    );
@@ -707,9 +897,18 @@ index ecd414f7da8481389009da4eb81e4871ce9f718e..42b741bcad45189aa23a704fd3c194d6
 +      }
      }
 +  } catch (error) {
-+    // Withdraw only an outstanding request. Never overwrite a host decision.
 +    Atomics.compareExchange(decision, 0, REQUESTED, TIMED_OUT);
 +    throw error;
    }
    const timing = currentSqliteOperationTiming();
    if (timing) {
+diff --git a/src/infra/worker-cpu.ts b/src/infra/worker-cpu.ts
+index cc28d2275e62b8a6442989ae1d20e278deef7def..3293d8e3a7763d757bc045c01272ee579e59ba6b 100644
+--- a/src/infra/worker-cpu.ts
++++ b/src/infra/worker-cpu.ts
+@@ -1,4 +1,5 @@
+ import "../../worker-heap-flag.mjs";
++import "./process-clock.js";
+ import { channel } from "node:diagnostics_channel";
+ import { isMainThread, MessagePort, receiveMessageOnPort, Worker } from "node:worker_threads";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";

@@ -37,6 +37,32 @@ func SameGuestImages(a, b map[string]any) bool {
 	second, peer := GuestImageRefs(b)
 	return first != "" && edge != "" && first == second && edge == peer && sourceSHAPattern.MatchString(asString(a["openclawSourceSha"])) && a["openclawSourceSha"] == b["openclawSourceSha"]
 }
+
+func hasEphemeralHome(root *platformstate.GatewayRoot) bool {
+	return root != nil && root.Allocation != nil && ptrIntValue(root.Allocation.EphemeralHomeGiB) > 0
+}
+
+// EphemeralHomeReturn reports whether a move returns an ephemeral-home isolated
+// builder to a shared gateway. Ephemeral-home pods cannot upgrade in place
+// without wiping their emptyDir home, so live return cannot wait for the
+// builder to catch up to a newer shared release.
+func EphemeralHomeReturn(source, target platformstate.GatewayRoot) bool {
+	return source.GatewayClass == "isolated" &&
+		target.GatewayClass == "shared" &&
+		hasEphemeralHome(&source)
+}
+
+// ReturnReleasesCompatible reports whether a live builder return from source to
+// target may run across the two desired release payloads. Persistent builders
+// must match the shared target's guest images and OpenClaw source so they
+// upgrade while active; ephemeral-home builders cannot upgrade in place and
+// require only that both endpoints carry verified guest images.
+func ReturnReleasesCompatible(source, target platformstate.GatewayRoot, from, to map[string]any) bool {
+	if SameGuestImages(from, to) {
+		return true
+	}
+	return EphemeralHomeReturn(source, target) && SameGuestImages(from, from) && SameGuestImages(to, to)
+}
 func ParkedCandidate(root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, uid string) bool {
 	return owner != nil && uid != "" && owner.UID == uid && root != nil && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) == uid && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && root.Allocation.Kind == "disposable-builder" && root.Allocation.ClaimedByUID == uid && (owner.Home.HomeArchive == nil || owner.Home.HomeArchive["phase"] == "restored")
 }

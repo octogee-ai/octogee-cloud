@@ -422,12 +422,24 @@ An installation without a pin uses its configured family. Retained disks, checkp
 After acceptance, publish the image by assigning that exact image to the
 `octogee-computer` family of the project the VMs boot from, the
 `imageFamily` in the platform chart's `global.computer.vmSpec`. Existing boot
-disks do not change when a family advances; the fleet controller moves a
-stopped VM to the current image on its next boot. To replace a VM at once,
-call the Admin API's `POST /api/admin/gateways/<gateway-id>/vm/replace`; the
+disks do not change when a family advances, and a stopped VM starts again
+from its own boot disk. A VM gets the current image when it is replaced: call
+the Admin API's `POST /api/admin/gateways/<gateway-id>/vm/replace`; the
 replacement checkpoints the home and restores it onto the new VM. Enlarge a
 boot disk and cold-start the VM to apply the new capacity; a suspended VM does
 not run `octo-grow-root` until a cold boot.
+
+A parked VM whose user is served by a Shared gateway can be rebuilt from its
+home disk, also after a failed update or retirement. Call
+`POST /api/admin/users/<uid>/vm/replace` with
+`{"force": true, "acceptBootDataLoss": true}`. The request ends a background
+update of that VM, powers the VM off, deletes it with its boot disk, keeps the
+home disk and retires the VM's gateway, including a retirement that failed
+earlier. The user's next start creates a gateway and a VM from the current
+image and attaches the home disk. Everything outside the home disk is lost,
+along with whatever a suspended VM held in memory. The request is refused, and
+changes nothing, while a move, restore, reset or erasure of that user is
+unfinished, or while the home still has an archive.
 
 `test.sh --smoke` is the shorter check: boot health and the identities of the
 preloaded images, without the UI or the stop and start. Both forms first

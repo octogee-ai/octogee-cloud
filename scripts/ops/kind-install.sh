@@ -484,18 +484,23 @@ prepare_infrastructure() {
 }
 
 warm_gateway_images() {
-  local node image digest
+  local node image digest pids=()
   local images=(octogee-gateway)
   if [[ "$OCTOGEE_KIND_FRESH_SMOKE" != shared ]]; then images+=(octogee-gateway-builder); fi
   node="$(kind get nodes --name "$NAME")"
   for image in "${images[@]}"; do
     digest="$(node -p 'require(process.argv[1]).images[process.argv[2]] || ""' "$STATE/digests.json" "$image")"
     [[ -n "$digest" ]] || continue
-    # Use the node's own registry mirror and immutable image. Kubelet can
-    # still pull on demand if the speculative request fails.
-    timeout 45 docker exec "$node" crictl pull "$IMAGE_PREFIX$image@$digest" >/dev/null \
-      || printf 'Leaving %s to kubelet for an on-demand pull\n' "$image" >&2
+    # Pull gateway images concurrently with headroom for the ~3 GB builder image;
+    # kubelet can still pull on demand if the speculative request fails.
+    (
+      timeout 180 docker exec "$node" crictl pull "$IMAGE_PREFIX$image@$digest" >/dev/null \
+        || printf 'Leaving %s to kubelet for an on-demand pull\n' "$image" >&2
+    ) &
+    pids+=($!)
   done
+  local pid
+  for pid in "${pids[@]}"; do wait "$pid" || true; done
 }
 
 up() {

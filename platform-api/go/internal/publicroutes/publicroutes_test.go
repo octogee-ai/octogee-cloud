@@ -212,7 +212,7 @@ func TestFeaturesHandler(t *testing.T) {
 	slug := "alice"
 	store.users["admin-1"] = &platformstate.PlatformUserRecord{UID: "admin-1", Slug: &slug}
 	store.users["user-1"] = &platformstate.PlatformUserRecord{UID: "user-1", Slug: &slug}
-	policy := NewFeaturePolicy(NewStaticFeatureFlagProvider([]FeatureFlagKey{FlagVoiceTalk}), time.Second, nil)
+	policy := NewFeaturePolicy(NewStaticFeatureFlagProvider([]FeatureFlagKey{FlagVoiceTalk, "release-repo-setup"}), time.Second, nil)
 	h := NewFeaturesHandler(FeaturesDeps{
 		Policy:      policy,
 		VerifyToken: testVerifier(map[string]middleware.AuthUser{"adm": {UID: "admin-1", IsAdmin: true}, "usr": {UID: "user-1"}}),
@@ -247,6 +247,9 @@ func TestFeaturesHandler(t *testing.T) {
 	_ = json.Unmarshal(uRec.Body.Bytes(), &uBody)
 	if !uBody.Flags[string(FlagVoiceTalk)] || uBody.Flags[string(FlagProjectRepoSource)] {
 		t.Fatalf("unexpected non-admin flags %v", uBody.Flags)
+	}
+	if !uBody.Flags["release-repo-setup"] {
+		t.Fatalf("expected repository setup to be on, got %v", uBody.Flags)
 	}
 }
 

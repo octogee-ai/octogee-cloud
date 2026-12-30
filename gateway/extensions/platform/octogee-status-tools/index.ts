@@ -24,6 +24,11 @@ interface PluginConfig {
 
 interface ToolCtx {
   agentId?: unknown;
+  turnToken?: string;
+  nativeChannelId?: string;
+  turnId?: string;
+  runId?: string;
+  senderIsOwner?: boolean;
 }
 
 interface PluginRegisterApi {
@@ -60,6 +65,11 @@ export default definePluginEntry({
           try {
             const status = await fetchAgentUsageStatus({
               agentId,
+              turnToken: ctx.turnToken,
+              channelId: ctx.nativeChannelId,
+              turnId: ctx.turnId,
+              runId: ctx.runId,
+              senderIsOwner: ctx.senderIsOwner,
               brokerUrl: config.brokerUrl,
               tokenPath: config.tokenPath,
             });

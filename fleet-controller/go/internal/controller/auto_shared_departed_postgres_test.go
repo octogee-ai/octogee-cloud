@@ -20,8 +20,10 @@ import (
 
 // sharedPairFake holds the agents each gateway has registered. Like the real
 // gateway, it refuses an unmount that does not name every agent of the tenant.
+// Its target scheduler answers for the agents a request names, served or not.
 type sharedPairFake struct {
 	source, target                       []string
+	targetSchedule                       any
 	heldExport, otherCustomers, incoming []string
 	jobs, scratch                        []any
 	unmounted                            [][]string
@@ -30,6 +32,13 @@ type sharedPairFake struct {
 	runningSessions  int
 	loseUnmountReply bool
 	onUnmount        func()
+
+	readable                         []string
+	loseRestoreReply, loseReadRevoke bool
+	strayAgent                       string
+	// evicted names the gateway that let go of the import after binding its
+	// stores. It no longer lists the tenant and refuses a repeated restore.
+	evicted string
 }
 
 func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
@@ -42,7 +51,21 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 		}
 	}
 	f.d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": "postgres://fixture/agent", "OPENCLAW_AGENT_STORE_DSN": "postgres://fixture/agent"}
-	f.d.transcriptRead = func(_ context.Context, _ transcriptScope, _ bool, current func() error) error { return current() }
+	f.d.transcriptRead = func(_ context.Context, scope transcriptScope, allow bool, current func() error) error {
+		if err := current(); err != nil {
+			return err
+		}
+		if !allow && p.loseReadRevoke {
+			return errors.New("connection reset")
+		}
+		for _, a := range scope.handoff.Anchors {
+			p.readable = slices.DeleteFunc(p.readable, func(schema string) bool { return schema == a.Schema })
+			if allow {
+				p.readable = append(p.readable, a.Schema)
+			}
+		}
+		return nil
+	}
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
 		var b map[string]any
 		check(json.NewDecoder(req.Body).Decode(&b))
@@ -54,12 +77,14 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 		case "quiesce":
 			out["drained"], out["runningCount"] = p.runningSessions == 0, p.runningSessions
 		case "scheduler":
-			agents := p.target
-			if onSource {
-				agents = p.source
-				if b["phase"] == "export" && p.heldExport != nil {
-					agents = p.heldExport
+			var agents any = p.source
+			if !onSource {
+				if named, ok := b["agentIds"]; ok {
+					p.targetSchedule = named
 				}
+				agents = p.targetSchedule
+			} else if b["phase"] == "export" && p.heldExport != nil {
+				agents = p.heldExport
 			}
 			out["operationId"], out["phase"], out["drained"], out["agentIds"] = b["migrationId"], b["phase"], true, agents
 			if b["phase"] == "export" {
@@ -104,13 +129,28 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 				out["agentStoreErasure"] = scope
 			}
 		case "fleet-state":
+			if !onSource {
+				importing := []string{}
+				if path[2] != p.evicted && len(p.target) > 0 {
+					importing = append(importing, f.slug)
+				}
+				out = map[string]any{"gatewayId": path[2], "podUid": f.pods[1].UID, "startedAt": 1, "customers": []string{"neighbor"}, "migratingIn": importing, "status": "ready"}
+				break
+			}
 			customers := append([]string{"neighbor"}, p.otherCustomers...)
 			if len(p.source) > 0 {
 				customers = append(customers, f.slug)
 			}
 			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": append([]string{}, p.incoming...), "status": "ready"}
 		case "resume-restore":
-			p.restore(t, f, check)
+			if path[2] == p.evicted {
+				status, out = http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"}
+				break
+			}
+			p.restore(t, f, nestedMap(b, "snapshot"), check)
+			if p.loseRestoreReply {
+				return nil, errors.New("connection reset")
+			}
 			out["restored"] = true
 		case "verify":
 			out["ready"] = true
@@ -126,11 +166,18 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 	})
 }
 
-// restore mounts the agents the platform still registers and records the new
-// stores, as the receiving gateway and its broker do.
-func (p *sharedPairFake) restore(t *testing.T, f *autoSharedFixture, check func(error)) {
+// restore mounts the agents that the dispatched snapshot serves and replaces
+// the recorded stores with theirs, as the receiving gateway and its broker do.
+// An archived project keeps its agent but is not served. A repeated request
+// finds the stores bound and changes nothing. strayAgent makes the gateway
+// also bind a store for an agent that the source never held.
+func (p *sharedPairFake) restore(t *testing.T, f *autoSharedFixture, snapshot map[string]any, check func(error)) {
 	t.Helper()
 	ctx := t.Context()
+	op := f.mustOp(t)
+	if nestedMap(op.RestoreAttempt, "freshRuntimeStoreReceipt")["boundAt"] != nil {
+		return
+	}
 	rows, err := f.db.AgentStores.List(ctx, f.uid)
 	check(err)
 	raw, err := json.Marshal(rows)
@@ -140,15 +187,25 @@ func (p *sharedPairFake) restore(t *testing.T, f *autoSharedFixture, check func(
 	for _, row := range archived {
 		delete(row.(map[string]any), "revision")
 	}
+	unserved, _ := snapshot["archivedProjectIds"].([]any)
 	var anchors []any
 	next, at := f.epoch+1, f.now.UnixMilli()
-	for i, row := range rows {
-		store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: row.AgentID, GatewayID: &f.to, AssignmentEpoch: &next, Schema: row.Schema + "_new", StoreID: fmt.Sprintf("22222222-0000-0000-0000-%012d", i+1), RecordedAt: at}
+	bind := func(agent, schema string) {
+		store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &f.to, AssignmentEpoch: &next, Schema: schema + "_new", StoreID: fmt.Sprintf("22222222-0000-0000-0000-%012d", len(anchors)+1), RecordedAt: at}
 		check(f.db.AgentStores.Put(ctx, f.uid, store))
-		anchors = append(anchors, map[string]any{"agentId": store.AgentID, "schema": store.Schema, "storeId": store.StoreID})
-		p.target = append(p.target, row.AgentID)
+		anchors = append(anchors, map[string]any{"agentId": agent, "schema": store.Schema, "storeId": store.StoreID})
+		p.target = append(p.target, agent)
 	}
-	op := f.mustOp(t)
+	for _, row := range rows {
+		if slices.ContainsFunc(unserved, func(project any) bool { return row.AgentID == projectCoachID(f.slug, project.(string)) }) {
+			check(f.db.AgentStores.Delete(ctx, f.uid, row.AgentID))
+			continue
+		}
+		bind(row.AgentID, row.Schema)
+	}
+	if p.strayAgent != "" {
+		bind(p.strayAgent, "agent_stray")
+	}
 	attempt := maps.Clone(op.RestoreAttempt)
 	attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": f.pods[1].UID, "anchors": anchors, "state": nil, "auxiliary": []any{}, "sourceAnchors": archived, "roster": p.target, "reservedAt": at, "boundAt": at}
 	check(f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(op)))
@@ -177,10 +234,27 @@ func (f *autoSharedFixture) addProject(t *testing.T, project string) string {
 
 func (f *autoSharedFixture) addStore(t *testing.T, project string) string {
 	t.Helper()
-	id := "octogee-" + f.slug + "-proj-" + project + "-coach"
-	if err := errors.Join(
-		f.db.AgentStores.Put(t.Context(), f.uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: id, GatewayID: &f.from, AssignmentEpoch: &f.epoch, StoreID: "11111111-0000-0000-0000-000000000002", Schema: "agent_resil_" + project, RecordedAt: 1}),
-	); err != nil {
+	id := projectCoachID(f.slug, project)
+	rows, err := f.db.AgentStores.List(t.Context(), f.uid)
+	if err == nil {
+		err = f.db.AgentStores.Put(t.Context(), f.uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: id, GatewayID: &f.from, AssignmentEpoch: &f.epoch, StoreID: fmt.Sprintf("11111111-0000-0000-0000-%012d", len(rows)+1), Schema: "agent_resil_" + project, RecordedAt: 1})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// addArchivedProject adds a project that was archived after its agent had
+// worked: the agent keeps its store, and no gateway serves it.
+func (f *autoSharedFixture) addArchivedProject(t *testing.T, project string) string {
+	t.Helper()
+	id := f.addProject(t, project)
+	row, err := f.db.Workspaces.GetProject(t.Context(), f.slug, project)
+	if err == nil {
+		err = f.db.Workspaces.PatchProject(t.Context(), f.slug, project, map[string]any{"commercialLifecycleStatus": "archived"}, row.Revision)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -827,14 +901,7 @@ func projectCoaches(slug string, count int) []string {
 func TestPostgresSharedMoveCountsArchivedAgentsInUnmountLimit(t *testing.T) {
 	t.Parallel()
 	f := newAutoSharedFixture(t, "quiescing")
-	f.addProject(t, "archived")
-	project, err := f.db.Workspaces.GetProject(t.Context(), f.slug, "archived")
-	if err == nil {
-		err = f.db.Workspaces.PatchProject(t.Context(), f.slug, "archived", map[string]any{"status": "archived"}, project.Revision)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.addArchivedProject(t, "archived")
 	source := append([]string{f.agent, goneCoach}, f.registerProjects(t, maxSharedAgents-2)...)
 	p := &sharedPairFake{source: source, jobs: []any{}, scratch: []any{}}
 	p.attach(t, f)
