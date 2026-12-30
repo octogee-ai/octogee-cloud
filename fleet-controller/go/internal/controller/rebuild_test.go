@@ -27,7 +27,7 @@ import (
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
 	t.Run("paused-candidate", func(t *testing.T) { testPausedRebuildCandidate(t, d) })
-	for _, name := range []string{"native", "wake", "rollback", "recreate"} {
+	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
@@ -143,6 +143,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
+	if mode == "late-report" {
+		uid, slug, id, srcID, vmID, home = "u-late", "late", "gw-late", "767657", "71611", "71612"
+	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
 	}
@@ -421,6 +424,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			}
 			if b["phase"] == "activate" {
 				activated = true
+				if mode == "native" {
+					// An ordinary allocated report can race the activation acknowledgment.
+					reportAllocatedStores(t, db, uid)
+				}
 			}
 		case "unmount":
 			a := nestedMap(b, "agentStoreErasure")
@@ -503,6 +510,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			gen, epoch := 2, 4
 			fresh := map[string]any{"agentId": agent, "storeId": "12345678-1234-1234-1234-000000009900", "schema": "agent_test_rebuild"}
 			state := map[string]any{"storeId": "12345678-1234-1234-1234-000000009901", "schema": "gateway_test_rebuild"}
+			if mode == "late-report" {
+				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009920", "12345678-1234-1234-1234-000000009921"
+				fresh["schema"], state["schema"] = "agent_test_late", "gateway_test_late"
+			}
 			if shared {
 				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009910", "12345678-1234-1234-1234-000000009911"
 				fresh["schema"], state["schema"] = "agent_test_wake", "gateway_test_wake"
@@ -586,12 +597,38 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
+	if mode == "late-report" {
+		// Cover the second ordering: the ordinary report arrives after
+		// the serving milestone, before the scheduler is released.
+		for _, phase := range []string{"restored", "staged", "acknowledged", "activated", "serving"} {
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != phase {
+				t.Fatalf("expected %s, got %v", phase, journal.Output)
+			}
+			if phase == "restored" {
+				rejectStoreChange(t, d, uid, *journal, func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = nil })
+			}
+		}
+		reportAllocatedStores(t, db, uid)
+		wrong := 9
+		for name, change := range map[string]func(*platformstate.AgentStoreRecord){
+			"epoch":      func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = &wrong },
+			"generation": func(row *platformstate.AgentStoreRecord) { row.Generation = &wrong },
+			"schema":     func(row *platformstate.AgentStoreRecord) { row.Schema += "_other" },
+			"store":      func(row *platformstate.AgentStoreRecord) { row.StoreID = "12345678-1234-1234-1234-000000009999" },
+			"stale":      func(row *platformstate.AgentStoreRecord) { row.RecordedAt-- },
+		} {
+			t.Run(name, func(t *testing.T) { rejectStoreChange(t, d, uid, *journal, change) })
+		}
+	}
 	if err := d.advanceOperation(ctx, *journal); err != nil {
 		t.Fatalf("complete rebuild in single tick: %v", err)
 	}
 	journal, err = db.Journal.GetOperation(ctx, opID)
 	check(err)
-	if journal.Output["phase"] != "complete" {
+	if journal.Output["phase"] != "complete" || journal.SchedulerHandoffReleased == nil || !*journal.SchedulerHandoffReleased {
 		t.Fatalf("got %v wanted complete", journal.Output)
 	}
 	owner, err := db.Users.Get(ctx, uid)
@@ -745,4 +782,39 @@ func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, o
 	m.state = compute.VmDescription{ID: m.vmID, Name: opts.Name, Zone: zones[0], InternalIP: "10.1.2.7", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 	m.home = map[string]any{"projectId": "project", "zone": zones[0], "name": opts.Name + "-home", "id": m.homeID, "source": "projects/project/zones/zone/disks/" + opts.Name + "-home", "diskType": "pd-balanced", "sizeGb": 30}
 	return &m.state, nil
+}
+
+func reportAllocatedStores(t *testing.T, db *platformstate.Store, uid string) {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := db.AgentStores.List(ctx, uid)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("restored stores: %d, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		row.AssignmentEpoch = nil
+		if err := db.AgentStores.Put(ctx, uid, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func rejectStoreChange(t *testing.T, d *deploymentReconciler, uid string, op platformstate.OperationRecord, change func(*platformstate.AgentStoreRecord)) {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := d.store.AgentStores.List(ctx, uid)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("restored stores: %d, %v", len(rows), err)
+	}
+	row := rows[0]
+	change(&row)
+	if err := d.store.AgentStores.Put(ctx, uid, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.durableRebuildStep(ctx, op); !errors.Is(err, errRebuildStores) {
+		t.Fatalf("changed store not fenced: %v", err)
+	}
+	if err := d.store.AgentStores.Put(ctx, uid, rows[0]); err != nil {
+		t.Fatal(err)
+	}
 }
