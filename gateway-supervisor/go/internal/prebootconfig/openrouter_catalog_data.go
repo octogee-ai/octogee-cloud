@@ -212,7 +212,7 @@ var openRouterCatalogEntries = []ModelCatalogEntry{
 	{Provider: "openrouter", ID: "qwen/qwen3-14b", ContextTokens: 131702, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 16384, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "qwen/qwen3-235b-a22b-2507", ContextTokens: 262144, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 235929, HasReasoning: true, Reasoning: false},
 	{Provider: "openrouter", ID: "qwen/qwen3-30b-a3b", ContextTokens: 131072, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 16384, HasReasoning: true, Reasoning: true},
-	{Provider: "openrouter", ID: "qwen/qwen3-30b-a3b-instruct-2507", ContextTokens: 131072, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 131072, HasReasoning: true, Reasoning: false},
+	{Provider: "openrouter", ID: "qwen/qwen3-30b-a3b-instruct-2507", ContextTokens: 131072, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: false},
 	{Provider: "openrouter", ID: "qwen/qwen3-30b-a3b-instruct-2507:tee", ContextTokens: 131072, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: false},
 	{Provider: "openrouter", ID: "qwen/qwen3-32b", ContextTokens: 131072, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 16384, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "qwen/qwen3-coder", ContextTokens: 1048576, Input: []string{"text"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: false},

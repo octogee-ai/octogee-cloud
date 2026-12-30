@@ -17,9 +17,9 @@ passed security-fast and skipped 46 jobs. The [last full green run](https://gith
 at `47ca4079385d` passed 162 and skipped 16.
 
 [The overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261230)
-at `fd5c74f4e94a0a5aa242d4cb192b528aace30d2c` has 21 commits.
+at `3b167458d0072134cf832ba9cc408e0e40cd5718` has 22 commits.
 Against `558f737ed2fe..79e2f8936635`, range-diff pairs 20, drops
-the spawn wrapper (`4b73682ddd6`) and adds npm 12.2.3. Native code
+the spawn wrapper (`4b73682ddd6`) and adds npm 12.2.3 with its lock policy. Native code
 already clears only the owning broker and passed all four startup tests.
 Native reader admission passed both PostgreSQL controls. Native #217567
 passed all six cold-storage controls, retiring AOT 0005. Six Linux patches
@@ -30,6 +30,46 @@ Schedule transfer now uses native #233230 to retire old sign-ins. Preserve
 the requesting profile and scope limit without recapturing credentials.
 Retain native Doctor numeric owner recovery, per-post Mattermost receipt
 kinds and auth recovery. Drop fork workflow timings from the watcher change.
+
+Prepack rejected the 12.2.3 bundle on the first cut. The lock generator
+now verifies the locked npm archive with exact bundled versions for
+minimatch 10.2.5, tar 7.5.22 and ip-address 10.7.5. The root lock and
+106 generator tests passed. [The first Linux build](https://github.com/octogee-ai/octogee-cloud/actions/runs/52773429775)
+was cancelled when that cut was superseded.
+
+Node 24.24.0 and 26.15.1 (SQLite 3.54.1) reproduced all 11 catalogs on
+native and overlay. Clean package build and build-info, 17 isolated reload
+tests and 490 focused tests across 34 files passed, including all 14
+sleep/wake tests. Production, scripts and root test types, all three config
+checks, 114 npm locks, package inventory and 406 source format checks passed.
+
+Aggregate preflight still flags four SQLite `rowid` uses in legacy schedule
+import and the 4-second PostgreSQL drain in `bridge.worker.ts`. Both files
+match the previous pin. The importer preserves physical row identity.
+Worker cleanup has a 5-second outer deadline. Oxlint shards passed. Aggregate
+lint flags 155 comments against upstream. None of those lines also failed
+the direct comparison against the previous pin. No guard was disabled.
+
+[Linux AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/52776577312)
+passed with 88 embedded plugins. The [prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-3b167458d007-20261230)
+and storage readbacks matched.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-523d6bb5.tgz` | `1798646377844706` | `523d6bb5608158b5efcea97fcc66711b7c18e9b7e1818301557533e7a8feb361` |
+| `openclaw-mattermost-479afd68.tgz` | `1798646069060094` | `479afd68771b5d906b3e32c68ccbdfd6da1a2e3dd9bd63aac5cbad23966c7740` |
+| `openclaw-aot-2bb157f7.tgz` | `1798646350821845` | `2bb157f71e82763b8ce1f8010ed00e6fcf5d5bcc01aeaaf9a5869ca5145f8038` |
+
+The December 30 OpenRouter snapshot retains 305 models. Six prices changed.
+Qwen3 30B A3B Instruct 2507 now allows 65,536 output tokens, down from
+131,072. TypeScript and Go mirrors are in sync. The same 13 direct models
+remain deferred pending pricing and availability verification.
+
+Installer `1e3e0ae3-5203-4a2c-91da-d9478f506ac3` and PostgreSQL
+`0b9d9a30-1bd8-434e-8f34-2d8c472945d0` passed. The oldest retained
+pin was `e9c9cd30ff6d`. Both qualified routine catalogs changed only
+their source commit. See the refresh PR for image qualification against
+its final commit.
 
 ## Maintaining the pin
 
