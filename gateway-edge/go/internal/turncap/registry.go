@@ -556,6 +556,31 @@ func (r *Registry) removeLocked(agentID, turnID, runID string) bool {
 // EscalateTaint monotonically upgrades the taint class of an active turn.
 // Attempts to downgrade an active turn's taint class are ignored and return the current class.
 func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintClass) (coreturncap.TaintClass, error) {
+	return r.EscalateTaintForRun(agentID, turnID, "", next)
+}
+
+func (r *Registry) findActiveSlotForRunLocked(agentID, runID string) *turnSlot {
+	if runID == "" {
+		return nil
+	}
+	prefix := agentID + "\x00"
+	for k, slot := range r.entries {
+		if !strings.HasPrefix(k, prefix) || len(slot.runs) == 0 {
+			continue
+		}
+		slotTurnID := k[len(prefix):]
+		rootRunID := r.resolveRootRunLocked(agentID, slotTurnID, runID)
+		if _, ok := slot.runs[rootRunID]; ok {
+			return slot
+		}
+	}
+	return nil
+}
+
+// EscalateTaintForRun monotonically upgrades the taint class of an active turn identified
+// by (agentID, turnID) or, when turnID is absent/unmatched and runID is provided, by resolving
+// runID (including registered child subagent runs) to its active root turn slot.
+func (r *Registry) EscalateTaintForRun(agentID, turnID, runID string, next coreturncap.TaintClass) (coreturncap.TaintClass, error) {
 	if r == nil {
 		return "", ErrSignerConfigured
 	}
@@ -564,7 +589,8 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 	}
 	agentID = strings.TrimSpace(agentID)
 	turnID = strings.TrimSpace(turnID)
-	if agentID == "" || turnID == "" {
+	runID = strings.TrimSpace(runID)
+	if agentID == "" || (turnID == "" && runID == "") {
 		return "", ErrTurnNotFound
 	}
 	now := r.now().UTC()
@@ -573,8 +599,16 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
-	slot, ok := r.entries[turnKey(agentID, turnID)]
-	if !ok || len(slot.runs) == 0 {
+	var slot *turnSlot
+	if turnID != "" {
+		if s, ok := r.entries[turnKey(agentID, turnID)]; ok && len(s.runs) > 0 {
+			slot = s
+		}
+	}
+	if slot == nil && runID != "" {
+		slot = r.findActiveSlotForRunLocked(agentID, runID)
+	}
+	if slot == nil || len(slot.runs) == 0 {
 		return "", ErrTurnNotFound
 	}
 	var highest coreturncap.TaintClass
@@ -589,7 +623,12 @@ func (r *Registry) EscalateTaint(agentID, turnID string, next coreturncap.TaintC
 			return "", err
 		}
 		entry.record.TaintClass = escalated
-		entry.expiresAt = now.Add(r.ttl)
+		if !entry.nativeOnly {
+			entry.expiresAt = now.Add(r.ttl)
+		}
+		if entry.record.NativeSessionKey != "" && entry.nativeExpiresAt.After(now) {
+			entry.nativeExpiresAt = now.Add(r.ttl)
+		}
 		r.seq++
 		entry.seq = r.seq
 		if highest == "" {
@@ -835,9 +874,14 @@ func NewLoopbackHandler(deps HandlerDeps) http.Handler {
 				"taintClass": claims.TaintClass,
 			})
 		case "/taint":
+			if deps.Registry == nil || !deps.Registry.HasSigner() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "turn_capability_unavailable"})
+				return
+			}
 			var req struct {
 				AgentID    string `json:"agentId"`
 				TurnID     string `json:"turnId"`
+				RunID      string `json:"runId"`
 				TaintClass string `json:"taintClass"`
 			}
 			if err := json.Unmarshal(raw, &req); err != nil {
@@ -849,9 +893,16 @@ func NewLoopbackHandler(deps HandlerDeps) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_taint_class"})
 				return
 			}
-			effective, err := deps.Registry.EscalateTaint(req.AgentID, req.TurnID, next)
+			effective, err := deps.Registry.EscalateTaintForRun(req.AgentID, req.TurnID, req.RunID, next)
 			if err != nil {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+				switch {
+				case errors.Is(err, ErrSignerConfigured):
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "turn_capability_unavailable"})
+				case errors.Is(err, ErrTurnNotFound):
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "turn_not_found"})
+				default:
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+				}
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{

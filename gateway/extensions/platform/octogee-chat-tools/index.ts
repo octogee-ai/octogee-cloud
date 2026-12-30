@@ -19,7 +19,7 @@ import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { registerChannelRunOrigin } from "./channel-run-origin.js";
-import { ChatToolError, createChatClient, type ChatRequestContext } from "./chat-client.js";
+import { ChatToolError, createChatClient, extractSlug, type ChatRequestContext } from "./chat-client.js";
 import {
   createIdentityClient,
   IdentityToolError,
@@ -33,7 +33,11 @@ import {
   type SessionContextReadInput,
 } from "./session-context-client.js";
 import type { RunContext } from "./native-turn.js";
-import { fetchTurnCapabilityToken } from "./turn-token.js";
+import {
+  containsNonOwnerChatMessages,
+  escalateTurnCapabilityTaint,
+  fetchTurnCapabilityToken,
+} from "./turn-token.js";
 
 // ── Plugin config ──────────────────────────────────────────────────────────
 interface PluginConfig {
@@ -506,6 +510,7 @@ export default definePluginEntry({
               (msg) => new ChatToolError("auth-unavailable", msg),
             );
             const requestContext = requestContextFromCtx(ctx);
+            const runId = optionalTrimmedString(ctx.runId);
             const payload = await chatClient.search({
               agentId: ctx.agentId,
               siteUrl: config.siteUrl,
@@ -517,8 +522,15 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId,
-              runId: optionalTrimmedString(ctx.runId),
+              runId,
             });
+            await taintTurnIfNonOwnerChatRead(
+              payload.results,
+              ctx.agentId,
+              turnId,
+              runId,
+              config.edgeUrl,
+            );
             return jsonResult(payload);
           } catch (err) {
             return errorResult(err, "octogee_chat_search");
@@ -563,6 +575,7 @@ export default definePluginEntry({
               (msg) => new ChatToolError("auth-unavailable", msg),
             );
             const requestContext = requestContextFromCtx(ctx);
+            const runId = optionalTrimmedString(ctx.runId);
             const payload = await chatClient.history({
               agentId: ctx.agentId,
               siteUrl: config.siteUrl,
@@ -576,8 +589,15 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId,
-              runId: optionalTrimmedString(ctx.runId),
+              runId,
             });
+            await taintTurnIfNonOwnerChatRead(
+              payload.messages,
+              ctx.agentId,
+              turnId,
+              runId,
+              config.edgeUrl,
+            );
             return jsonResult(payload);
           } catch (err) {
             return errorResult(err, "octogee_chat_history");
@@ -766,6 +786,25 @@ function requireTurnIdWhenEnforced(
     throw makeError("ctx.turnId is required when TURN_CAPABILITY_ENFORCE is enabled");
   }
   return turnId;
+}
+
+async function taintTurnIfNonOwnerChatRead(
+  entries: unknown,
+  rawAgentId: unknown,
+  turnId: string | undefined,
+  runId: string | undefined,
+  edgeUrl: string | undefined,
+): Promise<void> {
+  const slug = typeof rawAgentId === "string" ? extractSlug(rawAgentId) : null;
+  if (!containsNonOwnerChatMessages(entries, slug)) return;
+  try {
+    await escalateTurnCapabilityTaint({ agentId: rawAgentId, turnId, runId }, { edgeUrl });
+  } catch (err) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 }
 
 /**

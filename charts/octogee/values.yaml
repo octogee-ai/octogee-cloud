@@ -113,6 +113,37 @@ cloud-sql-proxy:
       memory: 512Mi
       ephemeral-storage: 128Mi
 
+# ── pgbouncer (in-cluster transaction-mode Postgres pooler) ──────────────────
+pgbouncer:
+  enabled: false
+  replicas: 2
+  port: 5432
+  serviceAccountName: pgbouncer
+  image:
+    repository: edoburu/pgbouncer
+    tag: "v1.24.1-p0"
+    digest: "sha256:b3adfc986117a54fc80be84aa8ff1d3fbcf5d477607b29c45ec20b56d2a49bf8"
+  poolMode: transaction
+  maxClientConn: 600
+  defaultPoolSize: 25
+  minPoolSize: 2
+  reservePoolSize: 5
+  upstreamHost: ""
+  upstreamPort: 5432
+  upstreamDbName: platform
+  authSecretName: platform-state-postgres
+  authSecretRevision: ""
+  tlsMode: verify-ca
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeral-storage: 32Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+      ephemeral-storage: 64Mi
+
 # ── mattermost ──────────────────────────────────────────────────────────────
 mattermost:
   enabled: true

@@ -29,6 +29,10 @@
         "type": "string",
         "description": "Base URL of octogee-api/fleet broker. Defaults to FLEET_BROKER_URL, OCTOGEE_API_URL, or in-cluster octogee-api."
       },
+      "edgeUrl": {
+        "type": "string",
+        "description": "Base URL of the local gateway-edge turn-capability endpoint."
+      },
       "tokenPath": {
         "type": "string",
         "description": "Path to the projected gateway service-account token."

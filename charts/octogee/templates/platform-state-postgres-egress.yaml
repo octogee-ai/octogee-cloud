@@ -16,6 +16,9 @@ spec:
           {{- if ((.Values.global).platformState).expirySweepEnabled }}
           - platform-state-expiry
           {{- end }}
+          {{- if (.Values.pgbouncer).enabled }}
+          - pgbouncer
+          {{- end }}
   policyTypes: [Egress]
   egress:
     - to:
