@@ -1340,7 +1340,19 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				return *claims, true
 			}
 			if route == "group" {
+				// Each lifecycle scenario owns a fresh broker ledger, proxy and
+				// registry. In particular a surviving conventional turn must not
+				// authorize the unkeyed lookup in the native-only scenario below.
+				isolate := func(t *testing.T) {
+					originalProxy, originalRegistry := proxy, reg
+					t.Cleanup(func() { proxy, reg = originalProxy, originalRegistry })
+					trial, fixture, _ := newActivityBindingProxy(t, nil)
+					fixture.posts[mainID] = f.posts[mainID]
+					proxy, reg = trial, turncap.NewRegistry(cfg)
+					proxy.cfg.TurnRegistry = reg
+				}
 				t.Run("conventional start before native finish", func(t *testing.T) {
+					isolate(t)
 					run := "early"
 					status, body := postActivity(t, proxy, startWith(fields{"runId": run}))
 					if status != http.StatusCreated {
@@ -1360,6 +1372,7 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 					}
 				})
 				t.Run("cancel after commit", func(t *testing.T) {
+					isolate(t)
 					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
 					for _, interruption := range []string{"finish", "restart", "retry"} {
 						ctx, cancel := context.WithCancel(t.Context())
