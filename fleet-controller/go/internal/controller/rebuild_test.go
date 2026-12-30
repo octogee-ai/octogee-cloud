@@ -23,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
@@ -795,6 +796,8 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(recovery.tx(ctx, nil))
 		checkRecoveryObservationOrder(t, recovery, machine)
 	}
+	// A destination is assigned for restore before ownership cuts over.
+	at = at.Add(time.Second)
 	if mode == "late-report" {
 		gen, epoch := 2, 4
 		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
@@ -905,12 +908,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"activate-target", "done"},
 		{"restore-durable-schedule-declarations", "done"},
 	})
-	if shared {
-		return
+	if !shared {
+		at = at.Add(31 * time.Minute)
+		api(http.MethodGet, "source", nil, 409)
+		api("POST", "prepare", body, 409)
 	}
-	at = at.Add(31 * time.Minute)
-	api(http.MethodGet, "source", nil, 409)
-	api("POST", "prepare", body, 409)
+	if mode == "late-report" || shared {
+		t.Run("return", func(t *testing.T) { testReturnFromRebuiltBuilder(t, db, owner, journal, vmID) })
+	}
 }
 
 // Once the original writer has been stopped, its exclusion must be
@@ -1112,4 +1117,74 @@ func rejectStoreChange(t *testing.T, d *deploymentReconciler, uid string, op pla
 	if err := d.store.AgentStores.Put(ctx, uid, rows[0]); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *platformstate.PlatformUserRecord, rebuild *platformstate.OperationRecord, instance string) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	from, uid, slug := owner.Gateway.GatewayID, owner.UID, *owner.Slug
+	to := "shared-return" + slug
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "configSchemaVersion": 1, "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "gatewayClass": "shared", "imageProfile": "standard"}))
+	op := platformstate.OperationRecord{ID: "builder-return-" + from + "-g2", Kind: "migrate-user", Status: "pending", InputUID: &uid, GatewayID: &to, Input: map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to, "source": "builder-activation-lease"}}
+	lease := maps.Clone(owner.ActivationLease)
+	lease["status"], lease["returnOperationId"] = "returning", op.ID
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+	// A later attempted rebuild can quiesce and then resume the same assignment.
+	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": "rebuild-" + strings.Repeat("c", 64), "updatedAt": *rebuild.CompletedAt + 100}, nil))
+	s, err := migration.ReadMoveState(ctx, db, &op, false)
+	check(err)
+	pod, terminal := compute.GatewayVMPodName(from, instance), "mig-"+rebuild.ID
+	verify := func(move migration.MoveState, guest string) error {
+		return migration.VerifyPreviousBuilderDelivery(ctx, db, move, guest, terminal)
+	}
+	// An in-place release may have advanced on the same VM since promotion.
+	s.Source.DesiredRelease++
+	s.Source.LatestRelease, s.Source.LiveRelease = s.Source.DesiredRelease, &s.Source.DesiredRelease
+	s.Request.FromRelease = s.Source.DesiredRelease
+	check(verify(s, pod))
+	if verify(s, compute.GatewayVMPodName(from, "999")) == nil {
+		t.Fatal("accepted a different guest")
+	}
+	other := s
+	other.Assignment.Epoch++
+	other.Request.Epoch++
+	if verify(other, pod) == nil {
+		t.Fatal("accepted a later assignment")
+	}
+	other = s
+	other.Assignment.CreatedAt++
+	if verify(other, pod) == nil {
+		t.Fatal("accepted another restore dispatch")
+	}
+	for _, mutation := range []struct {
+		field, key string
+		value      any
+	}{
+		{"freshRuntimeStoreReceipt", "podUid", "999"},
+		{"durableRebuildHomePromotion", "targetHome", nil},
+		{"rebuildActivationScope", "generation", 3},
+	} {
+		attempt := maps.Clone(rebuild.RestoreAttempt)
+		part := maps.Clone(nestedMap(attempt, mutation.field))
+		part[mutation.key] = mutation.value
+		attempt[mutation.field] = part
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": attempt}, nil))
+		if verify(s, pod) == nil {
+			t.Fatalf("accepted mismatched %s", mutation.field)
+		}
+	}
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": rebuild.RestoreAttempt}, nil))
+	handoff := maps.Clone(rebuild.SchedulerHandoff)
+	handoff["migrationId"] = terminal + "-other"
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"schedulerHandoff": handoff}, nil))
+	if verify(s, pod) == nil {
+		t.Fatal("accepted another scheduler handoff")
+	}
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"schedulerHandoff": rebuild.SchedulerHandoff}, nil))
+	check(verify(s, pod))
 }
