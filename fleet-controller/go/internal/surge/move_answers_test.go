@@ -17,8 +17,8 @@ func TestMovesAdvanceOnlyOnAProvenGatewayAnswer(t *testing.T) {
 	type calls = map[string]func(*SurgeRuntimeClient) error
 	flush := calls{"flush": func(c *SurgeRuntimeClient) error { return c.Flush(t.Context(), at) }}
 	resume := calls{
-		"resume source": func(c *SurgeRuntimeClient) error { return c.Resume(t.Context(), at, false) },
-		"resume target": func(c *SurgeRuntimeClient) error { return c.Resume(t.Context(), at, true) },
+		"resume source": func(c *SurgeRuntimeClient) error { return c.Resume(t.Context(), at, false, "") },
+		"resume target": func(c *SurgeRuntimeClient) error { return c.Resume(t.Context(), at, true, "") },
 	}
 	nativeDrain := calls{"native drain": func(c *SurgeRuntimeClient) error { return c.NativeDrain(t.Context(), at, "cron-1") }}
 	sourceReady := calls{"source ready": func(c *SurgeRuntimeClient) error { return c.NativeSourceReady(t.Context(), at) }}

@@ -129,7 +129,7 @@ type scheduleHarness struct {
 
 func newScheduleHarness(t *testing.T, gw *cronGateway) *scheduleHarness {
 	pub, key := testEd25519Pair(t)
-	return &scheduleHarness{t: t, m: &MigrationHTTPState{GatewayID: "gw", RPC: gw, PublicKey: pub}, key: key}
+	return &scheduleHarness{t: t, m: &MigrationHTTPState{GatewayID: "gw", OpenClawDir: t.TempDir(), RPC: gw, PublicKey: pub}, key: key}
 }
 
 func (h *scheduleHarness) send(body scheduleRow) (int, scheduleRow) {
@@ -458,5 +458,45 @@ func TestScheduleRestoreRefusesADisabledExistingJobOnlyWhenItsScratchIsKnownInco
 				t.Fatalf("failure %v, want retryable=%v", failed[0], tc.retryable)
 			}
 		})
+	}
+}
+
+func TestScheduleSnapshotSurvivesLostAcknowledgment(t *testing.T) {
+	gw := newCronGateway(agentTurn("on", nil), agentTurn("off", scheduleRow{"enabled": false}))
+	gw.scratch["on"] = scheduleRow{"content": "first"}
+	h := newScheduleHarness(t, gw)
+	snapshot := func(claim string) []any {
+		t.Helper()
+		code, out := h.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": claim})
+		if code != 200 {
+			t.Fatalf("snapshot %d %v", code, out)
+		}
+		return out["records"].([]any)
+	}
+	snapshot("first")
+	root := h.m.OpenClawDir
+	h = newScheduleHarness(t, gw)
+	h.m.OpenClawDir = root
+	gw.scratch["on"] = scheduleRow{"content": "latest"}
+	records := snapshot("first")
+	if !slices.Equal(gw.writes(), []string{"cron.update:on"}) {
+		t.Fatal(gw.calls)
+	}
+	dst := newCronGateway()
+	if code, out := newScheduleHarness(t, dst).send(scheduleRow{"op": "restore", "records": records}); code != 200 || len(out["failed"].([]any)) != 0 || len(dst.jobs) != 2 || dst.jobs[0]["enabled"] != true || dst.jobs[1]["enabled"] != false || dst.scratch["new-1"]["content"] != "latest" {
+		t.Fatal(code, out, dst.jobs, dst.scratch)
+	}
+	env := &SignedMigrationEnvelope{MigrationID: "mig-fleet", Slug: "alice"}
+	for _, claim := range []string{"other", "first", "first"} {
+		if err := h.m.releaseScheduleFence(t.Context(), env, claim); err != nil {
+			t.Fatal(err)
+		}
+		if gw.job("on")["enabled"] != (claim == "first") || gw.job("off")["enabled"] != false {
+			t.Fatal(claim, gw.jobs)
+		}
+	}
+	snapshot("second")
+	if asMap(recordsByName(snapshot("third"))["Brief on"]["job"])["enabled"] != false {
+		t.Fatal("inherited a previous claim's enabled flag")
 	}
 }

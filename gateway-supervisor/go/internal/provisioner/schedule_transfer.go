@@ -169,7 +169,57 @@ func (s *scheduleTransfer) wait(ids map[string]bool) error {
 	}
 	return nil
 }
-func (s *scheduleTransfer) snapshot(out scheduleRow) error {
+
+// Keep the last pause intent for this slug, outside the transferred workspace.
+// A lost snapshot reply or rolled-back database write leaves cron jobs disabled.
+// Replaying the same claim must preserve their original enabled flags.
+type scheduleFence struct {
+	Gateway, Migration, Claim string
+	Enabled                   map[string]string // job ID to agent
+}
+
+func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string) (string, scheduleFence, error) {
+	path, err := publicationFile(m.OpenClawDir, env.Slug, "schedule-fence.json")
+	var f scheduleFence
+	if err != nil {
+		return "", f, err
+	}
+	if err := readBoundedReceipt(path, &f, SchedulerMaxJSONBodyBytes); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", f, err
+	}
+	if f.Gateway != m.GatewayID || f.Migration != env.MigrationID || f.Claim != claim {
+		f = scheduleFence{m.GatewayID, env.MigrationID, claim, map[string]string{}}
+	} else if f.Enabled == nil {
+		return "", f, errors.New("invalid schedule fence")
+	}
+	return path, f, nil
+}
+
+func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *SignedMigrationEnvelope, claim string) error {
+	path, f, err := m.scheduleFence(env, claim)
+	if err != nil || len(f.Enabled) == 0 {
+		return err
+	}
+	scope, err := m.schedulerScope(ctx, env.Slug)
+	if err != nil {
+		return err
+	}
+	s := scheduleTransfer{ctx: ctx, rpc: m.RPC, scope: scope}
+	if err := s.list(); err != nil {
+		return err
+	}
+	for _, j := range s.jobs {
+		id, agent := jobText(j, "id"), jobOwner(j)
+		if j["enabled"] == false && f.Enabled[id] == agent && slices.Contains(scope, agent) && unmovableSchedule(j) == "" {
+			if err := s.patch(id, scheduleRow{"enabled": true}); err != nil {
+				return err
+			}
+		}
+	}
+	return os.Remove(path)
+}
+
+func (s *scheduleTransfer) snapshot(out scheduleRow, path string, f scheduleFence) error {
 	pending, records, skipped := []scheduleRow{}, []scheduleRow{}, []scheduleRow{}
 	ids := map[string]bool{}
 	for _, j := range s.jobs {
@@ -180,24 +230,42 @@ func (s *scheduleTransfer) snapshot(out scheduleRow) error {
 		if id == "" || ids[id] {
 			return errors.New("invalid scheduler job identity")
 		}
-		reason := unmovableSchedule(j)
-		if reason == "" && j["enabled"] != false {
-			if err := s.patch(id, scheduleRow{"enabled": false}); err != nil {
-				reason = err.Error()
-			}
-		}
-		if reason != "" {
+		if reason := unmovableSchedule(j); reason != "" {
 			skipped = append(skipped, scheduleRow{"name": j["name"], "jobId": id, "reason": reason})
 			continue
 		}
+		if j["enabled"] != false {
+			f.Enabled[id] = agent
+		}
 		pending = append(pending, scheduleRow{"sourceJobId": id, "agentId": agent, "job": scheduleDefinition(j, agent)})
 		ids[id] = true
+	}
+	// Never fence jobs with a receipt that the gateway cannot read back.
+	if data, _ := json.Marshal(f); len(data) > SchedulerMaxJSONBodyBytes {
+		return schedulerRefusal("schedule fence exceeds receipt limit")
+	}
+	if err := writeReceipt(path, f); err != nil {
+		return err
+	}
+	for _, row := range pending {
+		id, job := jobText(row, "sourceJobId"), asMap(row["job"])
+		if job["enabled"] != false {
+			if err := s.patch(id, scheduleRow{"enabled": false}); err != nil {
+				skipped = append(skipped, scheduleRow{"name": job["name"], "jobId": id, "reason": err.Error()})
+				delete(ids, id)
+			}
+		} else if f.Enabled[id] == jobText(row, "agentId") {
+			job["enabled"] = true
+		}
 	}
 	if err := s.wait(ids); err != nil {
 		return err
 	}
 	for _, row := range pending {
 		id := jobText(row, "sourceJobId")
+		if !ids[id] {
+			continue
+		}
 		scratch, err := s.scratch(id)
 		if err != nil {
 			job := asMap(row["job"])
@@ -494,7 +562,12 @@ func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *h
 		records, _ := env.Parsed["records"].([]any)
 		switch env.Parsed["op"] {
 		case "snapshot":
-			err = s.snapshot(out)
+			var path string
+			var f scheduleFence
+			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"))
+			if err == nil {
+				err = s.snapshot(out, path, f)
+			}
 		case "remove":
 			s.remove(env.Parsed["jobIds"].([]any), out)
 		case "check":

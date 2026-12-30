@@ -521,7 +521,12 @@ func (m *moveSession) earlyCopy(ctx context.Context) error {
 }
 
 func (m *moveSession) resume(ctx context.Context) error {
-	return m.Worker.Client.Resume(ctx, m.src, false)
+	// If snapshot never committed, only the source knows which jobs it paused.
+	var release string
+	if m.phase == revertStep && m.Transfer == nil {
+		release = m.scheduler
+	}
+	return m.Worker.Client.Resume(ctx, m.src, false, release)
 }
 
 func (m *moveSession) drain(ctx context.Context) error {
@@ -550,7 +555,7 @@ func (m *moveSession) capture(ctx context.Context) error {
 	if err := m.check(ctx); err != nil {
 		return err
 	}
-	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src)
+	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src, m.scheduler)
 	if err == nil {
 		var ids []string
 		if ids, err = JobIDs(m.Request, records); err == nil {
@@ -604,7 +609,7 @@ func (m *moveSession) flush(ctx context.Context) error {
 
 func (m *moveSession) startTarget(ctx context.Context) error {
 	if m.Request.BuilderLease != "" {
-		return m.Worker.Client.Resume(ctx, m.dst, true)
+		return m.Worker.Client.Resume(ctx, m.dst, true, "")
 	}
 	return nil
 }
