@@ -412,6 +412,13 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				if migrationOwnerChanged(user, owner) || fromGw == "" || slug == "" || owner.OpenClaw.Status != "complete" {
 					return leaseConflict("migration owner changed")
 				}
+				ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+				if err != nil {
+					return err
+				}
+				if len(ops) > 0 {
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "a migration for this user is already pending or running", "operationId": ops[0].ID, "uid": uid}}
+				}
 				if err := (placementRequest{uid: uid, slug: slug}).eligible(owner); err != nil {
 					return err
 				}
@@ -459,13 +466,6 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				}
 				if row == nil {
 					return leaseConflict("migration source assignment changed")
-				}
-				ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
-				if err != nil {
-					return err
-				}
-				if len(ops) > 0 {
-					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "a migration for this user is already pending or running", "operationId": ops[0].ID, "uid": uid}}
 				}
 				if owner.Fences.PendingNativeSchedulerRetirement != nil && target.GatewayClass == "isolated" {
 					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, row.Epoch, actorUID, deps.Now().UnixMilli(), dry)

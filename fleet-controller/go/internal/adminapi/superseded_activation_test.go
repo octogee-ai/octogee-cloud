@@ -93,7 +93,11 @@ func TestPostgresSharedDrainAfterSupersededActivation(t *testing.T) {
 	f.check(f.db.Gateways.PatchAssignment(ctx, from, uid, placementRow{"state": "quiescing", "updatedByOperationId": op.ID}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: f.now + 2, Records: []any{}, Skipped: []any{}}))
 	plan := func() error {
-		_, e := migration.ReadStoreHandoff(ctx, f.db, in, f.now+3, false)
+		state, e := migration.ReadStoreHandoff(ctx, f.db, in, f.now+3, false)
+		if e != nil {
+			return e
+		}
+		_, _, e = migration.PlanSharedCutover(state, f.now+3)
 		return e
 	}
 	f.check(plan())

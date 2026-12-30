@@ -116,9 +116,18 @@ func TestPostgresOperatorMigrationQueuesOneMoveToAReadyGateway(t *testing.T) {
 	if op == nil || op.Kind != "migrate-user" || op.Status != "pending" || ptrStringValue(op.CreatedBy) != "operator" || !reflect.DeepEqual(op.Input, want) {
 		t.Fatalf("operation %+v", op)
 	}
-	status, body = p.call("POST", "/users/uid-dana/migrate", `{"to":"shared-to"}`)
-	if status != 409 || body["operationId"] != opID {
-		t.Fatalf("second migration: %d %v", status, body)
+	for _, stage := range []string{"pending", "quiescing", "fenced"} {
+		switch stage {
+		case "quiescing":
+			p.check(p.db.Journal.PatchOperation(t.Context(), opID, placementRow{"status": "running", "startedAt": p.now}, nil))
+			p.check(p.db.Gateways.PatchAssignment(t.Context(), "shared-from", "uid-dana", placementRow{"state": "quiescing", "updatedByOperationId": opID}, nil))
+		case "fenced":
+			p.check(p.db.Users.SetFence(t.Context(), "uid-dana", "migration", placementRow{"operationId": opID, "state": "moving"}, "absent"))
+		}
+		status, body = p.call("POST", "/users/uid-dana/migrate", `{"to":"shared-to"}`)
+		if status != 409 || body["operationId"] != opID {
+			t.Errorf("second migration while %s: %d %v", stage, status, body)
+		}
 	}
 	if ops := p.operations("uid-dana", "migrate-user"); len(ops) != 1 {
 		t.Fatalf("second migration queued %d moves", len(ops))
