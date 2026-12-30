@@ -392,21 +392,21 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
 		return errRefuseStage
 	}
-	if err := os.Rename(tx.dir, backup); err != nil {
+	if err := tx.journalHeldAnchors(); err != nil {
 		return err
 	}
-	tx.archiveHeldPrelaunchAnchors(backup)
-	return nil
+	return os.Rename(tx.dir, backup)
 }
 
 // Held identities are the only record of the store the archived files came from.
-func (tx *publication) archiveHeldPrelaunchAnchors(backup string) {
+// They join the journal before its rename, so a retry finishes an interrupted move.
+func (tx *publication) journalHeldAnchors() error {
 	if len(tx.Moves) <= 2 {
-		return
+		return nil
 	}
 	base := filepath.Join(tx.root, ".octogee-prelaunch-anchors")
 	if runtimerestore.AssertUserStorePath(tx.root, base) != nil {
-		return
+		return nil
 	}
 	var files []string
 	for _, move := range tx.Moves[2:] {
@@ -419,11 +419,11 @@ func (tx *publication) archiveHeldPrelaunchAnchors(backup string) {
 		}
 	}
 	if len(files) == 0 {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
-		return
+		return nil
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -435,18 +435,24 @@ func (tx *publication) archiveHeldPrelaunchAnchors(backup string) {
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		archive := filepath.Join(backup, "held", name)
+		archive := filepath.Join(tx.dir, "held", name)
 		for _, fn := range files {
 			held := filepath.Join(dirPath, fn)
-			if _, err := os.Lstat(held); err != nil || os.MkdirAll(archive, 0700) != nil {
+			if _, err := os.Lstat(held); err != nil {
 				continue
 			}
-			_ = os.Rename(held, filepath.Join(archive, fn))
+			if err := os.MkdirAll(archive, 0700); err != nil {
+				return err
+			}
+			if err := os.Rename(held, filepath.Join(archive, fn)); err != nil {
+				return err
+			}
 		}
 		if rem, err := os.ReadDir(dirPath); err == nil && len(rem) == 0 {
 			_ = os.Remove(dirPath)
 		}
 	}
+	return nil
 }
 
 // A TypeScript warm return detached the agent but left the local PostgreSQL

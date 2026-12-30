@@ -985,6 +985,20 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, superseded bool,
 		}
 		tx, err = m.pendingPublication(ctx, scope, claim, current)
 		check(err)
+		if held {
+			// Stop after the held identity moves but before the journal is archived.
+			check(os.Chmod(filepath.Dir(tx.dir), 0500))
+			err := tx.finishFiles(ctx)
+			check(os.Chmod(filepath.Dir(tx.dir), 0700))
+			if err == nil {
+				t.Fatal("archived the journal in a read-only directory")
+			}
+			if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("held identity outside the journal after an interrupted archive")
+			}
+			tx, err = m.pendingPublication(ctx, scope, claim, current)
+			check(err)
+		}
 		check(tx.finishFiles(ctx))
 		check(m.checkBuilderArchive(ctx, req, claim, current))
 		verify(root, "final")
@@ -1184,7 +1198,7 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 
 	// 3. Before publishing, verify rollbackIncoming refuses if publishing/ exists,
-	// and verify finishFiles prunes superseded .octogee-prelaunch-anchors for mounted agents.
+	// and verify finishFiles archives .octogee-prelaunch-anchors for mounted agents only.
 	check(m.noteIncoming(ctx, sValid, "", nil, nil))
 	slot, err := publicationFile(root, "alice", "publishing")
 	check(err)
@@ -1212,7 +1226,7 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	check(tx.finishFiles(ctx))
 
 	if _, err := os.Stat(staleCoach); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected mounted agent held anchor %s pruned by finishFiles, err=%v", staleCoach, err)
+		t.Fatalf("expected mounted agent held anchor %s archived by finishFiles, err=%v", staleCoach, err)
 	}
 	if _, err := os.Stat(staleHeldDir1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected empty held dir %s removed by finishFiles, err=%v", staleHeldDir1, err)

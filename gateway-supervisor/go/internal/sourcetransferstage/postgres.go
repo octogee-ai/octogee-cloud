@@ -352,7 +352,8 @@ func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing,
 }
 
 // VerifyRetainedAgentReason performs VerifyRetainedAgent and returns a bounded
-// static reason tag when verification refuses an existing agent directory.
+// static reason tag when verification refuses an existing agent directory, or
+// SupersededIdentity without an error when it accepts one.
 func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, landing, id string) (string, error) {
 	rows, err := h.roster()
 	if err != nil || rows[id].AgentID != id || id == "" {
