@@ -250,6 +250,9 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	if saved && (r.transfer == nil || r.transfer.SourceGatewayID != r.from || r.transfer.TargetGatewayID != r.to || r.transfer.Slug != r.slug || r.transfer.MigrationID != r.mig) || !saved && r.transfer != nil {
 		return fmt.Errorf("%w (scheduler custody)", errRebuildOwner)
 	}
+	if native && saved && !committed {
+		return r.checkIsolatedDepartures(ctx, tx)
+	}
 	return nil
 }
 func sameDispatch(a, b map[string]any) bool {
