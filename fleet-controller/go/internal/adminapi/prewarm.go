@@ -64,7 +64,7 @@ func ReturnReleasesCompatible(source, target platformstate.GatewayRoot, from, to
 	return EphemeralHomeReturn(source, target) && SameGuestImages(from, from) && SameGuestImages(to, to)
 }
 func ParkedCandidate(root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, uid string) bool {
-	return owner != nil && uid != "" && owner.UID == uid && root != nil && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) == uid && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && root.Allocation.Kind == "disposable-builder" && root.Allocation.ClaimedByUID == uid && (owner.Home.HomeArchive == nil || owner.Home.HomeArchive["phase"] == "restored")
+	return owner != nil && uid != "" && owner.UID == uid && root != nil && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) == uid && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && (owner.Home.HomeArchive == nil || owner.Home.HomeArchive["phase"] == "restored")
 }
 
 type prewarmAdmission struct {

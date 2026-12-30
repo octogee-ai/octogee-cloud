@@ -116,12 +116,28 @@ func TestPostgresOperatorMigrationQueuesOneMoveToAReadyGateway(t *testing.T) {
 	if op == nil || op.Kind != "migrate-user" || op.Status != "pending" || ptrStringValue(op.CreatedBy) != "operator" || !reflect.DeepEqual(op.Input, want) {
 		t.Fatalf("operation %+v", op)
 	}
-	status, body = p.call("POST", "/users/uid-dana/migrate", `{"to":"shared-to"}`)
-	if status != 409 || body["operationId"] != opID {
-		t.Fatalf("second migration: %d %v", status, body)
+	for _, stage := range []string{"pending", "quiescing", "fenced"} {
+		switch stage {
+		case "quiescing":
+			p.check(p.db.Journal.PatchOperation(t.Context(), opID, placementRow{"status": "running", "startedAt": p.now}, nil))
+			p.check(p.db.Gateways.PatchAssignment(t.Context(), "shared-from", "uid-dana", placementRow{"state": "quiescing", "updatedByOperationId": opID}, nil))
+		case "fenced":
+			p.check(p.db.Users.SetFence(t.Context(), "uid-dana", "migration", placementRow{"operationId": opID, "state": "moving"}, "absent"))
+		}
+		status, body = p.call("POST", "/users/uid-dana/migrate", `{"to":"shared-to"}`)
+		if status != 409 || body["operationId"] != opID {
+			t.Errorf("second migration while %s: %d %v", stage, status, body)
+		}
 	}
 	if ops := p.operations("uid-dana", "migrate-user"); len(ops) != 1 {
 		t.Fatalf("second migration queued %d moves", len(ops))
+	}
+
+	// Earlier operations only stored the owner in input.uid.
+	p.user("uid-legacy", "legacy", "shared-from", placementRow{"openclaw": placementRow{"status": "complete"}})
+	p.operation("legacy-move", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "input": placementRow{"uid": "uid-legacy", "fromGatewayId": "shared-from", "toGatewayId": "shared-to"}})
+	if status, body := p.call("POST", "/users/uid-legacy/migrate", `{"to":"shared-to"}`); status != 409 || body["operationId"] != "legacy-move" {
+		t.Fatalf("second legacy migration: %d %v", status, body)
 	}
 }
 
@@ -147,8 +163,8 @@ func TestPostgresUnassignClearsOnlyASettledAssignment(t *testing.T) {
 		op, reason any
 	}{
 		{"uid-ghost", 404, nil, nil},
-		{"uid-gail", 409, nil, nil},
-		{"uid-fern", 409, "op-mig-fern", nil},
+		{"uid-gail", 409, nil, "assignment-changed"},
+		{"uid-fern", 409, "op-mig-fern", "migration-in-flight"},
 		{"uid-failed", 409, nil, "restore-in-progress"},
 		{"uid-succeeded", 409, nil, "restore-in-progress"},
 	} {
@@ -355,7 +371,7 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, moving},
 		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, moving},
 		{"no move on a shared gateway", "shared-home", nil, ""},
-		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, ""},
+		{"retain the selection for dedicated parking", "isolated-kai", []func(*userPlacementPort){lease("active")}, "isolated-placement"},
 		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, ""},
 		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, ""},
 		{"a failed move whose restore is unsettled", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next"), restoring}, restore},

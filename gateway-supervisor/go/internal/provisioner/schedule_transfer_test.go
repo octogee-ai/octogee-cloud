@@ -79,7 +79,7 @@ func TestSignedScheduleTransfer(t *testing.T) {
 		{"name": "mine", "id": "job", "agentId": "octogee-alice-coach", "enabled": true, "state": scheduleRow{}, "payload": scheduleRow{"kind": "agentTurn"}},
 		{"name": "local", "id": "host", "agentId": "octogee-alice-coach", "payload": scheduleRow{"kind": "script"}},
 	}, scratch: map[string]string{"job": "state"}}
-	m := &MigrationHTTPState{GatewayID: "gw", RPC: c, PublicKey: pub}
+	m := &MigrationHTTPState{GatewayID: "gw", OpenClawDir: t.TempDir(), RPC: c, PublicKey: pub}
 	send := func(route string, b scheduleRow, status int) scheduleRow {
 		t.Helper()
 		b["migrationId"], b["slug"] = "mig-fleet", "alice"
@@ -145,7 +145,7 @@ func TestSignedScheduleTransfer(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		// Simulate losing the acknowledgement before the controller commits.
 		// Even a fresh supervisor must deduplicate against persisted cron state.
-		m = &MigrationHTTPState{GatewayID: "gw", RPC: c, PublicKey: pub}
+		m = &MigrationHTTPState{GatewayID: "gw", OpenClawDir: t.TempDir(), RPC: c, PublicKey: pub}
 		result = send("schedules", scheduleRow{"op": "restore", "records": records}, 200)
 		if result["created"] != float64(1-i) || result["existing"] != float64(i) || len(result["failed"].([]any)) != 0 || c.scratch["new"] != "state" || c.jobs[2]["enabled"] != true {
 			t.Fatal(result)

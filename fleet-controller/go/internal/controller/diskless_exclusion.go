@@ -61,16 +61,15 @@ func (d *deploymentReconciler) finishExcludedActivation(ctx context.Context, exp
 		if l["status"] != "activating" || l["activationOperationId"] != op.ID || l["returnOperationId"] != nil || l["sourceGatewayId"] != from {
 			return cause
 		}
-		rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+		row, err := tx.Gateways.StableAssignment(ctx, to, uid, slug)
 		if err != nil {
 			return err
 		}
-		if len(rows) != 1 || rows[0].GatewayID != to || rows[0].State != "serving" || rows[0].Slug != slug ||
-			rows[0].Source != "migrate-user" || rows[0].CreatedAt != *op.CutoverCommittedAt ||
-			rows[0].Epoch < 1 || rows[0].SharedSurgeForwardRecovery != nil || l["sourceAssignmentEpoch"] != float64(rows[0].Epoch-1) {
+		if row == nil || row.Source != "migrate-user" || row.CreatedAt != *op.CutoverCommittedAt ||
+			row.Epoch < 1 || l["sourceAssignmentEpoch"] != float64(row.Epoch-1) {
 			return cause
 		}
-		in := migration.HandoffRequest{OperationID: op.ID, MigrationID: "mig-" + op.ID, ClaimStartedAt: *op.StartedAt, UID: uid, Slug: slug, From: from, To: to, BuilderLease: root.Allocation.LeaseID, Epoch: rows[0].Epoch - 1, Diskless: true}
+		in := migration.HandoffRequest{OperationID: op.ID, MigrationID: "mig-" + op.ID, ClaimStartedAt: *op.StartedAt, UID: uid, Slug: slug, From: from, To: to, BuilderLease: root.Allocation.LeaseID, Epoch: row.Epoch - 1, Diskless: true}
 		if err := migration.CheckExcludedActivation(ctx, tx, *root, *op, in); err != nil {
 			return err
 		}

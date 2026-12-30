@@ -32,20 +32,29 @@ type TransferWorker struct {
 const transferLease = 3810 * time.Second
 
 func trustedClaim(task *platformstate.MigrationTransferTask, expected platformstate.MigrationTransferTask, now int64) bool {
-	return task != nil && task.ID == expected.ID && task.Kind == expected.Kind && task.Status == "running" &&
-		task.MigrationID == expected.MigrationID && task.Mode == expected.Mode && task.Attempt == expected.Attempt && task.AttemptID == expected.AttemptID &&
+	// The primary-key lookup pins the task ID, and the schema requires
+	// that ID to end in its mode. Normalization still requires the raw migration ID.
+	// A running rsync row has an owner, including a reopened Builder attempt.
+	return task != nil && task.Kind == expected.Kind && task.Status == "running" &&
+		task.MigrationID == expected.MigrationID && task.Attempt == expected.Attempt && task.AttemptID == expected.AttemptID &&
 		task.Slug == expected.Slug && task.SourceGatewayID == expected.SourceGatewayID && task.TargetGatewayID == expected.TargetGatewayID &&
-		task.LeaseOwner != nil && *task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
+		*task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
 }
 
-func newAttemptID() (string, error) {
+// A fresh copy, a retry and a discard acquire the same lease. Discard
+// keeps the previous start time and records its failure under the new claim.
+func (w TransferWorker) lease(task *platformstate.MigrationTransferTask, now time.Time) platformstate.MigrationTransferClaim {
 	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
+	rand.Read(raw[:])
 	raw[6] = (raw[6] & 15) | 0x40
 	raw[8] = (raw[8] & 63) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:]), nil
+	task.Attempt++
+	task.AttemptID = fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:])
+	owner := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
+	expires := now.Add(transferLease).UnixMilli()
+	task.LeaseOwner, task.LeasePod, task.LeaseRestartCount, task.LeaseExpiresAt = &owner, &w.Pod, &w.RestartCount, &expires
+	task.UpdatedAt = now.UnixMilli()
+	return platformstate.MigrationTransferClaim{Attempt: task.Attempt, AttemptID: task.AttemptID, LeaseOwner: owner}
 }
 
 func (w TransferWorker) Discard(ctx context.Context, prior platformstate.MigrationTransferTask, target surge.SurgePod, reason string) error {
@@ -55,20 +64,11 @@ func (w TransferWorker) Discard(ctx context.Context, prior platformstate.Migrati
 	if err := w.Recover(ctx, prior, target); err != nil {
 		return err
 	}
-	attemptID, err := newAttemptID()
-	if err != nil {
+	claim := w.lease(&prior, w.Now())
+	if err := w.DB.MigrationTasks.Claim(ctx, prior, prior.Revision, false); err != nil {
 		return err
 	}
-	workerID := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
-	now := w.Now()
-	expires := now.Add(transferLease).UnixMilli()
-	claim := platformstate.MigrationTransferClaim{Attempt: prior.Attempt + 1, AttemptID: attemptID, LeaseOwner: workerID}
-	task := prior
-	task.Attempt, task.AttemptID, task.LeaseOwner, task.LeasePod, task.LeaseRestartCount, task.LeaseExpiresAt, task.UpdatedAt = claim.Attempt, attemptID, &workerID, &w.Pod, &w.RestartCount, &expires, now.UnixMilli()
-	if err := w.DB.MigrationTasks.Claim(ctx, task, prior.Revision, false); err != nil {
-		return err
-	}
-	return w.DB.MigrationTasks.Finish(ctx, task.ID, claim, now.UnixMilli(), &reason)
+	return w.DB.MigrationTasks.Finish(ctx, prior.ID, claim, prior.UpdatedAt, &reason)
 }
 
 func verifiesImport(in HandoffRequest) bool {
@@ -76,33 +76,29 @@ func verifiesImport(in HandoffRequest) bool {
 }
 
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
+	modes := in.transferModes()
+	index := slices.Index(modes, mode)
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
-		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
+		index < 0 || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
 		return errors.New("missing transfer authority")
 	}
 	if err := w.Check(ctx, in); err != nil {
 		return err
 	}
 	start := w.Now()
-	expires := start.Add(transferLease).UnixMilli()
-	workerID := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
-	attemptID, err := newAttemptID()
-	if err != nil {
-		return err
-	}
-	claim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: attemptID, LeaseOwner: workerID}
 	task := platformstate.MigrationTransferTask{
 		ID: platformstate.MigrationTransferTaskID(in.MigrationID, mode), Kind: "gateway-rsync-transfer", MigrationID: in.MigrationID, Slug: in.Slug,
-		Mode: mode, SourceGatewayID: in.From, TargetGatewayID: in.To, Status: "running", Attempt: claim.Attempt, AttemptID: claim.AttemptID, LeaseOwner: &workerID, LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount, LeaseExpiresAt: &expires,
-		CreatedAt: start.UnixMilli(), UpdatedAt: start.UnixMilli(), StartedAt: start.UnixMilli(),
+		Mode: mode, SourceGatewayID: in.From, TargetGatewayID: in.To, Status: "running",
+		CreatedAt: start.UnixMilli(), StartedAt: start.UnixMilli(),
 	}
 	prior, err := w.DB.MigrationTasks.Get(ctx, task.ID)
 	if err != nil {
 		return err
 	}
+	// A persisted task always has a non-null bigint revision. Empty denotes absence.
 	revision := ""
 	if prior != nil {
-		if w.Recover == nil || prior.Kind != task.Kind || prior.ID != task.ID || prior.Status != "running" && prior.Status != "failed" || prior.Attempt < 1 || prior.AttemptID == "" || prior.Slug != in.Slug || prior.MigrationID != in.MigrationID || prior.Mode != mode || prior.SourceGatewayID != in.From || prior.TargetGatewayID != in.To || prior.StartedAt < in.ClaimStartedAt || prior.Revision == "" {
+		if w.Recover == nil || !in.RecoverableTransfer(prior, mode) {
 			return errors.New("prior transfer cannot be reclaimed")
 		}
 		if err := w.Recover(ctx, *prior, target); err != nil {
@@ -115,41 +111,34 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		revision = prior.Revision
 		task.CreatedAt = prior.CreatedAt
-		task.Attempt = prior.Attempt + 1
-		claim.Attempt = task.Attempt
+		task.Attempt = prior.Attempt
 	}
+	claim := w.lease(&task, start)
 	err = w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration-transfer.claim"}, func(tx *platformstate.Store) error {
 		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
 		if err != nil {
 			return err
 		}
-		if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || RollingBack(*op) || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+		if op == nil || op.Kind != "migrate-user" || !in.matchesClaim(op) || op.CancellationRequestedAt != nil || RollingBack(*op) {
 			return errors.New("migration claim changed")
 		}
-		existing, err := tx.MigrationTasks.Get(ctx, task.ID)
-		if err != nil {
-			return err
-		}
-		if existing == nil && prior != nil || existing != nil && (prior == nil || existing.Revision != revision) {
-			return errors.New("prior transfer requires recovery")
-		}
-		if mode != "keys" {
-			previous := "keys"
-			if mode == "final" && in.ReturnInstance == "" {
-				previous = "pre"
-			}
-			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, previous))
+		if index > 0 {
+			previous, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, modes[index-1]))
 			if err != nil {
 				return err
 			}
-			if keys == nil || keys.Status != "succeeded" || keys.MigrationID != in.MigrationID || keys.Mode != previous || keys.StartedAt < in.ClaimStartedAt || keys.CompletedAt == nil || keys.Error != nil || keys.Slug != in.Slug || keys.SourceGatewayID != in.From || keys.TargetGatewayID != in.To {
+			if !completedTask(previous, in) {
 				return errors.New("previous transfer not synchronized")
 			}
 		}
+		// Claim atomically requires absence or the exact recovered revision.
 		return tx.MigrationTasks.Claim(ctx, task, revision, prior == nil)
 	})
 	if err != nil {
 		return err
+	}
+	fail := func(ctx context.Context, cause error, reason string) error {
+		return errors.Join(cause, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
 	}
 	defer func() {
 		if err == nil || ctx.Err() == nil {
@@ -157,8 +146,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		reason := "controller stopped during transfer"
-		err = errors.Join(err, w.DB.MigrationTasks.Finish(release, task.ID, claim, w.Now().UnixMilli(), &reason))
+		err = fail(release, err, "controller stopped during transfer")
 	}()
 	check := func(ctx context.Context) error {
 		if err := w.Check(ctx, in); err != nil {
@@ -177,16 +165,14 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if ctx.Err() != nil || mode == "final" && (in.BuilderLease != "" || in.ReturnInstance != "") {
 			return cause
 		}
-		reason := "transfer lost migration authority"
-		return errors.Join(cause, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
+		return fail(ctx, cause, "transfer lost migration authority")
 	}
 	if prior != nil {
 		if err := check(ctx); err != nil {
 			return release(err)
 		}
 		if err := w.Recover(ctx, *prior, target); err != nil {
-			failure := "target import scope changed"
-			return errors.Join(err, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &failure))
+			return fail(ctx, err, "target import scope changed")
 		}
 	}
 	request := surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: source, TargetPod: target}
@@ -206,7 +192,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		attempt.OperatorRebind = w.operatorRebind
 		attempt.TargetHeld = mode == "final" && w.operatorRebind == nil && w.TargetHeld != nil && w.TargetHeld()
 		attempt.BuilderAck = func(receipt map[string]any) error {
-			if !validBuilderAck(receipt, in, target.UID, claim.AttemptID) {
+			if !ValidBuilderAck(receipt, in, target.UID, claim.AttemptID) {
 				return errors.New("builder handoff did not match the active claim")
 			}
 			ack = receipt
@@ -223,41 +209,57 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	if lost := check(ctx); lost != nil {
 		return release(errors.Join(err, lost))
 	}
-	if err == nil && ack != nil {
-		return w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.builder-ack"}, func(tx *platformstate.Store) error {
-			op, e := tx.Journal.GetOperation(ctx, in.OperationID)
-			if e != nil {
-				return e
-			}
-			if op == nil || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff == nil || op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != target.UID {
-				return errors.New("builder claim changed")
-			}
-			s, e := ReadMove(ctx, tx, *op)
-			if e != nil {
-				return e
-			}
-			if s.Request.BuilderLease != in.BuilderLease || s.Request.Epoch != in.Epoch || s.Assignment.State != "quiescing" {
-				return errors.New("builder custody changed")
-			}
-			handoff := maps.Clone(op.SchedulerHandoff)
-			handoff["builderAcknowledgment"] = ack
-			if err := tx.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), nil); err != nil {
-				return err
-			}
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoff": handoff}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
-		})
-	}
-	var failure *string
 	if err != nil {
-		reason := "transfer did not complete"
-		failure = &reason
+		return fail(ctx, err, "transfer did not complete")
 	}
-	return errors.Join(err, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), failure))
+	finish := func(tx *platformstate.Store) error {
+		return tx.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), nil)
+	}
+	if ack != nil {
+		return in.CommitBuilderAck(ctx, w.DB, target.UID, ack, false, finish)
+	}
+	return finish(w.DB)
+}
+
+// CommitBuilderAck finishes the transfer and journals its validated receipt
+// atomically. Recovery must also rule out rollback before reopening a task.
+func (in HandoffRequest) CommitBuilderAck(ctx context.Context, db *platformstate.Store, pod string, ack map[string]any, recovering bool, finish func(*platformstate.Store) error) error {
+	label := "migration.builder-ack"
+	if recovering {
+		label = "migration.recover-builder-ack"
+	}
+	return db.Transaction(ctx, platformstate.TransactionOptions{Label: label}, func(tx *platformstate.Store) error {
+		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+		if err != nil {
+			return err
+		}
+		if op == nil || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Status != "running" || op.CutoverCommittedAt != nil ||
+			op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != pod {
+			return errors.New("builder claim changed")
+		}
+		s, err := ReadMoveState(ctx, tx, op, false)
+		if err != nil {
+			return err
+		}
+		if recovering && RollingBack(*op) {
+			return errors.New("builder claim changed")
+		}
+		if s.Request.BuilderLease != in.BuilderLease || s.Request.Epoch != in.Epoch || s.Assignment.State != "quiescing" {
+			return errors.New("builder custody changed")
+		}
+		if err := finish(tx); err != nil {
+			return err
+		}
+		handoff := maps.Clone(op.SchedulerHandoff)
+		handoff["builderAcknowledgment"] = ack
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoff": handoff}, runningMoveFence(*op))
+	})
 }
 
 var systemConfigCommit = regexp.MustCompile("^[0-9a-f]{40,64}$")
 
-func validBuilderAck(ack map[string]any, in HandoffRequest, pod, attempt string) bool {
+// ValidBuilderAck binds a Builder's import receipt to the exact move, pod and final attempt.
+func ValidBuilderAck(ack map[string]any, in HandoffRequest, pod, attempt string) bool {
 	commit, _ := ack["systemConfigCommit"].(string)
 	return pod != "" && attempt != "" && ack["migrationId"] == in.MigrationID && ack["slug"] == in.Slug && ack["uid"] == in.UID && ack["gatewayId"] == in.To && ack["sourceGatewayId"] == in.From && ack["sourceEpoch"] == float64(in.Epoch) && ack["claimStartedAt"] == float64(in.ClaimStartedAt) && ack["targetPodUid"] == pod && ack["transferAttemptId"] == attempt && systemConfigCommit.MatchString(commit)
 }
@@ -273,7 +275,7 @@ func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op plat
 		return err
 	}
 	ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
-	if !completedTask(task, in) || !validBuilderAck(ack, in, pod, task.AttemptID) {
+	if !completedTask(task, in) || !ValidBuilderAck(ack, in, pod, task.AttemptID) {
 		return errors.New("builder final delivery is not acknowledged")
 	}
 	return nil

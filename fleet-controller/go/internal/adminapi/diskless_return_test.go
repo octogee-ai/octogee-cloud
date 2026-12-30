@@ -57,11 +57,11 @@ func TestPostgresDurableRecoveryAfterFailedLiveReturn(t *testing.T) {
 		}},
 		{name: "reject-final-task-exists", leaseStatus: "returning", mutate: func(f *placementFixture, opID, _, slug, from, priorTo string, _, _ placementRow) {
 			migID := "mig-" + opID
-			done := int64(24000)
+			done, failure := int64(24000), "final copy interrupted"
 			f.check(f.db.MigrationTasks.Claim(ctx, platformstate.MigrationTransferTask{
 				ID: platformstate.MigrationTransferTaskID(migID, "final"), Kind: "gateway-rsync-transfer",
 				MigrationID: migID, Slug: slug, Mode: "final", SourceGatewayID: from, TargetGatewayID: priorTo,
-				Status: "failed", Attempt: 1, AttemptID: "a-final", CreatedAt: 23000, UpdatedAt: done, StartedAt: 23000, CompletedAt: &done,
+				Status: "failed", Error: &failure, Attempt: 1, AttemptID: "a-final", CreatedAt: 23000, UpdatedAt: done, StartedAt: 23000, CompletedAt: &done,
 			}, "", true))
 		}},
 		{name: "reject-schedule-not-restored", leaseStatus: "returning", mutate: func(f *placementFixture, opID, uid, slug, from, priorTo string, _, _ placementRow) {

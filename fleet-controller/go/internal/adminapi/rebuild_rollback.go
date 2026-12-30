@@ -72,7 +72,7 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 		return out, err
 	}
 	u := s.User
-	if root == nil || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.Allocation.ClaimedByUID != u.UID || ptrStringValue(root.OwnerUID) != u.UID || ptrStringValue(root.BuilderSlug) != *u.Slug || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || !reflect.DeepEqual(root.RuntimeRestartFence, s.RestartFence(id)) {
+	if root == nil || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || ptrStringValue(root.OwnerUID) != u.UID || ptrStringValue(root.BuilderSlug) != *u.Slug || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || !reflect.DeepEqual(root.RuntimeRestartFence, s.RestartFence(id)) {
 		return out, invalid
 	}
 	if paused && (root.DesiredStatus != "paused" || root.UpdatedBy != s.Op.ID) || !paused && root.DesiredStatus != "running" {
@@ -90,7 +90,7 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 	if c := s.Recreated(); role == "source" && c != nil {
 		guest = map[string]any{"instanceId": c["instanceId"], "instanceName": c["instanceName"], "zone": c["zone"]}
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rollbackGuestRecoveryBlocked(role, rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rollbackGuestRecoveryBlocked(role, rt) || rt.VMStopOnPark != nil || !rt.VMOwnedBy(u.UID, *u.Slug) || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)

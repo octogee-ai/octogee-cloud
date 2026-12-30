@@ -1066,6 +1066,12 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
+	if claim := jobText(env.Parsed, "releaseScheduleFence"); role != "target" && claim != "" && !chat.heldByOther(env.MigrationID) {
+		if err := m.releaseScheduleFence(r.Context(), env, claim); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "schedule resume failed"})
+			return
+		}
+	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
 		return

@@ -829,32 +829,24 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
 		},
 	}
-	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 		if err := checkClaim(ctx); err != nil {
 			return nil, err
 		}
-		h, _, err := d.resolveHandoff(ctx, in)
+		h, _, err := d.resolveHandoff(ctx, in, mode)
 		if err != nil {
 			return nil, err
+		}
+		if mode == storeRollback {
+			if h.Source.Gateway != id || h.Target.Gateway != source || len(h.Anchors) != 1 || h.Anchors[0].AgentID != agent {
+				t.Fatalf("unexpected rollback store handoff %+v", h)
+			}
+			if !targetUnreserved {
+				t.Fatal("store rollback called before target unmount")
+			}
+			sends["revert-stores"]++
 		}
 		return h.Anchors, checkClaim(ctx)
-	}
-	d.revertStoreHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) error {
-		if err := checkClaim(ctx); err != nil {
-			return err
-		}
-		h, _, err := d.resolveRollbackHandoff(ctx, in)
-		if err != nil {
-			return err
-		}
-		if h.Source.Gateway != id || h.Target.Gateway != source || len(h.Anchors) != 1 || h.Anchors[0].AgentID != agent {
-			t.Fatalf("unexpected rollback store handoff %+v", h)
-		}
-		if !targetUnreserved {
-			t.Fatal("revertStoreHandoff called before target unmount")
-		}
-		sends["revert-stores"]++
-		return checkClaim(ctx)
 	}
 
 	root, err := db.Gateways.GetRoot(ctx, id)

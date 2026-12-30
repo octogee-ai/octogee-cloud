@@ -266,6 +266,27 @@ func testGatewayLookups(t *testing.T, db *Store) {
 			t.Errorf("mira on %s is %+v, want %q", gateway, found, uid)
 		}
 	}
+	stable := func(gateway, slug string, want bool) {
+		t.Helper()
+		a, err := db.Gateways.StableAssignment(ctx, gateway, "look-1", slug)
+		must(t, err)
+		if (a != nil) != want || a != nil && a.Epoch != 3 {
+			t.Errorf("stable assignment for %s/%s = %+v, want present %t", gateway, slug, a, want)
+		}
+	}
+	stable("look-a", "mira", true)
+	stable("look-b", "mira", false)
+	stable("look-a", "other", false)
+	must(t, assign("look-c", "look-1", "other"))
+	stable("look-a", "mira", false)
+	must(t, db.Gateways.DeleteAssignment(ctx, "look-c", "look-1", nil))
+	for _, patch := range []map[string]any{
+		{"state": "quiescing"},
+		{"state": "serving", "sharedSurgeForwardRecovery": map[string]any{"phase": "source-flushed"}},
+	} {
+		must(t, db.Gateways.PatchAssignment(ctx, "look-a", "look-1", patch, nil))
+		stable("look-a", "mira", false)
+	}
 	older := 2
 	wantFence(t, db.Gateways.PatchAssignment(ctx, "look-a", "look-1", map[string]any{"state": "draining"}, &GatewayAssignmentFence{Epoch: &older}), "epoch")
 	wantFence(t, db.Gateways.DeleteAssignment(ctx, "look-a", "look-1", &GatewayAssignmentFence{States: []string{"draining"}}), "status")
@@ -319,6 +340,19 @@ func testTransferClaims(t *testing.T, db *Store) {
 		LeaseExpiresAt: &expires, LeaseRestartCount: &restarts, CreatedAt: 1, UpdatedAt: 1, StartedAt: 1,
 	}
 	must(t, db.MigrationTasks.Claim(ctx, task, "", true))
+	other := "unrelated"
+	checkBusy := func(gateway, slug *string, want bool) {
+		t.Helper()
+		busy, err := db.MigrationTasks.InFlight(ctx, gateway, slug)
+		must(t, err)
+		if busy != want {
+			t.Fatalf("in-flight transfer = %t, want %t", busy, want)
+		}
+	}
+	checkBusy(&task.SourceGatewayID, nil, true)
+	checkBusy(&task.TargetGatewayID, &other, true)
+	checkBusy(&other, &task.Slug, true)
+	checkBusy(&other, &other, false)
 	stored, err := db.MigrationTasks.Get(ctx, id)
 	must(t, err)
 	revision := stored.Revision
@@ -340,6 +374,7 @@ func testTransferClaims(t *testing.T, db *Store) {
 	wantFence(t, finish(2, "attempt-2", "worker-2", nil), "attemptId")
 	failure := "disk full"
 	must(t, finish(2, "attempt-2", owner, &failure))
+	checkBusy(&task.TargetGatewayID, &task.Slug, false)
 	wantFence(t, finish(2, "attempt-2", owner, nil), "status")
 	wantMissing(t, db.MigrationTasks.Finish(ctx, "gone", MigrationTransferClaim{}, 900, nil), "migration-transfer-task")
 	stored, err = db.MigrationTasks.Get(ctx, id)

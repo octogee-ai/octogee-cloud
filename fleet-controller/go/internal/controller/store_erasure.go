@@ -48,7 +48,7 @@ func (e *storeErasure) authority(ctx context.Context, tx *platformstate.Store) (
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running"})
+	tasks, err := tx.MigrationTasks.ListRunning(ctx)
 	if err != nil {
 		return nil, err
 	}

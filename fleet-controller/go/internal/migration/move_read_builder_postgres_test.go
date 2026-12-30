@@ -13,7 +13,7 @@ const builderReadScope = "migration scope changed"
 
 type builderReadCase struct {
 	name, path, flow, opID, stage string
-	read, commit                  string
+	read                          string
 	edit                          func(*builderCutoverCase, *builderCutoverSpec)
 	act                           func(*builderCutoverCase)
 }
@@ -80,18 +80,6 @@ func (c *builderCutoverCase) readRefuses(t *testing.T, want string) {
 	}
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("move read refused with %q, want %q", err, want)
-	}
-}
-
-func (c *builderCutoverCase) readAnswers(t *testing.T, a builderCutoverRefusal) {
-	t.Helper()
-	switch {
-	case a.reads:
-		c.readAccepts(t)
-	case a.read != "":
-		c.readRefuses(t, a.read)
-	default:
-		c.readRefuses(t, builderReadScope)
 	}
 }
 
@@ -291,29 +279,25 @@ func TestPostgresBuilderMoveReadAcceptsEachStage(t *testing.T) {
 }
 
 func builderReadOwnershipActs(path string) []builderReadCase {
-	const shard = "shared release or shard changed"
 	side := "target"
 	if path != "activate" {
 		side = "source"
 	}
 	cases := []builderReadCase{
-		{name: side + "-owner-cleared", commit: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"ownerUid": nil}) }},
-		{name: side + "-builder-slug-cleared", commit: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": nil}) }},
-		{name: side + "-allocation-claim-empty", commit: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"claimedByUid": ""}) }},
-		{name: side + "-allocation-lease-empty", commit: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"leaseId": ""}) }},
+		{name: side + "-builder-slug-cleared", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": nil}) }},
 	}
 	if path != "activate" {
-		cases = append(cases, builderReadCase{name: side + "-allocation-released", commit: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"allocation": nil}) }})
+		cases = append(cases, builderReadCase{name: side + "-allocation-released", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"allocation": nil}) }})
 	}
 	if path == "vm-return" {
 		cases = append(cases,
-			builderReadCase{name: "vm-instance-owned-by-another-user", commit: "", act: func(c *builderCutoverCase) {
+			builderReadCase{name: "vm-instance-owned-by-another-user", act: func(c *builderCutoverCase) {
 				c.registry(map[string]any{"vmInstance": map[string]any{"ownerUid": c.otherUser(), "builderSlug": c.slug, "replicas": 1}})
 			}},
-			builderReadCase{name: "vm-instance-slug-of-another-user", commit: "", act: func(c *builderCutoverCase) {
+			builderReadCase{name: "vm-instance-slug-of-another-user", act: func(c *builderCutoverCase) {
 				c.registry(map[string]any{"vmInstance": map[string]any{"ownerUid": c.uid, "builderSlug": c.slug + "-b", "replicas": 1}})
 			}},
-			builderReadCase{name: "vm-instance-unowned", commit: "", act: func(c *builderCutoverCase) {
+			builderReadCase{name: "vm-instance-unowned", act: func(c *builderCutoverCase) {
 				c.registry(map[string]any{"vmInstance": map[string]any{"replicas": 1}})
 			}},
 		)
@@ -322,14 +306,7 @@ func builderReadOwnershipActs(path string) []builderReadCase {
 }
 
 func builderReadOperandCases() []builderReadCase {
-	const (
-		owner    = "user migration ownership changed"
-		retire   = "native scheduler retirement authority changed"
-		pod      = "isolated pod return identity changed"
-		guest    = "native checkpoint already held or guest changed"
-		snapshot = "durable scheduler snapshot required"
-		ready    = "gateway unavailable for cutover"
-	)
+	const retire = "native scheduler retirement authority changed"
 	identity := func(c *builderCutoverCase) map[string]any {
 		return map[string]any{"instanceName": "vm-" + c.iso, "zone": "z", "homeDiskId": "501", "homeDiskSource": "disk-" + c.slug}
 	}
@@ -355,60 +332,60 @@ func builderReadOperandCases() []builderReadCase {
 	var cases []builderReadCase
 	for _, path := range []string{"activate", "pod-return"} {
 		cases = append(cases,
-			builderReadCase{name: "manual-flow-active-lease", path: path, flow: "manual", commit: owner, act: activeLease},
-			builderReadCase{name: "manual-flow-lease-with-pending-demand", path: path, flow: "manual", commit: owner, act: demandedLease},
-			builderReadCase{name: "manual-flow-user-not-operator-managed", path: path, flow: "manual", commit: owner, act: operatorManaged("cowboy")},
-			builderReadCase{name: "manual-flow-automatic-origin", path: path, flow: "manual", commit: owner, edit: origin("automatic")},
-			builderReadCase{name: "manual-flow-with-lease-source", path: path, flow: "manual", commit: owner, edit: leaseSource},
+			builderReadCase{name: "manual-flow-active-lease", path: path, flow: "manual", act: activeLease},
+			builderReadCase{name: "manual-flow-lease-with-pending-demand", path: path, flow: "manual", act: demandedLease},
+			builderReadCase{name: "manual-flow-user-not-operator-managed", path: path, flow: "manual", act: operatorManaged("cowboy")},
+			builderReadCase{name: "manual-flow-automatic-origin", path: path, flow: "manual", edit: origin("automatic")},
+			builderReadCase{name: "manual-flow-with-lease-source", path: path, flow: "manual", edit: leaseSource},
 		)
 	}
 	cases = append(cases,
-		builderReadCase{name: "activation-from-another-source", path: "activate", commit: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "activation-from-another-source", path: "activate", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Input["source"] = "continuous-placement-policy"
 		}},
-		builderReadCase{name: "retirement-digest-pinned-without-retirement", path: "activate", read: retire, commit: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "retirement-digest-pinned-without-retirement", path: "activate", read: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Output["priorSchedulerDigest"] = "0"
 		}},
-		builderReadCase{name: "retirement-proof-lost-after-pinning", path: "activate", read: retire, commit: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "retirement-proof-lost-after-pinning", path: "activate", read: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Retirement, s.PinRetirement = true, true
 		}, act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmInstance": map[string]any{"ownerUid": c.uid, "builderSlug": c.slug, "replicas": 0}})
 		}},
-		builderReadCase{name: "operator-isolated-flow-lease-with-pending-demand", path: "activate", flow: "operator-isolated", commit: owner, act: demandedLease},
-		builderReadCase{name: "manual-flow-retirement-pending", path: "pod-return", flow: "manual", commit: owner, act: retirement},
-		builderReadCase{name: "manual-flow-user-not-admitted", path: "pod-return", flow: "manual", commit: owner, act: notAdmitted},
-		builderReadCase{name: "registry-runtime-unset", path: "pod-return", commit: pod, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "operator-isolated-flow-lease-with-pending-demand", path: "activate", flow: "operator-isolated", act: demandedLease},
+		builderReadCase{name: "manual-flow-retirement-pending", path: "pod-return", flow: "manual", act: retirement},
+		builderReadCase{name: "manual-flow-user-not-admitted", path: "pod-return", flow: "manual", act: notAdmitted},
+		builderReadCase{name: "registry-runtime-unset", path: "pod-return", act: func(c *builderCutoverCase) {
 			c.sql("UPDATE $schema.fleet_registry SET runtime = NULL WHERE gateway_id = $1", c.iso)
 		}},
-		builderReadCase{name: "registry-stop-on-park", path: "pod-return", commit: pod, act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmStopOnPark": map[string]any{"at": 1}}) }},
-		builderReadCase{name: "registry-gained-vm-instance", path: "pod-return", commit: pod, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "registry-stop-on-park", path: "pod-return", act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmStopOnPark": map[string]any{"at": 1}}) }},
+		builderReadCase{name: "registry-gained-vm-instance", path: "pod-return", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmInstance": map[string]any{"ownerUid": c.uid, "builderSlug": c.slug, "replicas": 1}})
 		}},
-		builderReadCase{name: "registry-gained-boot-recovery", path: "pod-return", commit: pod, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "registry-gained-boot-recovery", path: "pod-return", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmBootRecovery": map[string]any{"instanceId": c.instance, "ready": true}})
 		}},
-		builderReadCase{name: "native-export-on-pod-return", path: "pod-return", commit: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "native-export-on-pod-return", path: "pod-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Transfer.NativeExport = map[string]any{"operationId": s.Handoff["migrationId"]}
 		}},
-		builderReadCase{name: "schedules-restored-elsewhere-before-cutover", path: "pod-return", commit: snapshot, act: func(c *builderCutoverCase) { c.restored("shared-other") }},
+		builderReadCase{name: "schedules-restored-elsewhere-before-cutover", path: "pod-return", act: func(c *builderCutoverCase) { c.restored("shared-other") }},
 		builderReadCase{name: "source-paused-by-this-operation-after-cutover", path: "pod-return", stage: "committed", act: func(c *builderCutoverCase) {
 			c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused", "updatedBy": c.in.OperationID})
 		}},
 		builderReadCase{name: "target-paused-by-this-operation-after-cutover", path: "activate", stage: "committed", act: func(c *builderCutoverCase) {
 			c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused", "updatedBy": c.in.OperationID})
 		}},
-		builderReadCase{name: "transfer-names-another-source", path: "pod-return", commit: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.SourceGatewayID = "shared-other" }},
-		builderReadCase{name: "transfer-names-another-target", path: "pod-return", commit: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.TargetGatewayID = "shared-other" }},
-		builderReadCase{name: "transfer-names-another-slug", path: "pod-return", commit: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.Slug = c.slug + "-b" }},
-		builderReadCase{name: "transfer-snapshot-before-claim", path: "vm-return", commit: "", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.SnapshotAt = 999 }},
-		builderReadCase{name: "target-holds-another-user-under-this-slug", path: "pod-return", read: "shared target unavailable", commit: "shared target unavailable", act: func(c *builderCutoverCase) {
+		builderReadCase{name: "transfer-names-another-source", path: "pod-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.SourceGatewayID = "shared-other" }},
+		builderReadCase{name: "transfer-names-another-target", path: "pod-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.TargetGatewayID = "shared-other" }},
+		builderReadCase{name: "transfer-names-another-slug", path: "pod-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.Slug = c.slug + "-b" }},
+		builderReadCase{name: "transfer-snapshot-before-claim", path: "vm-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.SnapshotAt = 999 }},
+		builderReadCase{name: "target-holds-another-user-under-this-slug", path: "pod-return", read: "shared target unavailable", act: func(c *builderCutoverCase) {
 			c.assign(c.shared, c.otherUser(), c.slug, "serving")
 		}},
-		builderReadCase{name: "shared-target-gained-builder-slug", path: "pod-return", commit: "shared release or shard changed", act: func(c *builderCutoverCase) {
+		builderReadCase{name: "shared-target-gained-builder-slug", path: "pod-return", act: func(c *builderCutoverCase) {
 			c.patchRoot(c.shared, map[string]any{"builderSlug": c.slug})
 		}},
-		builderReadCase{name: "shared-target-gained-allocation", path: "pod-return", commit: "shared release or shard changed", act: func(c *builderCutoverCase) {
-			c.patchRoot(c.shared, map[string]any{"allocation": map[string]any{"leaseId": "lease-x", "generation": 1, "claimedByUid": c.uid}})
+		builderReadCase{name: "shared-target-gained-allocation", path: "pod-return", act: func(c *builderCutoverCase) {
+			c.patchRoot(c.shared, map[string]any{"ownerUid": c.uid, "allocation": map[string]any{"leaseId": "lease-x", "generation": 1, "claimedByUid": c.uid}})
 		}},
 		builderReadCase{name: "vm-instance-id-missing-while-queued", path: "vm-return", stage: "queued", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceName": "vm-" + c.iso, "zone": "z"}})
@@ -416,13 +393,13 @@ func builderReadOperandCases() []builderReadCase {
 		builderReadCase{name: "transfer-while-queued", path: "pod-return", stage: "queued", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.ScheduleTransfers.Create(c.f.ctx, c.spec.Transfer))
 		}},
-		builderReadCase{name: "vm-instance-id-missing", path: "vm-return", commit: guest, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "vm-instance-id-missing", path: "vm-return", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceName": "vm-" + c.iso, "zone": "z"}})
 		}},
-		builderReadCase{name: "operation-names-another-instance", path: "vm-return", commit: "", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "operation-names-another-instance", path: "vm-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Output["returnInstance"] = "999" + c.instance
 		}},
-		builderReadCase{name: "source-paused-by-this-operation-before-cutover", path: "vm-return", commit: ready, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "source-paused-by-this-operation-before-cutover", path: "vm-return", act: func(c *builderCutoverCase) {
 			c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused", "updatedBy": c.in.OperationID})
 		}},
 		builderReadCase{name: "source-paused-by-another-writer-after-cutover", path: "vm-return", stage: "checkpoint-released", act: func(c *builderCutoverCase) {
@@ -437,7 +414,7 @@ func builderReadOperandCases() []builderReadCase {
 		builderReadCase{name: "cleanup-pinned-while-checkpoint-held", path: "vm-return", stage: "committed", act: func(c *builderCutoverCase) {
 			c.patchOp(map[string]any{"output": c.output(map[string]any{"nativeCleanupSource": identity(c)})})
 		}},
-		builderReadCase{name: "cleanup-pinned-before-cutover", path: "vm-return", commit: "", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderReadCase{name: "cleanup-pinned-before-cutover", path: "vm-return", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Output["nativeCleanupSource"] = map[string]any{"zone": "z"}
 		}},
 		builderReadCase{name: "cleanup-pin-names-another-home", path: "vm-return", stage: "cleanup-pinned", act: func(c *builderCutoverCase) {
@@ -449,7 +426,7 @@ func builderReadOperandCases() []builderReadCase {
 		builderReadCase{name: "checkpoint-acknowledgment-lost-after-cutover", path: "vm-return", stage: "cleanup-pinned", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmHome": map[string]any{"lastCheckpoint": map[string]any{"instanceId": c.instance, "completedAt": c.now + 1}}})
 		}},
-		builderReadCase{name: "boot-recovery-blocked-before-cutover", path: "vm-return", commit: guest, act: func(c *builderCutoverCase) {
+		builderReadCase{name: "boot-recovery-blocked-before-cutover", path: "vm-return", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmBootRecovery": map[string]any{"instanceId": "other", "ready": true}})
 		}},
 		builderReadCase{name: "transfer-without-native-export-queued-forward", path: "vm-return", stage: "committed", act: func(c *builderCutoverCase) {
@@ -485,11 +462,8 @@ func TestPostgresBuilderMoveReadRefusesChangedOwnership(t *testing.T) {
 				k.act(c)
 			}
 			c.readRefuses(t, want)
-			if stage != "quiesced" {
-				return
-			}
-			if err := c.commit(); k.commit == "" && err != nil || k.commit != "" && (err == nil || !strings.Contains(err.Error(), k.commit)) {
-				t.Fatalf("commit answered %v, want %q", err, k.commit)
+			if stage == "quiesced" {
+				c.refuse(t, want)
 			}
 		})
 	}
@@ -510,7 +484,7 @@ func TestPostgresBuilderMoveReadFollowsAReleasedManualAllocation(t *testing.T) {
 			if lease != "operator-other" {
 				t.Fatalf("move read request lease %q", lease)
 			}
-			c.refuse(t, "user migration ownership changed")
+			c.refuse(t, builderReadScope)
 		})
 	}
 }

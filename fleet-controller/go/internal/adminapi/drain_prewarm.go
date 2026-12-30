@@ -29,7 +29,7 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 	if err != nil || !ParkedCandidate(root, u, u.UID) || root.DesiredStatus != "paused" || root.LiveRelease == nil ||
 		root.DesiredRelease < *root.LiveRelease ||
 		ptrStringValue(root.BuilderSlug) != ptrStringValue(u.Slug) || root.Allocation.EphemeralHomeGiB != nil ||
-		int64(root.Allocation.Generation) != gen || root.Allocation.LeaseID == "" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
+		int64(root.Allocation.Generation) != gen || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
 		asString(u.Home.HomeDisk["id"]) == "" || len(u.Home.HomeErasure) != 0 {
 		return false, err
 	}
@@ -54,7 +54,7 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 	rt, err := tx.FleetRegistry.Get(ctx, id)
 	if err != nil || !CurrentBuilderHome(root, rt, u) || ptrStringValue(rt.Runtime) != "gce-vm" ||
 		rt.VM["status"] != "SUSPENDED" || asString(rt.VM["instanceId"]) == "" || rt.Release != *root.LiveRelease ||
-		rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug {
+		rt.VMStopOnPark != nil || !rt.VMOwnedBy(u.UID, *u.Slug) {
 		return false, err
 	}
 

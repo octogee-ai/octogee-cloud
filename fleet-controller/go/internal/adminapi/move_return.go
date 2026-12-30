@@ -13,7 +13,7 @@ import (
 func (m PlacementMove) bindReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, src *platformstate.GatewayRoot, a platformstate.GatewayAssignment, now int64, dry bool) error {
 	l, alloc := u.ActivationLease, src.Allocation
 	deny := leaseConflict("lease return changed")
-	if alloc == nil || alloc.Kind != "disposable-builder" || src.DesiredStatus != "running" && src.DesiredStatus != "draining" || a.SharedSurgeForwardRecovery != nil || l["builderSlug"] != nil && l["builderSlug"] != m.Slug {
+	if alloc == nil || src.DesiredStatus != "running" && src.DesiredStatus != "draining" || a.SharedSurgeForwardRecovery != nil || l["builderSlug"] != nil && l["builderSlug"] != m.Slug {
 		return deny
 	}
 	q := leaseCommand{uid: m.UID, id: alloc.LeaseID, generation: alloc.Generation, target: m.From, operation: m.ID}

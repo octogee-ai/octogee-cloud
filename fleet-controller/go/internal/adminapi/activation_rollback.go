@@ -51,9 +51,9 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 	// The initiating transaction checks placement ownership. After its
 	// committed pause the VM worker can finish across a controller handoff.
 	uid := ptrStringValue(r.OwnerUID)
-	if uid == "" || r.Allocation == nil || r.RetireAfter != nil || r.Allocation.EphemeralHomeGiB != nil || r.Allocation.Generation < 2 || r.Allocation.LeaseID == "" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease ||
+	if uid == "" || r.Allocation == nil || r.RetireAfter != nil || r.Allocation.EphemeralHomeGiB != nil || r.Allocation.Generation < 2 || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease ||
 		rt == nil || rt.GatewayID != r.GatewayID || rt.Lifecycle != "serving" || rt.Release != r.DesiredRelease || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM["status"] != "RUNNING" ||
-		rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != ptrStringValue(r.BuilderSlug) || rollbackNumber(rt.VMInstance["replicas"]) != 1 ||
+		!rt.VMOwnedBy(uid, ptrStringValue(r.BuilderSlug)) || rollbackNumber(rt.VMInstance["replicas"]) != 1 ||
 		rt.VMStopOnPark != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
 		return leaseConflict("activation rollback refused: runtime custody changed")
@@ -80,11 +80,11 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 		l["builderSlug"] != *u.Slug || l["sourceGatewayId"] != u.Gateway.GatewayID || l["activeAt"] != nil || l["returnOperationId"] != nil {
 		return leaseConflict("activation rollback refused: lease changed")
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+	row, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, uid, *u.Slug)
 	if err != nil {
 		return err
 	}
-	if len(rows) != 1 || rows[0].GatewayID != u.Gateway.GatewayID || rows[0].State != "serving" || rows[0].Slug != *u.Slug || rows[0].SharedSurgeForwardRecovery != nil || int64(rows[0].Epoch) != rollbackNumber(l["sourceAssignmentEpoch"]) {
+	if row == nil || int64(row.Epoch) != rollbackNumber(l["sourceAssignmentEpoch"]) {
 		return leaseConflict("activation rollback refused: Shared assignment changed")
 	}
 	src, err := tx.Gateways.GetRoot(ctx, u.Gateway.GatewayID)
@@ -144,7 +144,7 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 		return err
 	}
 	done, pod := *op.CompletedAt, asString(op.Output["sourcePodUid"])
-	if rows[0].UpdatedAt != done || ptrStringValue(rows[0].UpdatedByOperationID) != opID ||
+	if row.UpdatedAt != done || ptrStringValue(row.UpdatedByOperationID) != opID ||
 		pod == "" || src.EphemeralWriter != nil && (src.EphemeralWriter["exclusion"] != nil || src.EphemeralWriter["podUid"] != pod) ||
 		live == nil || live.Lifecycle != "serving" || ptrStringValue(live.Runtime) != "cluster" || src.LiveRelease == nil || live.Release != *src.LiveRelease || live.Release != src.DesiredRelease {
 		return leaseConflict("activation rollback refused: Shared writer changed")

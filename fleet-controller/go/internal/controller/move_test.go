@@ -320,6 +320,13 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					}
 				}
 			case "unmount":
+				if which == "restore" {
+					tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+					check(err)
+					if tr == nil || tr.RestoredTo != to || sends["restore"] != 2 || req.URL.Path != "/unmount/"+from {
+						t.Fatal("source cleanup preceded a confirmed schedule restore", sends)
+					}
+				}
 				if operator && !builder {
 					// Cluster cleanup restarts only OpenClaw, acknowledging before Ready.
 					delete(operatorPod.pod.Status, "conditions")
@@ -411,6 +418,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					rsp["removed"] = 1
 					rsp["failed"] = []any{}
 				case "restore":
+					if which == "restore" && (sends["push-rsync-state-final"] != 1 || sends["finish-rsync-import-final"] != 1 || load().CutoverCommittedAt == nil || req.URL.Path != "/schedules/"+to) {
+						t.Fatal("schedule restore preceded the final import and cutover", sends)
+					}
 					records, _ := body["records"].([]any)
 					if which == "ok" {
 						if records == nil || len(records) > 0 || sends["remove"] != 0 {
@@ -554,6 +564,18 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			return err
 		}
 		first := load()
+		if which == "ok" {
+			incompatible := sm
+			incompatible.CheckPair = func(context.Context, migration.MoveState) error {
+				return migration.CompareRuntimeProof(strings.Repeat("1", 64), strings.Repeat("2", 64))
+			}
+			err := incompatible.Run(ctx, first)
+			a, readErr := db.Gateways.GetAssignment(ctx, from, uid)
+			check(readErr)
+			if !errors.Is(err, migration.ErrRuntimeDifferent) || a == nil || a.State != "serving" || load().Revision != first.Revision || len(sends) != 0 {
+				t.Fatal("mismatched runtimes changed the serving source", err, sends)
+			}
+		}
 		if operator {
 			// An upgraded controller can select a pending automatic wait
 			// before the prior deadline, which must not delay the next step.
@@ -574,6 +596,24 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			held := load()
 			if err == nil || held.Status != "running" || held.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["restore"] != 0 {
 				t.Fatal("activation crossed wrong verification receipt", err, held.Status, sends)
+			}
+			// A resumed controller must never issue pre-cutover work for a
+			// committed placement, even with a valid claim and endpoints.
+			if which == "starter-builder" {
+				steps := append([]any(nil), held.Steps...)
+				last := maps.Clone(steps[len(steps)-1].(map[string]any))
+				steps[len(steps)-1] = last
+				for _, phase := range []string{"remove-schedules", "keys-sync-state", "retire-source-scheduler", "unmount-source", "restore-schedules"} {
+					last["name"] = phase
+					check(db.Journal.PatchOperation(ctx, id, map[string]any{"steps": steps}, nil))
+					wrong, before := load(), maps.Clone(sends)
+					e := sm.Run(ctx, wrong)
+					if e == nil || load().Revision != wrong.Revision || !maps.Equal(sends, before) {
+						t.Fatalf("committed activation replayed %q: %v, requests %v -> %v", phase, e, before, sends)
+					}
+				}
+				check(db.Journal.PatchOperation(ctx, id, map[string]any{"steps": held.Steps}, nil))
+				held = load()
 			}
 			changed := sm
 			changed.Target.Name = "replacement"
@@ -995,16 +1035,27 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			}}
 			checkHandoff := func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 				check(verify(ctx))
-				_, _, err := probe.resolveHandoff(ctx, in)
+				_, _, err := probe.resolveHandoff(ctx, in, storeTransfer)
 				check(err)
-				state, err := migration.ReadSharedCutover(ctx, db, in)
+				state, err := migration.ReadStoreHandoff(ctx, db, in, probe.now().UnixMilli(), false)
 				check(err)
-				if _, _, err = migration.PlanSharedCutover(in, state, probe.now().UnixMilli()); err == nil {
+				if _, _, err = migration.PlanSharedCutover(state, probe.now().UnixMilli()); err == nil {
 					t.Fatal("unverified Starter return allowed to cut over")
 				}
-				state.Source.EphemeralWriter["podUid"] = "replaced"
-				if migration.CheckStoreHandoff(in, state, probe.now().UnixMilli()) == nil {
-					t.Fatal("store handoff accepted a replacement writer")
+				abort := errors.New("rollback replaced writer")
+				err = db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
+					writer := maps.Clone(state.Source.EphemeralWriter)
+					writer["podUid"] = "replaced"
+					if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"ephemeralWriter": writer}, nil); err != nil {
+						return err
+					}
+					if _, err := migration.ReadStoreHandoff(ctx, tx, in, probe.now().UnixMilli(), false); err == nil {
+						t.Fatal("store handoff accepted a replacement writer")
+					}
+					return abort
+				})
+				if !errors.Is(err, abort) {
+					t.Fatal(err)
 				}
 				return nil
 			}
@@ -1556,5 +1607,63 @@ func testPlacementVerb(t *testing.T, db *platformstate.Store, uid, path, body st
 	adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("%s %d: %s", path, rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostgresBusyResumeReleasesUnjournaledSnapshot(t *testing.T) {
+	db, closeStore := openWakeTestStore(t)
+	t.Cleanup(closeStore)
+	from, to := "shared-a", "shared-b"
+	seedSharedGateways(t, db, from, to)
+	a := newMoveBetween(t, db, 1, from, to)
+	target := isolatedPod("dst", "10.0.0.2")
+	var snapshots []string
+	var released string
+	a.client.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/resume/"+from || req.URL.Path == "/schedules/"+from {
+			var body map[string]any
+			copy, err := req.GetBody()
+			a.check(err)
+			defer copy.Close()
+			a.check(json.NewDecoder(copy).Decode(&body))
+			if body["migrationId"] != "mig-"+a.id || body["slug"] != a.slug {
+				t.Fatal("unexpected source scope", body)
+			}
+			if body["op"] == "snapshot" {
+				snapshots = append(snapshots, fmt.Sprint(body["schedulerMigrationId"]))
+			} else if req.URL.Path == "/resume/"+from {
+				released, _ = body["releaseScheduleFence"].(string)
+			}
+		}
+		return a.serve(req)
+	})
+	first := a.move("first", target)
+	first.CheckPair = func(context.Context, migration.MoveState) error {
+		if len(snapshots) != 0 {
+			return errStopMove // lost the worker before the snapshot write
+		}
+		return nil
+	}
+	if err := first.Run(t.Context(), a.load()); !errors.Is(err, errStopMove) {
+		t.Fatalf("expected interruption after snapshot: %v", err)
+	}
+	op := a.load()
+	claim, _ := op.SchedulerHandoff["migrationId"].(string)
+	tr, err := db.ScheduleTransfers.Get(t.Context(), a.uid, "mig-"+a.id)
+	a.check(err)
+	if tr != nil || claim == "" || len(snapshots) != 1 || snapshots[0] != claim {
+		t.Fatal("expected a source-only snapshot", snapshots)
+	}
+	a.replying = true
+	restarted := a.move("second", target)
+	a.check(restarted.Run(t.Context(), op))
+	if gw, ok := a.served(); !ok || gw != from || a.load().NextAttemptAt == nil || released != claim {
+		t.Fatalf("busy resume released %q, want %q and serving source", released, claim)
+	}
+	a.replying = false
+	a.clock = a.clock.Add(time.Minute)
+	a.check(restarted.Run(t.Context(), a.load()))
+	if op := a.load(); op.Status != "succeeded" || op.SchedulerHandoff["migrationId"] != claim || len(snapshots) != 2 || !strings.HasPrefix(snapshots[1], claim+":resume:") || a.sends["restore"] != 1 {
+		t.Fatalf("retry did not move with a fresh snapshot claim: %v %v", snapshots, a.sends)
 	}
 }

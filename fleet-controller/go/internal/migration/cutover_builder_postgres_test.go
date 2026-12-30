@@ -41,7 +41,6 @@ type builderCutoverCase struct {
 
 type builderCutoverRefusal struct {
 	name, flow, opID, want string
-	read                   string
 	reads                  bool
 	edit                   func(*builderCutoverCase, *builderCutoverSpec)
 	act                    func(*builderCutoverCase)
@@ -336,7 +335,7 @@ func builderCutoverDeref[T any](p *T) any {
 }
 
 func (c *builderCutoverCase) commit() error {
-	return commitSharedCutover(c.f.ctx, c.f.db, c.in, c.now, c.opRevision)
+	return CommitSharedCutover(c.f.ctx, c.f.db, c.in, c.now, c.opRevision)
 }
 
 func (c *builderCutoverCase) refuse(t *testing.T, want string) {
@@ -478,69 +477,63 @@ func builderCutoverInt(v int) *int { return &v }
 
 func builderCutoverActivationRefusals() []builderCutoverRefusal {
 	const (
-		shard     = "shared release or shard changed"
-		owner     = "user migration ownership changed"
-		ack       = "builder handoff acknowledgment missing"
-		custody   = "assignment custody changed"
-		capacity  = "shared target unavailable"
-		retire    = "native scheduler retirement authority changed"
-		anchor    = "PostgreSQL anchor custody changed"
-		available = "gateway unavailable for cutover"
+		ack      = "builder handoff acknowledgment missing"
+		capacity = "shared target unavailable"
+		retire   = "native scheduler retirement authority changed"
+		anchor   = "PostgreSQL anchor custody changed"
 	)
 	return []builderCutoverRefusal{
-		{name: "target-owned-by-another-user", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"ownerUid": c.otherUser()}) }},
-		{name: "target-allocation-claimed-by-another-user", want: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"claimedByUid": c.otherUser()}) }},
-		{name: "target-reassigned-to-another-user", want: shard, act: func(c *builderCutoverCase) {
+		{name: "target-reassigned-to-another-user", act: func(c *builderCutoverCase) {
 			b := c.otherUser()
 			c.patchRoot(c.iso, map[string]any{"ownerUid": b, "builderSlug": c.slug + "-b", "allocation": map[string]any{"leaseId": c.spec.AllocLease, "generation": 1, "claimedByUid": b}})
 		}},
-		{name: "target-builder-slug-differs", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": "someone-else"}) }},
-		{name: "target-allocation-lease-differs", want: owner, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"leaseId": "lease-other"}) }},
-		{name: "target-allocation-generation-differs", want: owner, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"generation": 2}) }},
-		{name: "target-allocation-ephemeral-home", want: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"ephemeralHomeGiB": 2}) }},
-		{name: "target-allocation-released", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"allocation": nil}) }},
-		{name: "target-paused", want: available, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused"}) }},
-		{name: "target-retirement-claimed", want: shard, act: func(c *builderCutoverCase) {
+		{name: "target-builder-slug-differs", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": "someone-else"}) }},
+		{name: "target-allocation-lease-differs", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"leaseId": "lease-other"}) }},
+		{name: "target-allocation-generation-differs", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"generation": 2}) }},
+		{name: "target-allocation-ephemeral-home", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"ephemeralHomeGiB": 2}) }},
+		{name: "target-allocation-released", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"allocation": nil}) }},
+		{name: "target-paused", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused"}) }},
+		{name: "target-retirement-claimed", act: func(c *builderCutoverCase) {
 			c.patchRoot(c.iso, map[string]any{"retirementClaim": map[string]any{"operationId": "retire-x", "version": 1}, "retirementVersion": 1})
 		}},
-		{name: "target-live-release-behind", want: shard, act: func(c *builderCutoverCase) {
+		{name: "target-live-release-behind", act: func(c *builderCutoverCase) {
 			c.sql("UPDATE $schema.gateways SET latest_release = 2, desired_release = 2 WHERE gateway_id = $1", c.iso)
 		}},
-		{name: "lease-status-active", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "active"}) }},
-		{name: "lease-status-returning", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "returning"}) }},
-		{name: "lease-names-another-target", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"targetGatewayId": "bc-iso-other"}) }},
-		{name: "lease-names-another-source-gateway", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"sourceGatewayId": "shared-other"}) }},
-		{name: "lease-names-another-source-epoch", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"sourceAssignmentEpoch": 2}) }},
-		{name: "lease-names-another-activation-operation", want: owner, act: func(c *builderCutoverCase) {
+		{name: "lease-status-active", act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "active"}) }},
+		{name: "lease-status-returning", act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "returning"}) }},
+		{name: "lease-names-another-target", act: func(c *builderCutoverCase) { c.lease(map[string]any{"targetGatewayId": "bc-iso-other"}) }},
+		{name: "lease-names-another-source-gateway", act: func(c *builderCutoverCase) { c.lease(map[string]any{"sourceGatewayId": "shared-other"}) }},
+		{name: "lease-names-another-source-epoch", act: func(c *builderCutoverCase) { c.lease(map[string]any{"sourceAssignmentEpoch": 2}) }},
+		{name: "lease-names-another-activation-operation", act: func(c *builderCutoverCase) {
 			c.lease(map[string]any{"activationOperationId": "builder-activate-other-g1"})
 		}},
-		{name: "lease-id-differs", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"leaseId": "lease-other"}) }},
-		{name: "lease-generation-differs", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"generation": 2}) }},
-		{name: "lease-cleared", want: owner, act: func(c *builderCutoverCase) {
+		{name: "lease-id-differs", act: func(c *builderCutoverCase) { c.lease(map[string]any{"leaseId": "lease-other"}) }},
+		{name: "lease-generation-differs", act: func(c *builderCutoverCase) { c.lease(map[string]any{"generation": 2}) }},
+		{name: "lease-cleared", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.SetActivationLease(c.f.ctx, c.uid, nil, platformstate.ActivationLeaseFence{}))
 		}},
-		{name: "user-not-admitted", want: owner, act: func(c *builderCutoverCase) { c.sql("UPDATE $schema.users SET admitted = false WHERE uid = $1", c.uid) }},
-		{name: "user-now-operator-managed", want: owner, act: func(c *builderCutoverCase) {
+		{name: "user-not-admitted", act: func(c *builderCutoverCase) { c.sql("UPDATE $schema.users SET admitted = false WHERE uid = $1", c.uid) }},
+		{name: "user-now-operator-managed", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.Patch(c.f.ctx, c.uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 		}},
-		{name: "retirement-pending-without-proof", read: retire, want: retire, act: func(c *builderCutoverCase) {
+		{name: "retirement-pending-without-proof", want: retire, act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.SetFence(c.f.ctx, c.uid, "pendingNativeSchedulerRetirement", map[string]any{"uid": c.uid, "returnOperationId": "builder-return-x-g1"}, "absent"))
 		}},
-		{name: "retirement-proof-not-pinned-by-move", read: retire, want: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement = true }},
-		{name: "retirement-proof-on-operator-isolated-flow", flow: "operator-isolated", want: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement, s.PinRetirement = true, true }},
-		{name: "retirement-proof-on-manual-flow", flow: "manual", want: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement, s.PinRetirement = true, true }},
-		{name: "operation-id-names-another-generation", opID: "builder-activate-ISO-g2", want: owner},
-		{name: "operation-id-names-another-gateway", opID: "builder-activate-bc-iso-other-g1", want: owner},
-		{name: "operation-id-unpatterned", opID: "bc-op-unpatterned", want: owner},
-		{name: "operator-isolated-flow-with-activation-lease", flow: "operator-isolated", want: owner, act: func(c *builderCutoverCase) {
+		{name: "retirement-proof-not-pinned-by-move", want: retire, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement = true }},
+		{name: "retirement-proof-on-operator-isolated-flow", flow: "operator-isolated", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement, s.PinRetirement = true, true }},
+		{name: "retirement-proof-on-manual-flow", flow: "manual", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Retirement, s.PinRetirement = true, true }},
+		{name: "operation-id-names-another-generation", opID: "builder-activate-ISO-g2"},
+		{name: "operation-id-names-another-gateway", opID: "builder-activate-bc-iso-other-g1"},
+		{name: "operation-id-unpatterned", opID: "bc-op-unpatterned"},
+		{name: "operator-isolated-flow-with-activation-lease", flow: "operator-isolated", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.SetActivationLease(c.f.ctx, c.uid, map[string]any{"leaseId": "lease-x", "generation": 1, "status": "activating", "targetGatewayId": c.iso}, platformstate.ActivationLeaseFence{}))
 		}},
-		{name: "operator-isolated-flow-user-not-operator-managed", flow: "operator-isolated", want: owner, act: func(c *builderCutoverCase) {
+		{name: "operator-isolated-flow-user-not-operator-managed", flow: "operator-isolated", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.Patch(c.f.ctx, c.uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil))
 		}},
-		{name: "manual-flow-non-operator-lease", flow: "manual", want: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.AllocLease = "lease-not-operator" }},
-		{name: "target-holds-another-user", read: capacity, want: capacity, act: func(c *builderCutoverCase) { c.assign(c.iso, c.otherUser(), c.slug+"-b", "serving") }},
-		{name: "target-holds-this-user", want: custody, act: func(c *builderCutoverCase) { c.assign(c.iso, c.uid, c.slug, "serving") }},
+		{name: "manual-flow-non-operator-lease", flow: "manual", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.AllocLease = "lease-not-operator" }},
+		{name: "target-holds-another-user", want: capacity, act: func(c *builderCutoverCase) { c.assign(c.iso, c.otherUser(), c.slug+"-b", "serving") }},
+		{name: "target-holds-this-user", act: func(c *builderCutoverCase) { c.assign(c.iso, c.uid, c.slug, "serving") }},
 		{name: "acknowledgment-missing", reads: true, want: ack, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Ack = nil }},
 		{name: "acknowledgment-names-another-pod", reads: true, want: ack, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Ack["targetPodUid"] = "pod-other" }},
 		{name: "acknowledgment-names-another-attempt", reads: true, want: ack, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Ack["transferAttemptId"] = "attempt-other" }},
@@ -551,10 +544,10 @@ func builderCutoverActivationRefusals() []builderCutoverRefusal {
 			c.f.check(err)
 			c.transfer(c.in.MigrationID, c.in.From, c.in.To, "final", "attempt-final-rerun", 2, task.Revision)
 		}},
-		{name: "source-store-rebound-elsewhere", read: anchor, want: anchor, act: func(c *builderCutoverCase) {
+		{name: "source-store-rebound-elsewhere", want: anchor, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-coach", "shared-other", nil, builderCutoverInt(3))
 		}},
-		{name: "source-store-stale-epoch", read: anchor, want: anchor, act: func(c *builderCutoverCase) {
+		{name: "source-store-stale-epoch", want: anchor, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-coach", c.shared, nil, builderCutoverInt(2))
 		}},
 	}
@@ -562,89 +555,90 @@ func builderCutoverActivationRefusals() []builderCutoverRefusal {
 
 func builderCutoverReturnRefusals(path string) []builderCutoverRefusal {
 	const (
-		shard     = "shared release or shard changed"
-		owner     = "user migration ownership changed"
-		custody   = "assignment custody changed"
-		capacity  = "shared target unavailable"
-		anchor    = "PostgreSQL anchor custody changed"
-		available = "gateway unavailable for cutover"
-		pod       = "isolated pod return identity changed"
-		snapshot  = "durable scheduler snapshot required"
-		guest     = "native checkpoint already held or guest changed"
+		capacity = "shared target unavailable"
+		anchor   = "PostgreSQL anchor custody changed"
+		guest    = "native checkpoint already held or guest changed"
 	)
 	refusals := []builderCutoverRefusal{
-		{name: "source-owned-by-another-user", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"ownerUid": c.otherUser()}) }},
-		{name: "source-allocation-claimed-by-another-user", want: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"claimedByUid": c.otherUser()}) }},
-		{name: "source-builder-slug-differs", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": "someone-else"}) }},
-		{name: "source-allocation-lease-differs", want: owner, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"leaseId": "lease-other"}) }},
-		{name: "source-allocation-generation-differs", want: owner, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"generation": 2}) }},
-		{name: "source-allocation-ephemeral-home", want: shard, act: func(c *builderCutoverCase) { c.allocation(map[string]any{"ephemeralHomeGiB": 2}) }},
-		{name: "source-paused", want: available, act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused"}) }},
-		{name: "target-gained-owner", want: shard, act: func(c *builderCutoverCase) { c.patchRoot(c.shared, map[string]any{"ownerUid": c.otherUser()}) }},
-		{name: "target-draining", want: available, act: func(c *builderCutoverCase) { c.patchRoot(c.shared, map[string]any{"desiredStatus": "draining"}) }},
-		{name: "lease-status-active", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "active"}) }},
-		{name: "lease-names-another-target", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"targetGatewayId": "bc-iso-other"}) }},
-		{name: "lease-names-another-return-operation", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"returnOperationId": "builder-return-other-g1"}) }},
-		{name: "lease-id-differs", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"leaseId": "lease-other"}) }},
-		{name: "lease-generation-differs", want: owner, act: func(c *builderCutoverCase) { c.lease(map[string]any{"generation": 2}) }},
-		{name: "user-not-admitted", want: owner, act: func(c *builderCutoverCase) { c.sql("UPDATE $schema.users SET admitted = false WHERE uid = $1", c.uid) }},
-		{name: "user-now-operator-managed", want: owner, act: func(c *builderCutoverCase) {
+		{name: "source-owned-by-another-user", act: func(c *builderCutoverCase) {
+			b := c.otherUser()
+			c.patchRoot(c.iso, map[string]any{"ownerUid": b, "allocation": map[string]any{"leaseId": c.spec.AllocLease, "generation": 1, "claimedByUid": b}})
+		}},
+		{name: "source-builder-slug-differs", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"builderSlug": "someone-else"}) }},
+		{name: "source-allocation-lease-differs", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"leaseId": "lease-other"}) }},
+		{name: "source-allocation-generation-differs", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"generation": 2}) }},
+		{name: "source-allocation-ephemeral-home", act: func(c *builderCutoverCase) { c.allocation(map[string]any{"ephemeralHomeGiB": 2}) }},
+		{name: "source-paused", act: func(c *builderCutoverCase) { c.patchRoot(c.iso, map[string]any{"desiredStatus": "paused"}) }},
+		{name: "target-gained-owner", act: func(c *builderCutoverCase) { c.patchRoot(c.shared, map[string]any{"ownerUid": c.otherUser()}) }},
+		{name: "target-draining", act: func(c *builderCutoverCase) { c.patchRoot(c.shared, map[string]any{"desiredStatus": "draining"}) }},
+		{name: "lease-status-active", act: func(c *builderCutoverCase) { c.lease(map[string]any{"status": "active"}) }},
+		{name: "lease-names-another-target", act: func(c *builderCutoverCase) { c.lease(map[string]any{"targetGatewayId": "bc-iso-other"}) }},
+		{name: "lease-names-another-return-operation", act: func(c *builderCutoverCase) { c.lease(map[string]any{"returnOperationId": "builder-return-other-g1"}) }},
+		{name: "lease-id-differs", act: func(c *builderCutoverCase) { c.lease(map[string]any{"leaseId": "lease-other"}) }},
+		{name: "lease-generation-differs", act: func(c *builderCutoverCase) { c.lease(map[string]any{"generation": 2}) }},
+		{name: "user-not-admitted", act: func(c *builderCutoverCase) { c.sql("UPDATE $schema.users SET admitted = false WHERE uid = $1", c.uid) }},
+		{name: "user-now-operator-managed", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.Patch(c.f.ctx, c.uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 		}},
-		{name: "retirement-pending", want: owner, act: func(c *builderCutoverCase) {
+		{name: "retirement-pending", act: func(c *builderCutoverCase) {
 			c.f.check(c.f.db.Users.SetFence(c.f.ctx, c.uid, "pendingNativeSchedulerRetirement", map[string]any{"uid": c.uid, "returnOperationId": "builder-return-x-g1"}, "absent"))
 		}},
-		{name: "operation-id-names-another-generation", opID: "builder-return-ISO-g2", want: owner},
-		{name: "operation-source-not-activation-lease", want: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Input["source"] = "continuous-placement-policy" }},
-		{name: "manual-flow-non-operator-lease", flow: "manual", want: owner, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.AllocLease = "lease-not-operator" }},
-		{name: "target-at-capacity", read: capacity, want: capacity, act: func(c *builderCutoverCase) {
+		{name: "operation-id-names-another-generation", opID: "builder-return-ISO-g2"},
+		{name: "operation-source-not-activation-lease", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Input["source"] = "continuous-placement-policy" }},
+		{name: "manual-flow-non-operator-lease", flow: "manual", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.AllocLease = "lease-not-operator" }},
+		{name: "target-at-capacity", want: capacity, act: func(c *builderCutoverCase) {
 			for i := range 10 {
 				uid := fmt.Sprintf("%s-n%d", c.uid, i)
 				c.f.user(uid, fmt.Sprintf("%s-n%d", c.slug, i))
 				c.assign(c.shared, uid, fmt.Sprintf("%s-n%d", c.slug, i), "serving")
 			}
 		}},
-		{name: "target-holds-quiescing-assignment", read: capacity, want: capacity, act: func(c *builderCutoverCase) { c.assign(c.shared, c.otherUser(), c.slug+"-b", "quiescing") }},
-		{name: "target-holds-this-user", want: custody, act: func(c *builderCutoverCase) { c.assign(c.shared, c.uid, c.slug, "serving") }},
-		{name: "source-store-wrong-generation", read: anchor, want: anchor, act: func(c *builderCutoverCase) {
+		{name: "target-holds-quiescing-assignment", want: capacity, act: func(c *builderCutoverCase) { c.assign(c.shared, c.otherUser(), c.slug+"-b", "quiescing") }},
+		{name: "target-holds-this-user", act: func(c *builderCutoverCase) { c.assign(c.shared, c.uid, c.slug, "serving") }},
+		{name: "source-store-wrong-generation", want: anchor, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-coach", c.iso, builderCutoverInt(2), nil)
 		}},
-		{name: "source-store-wrong-epoch", read: anchor, want: anchor, act: func(c *builderCutoverCase) {
+		{name: "source-store-wrong-epoch", want: anchor, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-coach", c.iso, builderCutoverInt(1), builderCutoverInt(3))
 		}},
-		{name: "source-store-on-prior-shared-gateway", read: anchor, want: anchor, act: func(c *builderCutoverCase) {
+		{name: "source-store-on-prior-shared-gateway", want: anchor, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-coach", c.shared, nil, builderCutoverInt(3))
 		}},
-		{name: "archived-store-project-active", read: anchor, want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
+		{name: "archived-store-project-active", want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
 			p, err := c.f.db.Workspaces.GetProject(c.f.ctx, c.slug, "old")
 			c.f.check(err)
 			c.f.check(c.f.db.Workspaces.PatchProject(c.f.ctx, c.slug, "old", map[string]any{"status": "active"}, p.Revision))
 		}},
-		{name: "archived-store-on-another-shared-gateway", read: anchor, want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
+		{name: "archived-store-on-another-shared-gateway", want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-proj-old-coach", "shared-other", nil, builderCutoverInt(3))
 		}},
-		{name: "archived-store-older-epoch", read: anchor, want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
+		{name: "archived-store-older-epoch", want: anchor, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.ArchivedProject = true }, act: func(c *builderCutoverCase) {
 			c.putStore("octogee-"+c.slug+"-proj-old-coach", c.shared, nil, builderCutoverInt(2))
 		}},
 	}
 	if path == "pod-return" {
 		return append(refusals,
-			builderCutoverRefusal{name: "registry-runtime-changed", want: pod, act: func(c *builderCutoverCase) { c.registry(map[string]any{"runtime": "gce-vm"}) }},
-			builderCutoverRefusal{name: "registry-release-changed", want: pod, act: func(c *builderCutoverCase) { c.registry(map[string]any{"release": 2}) }},
-			builderCutoverRefusal{name: "registry-gained-vm", want: pod, act: func(c *builderCutoverCase) {
+			builderCutoverRefusal{name: "registry-runtime-changed", act: func(c *builderCutoverCase) { c.registry(map[string]any{"runtime": "gce-vm"}) }},
+			builderCutoverRefusal{name: "registry-release-changed", act: func(c *builderCutoverCase) { c.registry(map[string]any{"release": 2}) }},
+			builderCutoverRefusal{name: "registry-gained-vm", act: func(c *builderCutoverCase) {
 				c.registry(map[string]any{"vm": map[string]any{"instanceId": c.instance, "status": "RUNNING"}})
 			}},
-			builderCutoverRefusal{name: "registry-gained-vm-home", want: pod, act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmHome": map[string]any{"id": "x"}}) }},
-			builderCutoverRefusal{name: "registry-missing", want: pod, act: func(c *builderCutoverCase) { c.f.check(c.f.db.FleetRegistry.Delete(c.f.ctx, c.iso)) }},
-			builderCutoverRefusal{name: "operation-names-return-instance", want: pod, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Output["returnInstance"] = c.instance }},
+			builderCutoverRefusal{name: "registry-gained-vm-home", act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmHome": map[string]any{"id": "x"}}) }},
+			builderCutoverRefusal{name: "registry-missing", act: func(c *builderCutoverCase) { c.f.check(c.f.db.FleetRegistry.Delete(c.f.ctx, c.iso)) }},
+			builderCutoverRefusal{name: "operation-names-return-instance", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Output["returnInstance"] = c.instance }},
 		)
 	}
+	for _, mode := range []string{"keys", "final"} {
+		refusals = append(refusals, builderCutoverRefusal{name: "missing-" + mode + "-transfer", reads: true, want: "missing completed transfer proof", act: func(c *builderCutoverCase) {
+			c.sql("DELETE FROM $schema.migration_transfer_tasks WHERE id = $1", platformstate.MigrationTransferTaskID(c.in.MigrationID, mode))
+		}})
+	}
 	return append(refusals,
-		builderCutoverRefusal{name: "native-export-missing", want: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.NativeExport = nil }},
-		builderCutoverRefusal{name: "native-export-names-another-operation", want: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderCutoverRefusal{name: "native-export-missing", edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.NativeExport = nil }},
+		builderCutoverRefusal{name: "native-export-names-another-operation", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Transfer.NativeExport = map[string]any{"operationId": "mig-other:scheduler:1:claim:1000"}
 		}},
-		builderCutoverRefusal{name: "skipped-schedule-entries", want: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
+		builderCutoverRefusal{name: "skipped-schedule-entries", edit: func(c *builderCutoverCase, s *builderCutoverSpec) {
 			s.Transfer.Skipped = []any{map[string]any{"jobId": "job-2", "name": "declared", "reason": "declared job; the platform recreates it on the target"}}
 		}},
 		builderCutoverRefusal{name: "checkpoint-already-requested", reads: true, want: guest, act: func(c *builderCutoverCase) {
@@ -653,17 +647,17 @@ func builderCutoverReturnRefusals(path string) []builderCutoverRefusal {
 		builderCutoverRefusal{name: "checkpoint-held-by-another-return", reads: true, want: guest, act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmHome": map[string]any{"returnOperationId": "builder-return-other-g1"}})
 		}},
-		builderCutoverRefusal{name: "guest-replaced", want: guest, act: func(c *builderCutoverCase) {
+		builderCutoverRefusal{name: "guest-replaced", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vm": map[string]any{"instanceId": "999" + c.instance, "status": "RUNNING"}})
 		}},
 		builderCutoverRefusal{name: "guest-stopped", reads: true, want: guest, act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vm": map[string]any{"instanceId": c.instance, "status": "TERMINATED"}})
 		}},
-		builderCutoverRefusal{name: "guest-stop-on-park", want: guest, act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmStopOnPark": map[string]any{"at": 1}}) }},
-		builderCutoverRefusal{name: "guest-boot-recovery-blocked", want: guest, act: func(c *builderCutoverCase) {
+		builderCutoverRefusal{name: "guest-stop-on-park", act: func(c *builderCutoverCase) { c.registry(map[string]any{"vmStopOnPark": map[string]any{"at": 1}}) }},
+		builderCutoverRefusal{name: "guest-boot-recovery-blocked", act: func(c *builderCutoverCase) {
 			c.registry(map[string]any{"vmBootRecovery": map[string]any{"instanceId": c.instance, "ready": false}})
 		}},
-		builderCutoverRefusal{name: "registry-runtime-cluster", want: guest, act: func(c *builderCutoverCase) { c.registry(map[string]any{"runtime": "cluster"}) }},
+		builderCutoverRefusal{name: "registry-runtime-cluster", act: func(c *builderCutoverCase) { c.registry(map[string]any{"runtime": "cluster"}) }},
 	)
 }
 
@@ -717,7 +711,14 @@ func TestPostgresBuilderCutover(t *testing.T) {
 					if a.act != nil {
 						a.act(c)
 					}
-					c.readAnswers(t, a)
+					if a.want == "" {
+						a.want = builderReadScope
+					}
+					if a.reads {
+						c.readAccepts(t)
+					} else {
+						c.readRefuses(t, a.want)
+					}
 					c.refuse(t, a.want)
 				})
 			}

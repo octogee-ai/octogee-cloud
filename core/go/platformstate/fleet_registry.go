@@ -41,6 +41,11 @@ type FleetRegistryRecord struct {
 	Revision                string         `json:"revision"`
 }
 
+// VMOwnedBy matches the independently observed VM to its expected tenant.
+func (r *FleetRegistryRecord) VMOwnedBy(uid, slug string) bool {
+	return r != nil && r.VMInstance["ownerUid"] == uid && r.VMInstance["builderSlug"] == slug
+}
+
 type FleetRegistryFence struct {
 	Revision     string
 	Lifecycles   []string

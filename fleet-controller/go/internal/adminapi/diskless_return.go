@@ -47,14 +47,13 @@ func (m PlacementMove) DisklessSource(ctx context.Context, tx *platformstate.Sto
 	if !m.DisklessOwner(u, src, now) || src.DesiredStatus != "running" || dst == nil || dst.GatewayID != m.To || dst.GatewayClass != "shared" || u.Gateway.GatewayID != m.From || p.eligible(u) != nil || effectiveShard(src.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) || effectiveShard(dst.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
 		return nil, deny
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, m.UID)
+	row, err := tx.Gateways.StableAssignment(ctx, m.From, m.UID, m.Slug)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) != 1 || rows[0].GatewayID != m.From || rows[0].Slug != m.Slug || rows[0].State != "serving" || rows[0].SharedSurgeForwardRecovery != nil || rows[0].Epoch < 0 || rows[0].Epoch >= 9007199254740991 {
+	if row == nil {
 		return nil, deny
 	}
-	row := rows[0]
 	for _, cp := range []map[string]any{u.WorkspaceCheckpoint, u.ScheduleCheckpoint} {
 		epoch, ok := parseJSONNumberInt64(cp["assignmentEpoch"])
 		at, dated := parseJSONNumberInt64(cp["observedAt"])
@@ -88,7 +87,7 @@ func (m PlacementMove) DisklessSource(ctx context.Context, tx *platformstate.Sto
 	if err := p.checkLoadExcluding(ctx, tx, dst, now, m.UID); err != nil {
 		return nil, err
 	}
-	return &row, nil
+	return row, nil
 }
 
 func (m PlacementMove) rolledBackLiveReturnForDiskless(prior *platformstate.OperationRecord) bool {

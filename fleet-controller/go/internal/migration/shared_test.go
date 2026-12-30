@@ -14,16 +14,17 @@ func TestLegacySharedRecovery(t *testing.T) {
 }
 
 func TestBuilderStoreCustody(t *testing.T) {
-	a := platformstate.GatewayAssignment{UID: "owner", Slug: "alice", GatewayID: "gw-alice", Epoch: 1}
+	a := platformstate.GatewayAssignment{UID: "owner", Slug: "alice", GatewayID: "gw-alice", Epoch: 1, State: "serving"}
 	previous, foreign, archived := "shared-a", "shared-b", "archived"
 	zero, one, two := 0, 1, 2
 	root := platformstate.GatewayRoot{GatewayID: a.GatewayID, GatewayClass: "isolated", OwnerUID: &a.UID, BuilderSlug: &a.Slug,
 		Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", Generation: 2, LeaseID: "lease", ClaimedByUID: a.UID}}
-	user := platformstate.PlatformUserRecord{UID: a.UID, ActivationLease: platformstate.UserActivationLease{
+	user := platformstate.PlatformUserRecord{UID: a.UID, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: a.GatewayID}, ActivationLease: platformstate.UserActivationLease{
 		"leaseId": "lease", "status": "returning", "targetGatewayId": a.GatewayID, "generation": float64(2),
 		"sourceGatewayId": previous, "sourceAssignmentEpoch": float64(0),
 	}}
 	project := platformstate.WorkspaceProject{WorkspaceSlug: a.Slug, ProjectSlug: "p", OwnerUID: a.UID, Agent: map[string]any{}, Status: &archived}
+	coach := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-coach", Schema: "agent_coach", StoreID: "11111111-2222-3333-4444-555555555555", GatewayID: &a.GatewayID, Generation: &two}
 	for _, tc := range []struct {
 		name              string
 		gateway           *string
@@ -49,9 +50,11 @@ func TestBuilderStoreCustody(t *testing.T) {
 		if tc.change != nil {
 			tc.change(&p)
 		}
-		row := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-proj-p-coach", GatewayID: tc.gateway, Generation: tc.generation, AssignmentEpoch: tc.epoch}
-		if sourceStoreCurrent(root, user, a, []platformstate.WorkspaceProject{p}, row) != tc.want {
-			t.Error(tc.name)
+		row := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-proj-p-coach", Schema: "agent_project", StoreID: "11111111-2222-3333-4444-555555555556", GatewayID: tc.gateway, Generation: tc.generation, AssignmentEpoch: tc.epoch}
+		auth := SourceAuthority{Root: root, Assignment: a, User: user, Projects: []platformstate.WorkspaceProject{p}, Stores: []platformstate.AgentStoreRecord{coach, row}}
+		anchors, err := auth.assignmentAnchors()
+		if (err == nil) != tc.want || tc.want && len(anchors) != 2 {
+			t.Error(tc.name, anchors, err)
 		}
 	}
 }
@@ -118,7 +121,7 @@ func TestScheduleSkipEvidence(t *testing.T) {
 		{"policy", []any{row("other", "dormant tool policy cannot be restored by this OpenClaw build")}, "dormant tool policy"},
 		{"unknown", []any{valid, row("other", declared+"; unsupported")}, "capture failure"},
 	} {
-		err := scheduleSkipError([]string{"captured"}, tc.skipped)
+		err := scheduleSkipError(map[string]bool{"captured": true}, tc.skipped)
 		if tc.failure == "" && err != nil || tc.failure != "" && (err == nil || err.Error() != "incomplete schedule snapshot: "+tc.failure) {
 			t.Errorf("%s: %v", tc.name, err)
 		}

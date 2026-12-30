@@ -52,7 +52,7 @@ func CheckDisklessWriter(ctx context.Context, tx *platformstate.Store, r platfor
 	if err != nil {
 		return err
 	}
-	if !currentPodTarget(rt) || rt.Release != r.DesiredRelease || rt.VMHome != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+	if !currentWriterPod(rt, r.DesiredRelease) {
 		return errDisklessWriter
 	}
 	return nil
@@ -95,24 +95,26 @@ func matchesDisklessPin(r platformstate.GatewayRoot, pin any) bool {
 	}
 	// Only the initial addition of a node binding is allowed. The next step
 	// persists it, so changing or removing the node cannot pass a subsequent read.
-	if r.EphemeralWriter["node"] == nil {
-		return false
-	}
 	r.EphemeralWriter = maps.Clone(r.EphemeralWriter)
 	delete(r.EphemeralWriter, "node")
 	return reflect.DeepEqual(pin, disklessPin(r))
 }
 
+func (in HandoffRequest) validWriter(src, dst platformstate.GatewayRoot, op platformstate.OperationRecord, u *platformstate.PlatformUserRecord) bool {
+	return validDisklessMove(src, dst, op, in) && (!in.Diskless || u.Fences.PendingNativeSchedulerRetirement == nil)
+}
+
 func validDisklessMove(src, dst platformstate.GatewayRoot, op platformstate.OperationRecord, in HandoffRequest) bool {
 	pin, pinned := op.Output["disklessWriter"]
-	if !diskless(src) && !diskless(dst) {
+	source, target := diskless(src), diskless(dst)
+	if !source && !target {
 		return !pinned && !in.Diskless
 	}
-	if !in.Diskless || diskless(src) == diskless(dst) || op.Input["source"] != "builder-activation-lease" || op.Input["durableRecovery"] != nil || in.ReturnInstance != "" {
+	if !in.Diskless || source == target || op.Input["source"] != "builder-activation-lease" || op.Input["durableRecovery"] != nil || in.ReturnInstance != "" {
 		return false
 	}
 	r, key, lease, other := dst, "targetPodUid", in.BuilderLease, in.ReturnLease
-	if diskless(src) {
+	if source {
 		r, key, lease, other = src, "sourcePodUid", in.ReturnLease, in.BuilderLease
 	}
 	return lease != "" && other == "" && lease == r.Allocation.LeaseID && claimedWriter(r) && (op.Status == "pending" || op.Status == "running" && op.Output[key] == r.EphemeralWriter["podUid"] && matchesDisklessPin(r, pin))
@@ -126,17 +128,12 @@ func (m *moveSession) disklessPod() (platformstate.GatewayRoot, surge.SurgePod) 
 }
 
 func verifiedDisklessCutover(op platformstate.OperationRecord) bool {
-	n := len(op.Steps)
-	if n < 4 {
-		return false
+	want := [...]struct{ name, status string }{
+		{flushStep, "done"}, {finalStep, "done"}, {verifyDisklessStep, "done"}, {cutoverDisklessStep, "running"},
 	}
-	for i, name := range []string{flushStep, finalStep, verifyDisklessStep, cutoverDisklessStep} {
-		st, _ := op.Steps[n-4+i].(map[string]any)
-		status := "done"
-		if i == 3 {
-			status = "running"
-		}
-		if st["name"] != name || st["status"] != status {
+	for i, w := range want {
+		st := stepFromEnd(op.Steps, len(want)-i)
+		if st["name"] != w.name || st["status"] != w.status {
 			return false
 		}
 	}
@@ -149,19 +146,20 @@ func CheckExcludedActivation(ctx context.Context, tx *platformstate.Store, r pla
 	if r.EphemeralWriter["exclusion"] == nil || r.GatewayID != in.To || in.BuilderLease == "" || op.CutoverCommittedAt == nil {
 		return errDisklessWriter
 	}
-	r.EphemeralWriter = maps.Clone(r.EphemeralWriter)
-	delete(r.EphemeralWriter, "exclusion")
+	r = *recordedWriter(&r)
 	if !validDisklessMove(platformstate.GatewayRoot{}, r, op, in) {
 		return errDisklessWriter
 	}
 	m := moveSession{MoveState: MoveState{Operation: op, Request: in}}
-	if !reflect.DeepEqual(m.handoff(), op.SchedulerHandoff) {
+	if !reflect.DeepEqual(m.handoffAt(m.phase), op.SchedulerHandoff) {
 		return errDisklessWriter
 	}
 	return VerifyBuilderDelivery(ctx, tx, op, in, retirementText(r.EphemeralWriter, "podUid"))
 }
 
-func verifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
+// VerifyDisklessReturnRollback proves the exact pre-flush rollback for which
+// the operator may retry. The source must still be the writer that resumed.
+func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
 	if op == nil || !diskless(root) || !claimedWriter(root) || !matchesDisklessPin(root, op.Output["disklessWriter"]) ||
 		op.Output["sourcePodUid"] != root.EphemeralWriter["podUid"] || op.Output["returnInstance"] != nil ||
 		op.CancelledByDeletionID != nil || op.RestoreRuntimeRecovery != nil || op.SourceRecoveryRequestedAt != nil ||
@@ -175,13 +173,7 @@ func verifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, 
 	if !releasedRollback(op, in, "builder-activation-lease") || !earlyRollbackSteps(op) {
 		return errors.New("diskless return rollback not proven")
 	}
-	return verifyRollbackTransfers(ctx, tx, op, in)
-}
-
-// VerifyDisklessReturnRollback proves the exact pre-flush rollback for which
-// the operator may retry. The source must still be the writer that resumed.
-func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, op *platformstate.OperationRecord, uid, slug string) error {
-	return verifyDisklessReturnRollback(ctx, tx, root, op, uid, slug)
+	return verifyRollbackTransfers(ctx, tx, op, in, false)
 }
 
 // VerifyExcludedDisklessReturnRollback proves that a failed live return rolled
@@ -191,7 +183,5 @@ func VerifyExcludedDisklessReturnRollback(ctx context.Context, tx *platformstate
 	if root.EphemeralWriter["exclusion"] == nil {
 		return errDisklessWriter
 	}
-	root.EphemeralWriter = maps.Clone(root.EphemeralWriter)
-	delete(root.EphemeralWriter, "exclusion")
-	return verifyDisklessReturnRollback(ctx, tx, root, op, uid, slug)
+	return VerifyDisklessReturnRollback(ctx, tx, *recordedWriter(&root), op, uid, slug)
 }

@@ -71,7 +71,7 @@ func isolatedProfile(ctx context.Context, tx *platformstate.Store, name string) 
 
 func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (bool, error) {
 	if !ParkedCandidate(&root, u, p.uid) || root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease ||
-		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.Allocation.EphemeralHomeGiB != nil || root.Allocation.Generation < 1 ||
+		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.Allocation.EphemeralHomeGiB != nil ||
 		ptrStringValue(root.SizingTier) != p.tier || ptrStringValue(root.SizingProfile) != p.profile || ptrStringValue(root.BuilderSlug) != p.slug {
 		return false, nil
 	}

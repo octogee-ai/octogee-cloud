@@ -46,7 +46,7 @@ func TestPostgresRetainedOperatorMove(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			c := build(t, "operator-isolated", "", true, func(p map[string]any) { p[key] = other })
 			c.readRefuses(t, builderReadScope)
-			c.refuse(t, "user migration ownership changed")
+			c.refuse(t, builderReadScope)
 		})
 	}
 	t.Run("warmed", func(t *testing.T) {
@@ -102,12 +102,12 @@ func TestPostgresRetainedOperatorMove(t *testing.T) {
 	t.Run("manual", func(t *testing.T) {
 		c := build(t, "manual", "", true, nil)
 		c.readRefuses(t, builderReadScope)
-		c.refuse(t, "user migration ownership changed")
+		c.refuse(t, builderReadScope)
 	})
 	t.Run("customer-allocation", func(t *testing.T) {
 		c := build(t, "operator-isolated", "customer", true, nil)
 		c.readRefuses(t, builderReadScope)
-		c.refuse(t, "user migration ownership changed")
+		c.refuse(t, builderReadScope)
 	})
 	t.Run("lost-pin", func(t *testing.T) {
 		c := build(t, "operator-isolated", "", false, nil)

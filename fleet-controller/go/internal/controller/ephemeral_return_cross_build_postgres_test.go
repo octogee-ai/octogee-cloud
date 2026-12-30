@@ -136,16 +136,17 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_000)
 
 	cases := []struct {
-		name           string
-		ephemeral      bool
-		targetSHAChar  string
-		targetTag      string
-		targetGWChar   string
-		targetBldChar  string
-		targetEdgeChar string
-		wantSuccess    bool
-		wantErr        error
-		wantErrSubstr  string
+		name            string
+		ephemeral       bool
+		targetSHAChar   string
+		observedSHAChar string
+		targetTag       string
+		targetGWChar    string
+		targetBldChar   string
+		targetEdgeChar  string
+		wantSuccess     bool
+		wantErr         error
+		wantErrSubstr   string
 	}{
 		{
 			name:           "ephemeral-home returns to rolled-ahead shared image with same openclaw sha",
@@ -166,6 +167,17 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			targetBldChar:  "4",
 			targetEdgeChar: "6",
 			wantSuccess:    true,
+		},
+		{
+			name:            "matching desired releases cannot hide a different observed target build",
+			ephemeral:       true,
+			targetSHAChar:   "a",
+			observedSHAChar: "b",
+			targetTag:       "8cb2452-oc2026.12.25",
+			targetGWChar:    "1",
+			targetBldChar:   "3",
+			targetEdgeChar:  "5",
+			wantErrSubstr:   "installed shared release not verified",
 		},
 		{
 			name:           "persistent cluster builder still rejected when openclaw sha differs",
@@ -257,7 +269,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			}))
 			check(db.FleetRegistry.Create(ctx, map[string]any{
 				"gatewayId": to, "runtime": "cluster", "release": 1, "createdAt": 1, "lifecycle": "serving",
-				"openclawHealthyBuild": strings.Repeat(tc.targetSHAChar, 40),
+				"openclawHealthyBuild": strings.Repeat(valueOr(tc.observedSHAChar, tc.targetSHAChar), 40),
 				"helm":                 map[string]any{}, "lastError": map[string]any{},
 				"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": nowMs, "mountedCustomers": []any{}},
 				"kubernetes": map[string]any{
@@ -290,7 +302,8 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				UID: uid, Slug: slug, From: from, To: to, ID: opID, Source: "builder-activation-lease",
 			}
 			_, admitErr := move.Enqueue(ctx, db, nowMs, false)
-			if tc.wantSuccess {
+			// Admission checks desired releases. Execution must verify the observed pair.
+			if tc.ephemeral {
 				check(admitErr)
 			} else {
 				if admitErr == nil {
@@ -472,7 +485,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				surge:     surgeClient,
 				now:       func() time.Time { return now },
 				env:       map[string]string{"POD_NAME": "glm-controller-0", "POD_UID": "ctrl-uid"},
-				storeHandoff: func(_ context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+				storeHandoff: func(_ context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 					if err := checkClaim(ctx); err != nil {
 						return nil, err
 					}
@@ -485,7 +498,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			runErr := d.sharedMove(ctx, *op)
 			if !tc.wantSuccess {
 				if runErr == nil {
-					t.Fatal("expected controller sharedMove to reject persistent cross-build return")
+					t.Fatal("expected controller sharedMove to reject incompatible builds")
 				}
 				if tc.wantErr != nil && !errors.Is(runErr, tc.wantErr) {
 					t.Fatalf("expected error %v, got %v", tc.wantErr, runErr)
@@ -508,104 +521,61 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 		})
 	}
 
-	t.Run("building live-build mismatch never short-circuits on matching desired releases", func(t *testing.T) {
-		check := func(err error) {
-			t.Helper()
-			if err != nil {
-				t.Fatal(err)
+	// Each endpoint now proves its live build before family comparison.
+	// Cover missing and stale observations even when desired releases match.
+	for _, tc := range []struct {
+		class, desired, observed string
+	}{
+		{"isolated", "a", "b"}, {"isolated", "a", ""}, {"isolated", "a", "a"},
+		{"shared", "a", "b"}, {"shared", "a", ""}, {"shared", "b", "a"}, {"shared", "b", "b"},
+	} {
+		id := tc.class + "-drift" + tc.desired + "live" + tc.observed
+		t.Run(id, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		sharedPayload := releasePayload("a", "1", "3", "5", "8cb2452-oc2026.12.25")
-		const from, to = "shared-xmatch", "builder-xmatch"
-		check(db.Gateways.CreateRoot(ctx, map[string]any{
-			"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
-			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
-			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
-		}))
-		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
-			GatewayID: from, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
-			Payload: sharedPayload, PayloadHash: helm.CanonicalFingerprint(sharedPayload),
-		}))
-		check(db.Gateways.CreateRoot(ctx, map[string]any{
-			"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
-			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
-			"configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated",
-			"ownerUid": "u-xmatch", "builderSlug": "xmatch", "sizingTier": "s", "sizingProfile": "small",
-			"allocation": map[string]any{"leaseId": "lease-xmatch", "generation": 1, "claimedByUid": "u-xmatch"},
-		}))
-		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
-			GatewayID: to, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
-			Payload: sharedPayload, PayloadHash: helm.CanonicalFingerprint(sharedPayload),
-		}))
-		d := &deploymentReconciler{store: db, now: func() time.Time { return now }}
-		liveRel := 1
-		state := migration.MoveState{
-			Request: migration.HandoffRequest{From: from, To: to, BuilderLease: "lease-xmatch"},
-			Source:  platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
-			Target:  platformstate.GatewayRoot{GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel},
-		}
-		ok, err := d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("b", 40), true)
-		check(err)
-		if ok {
-			t.Fatal("expected live-build mismatch on building move to refuse matching desired releases without upgraded parked builder proof")
-		}
-		ok, err = d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), "", true)
-		check(err)
-		if ok {
-			t.Fatal("expected one-sided empty target build to refuse building move")
-		}
-		ok, err = d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("a", 40), false)
-		check(err)
-		if !ok {
-			t.Fatal("expected desired-release check to accept matching desired releases")
-		}
-
-		// Ephemeral return with matching or differing desired releases must refuse
-		// unexplained live-build drift (where observed builds do not match each release).
-		ephemGiB := 4
-		ephemState := migration.MoveState{
-			Request: migration.HandoffRequest{From: to, To: from, ReturnLease: "lease-xmatch", Diskless: true},
-			Source: platformstate.GatewayRoot{
-				GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel,
-				Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease-xmatch", Generation: 1, ClaimedByUID: "u-xmatch", EphemeralHomeGiB: &ephemGiB},
-			},
-			Target: platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
-		}
-		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40), true)
-		check(err)
-		if ok {
-			t.Fatal("expected ephemeral return to refuse unexplained live-build drift when desired releases match")
-		}
-		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), "", true)
-		check(err)
-		if ok {
-			t.Fatal("expected ephemeral return to refuse one-sided empty target build")
-		}
-		// Unmeasured cross-build desired releases (A vs B) must also refuse if target
-		// observed build drifted back to A instead of matching its desired release B.
-		const toNewer = "shared-xmatchb"
-		newerPayload := releasePayload("b", "2", "4", "6", "4b33151-oc2026.12.29")
-		check(db.Gateways.CreateRoot(ctx, map[string]any{
-			"gatewayId": toNewer, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
-			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
-			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
-		}))
-		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
-			GatewayID: toNewer, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
-			Payload: newerPayload, PayloadHash: helm.CanonicalFingerprint(newerPayload),
-		}))
-		ephemDrift := ephemState
-		ephemDrift.Request.To = toNewer
-		ephemDrift.Target = platformstate.GatewayRoot{GatewayID: toNewer, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel}
-		ok, err = d.builderReleasesCompatible(ctx, ephemDrift, false, true, strings.Repeat("a", 40), strings.Repeat("a", 40), false)
-		check(err)
-		if ok {
-			t.Fatal("expected unmeasured ephemeral cross-build return to refuse target build drift from B to A")
-		}
-		ok, err = d.builderReleasesCompatible(ctx, ephemDrift, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40), false)
-		check(err)
-		if !ok {
-			t.Fatal("expected unmeasured ephemeral cross-build return to accept verified builds matching A and B")
-		}
-	})
+			root := map[string]any{
+				"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+				"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+				"configSchemaVersion": 1, "gatewayClass": tc.class, "imageProfile": "standard",
+			}
+			if tc.class == "isolated" {
+				root["imageProfile"], root["ownerUid"], root["builderSlug"] = "isolated", "u-xmatch", "xmatch"
+				root["sizingTier"], root["sizingProfile"] = "s", "small"
+				root["allocation"] = map[string]any{"leaseId": "lease-xmatch", "generation": 1, "claimedByUid": "u-xmatch"}
+			}
+			check(db.Gateways.CreateRoot(ctx, root))
+			payload := releasePayload(tc.desired, "1", "3", "5", "8cb2452-oc2026.12.25")
+			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+				GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+				Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload),
+			}))
+			rt := map[string]any{"gatewayId": id, "runtime": "cluster", "release": 1, "createdAt": 1, "lifecycle": "serving",
+				"helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{}}
+			if tc.observed != "" {
+				rt["openclawHealthyBuild"] = strings.Repeat(tc.observed, 40)
+			}
+			check(db.FleetRegistry.Create(ctx, rt))
+			pod := surge.SurgePod{ObservedGatewayImage: "reg/octogee-gateway@sha256:" + strings.Repeat("1", 64),
+				ObservedEdgeImage: "reg/octogee-gateway-edge@sha256:" + strings.Repeat("5", 64)}
+			if tc.class == "isolated" {
+				pod.ObservedGatewayImage = "reg/octogee-gateway-builder@sha256:" + strings.Repeat("3", 64)
+			}
+			d := &deploymentReconciler{store: db}
+			gw, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			build, err := d.moveBuild(ctx, *gw, pod)
+			if tc.observed == tc.desired {
+				check(err)
+				if build != payload["openclawSourceSha"] {
+					t.Fatal("wrong verified build", build)
+				}
+			} else if err == nil || err.Error() != "installed shared release not verified" {
+				t.Fatal("expected live-build refusal", build, err)
+			}
+		})
+	}
 }

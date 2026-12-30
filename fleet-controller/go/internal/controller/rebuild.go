@@ -124,7 +124,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		if rt == r.dr {
 			blocked = r.candidateRecoveryBlocked(rt)
 		}
-		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || blocked || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+		if value(rt.Runtime) != "gce-vm" || !rt.VMOwnedBy(r.uid, r.slug) || blocked || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 			return fmt.Errorf("%w (guest custody)", errRebuildOwner)
 		}
 	}
