@@ -7,13 +7,14 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
 // Each case starts from the same live, approved operation while quiescing.
 func testRejectedIsolatedDepartures(t *testing.T, r *rebuildRun, deleted string) {
 	t.Helper()
 	ctx := t.Context()
-	for _, reason := range []string{"no receipt", "invalid roster", "other owner", "other registration", "recreated", "agent store", "duplicate", "job", "unknown jobs", "retained job", "changed schedule", "changed workspace"} {
+	for _, reason := range []string{"no receipt", "invalid roster", "other owner", "other registration", "recreated", "agent store", "duplicate", "job", "unknown jobs", "retained job", "changed schedule", "changed scratch", "changed workspace"} {
 		t.Run(reason, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -63,6 +64,17 @@ func testRejectedIsolatedDepartures(t *testing.T, r *rebuildRun, deleted string)
 					snap["retainedJobIds"] = []any{"unknown"}
 				case "changed schedule":
 					snap["jobs"] = []any{map[string]any{"id": "held", "agentId": coach, "enabled": true}}
+				case "changed scratch":
+					snap["scratch"] = []any{map[string]any{"jobId": "held", "content": "new note", "revision": 1, "updatedAtMs": 1, "sourceSha256": nil}}
+					// Prove this is a valid schedule with only its scratch changed.
+					u := *r.u
+					u.ScheduleCheckpoint = maps.Clone(u.ScheduleCheckpoint)
+					u.ScheduleCheckpoint["snapshot"] = withoutAgents(snap, []string{deleted})
+					plan, err := adminapi.ReadRebuildPlan(ctx, tx, &u, r.from, r.epoch, textField(r.approval, "configRevision"))
+					check(err)
+					if plan == nil || plan.ScheduleHash == r.approval["scheduleCheckpoint"] {
+						t.Fatal("expected a valid changed schedule")
+					}
 				case "changed workspace":
 					r.u.WorkspaceCheckpoint["commits"] = map[string]any{"workspace": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 				}

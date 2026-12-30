@@ -185,7 +185,8 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": map[string]any{"durableRebuildCandidate": map[string]any{"phase": "promoted", "uid": uid, "sourceGatewayId": "gw-earlier", "home": map[string]any{"id": "456"}, "instanceId": srcID}}}, nil))
 	}
 	deletedAgent := projectCoachID(slug, "removed")
-	if mode == "closed-project" {
+	hasDeletedProject := mode == "closed-project" || mode == "rollback"
+	if hasDeletedProject {
 		check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.remove-project"}, func(tx *platformstate.Store) error {
 			return tx.AgentStores.RetireProject(ctx, uid, deletedAgent)
 		}))
@@ -469,7 +470,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			if b["phase"] == "export" {
 				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
 			}
-			if mode == "closed-project" && b["phase"] == "export" {
+			if hasDeletedProject && b["phase"] == "export" {
 				// Export includes old on-disk directories, but the regular
 				// schedule checkpoint only names configured agents.
 				response["agentIds"] = []any{agent, deletedAgent}
@@ -668,6 +669,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				transfer == nil || !sameAgentSet(transfer.NativeExport["agentIds"], []any{agent}) {
 				t.Fatal("did not separate the deleted agent from the transfer")
 			}
+			hash := transfer.NativeExport["departedAgentIdsHash"]
+			transfer.NativeExport["departedAgentIdsHash"] = helm.CanonicalFingerprint([]string{projectCoachID(slug, "other")})
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildOwner) || machine.source.Status != "RUNNING" {
+				t.Fatalf("mismatched departure fingerprint did not block source exclusion: %v", err)
+			}
+			transfer.NativeExport["departedAgentIdsHash"] = hash
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
 			check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
 			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) || machine.source.Status != "RUNNING" {
 				t.Fatalf("re-registered project did not block source exclusion: %v", err)
@@ -790,6 +799,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			return
 		}
 		if rollback && phase == "holding" {
+			if hasDeletedProject {
+				// Re-registration must not prevent recovery while the original
+				// stores are intact and the target has no fresh-store receipt.
+				if !sameAgentSet(journal.SourceRuntimeRecovery["departedAgentIds"], []any{deletedAgent}) {
+					t.Fatal("rollback did not start with a saved departure")
+				}
+				check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+			}
 			testRebuildRollback(t, d, handler, machine, journal, checks, &at, recreate)
 			return
 		}
