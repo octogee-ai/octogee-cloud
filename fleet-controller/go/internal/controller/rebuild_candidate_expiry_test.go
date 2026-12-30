@@ -489,25 +489,32 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 			map[string]any{"name": "quiesce-source", "status": "failed", "startedAt": 1_102_000, "completedAt": 1_103_000},
 			map[string]any{"name": "resume-source", "status": "done", "startedAt": 1_103_000, "completedAt": 1_104_000},
 		},
-		"output": map[string]any{"rebuildVersion": "1", "phase": "failed", "durableRebuildFlushDeclineCompleted": true},
+		"output": map[string]any{"rebuildVersion": "1", "phase": "failed"},
 	}))
+	retired, err = d.maybeRetireRebuildCandidate(ctx, *declined, live)
+	check(err)
+	if retired {
+		t.Fatal("candidate retired without a source resume receipt")
+	}
+	check(db.Journal.PatchOperation(ctx, declineID, map[string]any{
+		"output": map[string]any{"rebuildVersion": "1", "phase": "failed", "durableRebuildFlushDeclineCompleted": true},
+	}, nil))
 	receipt, err := db.Journal.GetOperation(ctx, declineID)
 	check(err)
 	resumed, err := db.Users.Get(ctx, uid)
 	check(err)
 	marker := nestedMap(live.VMHome, "durableRebuildCandidate")
 	for reason, alter := range map[string]func(*platformstate.OperationRecord){
-		"no release receipt": func(op *platformstate.OperationRecord) { delete(op.Output, "durableRebuildFlushDeclineCompleted") },
-		"partial resume":     func(op *platformstate.OperationRecord) { op.Steps = op.Steps[:2] },
-		"resume failed":      func(op *platformstate.OperationRecord) { op.Steps[2].(map[string]any)["status"] = "failed" },
-		"shared source":      func(op *platformstate.OperationRecord) { op.Input["sourcePodUid"] = "pod" },
-		"target replaced":    func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "123" },
-		"source saved":       func(op *platformstate.OperationRecord) { op.SourceRuntimeRecovery = map[string]any{"savedAt": nowMs} },
-		"restore started":    func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} },
-		"committed":          func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &nowMs },
+		"partial resume":  func(op *platformstate.OperationRecord) { op.Steps = op.Steps[:2] },
+		"resume failed":   func(op *platformstate.OperationRecord) { op.Steps[2].(map[string]any)["status"] = "failed" },
+		"shared source":   func(op *platformstate.OperationRecord) { op.Input["sourcePodUid"] = "pod" },
+		"target replaced": func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "123" },
+		"source saved":    func(op *platformstate.OperationRecord) { op.SourceRuntimeRecovery = map[string]any{"savedAt": nowMs} },
+		"restore started": func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} },
+		"committed":       func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &nowMs },
 	} {
 		changed := *receipt
-		changed.Input, changed.Output, changed.Steps = maps.Clone(receipt.Input), maps.Clone(receipt.Output), cloneOperationSteps(receipt.Steps)
+		changed.Input, changed.Steps = maps.Clone(receipt.Input), cloneOperationSteps(receipt.Steps)
 		alter(&changed)
 		if completedRebuildFlushDecline(changed, resumed, declined.GatewayID, marker, live) {
 			t.Fatalf("unsafe candidate retirement after flush refusal: %s", reason)
