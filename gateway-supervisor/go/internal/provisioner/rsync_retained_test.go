@@ -25,21 +25,24 @@ import (
 )
 
 func TestRetainedBuilderPreCopy(t *testing.T) {
-	testRetainedBuilderPreCopy(t, false, false, 0)
+	testRetainedBuilderPreCopy(t, false, false, false, 0)
 }
 func TestRetainedBuilderAgent(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, false, 0)
+	testRetainedBuilderPreCopy(t, true, false, false, 0)
 }
 func TestRetainedBuilderAgentHeld(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 0)
+	testRetainedBuilderPreCopy(t, true, true, false, 0)
+}
+func TestRetainedBuilderAgentSuperseded(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true, true, true, 0)
 }
 
 func TestRetainedOperatorRebind(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 1)
+	testRetainedBuilderPreCopy(t, true, true, false, 1)
 }
 
 func TestRetainedOperatorReactivation(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 2)
+	testRetainedBuilderPreCopy(t, true, true, false, 2)
 }
 
 func TestRetainedBuilderGeneratedOnly(t *testing.T) {
@@ -87,8 +90,8 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	if err := os.WriteFile(history, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
-		t.Fatal("accepted session entry with conflicting identity")
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected session entries of a superseded identity: %v", err)
 	}
 	if err := os.Remove(history); err != nil {
 		t.Fatal(err)
@@ -199,7 +202,9 @@ func TestRetainedBuilderUnrecognizedAgentFiles(t *testing.T) {
 			}
 			refuse("held-missing")
 			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: "different"}))
-			refuse("held-mismatch")
+			if err := verify(); err != nil || !slices.Equal(logs, []string{"[native-sync] publish-agent-retained-superseded accepted"}) {
+				t.Fatalf("refused files of a superseded identity: %v %q", err, logs)
+			}
 			check(os.Remove(held))
 			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: anchor.Schema}))
 			if err := verify(); err != nil || len(logs) != 0 {
@@ -405,8 +410,19 @@ func TestRetainedBuilderDetachedLegacyMkdirTempHeldArchive(t *testing.T) {
 	if err := os.RemoveAll(filepath.Dir(held)); err != nil {
 		t.Fatal(err)
 	}
-	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-mismatch" {
-		t.Fatalf("expected held-mismatch when only superseded anchors remain, got reason=%q err=%v", reason, err)
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err != nil || reason != sourcetransferstage.SupersededIdentity {
+		t.Fatalf("rejected an agent with only superseded anchors: reason=%q err=%v", reason, err)
+	}
+	check := retainedCheck(t)
+	check(os.WriteFile(filepath.Join(root, ".octogee-prelaunch-anchors", "held-zzzzzz", id+".sqlite"), []byte("not an anchor"), 0600))
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-invalid" {
+		t.Fatalf("accepted a damaged anchor next to a superseded one: reason=%q err=%v", reason, err)
+	}
+	first := plan
+	first.FirstActivation = true
+	check(os.RemoveAll(filepath.Join(root, ".octogee-prelaunch-anchors", "held-zzzzzz")))
+	if reason, err := first.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-mismatch" {
+		t.Fatalf("a first activation accepted a superseded identity: reason=%q err=%v", reason, err)
 	}
 	if err := os.RemoveAll(filepath.Join(root, ".octogee-prelaunch-anchors")); err != nil {
 		t.Fatal(err)
@@ -649,7 +665,7 @@ func testFirstProjectStorageHandoff(t *testing.T, lease, migration string) {
 	}
 }
 
-func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, superseded bool, operatorGeneration int64) {
 	operator := operatorGeneration > 0
 	ctx := t.Context()
 	check := retainedCheck(t)
@@ -761,6 +777,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 	filePath := runtimerestore.AgentStorePath(root, claim.roster.Anchors[0].AgentID)
 	var heldPath string
 	var incoming []byte
+	var former runtimerestore.PostgresAnchor
 	if withAnchor {
 		plan, orig, _ := anchorTransferFixture(t)
 		claim.roster.Anchors = plan.Anchors
@@ -770,6 +787,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 		anchor, err := os.ReadFile(runtimerestore.AgentStorePath(orig, plan.Anchors[0].AgentID))
 		check(err)
 		incoming = anchor
+		former = runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}
 		check(os.WriteFile(filePath, anchor, 0600))
 		if held {
 			// prepareIsolatedPrelaunchConfig moves the standalone PG identity
@@ -777,6 +795,11 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 			heldPath = filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", plan.Anchors[0].AgentID+".sqlite")
 			check(os.MkdirAll(filepath.Dir(heldPath), 0700))
 			check(os.Rename(filePath, heldPath))
+			if superseded {
+				former = runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: "former_schema"}
+				check(os.Remove(heldPath))
+				check(plan.Ops.WriteAnchorTempFile(ctx, heldPath, former))
+			}
 			for _, path := range leftovers {
 				write(root, path, "leftover")
 			}
@@ -807,13 +830,14 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("committed finishFiles left stale prelaunch anchor behind")
 				}
-				return
+				store = filepath.Join(filepath.Dir(base), "held", "held-abc123", a.AgentID+".sqlite")
+			} else {
+				store = heldPath
 			}
-			store = heldPath
 		}
 		old, err := m.finalCandidate.ops.ReadPostgresAgentAnchor(ctx, store)
 		check(err)
-		if old == nil || old.StoreID != a.StoreID || old.Schema != a.Schema {
+		if old == nil || old.StoreID != former.StoreID || old.Schema != former.Schema {
 			t.Fatal("original anchor changed")
 		}
 	}
@@ -881,7 +905,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				t.Fatal("accepted active writer")
 			}
 			check(os.Remove(filePath + "-wal"))
-			if held && rollback {
+			if held && !superseded && rollback {
 				saved := filepath.Join(root, "saved.sqlite")
 				check(os.Rename(heldPath, saved))
 				reject("session history without a held anchor")
@@ -896,7 +920,6 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				reject("hard-linked archive")
 				check(os.Remove(heldPath))
 				check(m.finalCandidate.ops.WriteAnchorTempFile(ctx, heldPath, runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: "different"}))
-				reject("held anchor with stale identity")
 				stale := filepath.Join(root, ".octogee-prelaunch-anchors", "held-xyz789", a.AgentID+".sqlite")
 				check(os.MkdirAll(filepath.Dir(stale), 0700))
 				check(os.Rename(heldPath, stale))

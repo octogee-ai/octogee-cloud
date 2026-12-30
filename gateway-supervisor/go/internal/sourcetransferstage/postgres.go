@@ -50,7 +50,9 @@ type PostgresHandoff struct {
 	Current func(context.Context) error
 	Ops     runtimerestore.AnchorOps
 
-	RefuseUnrecognizedFiles bool
+	// FirstActivation refuses files and identities that only an earlier lease
+	// could have left behind.
+	FirstActivation bool
 }
 
 func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
@@ -441,6 +443,10 @@ func unrecognizedAgentFileKind(name string) string {
 	return "other"
 }
 
+// SupersededIdentity is the reason returned without an error when every held
+// identity of a retained agent differs from the broker's current one.
+const SupersededIdentity = "held-superseded"
+
 type detachedAgent struct {
 	needsHeldAnchor  bool
 	unrecognizedFile string
@@ -544,7 +550,7 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 	if err != nil {
 		return failReason, err
 	}
-	if h.RefuseUnrecognizedFiles && found.unrecognizedFile != "" {
+	if h.FirstActivation && found.unrecognizedFile != "" {
 		return "detached-file", &UnrecognizedAgentFileError{Kind: found.unrecognizedFile, Err: errHandoff}
 	}
 	if !found.needsHeldAnchor {
@@ -563,9 +569,9 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 
 // preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
-// Require one matching backup. Homes that detached before superseded backups were
-// pruned also hold older identities of the same agent, which prove nothing.
-// Never choose by age or restore anything from the archive.
+// A Shared rebuild gives every agent a new store, so a computer parked before it
+// holds only superseded identities. The publication journal archives that agent's
+// files. Never choose by age or restore anything from the archive.
 func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
 	base := filepath.Join(root, ".octogee-prelaunch-anchors")
 	if err := runtimerestore.AssertUserStorePath(root, base); err != nil {
@@ -605,8 +611,10 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 	switch {
 	case matched:
 		return "", nil
-	case superseded:
+	case superseded && h.FirstActivation:
 		return "held-mismatch", errHandoff
+	case superseded:
+		return SupersededIdentity, nil
 	}
 	return "held-missing", errHandoff
 }

@@ -395,11 +395,12 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 	if err := os.Rename(tx.dir, backup); err != nil {
 		return err
 	}
-	tx.pruneHeldPrelaunchAnchors()
+	tx.archiveHeldPrelaunchAnchors(backup)
 	return nil
 }
 
-func (tx *publication) pruneHeldPrelaunchAnchors() {
+// Held identities are the only record of the store the archived files came from.
+func (tx *publication) archiveHeldPrelaunchAnchors(backup string) {
 	if len(tx.Moves) <= 2 {
 		return
 	}
@@ -434,8 +435,13 @@ func (tx *publication) pruneHeldPrelaunchAnchors() {
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
+		archive := filepath.Join(backup, "held", name)
 		for _, fn := range files {
-			_ = os.Remove(filepath.Join(dirPath, fn))
+			held := filepath.Join(dirPath, fn)
+			if _, err := os.Lstat(held); err != nil || os.MkdirAll(archive, 0700) != nil {
+				continue
+			}
+			_ = os.Rename(held, filepath.Join(archive, fn))
 		}
 		if rem, err := os.ReadDir(dirPath); err == nil && len(rem) == 0 {
 			_ = os.Remove(dirPath)
@@ -472,13 +478,14 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 	if ops == nil {
 		ops = runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}
 	}
-	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops, RefuseUnrecognizedFiles: tx.Retained.First != (firstBuilderHome{})}
+	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops, FirstActivation: tx.Retained.First != (firstBuilderHome{})}
 	digest, err := tx.treeDigest(ctx, filepath.Join(tx.root, rel))
 	if err != nil {
 		m.syncFailure("publish-agent-retained-digest", err)
 		return "", errRefuseStage
 	}
-	if reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel)); err != nil {
+	reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel))
+	if err != nil {
 		var unrecognized *sourcetransferstage.UnrecognizedAgentFileError
 		if errors.As(err, &unrecognized) {
 			m.syncFailure("publish-agent-retained-unrecognized-"+unrecognized.Kind, err)
@@ -487,6 +494,9 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 			m.syncFailure("publish-agent-retained-"+reason, err)
 		}
 		return "", errRefuseStage
+	}
+	if reason == sourcetransferstage.SupersededIdentity && m.Log != nil {
+		m.Log("[native-sync] publish-agent-retained-superseded accepted")
 	}
 	return digest, nil
 }
