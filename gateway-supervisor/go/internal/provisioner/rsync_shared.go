@@ -49,7 +49,7 @@ func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
 
 // Readiness and the final transfer must read the same live projection.
 // An isolated gateway may retain an obsolete Shared config at the root.
-func (m *MigrationHTTPState) sourceActivationConfigPath() string {
+func (m *MigrationHTTPState) activeConfigPath() string {
 	if m.Lifecycle != nil && m.Lifecycle.OpenClawConfig != "" {
 		return m.Lifecycle.OpenClawConfig
 	}
@@ -87,7 +87,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if err := m.lockConfig(ctx); err != nil {
 		return nil, nil, err
 	}
-	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.sourceActivationConfigPath())
+	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.activeConfigPath())
 	m.unlockConfig()
 	if err != nil {
 		return nil, nil, err
