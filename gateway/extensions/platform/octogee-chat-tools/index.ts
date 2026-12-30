@@ -372,11 +372,11 @@ async function verifiedRun(
   client: SessionContextClient,
   logger: PluginLogger,
   identity: SessionContextReadInput,
-  onVerified?: () => void | Promise<void>,
+  registration?: { verified(): void | Promise<void>; release(): void },
 ): Promise<PluginHookResult> {
   try {
     await client.read(identity);
-    await onVerified?.();
+    await registration?.verified();
     return undefined;
   } catch (error) {
     return blockedMattermostRun(
@@ -385,6 +385,8 @@ async function verifiedRun(
         error instanceof Error ? error.message : String(error)
       }`,
     );
+  } finally {
+    registration?.release();
   }
 }
 
@@ -392,7 +394,7 @@ function beforeAgentRunHandler(
   client: SessionContextClient,
   logger: PluginLogger,
   readBindings: () => unknown,
-  recordRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
+  prepareRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
 ): (event: unknown, ctx: PluginHookContext) => Promise<PluginHookResult> {
   return async (event, ctx) => {
     const runEvent = eventRecord(event);
@@ -424,7 +426,7 @@ function beforeAgentRunHandler(
       client,
       logger,
       { agentId: ctx.agentId, accountId: ctx.accountId, channelId: ctx.chatId, ...(direct ?? {}) },
-      () => recordRunOrigin?.(ctx, { deadline, eventSenderId: runEvent.senderId }),
+      prepareRunOrigin?.(ctx, deadline, runEvent.senderId),
     );
   };
 }
@@ -469,8 +471,8 @@ export default definePluginEntry({
     const readBindings = () => api.runtime.config.current().bindings;
     api.on("before_dispatch", beforeDispatchHandler(sessionContextClient, api.logger, readBindings));
     api.on("before_prompt_build", beforePromptBuildHandler(sessionContextClient, api.logger));
-    const recordRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
-    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, recordRunOrigin));
+    const prepareRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
+    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, prepareRunOrigin));
 
     // ── octogee_chat_search ──────────────────────────────────────────────────
     // OpenClaw calls the factory `(ctx) => tool` per-invocation, so each

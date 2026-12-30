@@ -1,6 +1,79 @@
 package turncap
 
-import coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
+import (
+	"time"
+
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
+)
+
+// Only a locally observed claim can authorize a retry after a lost commit
+// response. A durable duplicate alone never suffices, including after restart.
+type pendingNativeStart struct {
+	proof    string
+	deadline time.Time
+}
+
+func nativeKey(rec TurnRecord) string {
+	return "\x00native:" + finalizedKey(rec.AgentID, rec.TurnID, rec.RunID)
+}
+
+func (r *Registry) BeginNativeStart(rec TurnRecord, proof string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	for k, v := range r.pendingNative {
+		if !v.deadline.After(now) {
+			delete(r.pendingNative, k)
+		}
+	}
+	key := nativeKey(rec)
+	if _, done := r.finalized[key]; done || len(r.pendingNative) >= r.maxEntries {
+		return false
+	}
+	if r.pendingNative == nil {
+		r.pendingNative = make(map[string]pendingNativeStart)
+	}
+	r.pendingNative[key] = pendingNativeStart{proof, now.Add(min(30*time.Second, r.ttl))}
+	return true
+}
+
+func (r *Registry) ConsumeNativeStart(rec TurnRecord, proof string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := nativeKey(rec)
+	v, ok := r.pendingNative[key]
+	if !ok || proof != v.proof || !v.deadline.After(r.now()) {
+		return false
+	}
+	delete(r.pendingNative, key)
+	return true
+}
+
+func sameNativeRun(a, b TurnRecord) bool {
+	return a.NativeSessionKey != "" && a.NativeSessionKey == b.NativeSessionKey && a.ChannelID == b.ChannelID &&
+		a.NativeInputPostID == b.NativeInputPostID && a.ActorMattermostUserID == b.ActorMattermostUserID
+}
+
+// TouchNativeRun never creates a grant, renews a sibling lookup, or extends
+// a conventional activity grant on the same run.
+func (r *Registry) TouchNativeRun(rec TurnRecord) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	r.pruneLocked(now)
+	slot := r.entries[turnKey(rec.AgentID, rec.TurnID)]
+	if slot == nil {
+		return false
+	}
+	e := slot.runs[rec.RunID]
+	if e == nil || !sameNativeRun(e.record, rec) {
+		return false
+	}
+	e.nativeExpiresAt = now.Add(r.ttl)
+	r.seq++
+	e.seq = r.seq
+	return true
+}
 
 // FinishNativeRun can revoke an attested run even if the input post has since
 // been deleted or the broker cannot be reached. An unseen run must be verified
@@ -8,20 +81,29 @@ import coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 func (r *Registry) FinishNativeRun(rec TurnRecord, verified bool) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if slot := r.entries[turnKey(rec.AgentID, rec.TurnID)]; slot != nil {
-		if e := slot.runs[rec.RunID]; e != nil {
-			old := e.record
-			if old.NativeSessionKey == "" || old.NativeSessionKey != rec.NativeSessionKey || old.ChannelID != rec.ChannelID ||
-				old.NativeInputPostID != rec.NativeInputPostID || old.ActorMattermostUserID != rec.ActorMattermostUserID {
+	r.pruneLocked(r.now())
+	key := turnKey(rec.AgentID, rec.TurnID)
+	if slot := r.entries[key]; slot != nil {
+		if e := slot.runs[rec.RunID]; e != nil && e.record.NativeSessionKey != "" {
+			if !sameNativeRun(e.record, rec) {
 				return false, ErrTurnMismatch
 			}
-			return r.removeLocked(rec.AgentID, rec.TurnID, rec.RunID), nil
+			e.record.NativeSessionKey, e.record.NativeInputPostID = "", ""
+			e.nativeExpiresAt = time.Time{}
+			if e.nativeOnly {
+				delete(slot.runs, rec.RunID)
+				if len(slot.runs) == 0 {
+					delete(r.entries, key)
+				}
+			}
+			verified = true
 		}
 	}
 	if verified {
-		r.removeLocked(rec.AgentID, rec.TurnID, rec.RunID)
+		delete(r.pendingNative, nativeKey(rec))
+		r.markFinalizedLocked(nativeKey(rec))
 	}
-	return false, nil
+	return verified, nil
 }
 
 // The trusted plugin knows the native run and sender, but channel-scoped
@@ -54,9 +136,6 @@ func (r *Registry) mintNative(agent, channel, run, session, sender string) (stri
 		return "", coreturncap.Claims{}, ErrTurnNotFound
 	}
 	rec := match.record
-	match.expiresAt = now.Add(r.ttl)
-	r.seq++
-	match.seq = r.seq
 	r.mu.Unlock()
 	return r.sign(rec)
 }

@@ -187,13 +187,74 @@ describe("verified Mattermost run relay", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("prevents a late session read from registering after its run was aborted", async () => {
+    const { start, emit, service, fetch } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    expect(sessionContext.read).toHaveBeenCalledOnce();
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    read.resolve({ authorized: true });
+    await pending;
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("preserves one authorization across a transient attempt error and failover", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    await start({}, ctx);
+    lifecycle("error");
+    await vi.advanceTimersByTimeAsync(14_999);
+    lifecycle("start");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    lifecycle("end");
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase)).toEqual(["started", "finished"]);
+  });
+
+  it("closes an unresumed error after the pinned runtime's grace period and settled errors immediately", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await start({}, { ...ctx, runId: "settled" });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    emit({ sessionKey, runId: "settled", stream: "lifecycle", data: { phase: "error", executionSettled: true } });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetch.mock.calls[2][1]?.body))).toMatchObject({ phase: "finished", runId: "settled" });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await service.stop();
+  });
+
+  it.each([true, false])("bounds revocation retries and drains them during shutdown (recovered %s)", async recovered => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    fetch.mockRejectedValueOnce(new Error("network error"));
+    if (!recovered) fetch.mockImplementation(async () => new Response(null, { status: 503 }));
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await vi.advanceTimersByTimeAsync(1);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    const stopping = service.stop();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stopping;
+    const [initial, ...finishes] = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(finishes).toHaveLength(recovered ? 2 : 3);
+    for (const finish of finishes) expect(finish).toEqual({ ...initial, phase: "finished" });
+  });
+
   it("waits for the in-flight terminal acknowledgement before stopping", async () => {
     const { start, emit, service, fetch } = await setup();
     await start({}, ctx);
     vi.useFakeTimers();
     const finish = Promise.withResolvers<Response>();
     fetch.mockReturnValueOnce(finish.promise);
-    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
     const settled = vi.fn();
     const stopped = service.stop().then(settled);
     await vi.advanceTimersByTimeAsync(0);
@@ -203,19 +264,43 @@ describe("verified Mattermost run relay", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("coalesces early activity into one renewal and drops queued renewals on abort", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "assistant", data: { delta: "hello" } });
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    progress();
+    progress();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    progress();
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "finished"]);
+  });
+
   it("retires an idle run after a missing terminal event without closing an active peer", async () => {
     vi.useFakeTimers();
     const { start, emit, service, fetch } = await setup();
     await start({}, ctx);
     await start({}, { ...ctx, runId: "second" });
     await vi.advanceTimersByTimeAsync(10 * 60_000);
-    emit({ sessionKey, runId: "second", stream: "tool", data: { phase: "start" } });
+    emit({ sessionKey: "wrong", runId: "first", stream: "tool", data: { phase: "start" } });
+    for (const phase of ["start", "update", "end"]) {
+      emit({ sessionKey, runId: "second", stream: "tool", data: { phase } });
+    }
     await vi.advanceTimersByTimeAsync(6 * 60_000);
     const phases = () => fetch.mock.calls.map(([, req]) => {
       const { phase, runId } = JSON.parse(String(req?.body));
       return [phase, runId];
     });
-    expect(phases()).toEqual([["started", "first"], ["started", "second"], ["finished", "first"]]);
+    expect(phases()).toEqual([["started", "first"], ["started", "second"], ["touch", "second"], ["finished", "first"]]);
+    const payloads = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(payloads[2]).toEqual({ ...payloads[1], phase: "touch" });
     await service.stop();
     expect(phases().at(-1)).toEqual(["finished", "second"]);
   });

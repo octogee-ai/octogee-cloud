@@ -54,10 +54,11 @@ type RegistryConfig struct {
 }
 
 type turnEntry struct {
-	nativeOnly bool // a conventional activity start independently permits the legacy lookup
-	record     TurnRecord
-	expiresAt  time.Time
-	seq        uint64
+	nativeOnly      bool // a conventional activity start independently permits the legacy lookup
+	nativeExpiresAt time.Time
+	record          TurnRecord
+	expiresAt       time.Time
+	seq             uint64
 }
 
 type turnSlot struct {
@@ -79,6 +80,7 @@ type Registry struct {
 	entries        map[string]*turnSlot
 	finalized      map[string]struct{}
 	finalizedOrder []string
+	pendingNative  map[string]pendingNativeStart
 	subagentRoot   map[string]string
 	subagentOrder  []string
 }
@@ -151,7 +153,13 @@ func (r *Registry) pruneLocked(now time.Time) {
 	for k, slot := range r.entries {
 		for runID, e := range slot.runs {
 			if !e.expiresAt.After(now) {
-				delete(slot.runs, runID)
+				e.nativeOnly = true
+			}
+			if !e.nativeExpiresAt.After(now) {
+				e.record.NativeSessionKey, e.record.NativeInputPostID = "", ""
+				if e.nativeOnly {
+					delete(slot.runs, runID)
+				}
 			}
 		}
 		if len(slot.runs) == 0 {
@@ -216,6 +224,11 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 	if _, done := r.finalized[finKey]; done {
 		return ErrTurnFinalized
 	}
+	if rec.NativeSessionKey != "" {
+		if _, done := r.finalized[nativeKey(rec)]; done {
+			return ErrTurnFinalized
+		}
+	}
 
 	hadConflict := false
 	var inheritedTaint coreturncap.TaintClass
@@ -245,14 +258,15 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 			}
 			if rec.NativeSessionKey != "" {
 				existing.record.NativeSessionKey, existing.record.NativeInputPostID = rec.NativeSessionKey, rec.NativeInputPostID
+				existing.nativeExpiresAt = now.Add(r.ttl)
 			} else {
 				existing.nativeOnly = false
+				existing.expiresAt = now.Add(r.ttl)
 			}
 			existing.record.TaintClass = escalated
 			if existing.record.ActorMattermostUserID == "" && rec.ActorMattermostUserID != "" {
 				existing.record.ActorMattermostUserID = rec.ActorMattermostUserID
 			}
-			existing.expiresAt = now.Add(r.ttl)
 			r.seq++
 			existing.seq = r.seq
 			return nil
@@ -292,12 +306,13 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		}
 	}
 	r.seq++
-	slot.runs[rec.RunID] = &turnEntry{
-		nativeOnly: rec.NativeSessionKey != "",
-		record:     rec,
-		expiresAt:  now.Add(r.ttl),
-		seq:        r.seq,
+	entry := &turnEntry{record: rec, seq: r.seq, nativeOnly: rec.NativeSessionKey != ""}
+	if entry.nativeOnly {
+		entry.nativeExpiresAt = now.Add(r.ttl)
+	} else {
+		entry.expiresAt = now.Add(r.ttl)
 	}
+	slot.runs[rec.RunID] = entry
 	return nil
 }
 

@@ -610,3 +610,49 @@ func TestMintForTurnRunRejectsRunIDAsTurnID(t *testing.T) {
 		t.Fatalf("Verify got (%+v, %v)", claims, err)
 	}
 }
+
+func TestNativeFinishPreservesConventionalParentAndChild(t *testing.T) {
+	_, priv := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const agent = "octogee-alice-coach"
+	activity := TurnRecord{WorkspaceID: "alice", AgentID: agent, ActorUID: "owner", ActorMattermostUserID: strings.Repeat("u", 26), IsOwner: true, ChannelID: strings.Repeat("c", 26), TurnID: strings.Repeat("p", 26), RunID: "parent", TaintClass: coreturncap.TaintTrustedOwner}
+	native := activity
+	native.NativeInputPostID = activity.TurnID
+	native.NativeSessionKey = "agent:" + agent + ":mattermost:group:" + activity.ChannelID
+	for _, tc := range []struct {
+		name   string
+		starts []TurnRecord
+	}{
+		{"native first", []TurnRecord{native, activity}},
+		{"conventional first", []TurnRecord{activity, native}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry(RegistryConfig{GatewayID: "gw", Signer: signer})
+			for _, s := range tc.starts {
+				if err := r.RecordTurn(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !r.RegisterSubagentRun(agent, activity.TurnID, "child", activity.RunID, activity.ActorMattermostUserID) {
+				t.Fatal("child not bound")
+			}
+			if done, err := r.FinishNativeRun(native, false); err != nil || !done {
+				t.Fatalf("finish %t: %v", done, err)
+			}
+			if r.IsFinalizedRun(agent, activity.TurnID, activity.RunID) {
+				t.Fatal("native finish finalized conventional run")
+			}
+			if err := r.RecordTurn(native); !errors.Is(err, ErrTurnFinalized) {
+				t.Fatalf("delayed native start: %v", err)
+			}
+			for _, run := range []string{activity.RunID, "child"} {
+				if _, _, err := r.MintForTurnRun(agent, activity.ChannelID, activity.TurnID, run); err != nil {
+					t.Fatalf("lost %s: %v", run, err)
+				}
+			}
+		})
+	}
+}

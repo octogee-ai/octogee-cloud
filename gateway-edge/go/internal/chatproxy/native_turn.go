@@ -13,7 +13,7 @@ var nativeRunID = regexp.MustCompile("^[!-~]{1,256}$")
 // replies to another user's thread. Never infer the actor from the root.
 func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fields) error {
 	const keys = "schemaVersion phase agentId runId sessionKey mainChannelId mainRootPostId inputPostId senderId"
-	if !only(in, keys) || num(in, "schemaVersion") != 1 || !oneOf(in["phase"], "started finished") ||
+	if !only(in, keys) || num(in, "schemaVersion") != 1 || !oneOf(in["phase"], "started touch finished") ||
 		!nativeRunID.MatchString(field(in, "runId")) || !nativeID.MatchString(field(in, "inputPostId")) || !nativeID.MatchString(field(in, "senderId")) {
 		return invalid("invalid_native_turn")
 	}
@@ -30,6 +30,12 @@ func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fie
 	_, peer, err := activityRoute(ref)
 	if err != nil || peer != "" && peer != rec.ActorMattermostUserID {
 		return denied
+	}
+	if in["phase"] == "touch" {
+		if !reg.TouchNativeRun(rec) {
+			return denied
+		}
+		return nil
 	}
 	finish := in["phase"] == "finished"
 	if finish {
@@ -60,8 +66,13 @@ func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fie
 	if err != nil {
 		return err
 	}
-	duplicate := claim["outcome"] == "duplicate"
-	if !duplicate {
+	// Receipt + identity are necessary but insufficient for recovery. The
+	// process that claimed the lease must still hold its unconsumed proof.
+	proof := digest(canonical([]any{w.key, w.lease, ref, w.senderMM}))
+	if claim["outcome"] != "duplicate" {
+		if !finish && !reg.BeginNativeStart(rec, proof) {
+			return conflict
+		}
 		if err := w.update("commit", nil); err != nil {
 			return err
 		}
@@ -72,13 +83,16 @@ func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fie
 		}
 		return nil
 	}
-	if duplicate || w.hasFinalizedReceipt(p) {
+	if w.hasFinalizedReceipt(p) {
 		return conflict
 	}
 	human := w.humanTurn(w.senderMM)
 	human.NativeSessionKey, human.NativeInputPostID = rec.NativeSessionKey, rec.NativeInputPostID
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !reg.ConsumeNativeStart(rec, proof) {
+		return conflict
 	}
 	if err := reg.RecordTurn(human); err != nil {
 		return conflict

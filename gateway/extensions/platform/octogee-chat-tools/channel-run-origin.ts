@@ -6,6 +6,17 @@ const METHOD = "octogee.activity.channelRunOrigin";
 const CHANNEL_SESSION = /^agent:[^:]+:mattermost:(?:channel|group):([a-z0-9]{26})$/u;
 const MATTERMOST_USER = /^[a-z0-9]{26}$/u;
 const TERMINAL = new Set(["end", "error", "abort"]);
+const FINAL_STATUSES = new Set(["aborted", "cancelled", "canceled", "superseded", "timeout", "timed_out"]);
+const FINAL_STOPS = new Set(["aborted", "restart", "superseded", "rpc", "stop", "timeout"]);
+
+// OpenClaw can emit an error for an individual model attempt. Settled,
+// cancelled or exhausted runs never enter its transient retry window.
+function transientError(data: Record<string, unknown>) {
+  return data.phase === "error" && data.executionSettled !== true &&
+    data.fallbackExhaustedFailure !== true && data.aborted !== true && !data.timeoutPhase &&
+    !FINAL_STATUSES.has(String(data.status).toLowerCase()) && !FINAL_STOPS.has(String(data.stopReason)) &&
+    data.livenessState !== "blocked" && data.livenessState !== "abandoned";
+}
 
 function validRunId(runId: unknown): runId is string {
   return typeof runId === "string" && runId.length > 0 && runId.length <= 256;
@@ -37,6 +48,13 @@ export function registerChannelRunOrigin(
   }
   const turns = createNativeTurnRelay(forgetOrigin, api.logger);
   let stopped = false;
+  // An abort may arrive while the broker is still verifying this very hook.
+  const pending = new Set<Pick<RunContext, "runId" | "sessionKey">>();
+  function cancelPending(runId: string, sessionKey?: string) {
+    for (const check of pending) {
+      if (check.runId === runId && (!sessionKey || sessionKey === check.sessionKey)) pending.delete(check);
+    }
+  }
 
   let unsubscribe: (() => void) | undefined;
   api.registerService({
@@ -45,9 +63,11 @@ export function registerChannelRunOrigin(
       stopped = false;
       unsubscribe = api.runtime.events.onAgentEvent(({ runId, sessionKey, stream, data }) => {
         if (stream !== "lifecycle" || typeof data.phase !== "string" || !TERMINAL.has(data.phase)) {
-          turns.touch(runId, sessionKey);
+          turns.touch(runId, sessionKey, stream === "lifecycle" && data.phase === "start");
           return;
         }
+        cancelPending(runId, sessionKey);
+        if (transientError(data) && turns.deferError(runId, sessionKey)) return;
         void turns.finish(runId, sessionKey);
         if (sessionKey) forgetOrigin(runId, sessionKey);
       });
@@ -55,6 +75,7 @@ export function registerChannelRunOrigin(
     stop() {
       stopped = true;
       unsubscribe?.();
+      pending.clear();
       origins.clear();
       return turns.stop();
     },
@@ -101,18 +122,30 @@ export function registerChannelRunOrigin(
     }
   }, { scope: "operator.admin" });
 
-  return (ctx: RunContext, hook?: { deadline: number; eventSenderId?: unknown }) => {
+  function record(ctx: RunContext, eventSenderId?: unknown) {
     if (stopped) return;
     const { runId, sessionKey } = ctx;
     // Event-only senders can identify the original run for channel control,
     // but cannot supply missing identity to a native turn.
-    const senderId = ctx.senderId ?? hook?.eventSenderId;
+    const senderId = ctx.senderId ?? eventSenderId;
     if (validRunId(runId) && typeof sessionKey === "string" && CHANNEL_SESSION.test(sessionKey)
       && typeof senderId === "string" && MATTERMOST_USER.test(senderId)) {
       const session = origins.get(sessionKey) ?? new Map<string, string>();
       if (!origins.has(sessionKey)) origins.set(sessionKey, session);
       if (!session.has(runId)) session.set(runId, senderId);
     }
-    if (hook) return turns.start(ctx, hook.deadline);
+  }
+
+  return (ctx: RunContext, deadline: number, eventSenderId?: unknown) => {
+    const check = { runId: ctx.runId, sessionKey: ctx.sessionKey };
+    if (!stopped) pending.add(check);
+    return {
+      verified() {
+        if (!pending.delete(check)) return;
+        record(ctx, eventSenderId);
+        return turns.start(ctx, deadline);
+      },
+      release() { pending.delete(check); },
+    };
   };
 }

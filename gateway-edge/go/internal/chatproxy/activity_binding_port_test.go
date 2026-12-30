@@ -2,6 +2,7 @@ package chatproxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -1267,7 +1268,8 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				dm = &directChannel{target: ch, members: []string{ownerID, coachID}}
 			}
 			proxy, f, _ := newActivityBindingProxy(t, dm)
-			cfg := turncap.RegistryConfig{GatewayID: "gw", Signer: signer}
+			now := time.Now()
+			cfg := turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: func() time.Time { return now }}
 			reg := turncap.NewRegistry(cfg)
 			proxy.cfg.TurnRegistry = reg
 			f.posts[mainID] = fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""}
@@ -1277,11 +1279,11 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				session += ":thread:" + mainID
 			}
 			start := fields{"schemaVersion": 1, "phase": "started", "agentId": activityAgent, "runId": "native-run", "sessionKey": session, "mainChannelId": ch, "mainRootPostId": mainID, "inputPostId": mainID, "senderId": ownerID}
-			post := func(change fields, token string) int {
+			postContext := func(ctx context.Context, change fields, token string) int {
 				t.Helper()
 				body := maps.Clone(start)
 				maps.Copy(body, change)
-				req := httptest.NewRequest(http.MethodPost, "/internal/openclaw/activity/v1/native-turn", bytes.NewReader(canonical(body)))
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/internal/openclaw/activity/v1/native-turn", bytes.NewReader(canonical(body)))
 				req.RemoteAddr = "127.0.0.1:5522"
 				req.Header.Set("Authorization", "Bearer "+token)
 				w := httptest.NewRecorder()
@@ -1290,6 +1292,7 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				}
 				return w.Code
 			}
+			post := func(change fields, token string) int { t.Helper(); return postContext(t.Context(), change, token) }
 			send := func(change fields) {
 				t.Helper()
 				if status := post(change, "test-token"); status != http.StatusNoContent {
@@ -1336,6 +1339,63 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				}
 				return *claims, true
 			}
+			if route == "group" {
+				t.Run("conventional start before native finish", func(t *testing.T) {
+					run := "early"
+					status, body := postActivity(t, proxy, startWith(fields{"runId": run}))
+					if status != http.StatusCreated {
+						t.Fatalf("activity start: %d %v", status, body)
+					}
+					if code := post(fields{"phase": "finished", "runId": run}, "test-token"); code != http.StatusNoContent {
+						t.Fatalf("finish returned %d", code)
+					}
+					if code := post(fields{"runId": run}, "test-token"); code != http.StatusConflict {
+						t.Fatalf("delayed start returned %d", code)
+					}
+					if _, ok := lookup(fields{"runId": run}); ok {
+						t.Fatal("finished native grant reopened")
+					}
+					if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, run); err != nil {
+						t.Fatalf("lost conventional grant: %v", err)
+					}
+				})
+				t.Run("cancel after commit", func(t *testing.T) {
+					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+					for _, interruption := range []string{"finish", "restart", "retry"} {
+						ctx, cancel := context.WithCancel(t.Context())
+						broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							resp, err := http.DefaultTransport.RoundTrip(req)
+							if err == nil && strings.HasSuffix(req.URL.Path, "/write-receipts/commit") && resp.StatusCode == http.StatusNoContent {
+								cancel()
+							}
+							return resp, err
+						})}
+						run := fields{"runId": interruption}
+						status := postContext(ctx, run, "test-token")
+						broker.client = nil
+						if ctx.Err() == nil || status < 400 {
+							t.Fatalf("start not interrupted at commit: %d", status)
+						}
+						if _, ok := lookup(run); ok {
+							t.Fatal("interrupted start granted before retry")
+						}
+						switch interruption {
+						case "finish":
+							send(fields{"phase": "finished", "runId": interruption})
+						case "restart":
+							reg = turncap.NewRegistry(cfg)
+							proxy.cfg.TurnRegistry = reg
+							proxy = NewChatProxy(proxy.cfg)
+						}
+						code := post(run, "test-token")
+						_, ok := lookup(run)
+						if ok != (interruption == "retry") || ok != (code == http.StatusNoContent) {
+							t.Fatalf("after %s: retry status %d, granted %t", interruption, code, ok)
+						}
+					}
+				})
+			}
+			journalPosts := createdJournalPosts(f)
 			send(nil)
 			for _, bad := range []fields{{"senderId": foreignID}, {"runId": "other"}, {"runId": ""}, {"sessionKey": session + ":other"}, {"channelId": foreignID}, {"agentId": childAgent}} {
 				if _, ok := lookup(bad); ok {
@@ -1385,6 +1445,9 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 			if _, ok := lookup(nil); ok {
 				t.Fatal("duplicate start reopened finished native run")
 			}
+			if got := post(fields{"phase": "touch"}, "test-token"); got < 400 {
+				t.Fatal("touch renewed a finished run")
+			}
 			reg = turncap.NewRegistry(cfg)
 			proxy.cfg.TurnRegistry = reg
 			proxy = NewChatProxy(proxy.cfg)
@@ -1398,7 +1461,27 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 			if _, ok := lookup(fields{"runId": "late"}); ok {
 				t.Fatal("start reopened an earlier finish")
 			}
-			if createdJournalPosts(f) != 0 {
+			send(fields{"runId": "long"})
+			send(fields{"runId": "idle"})
+			now = now.Add(10 * time.Minute)
+			send(fields{"runId": "long", "phase": "touch"})
+			if _, ok := lookup(fields{"runId": "idle"}); !ok {
+				t.Fatal("expected idle grant at 10 minutes")
+			}
+			if got := post(fields{"runId": "idle", "phase": "touch", "inputPostId": answerID}, "test-token"); got < 400 {
+				t.Fatal("mismatched touch accepted")
+			}
+			now = now.Add(6 * time.Minute)
+			if _, ok := lookup(fields{"runId": "long"}); !ok {
+				t.Fatal("verified activity failed to keep long run alive")
+			}
+			if _, ok := lookup(fields{"runId": "idle"}); ok {
+				t.Fatal("token lookup or mismatched touch renewed idle grant")
+			}
+			if got := post(fields{"runId": "idle", "phase": "touch"}, "test-token"); got < 400 {
+				t.Fatal("touch revived expired grant")
+			}
+			if createdJournalPosts(f) != journalPosts {
 				t.Fatal("native turn published a journal post")
 			}
 		})
