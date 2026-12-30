@@ -600,21 +600,46 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
 		if mode == "flush-refused" && phase == "quiescing" {
-			for attempt := 1; attempt <= 4; attempt++ {
+			for range 3 {
 				at = at.Add(time.Second)
-				err = d.runOperation(ctx, *journal)
-				if attempt < 4 && err == nil {
+				if err := d.runOperation(ctx, *journal); err == nil {
 					t.Fatal("missing retry for an ambiguous response or transient refusal")
-				}
-				if attempt == 4 {
-					check(err)
 				}
 				journal, err = db.Journal.GetOperation(ctx, opID)
 				check(err)
-				if attempt < 4 && (!reserved || resumed || journal.Status != "running") {
+				if !reserved || resumed || journal.Status != "running" {
 					t.Fatal("released the source before three confirmed refusals")
 				}
 			}
+			// Stop after the third confirmed refusal. A previous worker must
+			// not mistake the persisted claim for a generic approval decline.
+			at = at.Add(time.Second)
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != "resume-after-flush-refusal" || number(journal.Output["sourceFlushRefusals"]) != 3 || !reserved || resumed {
+				t.Fatalf("unsafe restart point after flush refusals: %+v", journal.Output)
+			}
+			proof := journal.Output
+			incomplete := maps.Clone(proof)
+			delete(incomplete, "sourceFlushRefusals")
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"output": incomplete}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if err := d.runOperation(ctx, *journal); err == nil || !reserved || resumed || machine.schedulerResumes != 0 {
+				t.Fatal("allowed recovery without the source refusal evidence")
+			}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"output": proof}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli())
+			if len(selected) != 1 {
+				t.Fatal("restarted worker did not select the pending source resume")
+			}
+			at = at.Add(time.Second)
+			check(d.runOperation(ctx, selected[0]))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
 			if journal.Status != "failed" || !strings.Contains(value(journal.Error), "source flush failed") || journal.CutoverCommittedAt != nil || journal.RestoreAttempt != nil || activated || !resumed || flushCalls != 4 {
 				t.Fatalf("failed to resume original Builder after flush refusal: %+v", journal)
 			}

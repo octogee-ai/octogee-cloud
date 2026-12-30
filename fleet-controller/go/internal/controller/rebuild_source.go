@@ -246,17 +246,21 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 // can leave a flush in flight, so it must never trigger source resumption.
 const maxSourceFlushRefusals = 3
 
+// Older workers can finish a generic decline without recording that the
+// reserved destination is safe to retire. They must leave this phase alone.
+const resumeAfterFlushRefusal = "resume-after-flush-refusal"
+
 func (r *rebuildRun) rejectSourceFlush(ctx context.Context) error {
 	revision := r.op.Revision
 	count := number(r.op.Output["sourceFlushRefusals"]) + 1
 	err := r.tx(ctx, func(tx *platformstate.Store) error {
-		if r.op.Revision != revision || r.phase != "quiescing" || r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil || r.op.CutoverCommittedAt != nil {
+		if count < 1 || count > maxSourceFlushRefusals || r.op.Revision != revision || r.phase != "quiescing" || r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil || r.op.CutoverCommittedAt != nil {
 			return errRebuildOwner
 		}
 		out := maps.Clone(r.op.Output)
 		out["sourceFlushRefusals"] = count
-		if count >= maxSourceFlushRefusals {
-			return r.patch(ctx, tx, "declined", map[string]any{"output": out})
+		if count == maxSourceFlushRefusals {
+			return r.patch(ctx, tx, resumeAfterFlushRefusal, map[string]any{"output": out})
 		}
 		return tx.Journal.PatchOperation(ctx, r.id, map[string]any{"output": out}, opFence(*r.op))
 	})
@@ -283,7 +287,8 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 	if err := r.reservation(ctx, true); err != nil {
 		return err
 	}
-	if r.phase == "declined" {
+	resumeSource := r.phase == "declined" || r.phase == resumeAfterFlushRefusal
+	if resumeSource {
 		if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "resume"}); err != nil {
 			return err
 		}
@@ -300,7 +305,7 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 			return errRebuildOwner
 		}
 		now := r.d.now().UnixMilli()
-		if r.phase == "declined" {
+		if resumeSource {
 			if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "serving", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
 				return err
 			}
@@ -309,7 +314,7 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 			return err
 		}
 		failure := map[string]any{"status": "failed", "completedAt": now, "error": errRebuildApproval.Error()}
-		if r.phase == "declined" && r.sourcePodUID == "" && number(r.op.Output["sourceFlushRefusals"]) >= maxSourceFlushRefusals {
+		if r.phase == resumeAfterFlushRefusal {
 			failure["error"] = "source flush failed repeatedly before checkpoint, original Builder resumed"
 			failure["rolledBack"] = true
 			failure["output"] = map[string]any{"durableRebuildFlushDeclineCompleted": true}

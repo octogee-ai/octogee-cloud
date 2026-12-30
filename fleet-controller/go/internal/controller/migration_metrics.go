@@ -190,6 +190,8 @@ func normalizeRebuildPhase(raw string) string {
 	switch raw {
 	case "":
 		return "rebuild_begin"
+	case resumeAfterFlushRefusal:
+		return "rebuild_resume_after_flush_refusal"
 	case "reserving", "quiescing", "saved", "prepared", "excluding", "excluded", "declined", "releasing", "dispatched", "holding", "restored", "staged", "acknowledged", "activated", "serving":
 		return "rebuild_" + raw
 	default:
