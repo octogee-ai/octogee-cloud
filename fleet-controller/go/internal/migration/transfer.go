@@ -285,19 +285,28 @@ func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op plat
 // returned after activation or a durable rebuild. A later move for the same user cannot
 // reuse an earlier terminal, even if it returns to the same guest.
 func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store, s MoveState, pod, terminal string) error {
-	deny := errors.New("activation receipt does not own this serving assignment")
 	id, ok := strings.CutPrefix(terminal, "mig-")
-	a, lease := s.Assignment, s.Source.Allocation
-	if !ok || id == "" || len(id) > 200 || lease == nil || s.Request.ReturnLease == "" || lease.LeaseID != s.Request.ReturnLease ||
-		a.Source != "migrate-user" || a.State != "serving" || a.GatewayID != s.Request.From || a.Epoch < 1 || s.User.Gateway == nil ||
-		s.User.Gateway.GatewayAssignedAt == nil {
-		return deny
+	if s.Assignment.State != "serving" || !ok || id == "" || len(id) > 200 {
+		return errors.New("activation receipt does not own this serving assignment")
 	}
 	op, err := tx.Journal.GetOperation(ctx, id)
 	if err != nil {
 		return err
 	}
-	if op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.SupersededBy != nil || op.CancellationRequestedAt != nil ||
+	return verifyBuilderAssignment(ctx, tx, s, op, pod, terminal)
+}
+
+// The caller verifies either a serving assignment or the same assignment
+// quiesced under the current store handoff claim.
+func verifyBuilderAssignment(ctx context.Context, tx *platformstate.Store, s MoveState, op *platformstate.OperationRecord, pod, terminal string) error {
+	deny := errors.New("activation receipt does not own this serving assignment")
+	a, lease := s.Assignment, s.Source.Allocation
+	if lease == nil || s.Request.ReturnLease == "" || lease.LeaseID != s.Request.ReturnLease ||
+		a.Source != "migrate-user" || a.GatewayID != s.Request.From || a.Epoch < 1 || s.User.Gateway == nil ||
+		s.User.Gateway.GatewayAssignedAt == nil {
+		return deny
+	}
+	if op == nil || terminal != "mig-"+op.ID || op.Kind != "migrate-user" || op.Status != "succeeded" || op.SupersededBy != nil || op.CancellationRequestedAt != nil ||
 		op.StartedAt == nil || *op.StartedAt <= 0 || *op.StartedAt > a.CreatedAt ||
 		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != *s.User.Gateway.GatewayAssignedAt || *op.CutoverCommittedAt < a.CreatedAt ||
 		op.CompletedAt == nil || *op.CompletedAt < *op.CutoverCommittedAt ||
@@ -337,6 +346,6 @@ func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store,
 	} else if op.ID != fmt.Sprintf("builder-activate-%s-g%d", a.GatewayID, lease.Generation) || op.Input["source"] != "builder-activation-lease" {
 		return deny
 	}
-	prior := HandoffRequest{OperationID: id, MigrationID: terminal, From: from, To: a.GatewayID, BuilderLease: lease.LeaseID, ClaimStartedAt: *op.StartedAt, UID: a.UID, Slug: a.Slug, Epoch: a.Epoch - 1}
+	prior := HandoffRequest{OperationID: op.ID, MigrationID: terminal, From: from, To: a.GatewayID, BuilderLease: lease.LeaseID, ClaimStartedAt: *op.StartedAt, UID: a.UID, Slug: a.Slug, Epoch: a.Epoch - 1}
 	return VerifyBuilderDelivery(ctx, tx, *op, prior, pod)
 }

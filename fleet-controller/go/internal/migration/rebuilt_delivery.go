@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -9,6 +10,31 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
+
+// RebuildPredecessor is a lookup hint only. Verify the retained home's
+// operation against this same assignment before using the former gateway.
+func (s MoveState) RebuildPredecessor() string {
+	if !s.CanStopReturn() || s.Request.ReturnInstance == "" || s.sourceRuntime == nil ||
+		!quiescedBy(s.Assignment, s.Operation.ID) || s.Operation.CutoverCommittedAt != nil {
+		return ""
+	}
+	candidate := retirementObject(s.sourceRuntime.VMHome, "durableRebuildCandidate")
+	epoch, ok := jsonNonNegativeInt64(candidate["sourceAssignmentEpoch"])
+	if candidate["phase"] != "promoted" || !ok || epoch != int64(s.Assignment.Epoch-1) {
+		return ""
+	}
+	return retirementText(candidate, "sourceGatewayId")
+}
+
+func (s MoveState) VerifyRebuiltReturn(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord) error {
+	from := s.RebuildPredecessor()
+	if from == "" || op == nil || op.Input["fromGatewayId"] != from || op.Input["durableRebuild"] != true ||
+		op.Input["sourceInstanceId"] == nil || op.CompletedAt == nil || *op.CompletedAt > s.Request.ClaimStartedAt {
+		return errMoveScope
+	}
+	pod := compute.GatewayVMPodName(s.Request.From, s.Request.ReturnInstance)
+	return verifyBuilderAssignment(ctx, tx, s, op, pod, "mig-"+op.ID)
+}
 
 // An isolated rebuild creates the migrating assignment at restore dispatch,
 // then promotes that same row at cutover. A later declined rebuild can change

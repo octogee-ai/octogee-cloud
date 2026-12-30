@@ -31,6 +31,7 @@ const (
 func (d *deploymentReconciler) resolveHandoff(ctx context.Context, in migration.HandoffRequest, mode storeHandoffMode) (migration.StoreHandoff, string, error) {
 	var h migration.StoreHandoff
 	var admin string
+	var verifyReplaced func() error
 	label := "migration-transfer.store-authority"
 	if mode == storeRollback {
 		label = "migration-transfer.rollback-store-authority"
@@ -60,9 +61,17 @@ func (d *deploymentReconciler) resolveHandoff(ctx context.Context, in migration.
 		// Only the physical grant reverses. The source still owns the assignment.
 		if mode == storeRollback {
 			h.Source, h.Target = h.Target, h.Source
+		} else {
+			verifyReplaced, err = d.replacedStore(ctx, tx, state, &h, admin)
+			if err != nil {
+				return err
+			}
 		}
 		return h.Validate()
 	})
+	if err == nil && verifyReplaced != nil {
+		err = verifyReplaced()
+	}
 	return h, admin, err
 }
 
@@ -93,8 +102,11 @@ func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration
 		lockWait = migration.RehearsalLockWait
 	}
 	if dry {
-		// Two gateway locks and one user lock.
+		// Source, target, user and possibly a replaced Builder.
 		limit += 3 * lockWait
+		if in.ReturnInstance != "" {
+			limit += lockWait
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
