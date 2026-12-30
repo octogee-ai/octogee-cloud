@@ -504,3 +504,39 @@ func TestUpsertInstanceUsesCustomTurnCapabilitySecretName(t *testing.T) {
 		t.Fatalf("helm upgrade did not receive default secretName: %v", helmArgs)
 	}
 }
+
+func TestBuildChartArgsWarmPoolManaged(t *testing.T) {
+	args, err := BuildTemplateArgs(UpsertInstanceOpts{
+		Namespace:       "octogee-gateways",
+		GatewayID:       "gw-warm-1",
+		ImageRepository: "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		ImageTag:        "sha-v1",
+		ChartPath:       "/charts/octogee-gateway",
+		GatewayClass:    "isolated",
+		SizingTier:      "s",
+		WarmPoolManaged: true,
+	}, "octogee-gw-gw-warm-1", "")
+	if err != nil {
+		t.Fatalf("BuildTemplateArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--set warmPoolManaged=true") {
+		t.Fatalf("expected --set warmPoolManaged=true in args: %v", args)
+	}
+
+	nonWarmArgs, err := BuildTemplateArgs(UpsertInstanceOpts{
+		Namespace:       "octogee-gateways",
+		GatewayID:       "gw-std-1",
+		ImageRepository: "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		ImageTag:        "sha-v1",
+		ChartPath:       "/charts/octogee-gateway",
+		GatewayClass:    "isolated",
+		SizingTier:      "s",
+	}, "octogee-gw-gw-std-1", "")
+	if err != nil {
+		t.Fatalf("BuildTemplateArgs(non-warm): %v", err)
+	}
+	if strings.Contains(strings.Join(nonWarmArgs, " "), "warmPoolManaged") {
+		t.Fatalf("did not expect warmPoolManaged when false: %v", nonWarmArgs)
+	}
+}

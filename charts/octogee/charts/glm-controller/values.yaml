@@ -194,6 +194,17 @@ disposableGateway:
   idleMs: "900000"
   idleWarningMs: "300000"
 
+# Environment Spot-first ComputeClass used for isolated and warm-pool gateway pods.
+gatewayComputeClass: ""
+
+# Isolated cluster gateway idle sleep & warm-pool configuration.
+sleep:
+  driver: ""
+  idleMs: ""
+  warmPoolHomeGcsBucket: ""
+  warmPoolSReplicas: ""
+  warmPoolReconcileMs: ""
+
 computerParking:
   disposable: false
   stateContract: unverified

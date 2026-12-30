@@ -112,7 +112,7 @@ func gitUser(w http.ResponseWriter, r *http.Request, deps GiteaAdminDeps, slug s
 		server.WriteError(w, 503, "store_unavailable")
 		return nil, ""
 	}
-	if !middleware.ConfiguredBootstrapAllowed(root, b.GatewayID, b.PodName, slug) {
+	if !middleware.ConfiguredBootstrapAllowed(root, b.GatewayID, b.PodName, slug, b.PodUID) {
 		server.WriteError(w, 403, "forbidden")
 		return nil, ""
 	}

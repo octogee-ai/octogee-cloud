@@ -22,6 +22,7 @@ type Options struct {
 	Getenv                func(string) string
 	ListenFn              func(network, address string) (net.Listener, error)
 	Logger                *logging.Logger
+	StandbyReady          chan<- struct{}
 	Ready                 chan<- struct{}
 	DisableBackgroundBoot bool
 }
@@ -37,6 +38,7 @@ func resolveEnvName(getenv func(string) string) string {
 }
 
 func Run(ctx context.Context, opts Options) error {
+	syncProcessEnv := opts.Getenv == nil
 	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
@@ -50,14 +52,6 @@ func Run(ctx context.Context, opts Options) error {
 		listenFn = net.Listen
 	}
 
-	envName := resolveEnvName(getenv)
-	isProd := envName != "development" && envName != "local" && envName != "test"
-	if missing := server.ValidateRequiredEnv(getenv, isProd); len(missing) > 0 {
-		msg := fmt.Sprintf("FATAL: required gateway-edge env unset: %s", strings.Join(missing, ", "))
-		logger.Error(msg, map[string]any{"missing": missing})
-		return errors.New(msg)
-	}
-
 	port := 3001
 	if rawPort := strings.TrimSpace(getenv("PORT")); rawPort != "" {
 		p, err := strconv.Atoi(rawPort)
@@ -65,6 +59,41 @@ func Run(ctx context.Context, opts Options) error {
 			return fmt.Errorf("invalid PORT %q", rawPort)
 		}
 		port = p
+	}
+
+	if strings.EqualFold(strings.TrimSpace(getenv("OCTOGEE_WARM_STANDBY")), "true") {
+		claimStatePath := resolveEdgeClaimStatePath(getenv)
+		persisted, err := loadPersistedEdgeClaim(claimStatePath)
+		if err != nil {
+			logger.Error(fmt.Sprintf("FATAL: %s", err.Error()), map[string]any{"path": claimStatePath})
+			return err
+		}
+		var claimReq *ClaimEdgeRequest
+		if persisted != nil {
+			logger.Info("resuming gateway-edge from persisted standby claim", map[string]any{
+				"gatewayId":  persisted.GatewayID,
+				"revisionId": persisted.RevisionID,
+			})
+			claimReq = persisted
+		} else {
+			var claimed bool
+			claimReq, claimed, err = runEdgeStandby(ctx, port, getenv, listenFn, logger, opts.StandbyReady, claimStatePath)
+			if err != nil {
+				return err
+			}
+			if !claimed {
+				return nil
+			}
+		}
+		getenv = overlayClaimedEdgeEnv(getenv, claimReq, syncProcessEnv)
+	}
+
+	envName := resolveEnvName(getenv)
+	isProd := envName != "development" && envName != "local" && envName != "test"
+	if missing := server.ValidateRequiredEnv(getenv, isProd); len(missing) > 0 {
+		msg := fmt.Sprintf("FATAL: required gateway-edge env unset: %s", strings.Join(missing, ", "))
+		logger.Error(msg, map[string]any{"missing": missing})
+		return errors.New(msg)
 	}
 
 	srv, err := server.New(server.Config{

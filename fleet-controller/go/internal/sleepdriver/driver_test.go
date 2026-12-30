@@ -94,4 +94,28 @@ func TestNewFromConfigSelection(t *testing.T) {
 	if ckptDrv.Name() != K8sCheckpointDriverName {
 		t.Fatalf("ckptDrv.Name() = %q, want %q", ckptDrv.Name(), K8sCheckpointDriverName)
 	}
+
+	warmCfg := ConfigFromLookup(func(k string) string {
+		switch k {
+		case "SLEEP_DRIVER":
+			return "warm-pool-gcs"
+		case "WARM_POOL_HOME_GCS_BUCKET":
+			return "octogee-warm-homes"
+		default:
+			return ""
+		}
+	})
+	if warmCfg.DriverName != WarmPoolGCSDriverName || warmCfg.WarmPoolHomeGCSBucket != "octogee-warm-homes" {
+		t.Fatalf("unexpected warm ConfigFromLookup: %+v", warmCfg)
+	}
+	warmDrv, err := NewFromConfig(warmCfg, k8sClient, k8sClient.Transport)
+	if err != nil {
+		t.Fatalf("NewFromConfig(warm-pool-gcs) err = %v", err)
+	}
+	if warmDrv.Name() != WarmPoolGCSDriverName {
+		t.Fatalf("warmDrv.Name() = %q, want %q", warmDrv.Name(), WarmPoolGCSDriverName)
+	}
+	if _, err := NewFromConfig(EnvConfig{DriverName: WarmPoolGCSDriverName}, nil, nil); err == nil {
+		t.Fatal("expected error for warm-pool-gcs without K8s client")
+	}
 }

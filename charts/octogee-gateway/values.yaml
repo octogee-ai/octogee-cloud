@@ -96,6 +96,11 @@ computerDesktop: auto
 sleepEnabled: false
 podSnapshotName: ""
 
+# When true, the gateway pod lifecycle is owned by the fleet controller's warm
+# standby pool (bare claimed Pods), so this chart omits the Deployment and
+# PodDisruptionBudget while still rendering Services and NetworkPolicies.
+warmPoolManaged: false
+
 # Pod-termination durable-flush budget. Kubernetes runs this hook before SIGTERM and
 # counts it against terminationGracePeriodSeconds, so keep timeoutSeconds below
 # gracePeriodSeconds to leave the entrypoint time to forward TERM to children.

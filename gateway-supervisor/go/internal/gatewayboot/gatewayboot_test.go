@@ -794,6 +794,9 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 					}
 				}
 			}
+			if h.policyCalls != 1 || h.quarantineCalls != 0 {
+				t.Fatalf("held mode expected 1 ApplyClassPolicy and 0 QuarantineUserCronJobs calls, got policy=%d quarantine=%d", h.policyCalls, h.quarantineCalls)
+			}
 		} else {
 			if _, ok := h.deps.Env["OCTOGEE_DURABLE_REBUILD_HELD"]; ok {
 				t.Fatal("expected OCTOGEE_DURABLE_REBUILD_HELD unset")

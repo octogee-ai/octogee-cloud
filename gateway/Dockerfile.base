@@ -1,4 +1,5 @@
 ARG OS_PACKAGE_REFRESH=2026-12-30
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
 
@@ -67,17 +68,23 @@ ENV DBUS_SESSION_BUS_ADDRESS=disabled:
 FROM gateway-core-system AS gateway-workstation-system
 
 ARG FD_VERSION=10.5.2
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
-RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
-    python3-pip python3-venv xxd \
-    bash-completion vim less ripgrep tree cloc \
-    wget unzip zip file bc \
-    ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji \
-    pandoc htop strace net-tools fzf \
-    btrfs-progs gettext-base libx11-6 libxi6 libxkbcommon0 \
-    tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad \
-    adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils \
-    x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin \
+RUN set -eu; \
+    case "$BUILDER_DESKTOP_PROFILE" in \
+      workstation|headless) ;; \
+      *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \
+    esac; \
+    WORKSTATION_PKGS=""; \
+    if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+      WORKSTATION_PKGS="ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji pandoc btrfs-progs libx11-6 libxi6 libxkbcommon0 tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin"; \
+    fi; \
+    chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
+      python3-pip python3-venv xxd \
+      bash-completion vim less ripgrep tree cloc \
+      wget unzip zip file bc \
+      htop strace net-tools fzf gettext-base \
+      $WORKSTATION_PKGS \
     && case "$(dpkg --print-architecture)" in \
       amd64) FD_SHA256=342a9d1618c4340668cb7ad96d353064bf226ac403add80e587103975d5fa49c ;; \
       arm64) FD_SHA256=5e42e06db345fe3b0b337c7efb2ec6b29eb2cf955e3826a152160940770c6db6 ;; \
@@ -89,8 +96,10 @@ RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recomme
     && rm /tmp/fd.deb \
     && rm -rf /var/lib/apt/lists/*
 
-RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
-    && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
+RUN if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+      sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
+      && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop; \
+    fi
 
 FROM gateway-workstation-system AS gateway-runtime-system
 

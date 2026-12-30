@@ -270,8 +270,13 @@ COPY gateway/extension-manifest.mjs /usr/local/libexec/extension-manifest.mjs
 COPY gateway/verify-extension-bundles.mjs /usr/local/libexec/verify-extension-bundles.mjs
 ARG OPENCLAW_RUNTIME_PLUGINS=mattermost,parallel-plugin,codex
 ARG ENABLE_BUILDER_TOOLCHAIN_WRAPPER=false
+ARG BUILDER_DESKTOP_PROFILE=workstation
 RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-session /usr/local/bin/octo-desktop-browser /usr/local/bin/octo-desktop-control /usr/local/bin/entrypoint.sh /usr/local/bin/octogee-desktop-node /usr/local/bin/octogee /usr/local/bin/octo-desk /usr/local/bin/octo-desktop-style /usr/local/bin/verify-openclaw-runtime-deps /usr/local/bin/verify-runtime-image /usr/local/libexec/octogee-isolated-toolchain \
     && /usr/local/bin/verify-openclaw-runtime-deps "$OPENCLAW_RUNTIME_PLUGINS" \
+    && case "$BUILDER_DESKTOP_PROFILE" in \
+      workstation|headless) ;; \
+      *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \
+    esac \
     && if [ "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" != "true" ] && [ "$ENABLE_BUILDER_TOOLCHAIN_WRAPPER" != "false" ]; then \
       echo "ENABLE_BUILDER_TOOLCHAIN_WRAPPER must be true or false" >&2; exit 2; \
     fi \
@@ -281,20 +286,29 @@ RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-
           false) \
             test -x /usr/local/bin/claude \
             && test -x /usr/local/bin/codex \
-            && test -x /usr/bin/chromium \
-            && test -x /usr/bin/gtk-launch \
-            && test -x /usr/bin/tint2 \
-            && test -x /usr/bin/sakura \
-            && test -x /usr/bin/mousepad \
-            && test -f /usr/share/themes/Octogee/openbox-3/themerc \
-            && python3 -c 'import xml.etree.ElementTree as tree; tree.parse("/usr/share/octogee/hobby-desktop/rc.xml"); tree.parse("/usr/share/octogee/hobby-desktop/menu.xml")' \
-            && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop \
+            && if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+              test -x /usr/bin/chromium \
+              && test -x /usr/bin/gtk-launch \
+              && test -x /usr/bin/tint2 \
+              && test -x /usr/bin/sakura \
+              && test -x /usr/bin/mousepad \
+              && test -f /usr/share/themes/Octogee/openbox-3/themerc \
+              && python3 -c 'import xml.etree.ElementTree as tree; tree.parse("/usr/share/octogee/hobby-desktop/rc.xml"); tree.parse("/usr/share/octogee/hobby-desktop/menu.xml")' \
+              && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop; \
+            else \
+              test ! -x /usr/bin/chromium \
+              && test ! -x /usr/bin/Xvnc \
+              && test ! -x /usr/bin/openbox \
+              && test ! -e /opt/octogee/toolchains/image/node_modules/@sparticuz/chromium; \
+            fi \
             ;; \
           true) \
             rm -f /usr/local/bin/claude /usr/local/bin/codex /usr/bin/chromium \
             && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/claude \
             && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/local/bin/codex \
-            && ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/bin/chromium \
+            && if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+              ln -s /usr/local/libexec/octogee-isolated-toolchain /usr/bin/chromium; \
+            fi \
             ;; \
         esac \
         ;; \
@@ -310,7 +324,7 @@ RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-
     esac
 
 # ── Runtime image gate ──────────────────────────────────────────────────────
-RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
+RUN BUILDER_DESKTOP_PROFILE="$BUILDER_DESKTOP_PROFILE" /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
     && test ! -e /octogee/node_modules \
     && test ! -e /octogee/shared/node_modules \
     && /usr/local/bin/octogee-supervisor --supports apply-gateway-class-policy \

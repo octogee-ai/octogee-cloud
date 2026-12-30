@@ -362,7 +362,20 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
+func isClaimedBareWarmPod(pod kube.K8sObject, gatewayID string) bool {
+	gwID := strings.TrimSpace(gatewayID)
+	return gwID != "" &&
+		len(pod.Metadata.OwnerReferences) == 0 &&
+		pod.Metadata.Labels[WarmPoolStateLabelKey] == "claimed" &&
+		pod.Metadata.Labels["octogee.ai/warm-pool"] == "s" &&
+		strings.TrimSpace(pod.Metadata.Labels[WarmSlotLabelKey]) != "" &&
+		pod.Metadata.Labels["gateway-id"] == gwID
+}
+
 func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {
+	if isClaimedBareWarmPod(pod, gatewayID) {
+		return true, nil
+	}
 	if !status.DeploymentExists || status.DeploymentUID == "" {
 		return false, nil
 	}
@@ -527,7 +540,7 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		if preferredMatch != nil {
 			return *preferredMatch, nil
 		}
-		return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+		return GatewayPodInfo{}, fmt.Errorf("%w: target pod %s/%s not found", errNoActiveGatewayPod, ns, preferredPodName)
 	}
 	if readyMatch != nil {
 		return *readyMatch, nil
@@ -536,10 +549,12 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		return *fallback, nil
 	}
 	if expectedPodUID != "" {
-		return GatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
+		return GatewayPodInfo{}, fmt.Errorf("%w: no active pod with UID %q found for gateway %s in namespace %s", errNoActiveGatewayPod, expectedPodUID, gatewayID, ns)
 	}
-	return GatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
+	return GatewayPodInfo{}, fmt.Errorf("%w: no active pod found for gateway %s in namespace %s", errNoActiveGatewayPod, gatewayID, ns)
 }
+
+var errNoActiveGatewayPod = errors.New("no active gateway pod")
 
 func waitForZeroRunningPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
 	ns := defaultNamespace(namespace)
