@@ -882,10 +882,11 @@ type wsGatewayRPCClient struct {
 	statusClosed bool
 	statusWaitMu sync.Mutex
 
-	rpcMu     sync.Mutex
-	rpcConn   *wsClientConn
-	rpcClosed bool
-	rpcDialMu sync.Mutex
+	rpcMu            sync.Mutex
+	rpcConn          *wsClientConn
+	rpcClosed        bool
+	rpcDialMu        sync.Mutex
+	secretsReloadSem chan struct{}
 }
 
 func inPodProxyClientAddress() (string, error) {
@@ -1029,18 +1030,19 @@ func newGatewayRPCClient(opts GatewayRPCOptions, address func() (string, error))
 		}
 	}
 	return &wsGatewayRPCClient{
-		url:            urlVal,
-		token:          token,
-		deviceToken:    deviceToken,
-		proxyIdentity:  proxyIdentity,
-		proxyErr:       proxyErr,
-		connectTimeout: connectTimeout,
-		callTimeout:    callTimeout,
-		scopes:         scopes,
-		dialFn:         opts.DialContext,
-		logFn:          logFn,
-		identity:       opts.Identity,
-		lookupEnv:      lookup,
+		url:              urlVal,
+		token:            token,
+		deviceToken:      deviceToken,
+		proxyIdentity:    proxyIdentity,
+		proxyErr:         proxyErr,
+		connectTimeout:   connectTimeout,
+		callTimeout:      callTimeout,
+		scopes:           scopes,
+		dialFn:           opts.DialContext,
+		logFn:            logFn,
+		identity:         opts.Identity,
+		lookupEnv:        lookup,
+		secretsReloadSem: make(chan struct{}, 1),
 	}
 }
 
@@ -1557,6 +1559,20 @@ func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agen
 }
 
 func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return SecretsReloadResult{}, err
+	}
+	// OpenClaw coalesces overlapping secrets.reload RPCs onto the already-in-flight
+	// reload. Serialize reloads here so a caller that just wrote broker profiles or
+	// secrets waits for any earlier reload to finish and then runs a fresh snapshot.
+	if w.secretsReloadSem != nil {
+		select {
+		case w.secretsReloadSem <- struct{}{}:
+			defer func() { <-w.secretsReloadSem }()
+		case <-ctx.Done():
+			return SecretsReloadResult{}, ctx.Err()
+		}
+	}
 	payload, err := w.call(ctx, "secrets.reload", map[string]any{}, 0)
 	if err != nil {
 		return SecretsReloadResult{}, err
