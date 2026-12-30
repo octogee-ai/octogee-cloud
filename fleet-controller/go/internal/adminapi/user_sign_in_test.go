@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -49,7 +50,15 @@ func testUserSignIn(t *testing.T, db *platformstate.Store) {
 	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: local.URL, AdminToken: "fixture"})
 	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: local.URL + "/api/v1", Token: func() string { return "fixture" }})
 	check(err)
-	srv := NewServer(ServerDeps{Store: db, SignIn: SignInHosts{Chat: chat, Git: git}, Identity: IdentityProviderFunc{Fn: func(_ context.Context, token string) (VerifiedIdentity, error) {
+	var betweenReads map[string]any
+	auditor := &MutationAuditor{Store: db, Now: func() time.Time {
+		if patch := betweenReads; patch != nil {
+			betweenReads = nil
+			check(db.Users.Patch(ctx, "managed-user", patch, nil))
+		}
+		return time.Now()
+	}}
+	srv := NewServer(ServerDeps{Store: db, Auditor: auditor, SignIn: SignInHosts{Chat: chat, Git: git}, Identity: IdentityProviderFunc{Fn: func(_ context.Context, token string) (VerifiedIdentity, error) {
 		return VerifiedIdentity{OwnerID: token, Operator: token == "operator", OperatorOnly: true}, nil
 	}}})
 	defer srv.Shutdown(ctx)
@@ -75,7 +84,22 @@ func testUserSignIn(t *testing.T, db *platformstate.Store) {
 	if len(updates) != 0 {
 		t.Fatal("preview changed credentials")
 	}
+	for _, change := range []struct{ patch, restore map[string]any }{
+		{map[string]any{"provisioning": map[string]any{"status": "provisioning"}}, map[string]any{"provisioning": map[string]any{"status": "complete"}}},
+		{map[string]any{"accountLifecycle": map[string]any{"status": "suspended"}}, map[string]any{"accountLifecycle": map[string]any{"status": "active"}}},
+	} {
+		betweenReads = change.patch
+		issue("operator", "", 409)
+		if betweenReads != nil || len(updates) != 0 {
+			t.Fatalf("credentials changed after the user became ineligible: %v", change.patch)
+		}
+		check(db.Users.Patch(ctx, "managed-user", change.restore, nil))
+	}
+	betweenReads = map[string]any{"displayName": "Managed User"}
 	result := issue("operator", "", 200)
+	if betweenReads != nil {
+		t.Fatal("the user was not updated during the request")
+	}
 	failed := issue("operator", "", 502)
 	if len(updates) != 4 {
 		t.Fatal("unexpected number of host writes")
