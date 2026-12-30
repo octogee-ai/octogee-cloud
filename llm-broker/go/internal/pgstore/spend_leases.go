@@ -100,6 +100,9 @@ func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amoun
 	if key == "" {
 		return "", false, errors.New("spend lease key must not be empty")
 	}
+	if limit == nil {
+		return "", false, errors.New("spend lease limit callback must not be nil")
+	}
 	if math.IsNaN(amountUsd) || math.IsInf(amountUsd, 0) || amountUsd < 0 {
 		return "", false, errors.New("spend lease amount must be a finite non-negative number")
 	}
@@ -129,27 +132,58 @@ func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amoun
 		return "", false, err
 	}
 	var active float64
-	if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT COALESCE(SUM(amount_usd), 0) FROM %s WHERE lease_key = $1 AND expires_at_ms > $2", s.leases), key, nowMs).Scan(&active); err != nil {
+	activeSQL := fmt.Sprintf(
+		"SELECT COALESCE(SUM(amount_usd), 0) FROM (SELECT amount_usd FROM %s WHERE lease_key = $1 AND expires_at_ms > $2 FOR UPDATE) AS active_leases",
+		s.leases,
+	)
+	if err := tx.QueryRow(ctx, activeSQL, key, nowMs).Scan(&active); err != nil {
 		return "", false, err
 	}
-	limitUsd, err := limit(NewPostgresUsageLedger(tx, s.schema))
+	limitUsd, err := limit(NewRowLockedPostgresUsageLedger(tx, s.schema))
 	if err != nil {
 		return "", false, err
 	}
 	if math.IsNaN(limitUsd) || math.IsInf(limitUsd, 0) || limitUsd < 0 {
 		return "", false, errors.New("spend lease limit must be a finite non-negative number")
 	}
-	if limitUsd <= 0 || active+amountUsd > limitUsd+spendLeaseEpsilon {
+	maxAllowed := limitUsd + spendLeaseEpsilon
+	if limitUsd <= 0 || active+amountUsd > maxAllowed {
 		return "", false, nil
 	}
-	expiresAtMs := s.now() + pgLeaseTTLMillis(ttl)
-	if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s (lease_id, lease_key, amount_usd, expires_at_ms) VALUES ($1, $2, $3, $4)", s.leases), leaseID, key, amountUsd, expiresAtMs); err != nil {
+	expiresAtMs := nowMs + pgLeaseTTLMillis(ttl)
+	insertSQL := fmt.Sprintf(
+		`INSERT INTO %s (lease_id, lease_key, amount_usd, expires_at_ms)
+		 SELECT $1, $2, $3, $4
+		  WHERE (SELECT COALESCE(SUM(amount_usd), 0) FROM %s WHERE lease_key = $2 AND expires_at_ms > $5) + $3 <= $6`,
+		s.leases,
+		s.leases,
+	)
+	tag, err := tx.Exec(ctx, insertSQL, leaseID, key, amountUsd, expiresAtMs, nowMs, maxAllowed)
+	if err != nil {
 		return "", false, err
+	}
+	if tag.String() != "" && tag.RowsAffected() == 0 {
+		return "", false, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, err
 	}
 	return leaseID, true, nil
+}
+
+func (s *PostgresSpendLeaseStore) ReservedUsd(ctx context.Context, key string) (float64, error) {
+	if key == "" {
+		return 0, errors.New("spend lease key must not be empty")
+	}
+	var active float64
+	sql := fmt.Sprintf("SELECT COALESCE(SUM(amount_usd), 0) FROM %s WHERE lease_key = $1 AND expires_at_ms > $2", s.leases)
+	if err := s.db.QueryRow(ctx, sql, key, s.now()).Scan(&active); err != nil {
+		return 0, err
+	}
+	if math.IsNaN(active) || math.IsInf(active, 0) || active < 0 {
+		return 0, errors.New("invalid active spend lease total")
+	}
+	return active, nil
 }
 
 func (s *PostgresSpendLeaseStore) Release(ctx context.Context, leaseID string) error {

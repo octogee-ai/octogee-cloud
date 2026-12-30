@@ -18,7 +18,10 @@ const (
 	maxUsageEventsLimit     = 1000
 )
 
-var ErrFundedLedgerMismatch = errors.New("funded budget ledger missing or does not match its binding")
+var (
+	ErrFundedLedgerMismatch      = errors.New("funded budget ledger missing or does not match its binding")
+	ErrBalanceAdjustmentConflict = errors.New("balance adjustment idempotency key conflicts with existing adjustment")
+)
 
 type UsageLedger interface {
 	Record(ctx context.Context, entry model.ModelBrokerUsageLedgerEntry) (bool, error)
@@ -92,10 +95,15 @@ func validateLedgerEntry(entry model.ModelBrokerUsageLedgerEntry) error {
 	if entry.Event == nil {
 		return invalidEntryField("event")
 	}
+	seenPeriods := make(map[model.ModelBrokerSpendPeriod]struct{}, len(entry.SpendPeriods))
 	for _, sp := range entry.SpendPeriods {
 		if sp.Period != model.PeriodWindow && sp.Period != model.PeriodWeek {
 			return invalidEntryField("spend period")
 		}
+		if _, dup := seenPeriods[sp.Period]; dup {
+			return invalidEntryField("spend period")
+		}
+		seenPeriods[sp.Period] = struct{}{}
 		if _, err := requireTime(sp.StartMs, "spend period start"); err != nil {
 			return err
 		}
@@ -148,8 +156,9 @@ type usageTables struct {
 }
 
 type PostgresUsageLedger struct {
-	pool   DBQuerier
-	tables usageTables
+	pool      DBQuerier
+	tables    usageTables
+	forUpdate bool
 }
 
 func NewPostgresUsageLedger(pool DBQuerier, schema string) *PostgresUsageLedger {
@@ -169,6 +178,19 @@ func NewPostgresUsageLedger(pool DBQuerier, schema string) *PostgresUsageLedger 
 			fundedBudgets: id + ".model_broker_funded_budgets",
 		},
 	}
+}
+
+func NewRowLockedPostgresUsageLedger(pool DBQuerier, schema string) *PostgresUsageLedger {
+	l := NewPostgresUsageLedger(pool, schema)
+	l.forUpdate = true
+	return l
+}
+
+func (l *PostgresUsageLedger) rowLockClause() string {
+	if l.forUpdate {
+		return " FOR UPDATE"
+	}
+	return ""
 }
 
 func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBrokerUsageLedgerEntry) (bool, error) {
@@ -217,7 +239,21 @@ func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBroke
 	}
 
 	sql := fmt.Sprintf(
-		`WITH funded_check AS (
+		`WITH lock_keys AS (
+		   SELECT pg_advisory_xact_lock(hashtextextended(lock_key, 0))
+		     FROM (
+		       SELECT 'spend:' || $2 AS lock_key
+		        WHERE jsonb_array_length($9::jsonb -> 'spendPeriods') > 0
+		       UNION ALL
+		       SELECT 'balance:platform_balances/' || ($9::jsonb ->> 'balanceOwner') AS lock_key
+		        WHERE ($9::jsonb ->> 'balanceOwner') IS NOT NULL
+		       UNION ALL
+		       SELECT 'funded:' || ($9::jsonb -> 'funded' ->> 'ledgerKey') AS lock_key
+		        WHERE ($9::jsonb -> 'funded' ->> 'ledgerKey') IS NOT NULL
+		       ORDER BY lock_key
+		     ) AS keys_to_lock
+		 ),
+		 funded_check AS (
 		   SELECT ledger_key
 		     FROM %s
 		    WHERE ($9::jsonb -> 'funded' ->> 'ledgerKey') IS NOT NULL
@@ -232,7 +268,8 @@ func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBroke
 		 recorded AS (
 		   INSERT INTO %s (event_id, owner_key, created_at, expires_at, event)
 		   SELECT $1, $2, $3::bigint, $4::bigint, $5::jsonb
-		    WHERE ($9::jsonb -> 'funded' ->> 'ledgerKey') IS NULL OR EXISTS (SELECT 1 FROM funded_check)
+		    WHERE (SELECT count(*) FROM lock_keys) >= 0
+		      AND (($9::jsonb -> 'funded' ->> 'ledgerKey') IS NULL OR EXISTS (SELECT 1 FROM funded_check))
 		   ON CONFLICT (event_id) DO NOTHING
 		   RETURNING event_id
 		 ),
@@ -301,7 +338,7 @@ func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBroke
 	if err != nil {
 		return false, err
 	}
-	if entry.FundedBudget != nil && recorded == 0 && existed == 0 && fundedMatched == 0 {
+	if entry.FundedBudget != nil && fundedMatched == 0 {
 		return false, ErrFundedLedgerMismatch
 	}
 	return recorded == 1, nil
@@ -310,8 +347,9 @@ func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBroke
 func (l *PostgresUsageLedger) ReadSpend(ctx context.Context, ownerKey string, period model.ModelBrokerSpendPeriod, startMs int64) (model.ModelBrokerSpendTotals, error) {
 	sql := fmt.Sprintf(
 		`SELECT request_count, total_tokens, cost_usd, charge_usd FROM %s
-		  WHERE owner_key = $1 AND period = $2 AND start_ms = $3`,
+		  WHERE owner_key = $1 AND period = $2 AND start_ms = $3%s`,
 		l.tables.spend,
+		l.rowLockClause(),
 	)
 	var out model.ModelBrokerSpendTotals
 	err := l.pool.QueryRow(ctx, sql, ownerKey, string(period), startMs).
@@ -349,7 +387,7 @@ func (l *PostgresUsageLedger) ReadBalance(ctx context.Context, ownerUID string) 
 	if _, err := requireNonEmpty(ownerUID, "owner uid"); err != nil {
 		return 0, err
 	}
-	sql := fmt.Sprintf(`SELECT balance_usd FROM %s WHERE owner_uid = $1`, l.tables.balances)
+	sql := fmt.Sprintf(`SELECT balance_usd FROM %s WHERE owner_uid = $1%s`, l.tables.balances, l.rowLockClause())
 	var balance float64
 	err := l.pool.QueryRow(ctx, sql, ownerUID).Scan(&balance)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -372,9 +410,13 @@ func (l *PostgresUsageLedger) AdjustBalance(ctx context.Context, input model.Adj
 		return model.AdjustBalanceResult{}, err
 	}
 	sql := fmt.Sprintf(
-		`WITH inserted AS (
+		`WITH lock_balance AS (
+		   SELECT pg_advisory_xact_lock(hashtextextended('balance:platform_balances/' || $2, 0))
+		 ),
+		 inserted AS (
 		   INSERT INTO %s (idempotency_key, owner_uid, delta_usd, created_at)
-		   VALUES ($1, $2, $3::double precision, $4::bigint)
+		   SELECT $1, $2, $3::double precision, $4::bigint
+		    WHERE (SELECT count(*) FROM lock_balance) >= 0
 		   ON CONFLICT (idempotency_key) DO NOTHING
 		   RETURNING idempotency_key
 		 ),
@@ -404,6 +446,21 @@ func (l *PostgresUsageLedger) AdjustBalance(ctx context.Context, input model.Adj
 		Scan(&applied, &balance)
 	if err != nil {
 		return model.AdjustBalanceResult{}, err
+	}
+	if applied == 0 {
+		var existingOwner string
+		var existingDelta float64
+		checkSQL := fmt.Sprintf(
+			`SELECT owner_uid, delta_usd, COALESCE((SELECT balance_usd FROM %s WHERE owner_uid = $2), 0) FROM %s WHERE idempotency_key = $1`,
+			l.tables.balances,
+			l.tables.adjustments,
+		)
+		if err := l.pool.QueryRow(ctx, checkSQL, input.IdempotencyKey, input.OwnerUID).Scan(&existingOwner, &existingDelta, &balance); err != nil {
+			return model.AdjustBalanceResult{}, err
+		}
+		if existingOwner != input.OwnerUID || math.Abs(existingDelta-input.DeltaUsd) > 1e-12 {
+			return model.AdjustBalanceResult{}, ErrBalanceAdjustmentConflict
+		}
 	}
 	return model.AdjustBalanceResult{
 		OwnerUID:   input.OwnerUID,
@@ -443,8 +500,9 @@ func (l *PostgresUsageLedger) ReadFundedBudgetLedger(ctx context.Context, ledger
 	}
 	sql := fmt.Sprintf(
 		`SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at
-		   FROM %s WHERE ledger_key = $1`,
+		   FROM %s WHERE ledger_key = $1%s`,
 		l.tables.fundedBudgets,
+		l.rowLockClause(),
 	)
 	out, err := scanFundedBudgetRow(l.pool.QueryRow(ctx, sql, ledgerKey))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -699,6 +757,11 @@ func (l *PostgresUsageLedger) ReadOwnerUsageSummary(ctx context.Context, ownerUI
 	}, nil
 }
 
+type inMemoryAdjustment struct {
+	ownerUID string
+	deltaUsd float64
+}
+
 type InMemoryUsageLedger struct {
 	mu             sync.Mutex
 	seqCounter     int64
@@ -708,7 +771,7 @@ type InMemoryUsageLedger struct {
 	rateWindows    map[string]inMemoryRateWindow
 	ownerGrants    map[string]model.StoredOwnerGrant
 	balances       map[string]inMemoryBalance
-	adjustmentKeys map[string]struct{}
+	adjustmentKeys map[string]inMemoryAdjustment
 	fundedBudgets  map[string]model.StoredFundedBudgetLedger
 }
 
@@ -735,7 +798,7 @@ func NewInMemoryUsageLedger() *InMemoryUsageLedger {
 		rateWindows:    make(map[string]inMemoryRateWindow),
 		ownerGrants:    make(map[string]model.StoredOwnerGrant),
 		balances:       make(map[string]inMemoryBalance),
-		adjustmentKeys: make(map[string]struct{}),
+		adjustmentKeys: make(map[string]inMemoryAdjustment),
 		fundedBudgets:  make(map[string]model.StoredFundedBudgetLedger),
 	}
 }
@@ -746,9 +809,6 @@ func (m *InMemoryUsageLedger) Record(_ context.Context, entry model.ModelBrokerU
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.eventIDs[entry.EventID]; exists {
-		return false, nil
-	}
 	var matchedFunded *model.StoredFundedBudgetLedger
 	if entry.FundedBudget != nil {
 		existing, ok := m.fundedBudgets[entry.FundedBudget.LedgerKey]
@@ -756,6 +816,9 @@ func (m *InMemoryUsageLedger) Record(_ context.Context, entry model.ModelBrokerU
 			return false, ErrFundedLedgerMismatch
 		}
 		matchedFunded = &existing
+	}
+	if _, exists := m.eventIDs[entry.EventID]; exists {
+		return false, nil
 	}
 	m.eventIDs[entry.EventID] = struct{}{}
 	m.seqCounter++
@@ -879,14 +942,20 @@ func (m *InMemoryUsageLedger) AdjustBalance(_ context.Context, input model.Adjus
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.adjustmentKeys[input.IdempotencyKey]; exists {
+	if existing, exists := m.adjustmentKeys[input.IdempotencyKey]; exists {
+		if existing.ownerUID != input.OwnerUID || math.Abs(existing.deltaUsd-input.DeltaUsd) > 1e-12 {
+			return model.AdjustBalanceResult{}, ErrBalanceAdjustmentConflict
+		}
 		return model.AdjustBalanceResult{
 			OwnerUID:   input.OwnerUID,
 			BalanceUsd: m.balances[input.OwnerUID].balanceUsd,
 			Applied:    false,
 		}, nil
 	}
-	m.adjustmentKeys[input.IdempotencyKey] = struct{}{}
+	m.adjustmentKeys[input.IdempotencyKey] = inMemoryAdjustment{
+		ownerUID: input.OwnerUID,
+		deltaUsd: input.DeltaUsd,
+	}
 	cur := m.balances[input.OwnerUID]
 	next := cur.balanceUsd + input.DeltaUsd
 	updatedAt := cur.updatedAt

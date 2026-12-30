@@ -6,65 +6,108 @@ import (
 )
 
 const (
-	decryptedSecretTTL  = 10 * time.Minute
-	maxDecryptedSecrets = 4096
+	defaultDEKTTL        = 5 * time.Minute
+	defaultMaxCachedDEKs = 1024
 )
 
-type decryptedSecretKey struct {
-	ciphertext    string
-	secretContext string
-}
-
-type cachedDecryptedSecret struct {
-	secret    DecryptedSecret
+type cachedDEK struct {
+	dek       []byte
 	expiresAt time.Time
 }
 
-type decryptedSecretCache struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	entries map[decryptedSecretKey]cachedDecryptedSecret
+type dekCache struct {
+	mu         sync.Mutex
+	now        func() time.Time
+	ttl        time.Duration
+	maxEntries int
+	entries    map[string]*cachedDEK
 }
 
-func newDecryptedSecretCache() *decryptedSecretCache {
-	return &decryptedSecretCache{now: time.Now, entries: map[decryptedSecretKey]cachedDecryptedSecret{}}
+func newDEKCache(now func() time.Time, ttl time.Duration, maxEntries int) *dekCache {
+	if now == nil {
+		now = time.Now
+	}
+	if ttl <= 0 {
+		ttl = defaultDEKTTL
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxCachedDEKs
+	}
+	return &dekCache{
+		now:        now,
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		entries:    make(map[string]*cachedDEK),
+	}
 }
 
-func (c *decryptedSecretCache) get(ciphertext, secretContext string) (DecryptedSecret, bool) {
+func (c *dekCache) get(wrappedKey string) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := decryptedSecretKey{ciphertext, secretContext}
-	entry, ok := c.entries[key]
+	entry, ok := c.entries[wrappedKey]
 	if !ok {
-		return DecryptedSecret{}, false
+		return nil, false
 	}
 	if !c.now().Before(entry.expiresAt) {
-		delete(c.entries, key)
-		return DecryptedSecret{}, false
+		clear(entry.dek)
+		delete(c.entries, wrappedKey)
+		return nil, false
 	}
-	return entry.secret, true
+	out := make([]byte, len(entry.dek))
+	copy(out, entry.dek)
+	return out, true
 }
 
-func (c *decryptedSecretCache) put(ciphertext, secretContext string, secret DecryptedSecret) {
+func (c *dekCache) put(wrappedKey string, dek []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	if len(c.entries) >= maxDecryptedSecrets {
+	if existing, ok := c.entries[wrappedKey]; ok {
+		clear(existing.dek)
+		delete(c.entries, wrappedKey)
+	}
+	if len(c.entries) >= c.maxEntries {
 		c.makeRoom(now)
 	}
-	c.entries[decryptedSecretKey{ciphertext, secretContext}] = cachedDecryptedSecret{secret, now.Add(decryptedSecretTTL)}
+	stored := make([]byte, len(dek))
+	copy(stored, dek)
+	c.entries[wrappedKey] = &cachedDEK{
+		dek:       stored,
+		expiresAt: now.Add(c.ttl),
+	}
 }
 
-func (c *decryptedSecretCache) makeRoom(now time.Time) {
+func (c *dekCache) makeRoom(now time.Time) {
 	for key, entry := range c.entries {
 		if !now.Before(entry.expiresAt) {
+			clear(entry.dek)
 			delete(c.entries, key)
 		}
 	}
-	for key := range c.entries {
-		if len(c.entries) < maxDecryptedSecrets {
+	for len(c.entries) >= c.maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for key, entry := range c.entries {
+			if first || entry.expiresAt.Before(oldestTime) {
+				oldestKey = key
+				oldestTime = entry.expiresAt
+				first = false
+			}
+		}
+		if first {
 			return
 		}
+		clear(c.entries[oldestKey].dek)
+		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *dekCache) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		clear(entry.dek)
 		delete(c.entries, key)
 	}
 }

@@ -96,17 +96,28 @@ func parsePositiveDurationMs(env map[string]string, key string, fallback time.Du
 }
 
 func fleetEncryptor(env map[string]string) (secretstore.Encryptor, error) {
-	if key := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); key != "" {
-		return secretstore.NewCloudKMSEncryptor(key)
-	}
 	root := strings.TrimSpace(env["ENCRYPTION_ROOT_KEY"])
 	if root == "" {
 		root = strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"])
 	}
+	prev := strings.TrimSpace(env["ENCRYPTION_ROOT_KEY_PREVIOUS"])
+	if key := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); key != "" {
+		var fallback secretstore.Encryptor
+		if root != "" {
+			var err error
+			fallback, err = secretstore.NewRootKeyEncryptor(root, prev)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return secretstore.NewCloudKMSEncryptorWithOptions(key, secretstore.CloudKMSOptions{
+			Fallback: fallback,
+		})
+	}
 	if root == "" {
 		return nil, nil
 	}
-	return secretstore.NewRootKeyEncryptor(root, strings.TrimSpace(env["ENCRYPTION_ROOT_KEY_PREVIOUS"]))
+	return secretstore.NewRootKeyEncryptor(root, prev)
 }
 
 func openStoreFromEnv(ctx context.Context, env map[string]string, appName string) (*platformstate.Store, error) {
