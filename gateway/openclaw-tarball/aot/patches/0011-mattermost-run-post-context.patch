@@ -1,0 +1,70 @@
+diff --git a/extensions/mattermost/src/mattermost/monitor-event-plan.test.ts b/extensions/mattermost/src/mattermost/monitor-event-plan.test.ts
+index c791c1b0351..531fde0d941 100644
+--- a/extensions/mattermost/src/mattermost/monitor-event-plan.test.ts
++++ b/extensions/mattermost/src/mattermost/monitor-event-plan.test.ts
+@@ -13,4 +13,5 @@ import type { OpenClawConfig } from "./runtime-api.js";
+ function monitor(accountId = "alice") {
+   const cfg: OpenClawConfig = {
++    session: { dmScope: "per-channel-peer" },
+     agents: { entries: { alice: {}, bob: {} } },
+     bindings: ["alice", "bob"].map((id) => ({
+@@ -40,5 +41,5 @@ function monitor(accountId = "alice") {
+ describe("Mattermost channel session memory", () => {
+   it.each(
+-    ["O", "P", "G"].flatMap((type) => [
++    ["O", "P", "G", "D"].flatMap((type) => [
+       { type, existingThread: false },
+       { type, existingThread: true },
+@@ -49,5 +50,5 @@ describe("Mattermost channel session memory", () => {
+       const context = monitor();
+       setMattermostRuntime(context.core);
+-      const kind = type === "O" ? "channel" : "group";
++      const kind = type === "O" ? "channel" : type === "D" ? "direct" : "group";
+       for (const root of ["first-root", "second-root"]) {
+         const messageId = existingThread ? `reply-${root}` : root;
+@@ -57,5 +58,5 @@ describe("Mattermost channel session memory", () => {
+             senderId: "member",
+             postId: messageId,
+-            threadRootId: existingThread ? root : undefined,
++            threadRootId: existingThread ? root : "",
+             channelInfo: { id: "room", type },
+             dropLabel: "post",
+@@ -73,5 +74,5 @@ describe("Mattermost channel session memory", () => {
+           kind,
+           groupPolicy: "open",
+-          storeAllowFrom: [],
++          storeAllowFrom: kind === "direct" ? ["member"] : [],
+           allowTextCommands: false,
+           hasControlCommand: false,
+@@ -94,8 +95,9 @@ describe("Mattermost channel session memory", () => {
+           }),
+         ).toMatchObject({
+-          SessionKey: `agent:alice:mattermost:${kind}:room`,
+-          ReplyToId: root,
+-          MessageThreadId: root,
++          SessionKey: `agent:alice:mattermost:${kind}:${kind === "direct" ? "member" : "room"}`,
++          ReplyToId: kind === "direct" ? undefined : root,
++          MessageThreadId: kind === "direct" ? undefined : root,
+           NativeChannelId: "room",
++          ChannelContext: { chat: { id: "room", inputPostId: messageId, rootPostId: root } },
+         });
+         expect(plan.thread.parentSessionKey).toBeUndefined();
+diff --git a/extensions/mattermost/src/mattermost/monitor-event-plan.ts b/extensions/mattermost/src/mattermost/monitor-event-plan.ts
+index b450a8eb53f..9a9bf8b07f9 100644
+--- a/extensions/mattermost/src/mattermost/monitor-event-plan.ts
++++ b/extensions/mattermost/src/mattermost/monitor-event-plan.ts
+@@ -88,4 +88,14 @@ export function planMattermostEventRoute(
+         channelIngress: turn.channelIngress,
+         messageId: turn.messageId,
++        channelContext:
++          params.postId === turn.messageId && !turn.sender.isBot
++            ? {
++                chat: {
++                  id: params.channelId,
++                  inputPostId: turn.messageId,
++                  rootPostId: params.threadRootId || turn.messageId,
++                },
++              }
++            : undefined,
+         timestamp: turn.timestamp ?? Date.now(),
+         from,
