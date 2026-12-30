@@ -9,130 +9,43 @@ never deploys TEST or PROD.
 
 ## Latest Gateway refresh
 
-### December 28 refresh
+### December 30 config reload recovery
 
-[OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/558f737ed2fe4f50313fdbc2fd2ca3d397c6515d)
-advanced 593 commits from `d6ec52f5cc1a`. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52441209022)
-passed only `security-fast` and skipped 46 jobs, including build, platform
-and test lanes. The [last full green run](https://github.com/openclaw/openclaw/actions/runs/52285053290)
-at `ce03e7daeabd` passed 162 jobs and skipped 16.
+We kept the same [OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/558f737ed2fe4f50313fdbc2fd2ca3d397c6515d)
+base as [December 28](#december-28-refresh), with the same upstream CI results.
+Range-diff preserves the 20 overlay commits through `3e5b88ccb172`.
+[Fork #17](https://github.com/ceckert/openclaw/pull/17) brings
+`gateway-refresh-20261228-qualified` to 21 commits at
+`79e2f8936635743abeb78aa25ec32fa9f297e6f2`. The config watcher renews a
+one-minute lease. All other lease durations stay unchanged. With
+[supervisor recovery](https://github.com/octogee-ai/octogee-cloud/pull/1963),
+two TEST moves into a populated gateway cut over 64 and 65 seconds after
+PostgreSQL eviction. The supervisor alone took 305 seconds.
 
-The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261228-qualified)
-at `3e5b88ccb17247d204df5b2ceea0258452250185` went from 40 commits to 20.
-Range-diff against `d6ec52f5cc1a..8b43a65cd9d1` paired 19 and split spawn
-broker startup out of old patch 7. The 21 unpaired commits are accounted for below.
-
-- Drop 16 and 23 (#226727). We reproduced the [APFS report](https://github.com/openclaw/openclaw/pull/226727#issuecomment-8124668416)
-  on Node 24.24.0. After a missing sibling warmed the parent cache, both
-  a case variant and a decomposed Unicode path failed nested plugin
-  containment. Native and the final fork accepted both. Avoiding two
-  realpath calls does not justify rejecting valid plugins.
-- Drop 17 (#230560). The [reviewed workload](https://github.com/openclaw/openclaw/pull/230560)
-  still makes 14 registry, input and manifest loads each on a live seventh
-  workspace addition. Median cold six-workspace resolution grew from 1,017 to
-  1,178 ms. Native keeps the cheaper input-only path.
-- Fold 11 and 35 into session admission, 18 into native cron reads, 19 into
-  drain recovery, 20 into memory retirement, 24 into Mattermost delivery,
-  31 into wake replay, 32 into config recovery and 36 into database creation.
-  [Fork #16](https://github.com/ceckert/openclaw/pull/16) at `c1f4ef87409b`
-  adds the missing stale-witness assertions.
-- Fold 13 into state and config fixtures, 33 into the matching feature tests
-  and database handler, 34 into PostgreSQL docs, 37 into desktop admission,
-  39 into workspace visibility and 40 into scheduler reads.
-- Cancel 25 against the already native #207806 code.
-  Distribute 26 and 38 between agent authoring and generated files. Native
-  #167431 owns channel stop and sibling isolation. Remove the unused startup
-  helper, duplicate strict-stop fixture, unused reload ownership and team
-  channel helpers, unused OpenShell alias and second, unwired cron.get handler.
-
-Both trees matched 11 SQLite catalogs with Node 24.24.0 and 26.15.1
-(SQLite 3.54.1). The worker inventory has 864 files and 3,079 calls.
-Config retains the same 18 Mattermost and 12 OpenShell paths over native.
-
-On native OpenClaw, the reviewed #230576 controls failed all 12 active
-or retry cases. #230523 left the file watcher and two recovery timers
-running. The [contribution
-table](#upstream-contributions) records all 16 heads and their reviews.
-
-AOT 0006 now includes the reviewed local time, failed wait and Linux clock
-changes. Retire 0008. It only logged schema invalidation callers and had
-no fleet consumer. The admission and recovery fixes live in 0007 and 0009.
-The other six AOT patches apply without changes.
-
-The initial rebase omitted a native reload type import. Restoring it fixed
-declaration generation. We cancelled [AOT 52444290003](https://github.com/octogee-ai/octogee-cloud/actions/runs/52444290003)
-after reproducing #226727 and [AOT 52444882023](https://github.com/octogee-ai/octogee-cloud/actions/runs/52444882023)
-after core lint flagged the #230576 test. The final test waits for the
-single outstanding wake. Both earlier packages stayed unpublished.
-
-The clean pnpm 12.15.0 package build matched HEAD. All 17 isolated
-reload tests passed at their native timeout. The 1,118 focused passes
-included all 14 sleep/wake tests and 34 selected waiting-writer tests.
-Both gateway classes validated with generated agents, the class policy
-and supervisor preboot patches. Offline Doctor changed no config values
-on disposable PostgreSQL 16. The macOS fixture staged the image's resolver
-wrapper under its scratch root.
-
-Production, script and test-root types, lint, format, policy, config
-generators, session identity and the worker inventory passed. All 314 lint
-warnings were outside the diff. Preflight failed only on four existing
-[`rowid` references](https://github.com/ceckert/openclaw/blob/3e5b88ccb17247d204df5b2ceea0258452250185/src/cron/store/migration-legacy.ts#L85-L94).
-Doctor fingerprints the physical rows in both retained SQLite cron tables
-in order to detect changes after conversion. The importer is unchanged
-from the prior pin. No guard was relaxed.
-
-The [Linux x64 AOT archive](https://github.com/octogee-ai/octogee-cloud/actions/runs/52447555728)
-matched all seven carry digests, 8,040 runtime files and 88 embedded plugins.
-On stock Bun 1.5.0 the unpatched Linux clock failed checkpoint ordering.
-The patched clock passed rollback and unavailable-libc probes under x64
-emulation. A literal lazy import dropped from one compiler load to zero.
-The standalone invocation check improved from three to four of four.
-Native controls failed concurrent discovery, planner admission, projection
-recovery and wake assertions. The native wake control stalled after three
-failures and was stopped.
-
-The patched source passed 119 focused tests, 322 schema checks and 74
-PostgreSQL cases, including actual CLI reattachment and both retained-health
-config paths skipped in the ordinary run. The SQLite-only outbound case ran
-in the ordinary suite. Canonical, Workboard and Logbook schemas matched.
-
-Root and Mattermost build-info matched. Plugin contracts, broker runtime,
-channel smoke, package integrity and Go Browser/Tool tests passed.
-SDK declarations are identical. Only package metadata and provenance
-changed. Stock npm 12.2.1 failed 17 of 25 controls. Both packaged copies
-passed all 25.
-
-[Prerelease gateway-3e5b88ccb172-20261228](https://github.com/ceckert/openclaw/releases/tag/gateway-3e5b88ccb172-20261228)
+The isolated reload suite passed 17 tests and the focused run passed 231.
+All 11 SQLite catalogs matched. The [Linux build](https://github.com/octogee-ai/octogee-cloud/actions/runs/52649646832)
+retained seven carry patches and verified 8,040 runtime files. Root and
+Mattermost build-info matched. SDK declarations and hosted UI inputs
+were unchanged. The [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-79e2f8936635-20261230)
 and all three write-once objects matched on readback.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
-| `openclaw-fork-179a01f6.tgz` | `1798520645617642` | `179a01f6170b2cde7ac9968a482f4dc2f1dd6aaae8e7379b8ef7e70a142cd4a8` |
-| `openclaw-mattermost-3897ab50.tgz` | `1798520340971524` | `3897ab509eef5db26b390398b24f8cc096164161b1b2389c36f175b31d41e53e` |
-| `openclaw-aot-46d70a58.tgz` | `1798520621179430` | `46d70a5850085b28e7cb559615eaf78337c8c9ea88bb78c21be5766e8dbc2c19` |
+| `openclaw-fork-382989cc.tgz` | `1798594528114275` | `382989cc215f164abb389b23821f4eb31b1ca3b1db3911981706c0f83f042c85` |
+| `openclaw-mattermost-5e79ad70.tgz` | `1798594191544822` | `5e79ad70b310332525de90196be8b30929a21542b703471ab1a51873a5745123` |
+| `openclaw-aot-e94b90de.tgz` | `1798594493242912` | `e94b90de16f487a12b6167b505418a0bcd2a23ade9fab21ac2ddcf3a5c5f6f53` |
 
-The December 29 UTC OpenRouter snapshot has 305 tool-capable models.
-TypeScript and broker listings dropped from 307 to 305, losing
-`google/gemini-2.5-pro-preview` and `google/gemini-3.1-flash-lite-preview`.
-[Agent selection](../../scripts/go/cmd/refresh-model-catalog/render.go#L75-L88)
-already excluded Flash Lite Preview, so core and preboot fell from 306 to
-305. All four OpenRouter ID sets match after regeneration. The same 13 deferred direct models are unchanged from
-the previous pin. No new IDs or direct pricing changes were added.
+The December 30 OpenRouter snapshot keeps 305 tool-capable models.
+Pricing changed for six models and the Tencent HY4 Flash output limit rose from
+471,859 to 943,718 tokens. The Go mirrors are in sync and the same 13
+direct models remain deferred.
 
-Installer and PostgreSQL passed on the first attempt.
-
-- [Installer da662ee5-0aad-439c-ae8e-3189f226c43a](https://console.cloud.google.com/cloud-build/builds;region=us-central1/da662ee5-0aad-439c-ae8e-3189f226c43a?project=octogee) passed 25 staged and 25 installed npm controls and built the full plugin installer.
-- [PostgreSQL 16 6cb11936-b15c-4c55-aa5b-b1907d66561e](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6cb11936-b15c-4c55-aa5b-b1907d66561e?project=octogee) passed the state roll from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`) and the memory isolation check. Only `sourceSha` changed semantically in the agent catalog (generation `1798521435239687`) and Builder state catalog (generation `1798521435309852`). Agent keys also reordered.
-
-The libraries and Fleet controller rebuilt. Release, image planning and
-catalog tests passed. [Image run ce264fa0-1759-4a42-81da-35e705cf97bb](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ce264fa0-1759-4a42-81da-35e705cf97bb?project=octogee)
-built both images but failed before VM init. The Cloud Build Docker CLI
-rejected `volume-subpath`. The harness now bind-mounts the same paths
-from the live fixture volume. [Image run 5cac88a6-38a7-4622-8044-f8131981aba0](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5cac88a6-38a7-4622-8044-f8131981aba0?project=octogee)
-passed both runtime and health checks and both desktop fixtures as UID
-1000 on `b42a7cc5cf42`. [Image run 6e17f434-b9c5-47ba-a707-d685dcf49148](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6e17f434-b9c5-47ba-a707-d685dcf49148?project=octogee)
-passed the same checks on `4d8930842dc8` after restoring worker clock
-coverage. The PR records the final run after the reclamation test.
+- [Installer e3822228-36ae-42fa-8658-7fcbc4f4d6cb](https://console.cloud.google.com/cloud-build/builds;region=us-central1/e3822228-36ae-42fa-8658-7fcbc4f4d6cb?project=octogee)
+  passed all 25 staged and installed checks and the Linux plugin install.
+- [PostgreSQL f3b9f1b2-516e-47da-b099-018576f87a54](https://console.cloud.google.com/cloud-build/builds;region=us-central1/f3b9f1b2-516e-47da-b099-018576f87a54?project=octogee)
+  passed the retained-state upgrade. Both routine catalogs changed only
+  in source SHA. The first local preflight rejected the old pin before
+  submission. The PR records image qualification on the final commit.
 
 ## Maintaining the pin
 
@@ -483,6 +396,131 @@ through a separate product PR. Operators can select the published release SHA
 once the workflow qualifies it.
 
 ## Current Gateway overlay
+
+### December 28 refresh
+
+[OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/558f737ed2fe4f50313fdbc2fd2ca3d397c6515d)
+advanced 593 commits from `d6ec52f5cc1a`. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52441209022)
+passed only `security-fast` and skipped 46 jobs, including build, platform
+and test lanes. The [last full green run](https://github.com/openclaw/openclaw/actions/runs/52285053290)
+at `ce03e7daeabd` passed 162 jobs and skipped 16.
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261228-qualified)
+at `3e5b88ccb17247d204df5b2ceea0258452250185` went from 40 commits to 20.
+Range-diff against `d6ec52f5cc1a..8b43a65cd9d1` paired 19 and split spawn
+broker startup out of old patch 7. The 21 unpaired commits are accounted for below.
+
+- Drop 16 and 23 (#226727). We reproduced the [APFS report](https://github.com/openclaw/openclaw/pull/226727#issuecomment-8124668416)
+  on Node 24.24.0. After a missing sibling warmed the parent cache, both
+  a case variant and a decomposed Unicode path failed nested plugin
+  containment. Native and the final fork accepted both. Avoiding two
+  realpath calls does not justify rejecting valid plugins.
+- Drop 17 (#230560). The [reviewed workload](https://github.com/openclaw/openclaw/pull/230560)
+  still makes 14 registry, input and manifest loads each on a live seventh
+  workspace addition. Median cold six-workspace resolution grew from 1,017 to
+  1,178 ms. Native keeps the cheaper input-only path.
+- Fold 11 and 35 into session admission, 18 into native cron reads, 19 into
+  drain recovery, 20 into memory retirement, 24 into Mattermost delivery,
+  31 into wake replay, 32 into config recovery and 36 into database creation.
+  [Fork #16](https://github.com/ceckert/openclaw/pull/16) at `c1f4ef87409b`
+  adds the missing stale-witness assertions.
+- Fold 13 into state and config fixtures, 33 into the matching feature tests
+  and database handler, 34 into PostgreSQL docs, 37 into desktop admission,
+  39 into workspace visibility and 40 into scheduler reads.
+- Cancel 25 against the already native #207806 code.
+  Distribute 26 and 38 between agent authoring and generated files. Native
+  #167431 owns channel stop and sibling isolation. Remove the unused startup
+  helper, duplicate strict-stop fixture, unused reload ownership and team
+  channel helpers, unused OpenShell alias and second, unwired cron.get handler.
+
+Both trees matched 11 SQLite catalogs with Node 24.24.0 and 26.15.1
+(SQLite 3.54.1). The worker inventory has 864 files and 3,079 calls.
+Config retains the same 18 Mattermost and 12 OpenShell paths over native.
+
+On native OpenClaw, the reviewed #230576 controls failed all 12 active
+or retry cases. #230523 left the file watcher and two recovery timers
+running. The [contribution
+table](#upstream-contributions) records all 16 heads and their reviews.
+
+AOT 0006 now includes the reviewed local time, failed wait and Linux clock
+changes. Retire 0008. It only logged schema invalidation callers and had
+no fleet consumer. The admission and recovery fixes live in 0007 and 0009.
+The other six AOT patches apply without changes.
+
+The initial rebase omitted a native reload type import. Restoring it fixed
+declaration generation. We cancelled [AOT 52444290003](https://github.com/octogee-ai/octogee-cloud/actions/runs/52444290003)
+after reproducing #226727 and [AOT 52444882023](https://github.com/octogee-ai/octogee-cloud/actions/runs/52444882023)
+after core lint flagged the #230576 test. The final test waits for the
+single outstanding wake. Both earlier packages stayed unpublished.
+
+The clean pnpm 12.15.0 package build matched HEAD. All 17 isolated
+reload tests passed at their native timeout. The 1,118 focused passes
+included all 14 sleep/wake tests and 34 selected waiting-writer tests.
+Both gateway classes validated with generated agents, the class policy
+and supervisor preboot patches. Offline Doctor changed no config values
+on disposable PostgreSQL 16. The macOS fixture staged the image's resolver
+wrapper under its scratch root.
+
+Production, script and test-root types, lint, format, policy, config
+generators, session identity and the worker inventory passed. All 314 lint
+warnings were outside the diff. Preflight failed only on four existing
+[`rowid` references](https://github.com/ceckert/openclaw/blob/3e5b88ccb17247d204df5b2ceea0258452250185/src/cron/store/migration-legacy.ts#L85-L94).
+Doctor fingerprints the physical rows in both retained SQLite cron tables
+in order to detect changes after conversion. The importer is unchanged
+from the prior pin. No guard was relaxed.
+
+The [Linux x64 AOT archive](https://github.com/octogee-ai/octogee-cloud/actions/runs/52447555728)
+matched all seven carry digests, 8,040 runtime files and 88 embedded plugins.
+On stock Bun 1.5.0 the unpatched Linux clock failed checkpoint ordering.
+The patched clock passed rollback and unavailable-libc probes under x64
+emulation. A literal lazy import dropped from one compiler load to zero.
+The standalone invocation check improved from three to four of four.
+Native controls failed concurrent discovery, planner admission, projection
+recovery and wake assertions. The native wake control stalled after three
+failures and was stopped.
+
+The patched source passed 119 focused tests, 322 schema checks and 74
+PostgreSQL cases, including actual CLI reattachment and both retained-health
+config paths skipped in the ordinary run. The SQLite-only outbound case ran
+in the ordinary suite. Canonical, Workboard and Logbook schemas matched.
+
+Root and Mattermost build-info matched. Plugin contracts, broker runtime,
+channel smoke, package integrity and Go Browser/Tool tests passed.
+SDK declarations are identical. Only package metadata and provenance
+changed. Stock npm 12.2.1 failed 17 of 25 controls. Both packaged copies
+passed all 25.
+
+[Prerelease gateway-3e5b88ccb172-20261228](https://github.com/ceckert/openclaw/releases/tag/gateway-3e5b88ccb172-20261228)
+and all three write-once objects matched on readback.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-179a01f6.tgz` | `1798520645617642` | `179a01f6170b2cde7ac9968a482f4dc2f1dd6aaae8e7379b8ef7e70a142cd4a8` |
+| `openclaw-mattermost-3897ab50.tgz` | `1798520340971524` | `3897ab509eef5db26b390398b24f8cc096164161b1b2389c36f175b31d41e53e` |
+| `openclaw-aot-46d70a58.tgz` | `1798520621179430` | `46d70a5850085b28e7cb559615eaf78337c8c9ea88bb78c21be5766e8dbc2c19` |
+
+The December 29 UTC OpenRouter snapshot has 305 tool-capable models.
+TypeScript and broker listings dropped from 307 to 305, losing
+`google/gemini-2.5-pro-preview` and `google/gemini-3.1-flash-lite-preview`.
+[Agent selection](../../scripts/go/cmd/refresh-model-catalog/render.go#L75-L88)
+already excluded Flash Lite Preview, so core and preboot fell from 306 to
+305. All four OpenRouter ID sets match after regeneration. The same 13 deferred direct models are unchanged from
+the previous pin. No new IDs or direct pricing changes were added.
+
+Installer and PostgreSQL passed on the first attempt.
+
+- [Installer da662ee5-0aad-439c-ae8e-3189f226c43a](https://console.cloud.google.com/cloud-build/builds;region=us-central1/da662ee5-0aad-439c-ae8e-3189f226c43a?project=octogee) passed 25 staged and 25 installed npm controls and built the full plugin installer.
+- [PostgreSQL 16 6cb11936-b15c-4c55-aa5b-b1907d66561e](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6cb11936-b15c-4c55-aa5b-b1907d66561e?project=octogee) passed the state roll from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`) and the memory isolation check. Only `sourceSha` changed semantically in the agent catalog (generation `1798521435239687`) and Builder state catalog (generation `1798521435309852`). Agent keys also reordered.
+
+The libraries and Fleet controller rebuilt. Release, image planning and
+catalog tests passed. [Image run ce264fa0-1759-4a42-81da-35e705cf97bb](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ce264fa0-1759-4a42-81da-35e705cf97bb?project=octogee)
+built both images but failed before VM init. The Cloud Build Docker CLI
+rejected `volume-subpath`. The harness now bind-mounts the same paths
+from the live fixture volume. [Image run 5cac88a6-38a7-4622-8044-f8131981aba0](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5cac88a6-38a7-4622-8044-f8131981aba0?project=octogee)
+passed both runtime and health checks and both desktop fixtures as UID
+1000 on `b42a7cc5cf42`. [Image run 6e17f434-b9c5-47ba-a707-d685dcf49148](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6e17f434-b9c5-47ba-a707-d685dcf49148?project=octogee)
+passed the same checks on `4d8930842dc8` after restoring worker clock
+coverage. The PR records the final run after the reclamation test.
 
 ### December 27 refresh
 
