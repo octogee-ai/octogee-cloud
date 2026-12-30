@@ -143,8 +143,17 @@ func (o rebuildOwner) sourceIdentity(ctx context.Context, tx *platformstate.Stor
 		if root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || ptrStringValue(root.OwnerUID) != u.UID || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM["status"] != "RUNNING" || asString(rt.VM["instanceId"]) == "" || h.HomeArchive != nil || h.HomeStorage != nil || len(h.HomeErasure) > 0 {
 			return nil, fail
 		}
-		if len(l) != 0 && l["status"] != "parked" && l["status"] != "failed" && (!leaseOwned(u, root, &a, root.Allocation.LeaseID, root.Allocation.Generation) || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil) {
-			return nil, fail
+		// The worker checks both allocations, even for a parked or failed
+		// lease. Reject a stale lease before preparing or confirming a VM.
+		if len(l) > 0 {
+			gen, valid := parseJSONNumberInt64(l["generation"])
+			alloc := root.Allocation
+			if !valid || l["leaseId"] != alloc.LeaseID || gen != int64(alloc.Generation) || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil {
+				return nil, fail
+			}
+			if l["status"] != "parked" && l["status"] != "failed" && !leaseOwned(u, root, &a, alloc.LeaseID, alloc.Generation) {
+				return nil, fail
+			}
 		}
 		if marker := h.HomeMigration; marker != nil {
 			prepared, _ := marker["preparedFor"].(map[string]any)
@@ -330,7 +339,17 @@ func (q rebuildPreparation) prepare(ctx context.Context, tx *platformstate.Store
 			return nil, err
 		}
 		if !ParkedCandidate(existing, u, q.uid) || existing.Allocation.LeaseID != lease || existing.Allocation.Generation != gen || existing.DesiredStatus != "running" || existing.DesiredRelease != 1 || existing.CreatedAt <= now-1800000 || rel == nil || rel.PayloadHash != q.release.PayloadHash || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) || rt == nil {
-			return nil, rebuildConflict("The recorded destination is expired or no longer matches this preparation")
+			reason := ""
+			if claimID := asString(existing.RetirementClaim["operationId"]); claimID != "" {
+				retired, err := tx.Journal.GetOperation(ctx, claimID)
+				if err != nil {
+					return nil, err
+				}
+				if retired != nil && ptrStringValue(retired.CreatedBy) == ExpiredRebuildPreparationActor && asString(retired.Input["reason"]) != "" {
+					reason = ": " + asString(retired.Input["reason"])
+				}
+			}
+			return nil, rebuildConflict("The recorded destination is expired or no longer matches this preparation" + reason)
 		}
 		prior, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
 		if helm.CanonicalFingerprint(fields(prior, "phase", "uid", "sourceGatewayId", "sourceAssignmentEpoch", "targetRelease")) != helm.CanonicalFingerprint(marker) {

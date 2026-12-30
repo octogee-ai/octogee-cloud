@@ -392,20 +392,21 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
 		return errRefuseStage
 	}
-	if err := os.Rename(tx.dir, backup); err != nil {
+	if err := tx.journalHeldAnchors(); err != nil {
 		return err
 	}
-	tx.pruneHeldPrelaunchAnchors()
-	return nil
+	return os.Rename(tx.dir, backup)
 }
 
-func (tx *publication) pruneHeldPrelaunchAnchors() {
+// Held identities are the only record of the store the archived files came from.
+// They join the journal before its rename, so a retry finishes an interrupted move.
+func (tx *publication) journalHeldAnchors() error {
 	if len(tx.Moves) <= 2 {
-		return
+		return nil
 	}
 	base := filepath.Join(tx.root, ".octogee-prelaunch-anchors")
 	if runtimerestore.AssertUserStorePath(tx.root, base) != nil {
-		return
+		return nil
 	}
 	var files []string
 	for _, move := range tx.Moves[2:] {
@@ -418,11 +419,13 @@ func (tx *publication) pruneHeldPrelaunchAnchors() {
 		}
 	}
 	if len(files) == 0 {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(base)
-	if err != nil {
-		return
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -434,13 +437,29 @@ func (tx *publication) pruneHeldPrelaunchAnchors() {
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
+		archive := filepath.Join(tx.dir, "held")
 		for _, fn := range files {
-			_ = os.Remove(filepath.Join(dirPath, fn))
+			held := filepath.Join(dirPath, fn)
+			if _, err := os.Lstat(held); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			// Never recreate a journal that another attempt already archived.
+			for _, dir := range []string{archive, filepath.Join(archive, name)} {
+				if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+					return err
+				}
+			}
+			if err := os.Rename(held, filepath.Join(archive, name, fn)); err != nil {
+				return err
+			}
 		}
 		if rem, err := os.ReadDir(dirPath); err == nil && len(rem) == 0 {
 			_ = os.Remove(dirPath)
 		}
 	}
+	return nil
 }
 
 // A TypeScript warm return detached the agent but left the local PostgreSQL
@@ -472,13 +491,14 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 	if ops == nil {
 		ops = runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}
 	}
-	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops, RefuseUnrecognizedFiles: tx.Retained.First != (firstBuilderHome{})}
+	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops, FirstActivation: tx.Retained.First != (firstBuilderHome{})}
 	digest, err := tx.treeDigest(ctx, filepath.Join(tx.root, rel))
 	if err != nil {
 		m.syncFailure("publish-agent-retained-digest", err)
 		return "", errRefuseStage
 	}
-	if reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel)); err != nil {
+	reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel))
+	if err != nil {
 		var unrecognized *sourcetransferstage.UnrecognizedAgentFileError
 		if errors.As(err, &unrecognized) {
 			m.syncFailure("publish-agent-retained-unrecognized-"+unrecognized.Kind, err)
@@ -487,6 +507,9 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 			m.syncFailure("publish-agent-retained-"+reason, err)
 		}
 		return "", errRefuseStage
+	}
+	if reason == sourcetransferstage.SupersededIdentity && m.Log != nil {
+		m.Log("[native-sync] publish-agent-retained-superseded accepted")
 	}
 	return digest, nil
 }

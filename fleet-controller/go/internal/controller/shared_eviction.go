@@ -104,14 +104,12 @@ func (d *deploymentReconciler) sharedEvictionProof(ctx context.Context, tx *plat
 			return none, errDeletionChanged
 		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	busy, err := tx.MigrationTasks.InFlight(ctx, nil, &slug)
 	if err != nil {
 		return none, err
 	}
-	for _, task := range tasks {
-		if task.Slug == slug {
-			return none, errDeletionChanged
-		}
+	if busy {
+		return none, errDeletionChanged
 	}
 	return surge.SuspensionProof{UID: uid, DeletionID: j.DeletionID, PodUID: pod.UID, RetiredMigrationID: "mig-" + out.ID, ReturnedMigrationID: "mig-" + back.ID}, nil
 }

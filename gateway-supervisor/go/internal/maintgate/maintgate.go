@@ -593,12 +593,13 @@ func WaitForInstalledSharedMaintenanceGate(
 	return hold(ctx, Enrollment{StartupScope: scope, Role: "gateway"}, doc.EnrolledIssuerPublicKey)
 }
 
-func Run(_ []string) int {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer cancel()
+func RunWithEnv(ctx context.Context, lookup func(string) string) int {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
 	err := WaitForInstalledSharedMaintenanceGate(
 		ctx,
-		os.Getenv,
+		lookup,
 		InstalledFiles,
 		func(c context.Context, enrollment Enrollment, pubKey string) error {
 			return holdInstalledMaintenance(c, enrollment, pubKey, os.Stderr)
@@ -610,4 +611,10 @@ func Run(_ []string) int {
 		return 1
 	}
 	return 0
+}
+
+func Run(_ []string) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+	return RunWithEnv(ctx, os.Getenv)
 }

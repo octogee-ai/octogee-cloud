@@ -245,11 +245,9 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "valid gatewayId is required")
 			return
 		}
-		for _, field := range []string{"ownerUid", "builderSlug", "userSlug", "profile"} {
-			if _, ok := body[field]; ok {
-				writeClientError(w, http.StatusBadRequest, errInvalidRequest, field+" is not accepted: a shared gateway has no owner and takes its image from imageProfile")
-				return
-			}
+		if err := onlyFields(body, "gatewayId", "sourceSha", "gatewayClass", "imageProfile"); err != nil {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
+			return
 		}
 		gwClass, _ := body["gatewayClass"].(string)
 		if gwClass == "" {
@@ -432,11 +430,15 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": errGwNotFound, "gatewayId": id})
 			return
 		}
-		if asString(body["desiredStatus"]) == "paused" && root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if asString(body["desiredStatus"]) == "paused" && hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "return this builder to a shared gateway before pausing its ephemeral home",
 				"gatewayId": id,
 			})
+			return
+		}
+		if err := onlyFields(body, "desiredStatus", "desiredRelease"); err != nil {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
 		patch := map[string]any{}
@@ -699,7 +701,7 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot restart a retired gateway", "gatewayId": id})
 			return
 		}
-		if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "return this builder to a shared gateway before restarting its ephemeral home", "gatewayId": id})
 			return
 		}
@@ -756,6 +758,9 @@ func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id 
 	}
 	if root == nil || root.DesiredStatus == "retired" || root.RetirementClaim != nil {
 		return sharedRefusal("gateway-retired", "gateway is retired or missing")
+	}
+	if hasEphemeralHome(root) {
+		return sharedRefusal("ephemeral-home-in-place-deploy", "return this builder to a shared gateway before deploying to its ephemeral home")
 	}
 	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
 		return err
@@ -829,8 +834,7 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if err := refuseWhilePreparingRebuild(ctx, tx, owner, "", now); err != nil {
 		return err
 	}
-	next := asString(target["openclawSourceSha"])
-	if root.LiveRelease == nil || next == "" {
+	if root.LiveRelease == nil {
 		return nil
 	}
 	live, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
@@ -840,7 +844,8 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if live == nil || live.PayloadHash != helm.CanonicalFingerprint(live.Payload) {
 		return rebuildConflict("The Builder's live release cannot be verified")
 	}
-	if current := asString(live.Payload["openclawSourceSha"]); current != "" && current != next {
+	current, next := asString(live.Payload["openclawSourceSha"]), asString(target["openclawSourceSha"])
+	if current != "" && next != "" && current != next {
 		return rebuildConflict("Changing the OpenClaw build on an existing Builder requires durable rebuild")
 	}
 	return nil
@@ -871,6 +876,13 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 		}
 		if root.DesiredStatus == "retired" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
+			return
+		}
+		if hasEphemeralHome(root) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "return this builder to a shared gateway before deploying to its ephemeral home",
+				"gatewayId": id,
+			})
 			return
 		}
 		if deps.ReleaseAuthority == nil {
@@ -1017,6 +1029,13 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 		}
 		if root == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": errGwNotFound, "gatewayId": id})
+			return
+		}
+		if hasEphemeralHome(root) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "return this builder to a shared gateway before deploying to its ephemeral home",
+				"gatewayId": id,
+			})
 			return
 		}
 		targetRel, err := deps.Store.Gateways.GetRelease(ctx, id, relNum)

@@ -6,11 +6,26 @@ import (
 	"net/http"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 type SignInHosts struct {
 	Chat *hosts.MattermostChatHost
 	Git  *hosts.GiteaGitHost
+}
+
+func signInRefusal(user *platformstate.PlatformUserRecord) string {
+	status := user.Provisioning.Status
+	if status == "" {
+		status = user.OpenClaw.Status
+	}
+	if status != "complete" || !isValidAddressableID(ptrStringValue(user.Slug)) {
+		return "the user has not finished provisioning"
+	}
+	if !AccountAllowsInteractiveAccess(user) {
+		return "the user's account is not active"
+	}
+	return ""
 }
 
 func handleUserSignIn(deps *ServerDeps) http.HandlerFunc {
@@ -39,16 +54,8 @@ func handleUserSignIn(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		slug := ptrStringValue(user.Slug)
-		status := user.Provisioning.Status
-		if status == "" {
-			status = user.OpenClaw.Status
-		}
-		if status != "complete" || !isValidAddressableID(slug) {
-			reject(409, "the user has not finished provisioning")
-			return
-		}
-		if !AccountAllowsInteractiveAccess(user) {
-			reject(409, "the user's account is not active")
+		if reason := signInRefusal(user); reason != "" {
+			reject(409, reason)
 			return
 		}
 		input := MutationInput{Req: r, What: "issue one-time passwords", Why: "operator issued sign-in passwords",
@@ -59,8 +66,14 @@ func handleUserSignIn(deps *ServerDeps) http.HandlerFunc {
 				return nil, MutationClassification{}, &HTTPRefusalError{Status: status, Body: map[string]any{"error": reason, "operationId": claim.AuditID}}
 			}
 			current, err := deps.Store.Users.Get(ctx, uid)
-			if err != nil || current == nil || current.Revision != user.Revision {
+			if err != nil {
+				return fail(500, "user lookup failed")
+			}
+			if current == nil || ptrStringValue(current.Slug) != slug {
 				return fail(409, "user changed before sign-in update")
+			}
+			if reason := signInRefusal(current); reason != "" {
+				return fail(409, reason)
 			}
 			var raw [36]byte
 			if _, err := rand.Read(raw[:]); err != nil {

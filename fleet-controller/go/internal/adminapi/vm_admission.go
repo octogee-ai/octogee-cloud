@@ -96,6 +96,23 @@ func sharedComputerOwner(ctx context.Context, tx *platformstate.Store, u *platfo
 	return a, nil
 }
 
+// rebuildableOwner refuses, before anything is written, the owner states in
+// which the replacement could only fail and leave its fence behind.
+func rebuildableOwner(u *platformstate.PlatformUserRecord) error {
+	h, f := u.Home, u.Fences
+	switch {
+	case u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active":
+		return computerConflict("User account is not active")
+	case f.Migration != nil || f.RestoreFence != nil || f.RuntimeResetPending() || len(h.HomeErasure) > 0:
+		return computerConflict("User move, restore, reset or home erasure is unfinished")
+	case h.HomeArchive != nil:
+		return computerConflict("User home still has an archive")
+	case !ValidRebuildDisk(h.HomeDisk):
+		return computerConflict("User has no complete home disk record")
+	}
+	return nil
+}
+
 func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, dry bool) (string, error) {
 	opID := newUUIDLike()
 	input := map[string]any{"action": "replace"}
@@ -103,6 +120,8 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 	var fence map[string]any
 	var prior *platformstate.OperationRecord
 	var archive map[string]any
+	var running *platformstate.GatewayRoot
+	var stuck []platformstate.OperationRecord
 	if q.gateway != "" {
 		root, err := tx.Gateways.GetRoot(ctx, q.gateway)
 		if err != nil {
@@ -140,7 +159,15 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 		}
 	}
 	input["uid"] = q.owner
+	if q.force {
+		if err = rebuildableOwner(u); err != nil {
+			return "", err
+		}
+	}
 	old := u.Fences.ComputerRecovery
+	// A forced request without a detached record names a computer that is
+	// still bound to its stopped gateway while Shared serves the owner.
+	parked := false
 	if q.gateway != "" {
 		if u.Gateway == nil || u.Gateway.GatewayID != q.gateway {
 			return "", computerConflict("gateway is no longer the owner's current assignment")
@@ -167,6 +194,11 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 			}
 		} else if q.archive {
 			q.gateway = asString(u.ActivationLease["targetGatewayId"])
+		} else if q.force && u.Home.Computer == nil {
+			if q.gateway, instance, err = parkedComputer(ctx, tx, q.owner); err != nil {
+				return "", err
+			}
+			parked = true
 		} else {
 			c := u.Home.Computer
 			q.gateway, instance = asString(c["gatewayId"]), asString(c["instanceId"])
@@ -186,15 +218,51 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 			}
 		}
 		if q.force || q.archive {
-			if l := u.ActivationLease; l != nil && l["status"] != "parked" && l["status"] != "failed" {
+			// An owner may be waiting to start. No gateway is theirs yet, and
+			// the fence below holds every start until the rebuild is done.
+			l := u.ActivationLease
+			waiting := q.force && l["status"] == "requested" && l["targetGatewayId"] == nil
+			if l != nil && l["status"] != "parked" && l["status"] != "failed" && !waiting {
 				return "", computerConflict("User activation is in progress")
 			}
 			root, e := tx.Gateways.GetRoot(ctx, q.gateway)
 			if e != nil {
 				return "", e
 			}
-			if root != nil && (ptrStringValue(root.OwnerUID) != q.owner || root.GatewayClass != "isolated" || root.DesiredStatus != "paused" && root.DesiredStatus != "retired") {
+			if old != nil && q.force && u.Home.Computer == nil && root != nil {
+				rt, e := tx.FleetRegistry.Get(ctx, q.gateway)
+				if e != nil {
+					return "", e
+				}
+				parked = rt != nil && rt.VM["instanceId"] == instance
+			}
+			// The controller checks this before every step. Refuse here, so a
+			// request that can never finish does not fence the owner.
+			if q.force && old == nil && !parked && root != nil && root.RetirementClaim != nil {
+				if e := DetachedComputer(ctx, tx, u); errors.Is(e, errNotDetached) {
+					return "", computerConflict(e.Error())
+				} else if e != nil {
+					return "", e
+				}
+			}
+			// A failed update can leave the gateway running with nobody on it.
+			if parked && root != nil && root.DesiredStatus == "running" {
+				running = root
+			}
+			if root != nil && (ptrStringValue(root.OwnerUID) != q.owner || root.GatewayClass != "isolated" || root.DesiredStatus != "paused" && root.DesiredStatus != "retired" && running == nil) {
 				return "", computerConflict("recovery requires an absent or stopped, owned isolated gateway")
+			}
+			if parked {
+				if root == nil || root.RuntimeRestartFence != nil {
+					return "", computerConflict("parked VM's gateway is missing or restarting")
+				}
+				empty, e := tx.Gateways.IsEmpty(ctx, q.gateway)
+				if e != nil {
+					return "", e
+				}
+				if !empty {
+					return "", computerConflict("parked VM's gateway still has assigned users")
+				}
 			}
 			a, e := sharedComputerOwner(ctx, tx, u)
 			if e != nil {
@@ -247,12 +315,32 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 		if old != nil && q.force && op.Status == "pending" && (i["uid"] == q.owner || i["uid"] == nil && i["ownerUid"] == q.owner) {
 			continue
 		}
+		// A rebuild ends the update of the computer it deletes. The move that
+		// waits on such an update is still in flight and refuses below.
+		if parked && op.Kind == "prewarm-gateway" && ptrStringValue(op.GatewayID) == q.gateway && i["mode"] == "guest-release" {
+			stuck = append(stuck, op)
+			continue
+		}
 		if ptrStringValue(op.GatewayID) == q.gateway || i["gatewayId"] == q.gateway || i["fromGatewayId"] == q.gateway || i["toGatewayId"] == q.gateway || ptrStringValue(op.InputUID) == q.owner || i["uid"] == q.owner || i["ownerUid"] == q.owner {
 			return "", computerConflict("VM operation already in flight: " + op.ID)
 		}
 	}
 	if dry {
 		return opID, nil
+	}
+	now := deps.Now().UnixMilli()
+	for _, op := range stuck {
+		out := map[string]any{}
+		maps.Copy(out, op.Output)
+		out["prewarmState"] = "superseded"
+		if err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": "superseded by a computer rebuild", "completedAt": now, "lastProgressAt": now, "supersededBy": map[string]any{"kind": "computer-rebuild", "operationId": opID}, "output": out, "nextAttemptAt": platformstate.Clear, "waitingOn": platformstate.Clear}, &platformstate.OperationFence{Revision: op.Revision}); err != nil {
+			return "", err
+		}
+	}
+	if running != nil {
+		if err = tx.Gateways.PatchRoot(ctx, q.gateway, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": q.actor}, &platformstate.GatewayRootFence{Revision: running.Revision}); err != nil {
+			return "", err
+		}
 	}
 	if archive != nil && old == nil {
 		if err = tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeArchive": archive}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
@@ -271,7 +359,7 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 	if prior != nil {
 		return opID, tx.Journal.PatchOperation(ctx, opID, map[string]any{"status": "pending", "startedAt": nil, "completedAt": nil, "steps": []any{}, "error": platformstate.Clear, "expireAt": platformstate.Clear, "nextAttemptAt": platformstate.Clear}, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}})
 	}
-	return opID, tx.Journal.CreateOperation(ctx, map[string]any{"id": opID, "kind": "gateway-vm", "status": "pending", "createdBy": q.actor, "origin": origin, "createdAt": deps.Now().UnixMilli(), "startedAt": nil, "completedAt": nil, "steps": []any{}, "gatewayId": q.gateway, "inputUid": q.owner, "input": input})
+	return opID, tx.Journal.CreateOperation(ctx, map[string]any{"id": opID, "kind": "gateway-vm", "status": "pending", "createdBy": q.actor, "origin": origin, "createdAt": now, "startedAt": nil, "completedAt": nil, "steps": []any{}, "gatewayId": q.gateway, "inputUid": q.owner, "input": input})
 }
 
 const returnedArchiveActor = "glm-controller-return-home-archive"

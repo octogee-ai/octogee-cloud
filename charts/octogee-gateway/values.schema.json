@@ -72,6 +72,14 @@
       "type": "boolean",
       "description": "Opt-in pod snapshot sleep label for cluster gateway pods (ignored on gce-vm renders)."
     },
+    "warmPoolManaged": {
+      "type": "boolean",
+      "description": "When true, omits the per-gateway Deployment while keeping Services and NetworkPolicies active for claimed warm-pool pods."
+    },
+    "preStopFlush": {
+      "type": "object",
+      "additionalProperties": true
+    },
     "podSnapshotName": {
       "type": "string",
       "description": "Optional GKE PodSnapshot name to restore from via podsnapshot.gke.io/ps-name annotation on cluster gateway pods (ignored on gce-vm renders)."
@@ -149,6 +157,10 @@
       "type": "object",
       "properties": {
         "controlUiEnabled": { "type": "boolean" },
+        "allowPasswordlessSudo": {
+          "type": "boolean",
+          "description": "The owner's choice between passwordless and approved sudo on a VM gateway. Stored with the gateway's access settings and applied by the VM agent; the chart renders nothing from it."
+        },
         "controlIdentity": {
           "type": "string",
           "enum": ["shared-operator", "per-user"],

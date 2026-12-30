@@ -36,8 +36,15 @@ func (s *sharedRetarget) readInventory(shard string, stores []platformstate.Agen
 	raw, present := a["freshRuntimeStoreReceipt"]
 	receipt := rebuildMap(raw)
 	bound := false
+	// The target reserves stores for the agents it serves. The agent of an
+	// archived project stays excluded at the source and unserved.
+	var served []string
 	if present {
-		if receipt == nil || receipt["podUid"] != rebuildMap(a["plannedSharedRestore"])["targetPodUid"] || rollbackNumber(receipt["reservedAt"]) <= 0 || rollbackNumber(receipt["reservedAt"]) < rollbackNumber(a["dispatchedAt"]) || rebuildDigest(agents) != rebuildDigest(receipt["roster"]) {
+		ok := false
+		if served, ok = stringSlice(receipt["roster"]); !ok || !slices.Contains(served, "octogee-"+s.slug+"-coach") || len(slices.Compact(slices.Clone(served))) != len(served) || slices.ContainsFunc(served, func(id string) bool { return !slices.Contains(agents, id) }) {
+			return invalid
+		}
+		if receipt["podUid"] != rebuildMap(a["plannedSharedRestore"])["targetPodUid"] || rollbackNumber(receipt["reservedAt"]) <= 0 || rollbackNumber(receipt["reservedAt"]) < rollbackNumber(a["dispatchedAt"]) {
 			return invalid
 		}
 		for _, key := range []string{"boundAt", "anchors", "auxiliary", "state"} {
@@ -71,12 +78,12 @@ func (s *sharedRetarget) readInventory(shard string, stores []platformstate.Agen
 	if !present {
 		return nil
 	}
-	cleanup := &RetargetStores{UID: s.uid, Slug: s.slug, From: s.from, Old: s.old, Shard: shard, Roster: agents, Source: source}
+	cleanup := &RetargetStores{UID: s.uid, Slug: s.slug, From: s.from, Old: s.old, Shard: shard, Roster: served, Source: source}
 	plan := map[string]any{"oldTargetGatewayId": s.old, "oldTargetPodUid": receipt["podUid"], "reservedAt": receipt["reservedAt"], "agentStoreShardId": shard, "sourceSchemas": schemaNames(source)}
 	if bound {
 		at := rollbackNumber(receipt["boundAt"])
 		anchors, ok := receipt["anchors"].([]any)
-		if !ok || len(anchors) != len(agents) || at < rollbackNumber(receipt["reservedAt"]) || receipt["state"] != nil {
+		if !ok || len(anchors) != len(served) || at < rollbackNumber(receipt["reservedAt"]) || receipt["state"] != nil {
 			return invalid
 		}
 		if raw, exists := receipt["auxiliary"]; exists {
@@ -89,13 +96,13 @@ func (s *sharedRetarget) readInventory(shard string, stores []platformstate.Agen
 		for _, raw := range anchors {
 			a := rebuildMap(raw)
 			schema, store, id := asString(a["schema"]), asString(a["storeId"]), asString(a["agentId"])
-			if schema == "" || store == "" || !slices.Contains(agents, id) || used[schema] || used[store] || byAgent[id].AgentID != "" {
+			if schema == "" || store == "" || !slices.Contains(served, id) || used[schema] || used[store] || byAgent[id].AgentID != "" {
 				return invalid
 			}
 			used[schema], used[store] = true, true
 			byAgent[id] = platformstate.AgentStoreRecord{Kind: "agent", Schema: schema, StoreID: store, AgentID: id, GatewayID: &s.old, AssignmentEpoch: &epoch, RecordedAt: at}
 		}
-		for _, id := range agents {
+		for _, id := range served {
 			cleanup.Bound = append(cleanup.Bound, byAgent[id])
 		}
 		plan["boundAt"], plan["boundTargetSchemas"] = at, schemaNames(cleanup.Bound)

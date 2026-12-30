@@ -264,6 +264,18 @@ func UserCodeDeniedTools() []string {
 	return out
 }
 
+func SharedCoachCoreTools() []string {
+	return slices.Clone(sharedCoachCoreTools)
+}
+
+func SharedCoachAllowedTools() []string {
+	return sharedCoachAllowedTools()
+}
+
+func UserStructuredAvailableTools() []string {
+	return slices.Clone(userStructuredAvailableTools)
+}
+
 func SharedUnknownAgentAllowedTools() []string {
 	out := make([]string, len(sharedUnknownAgentAllowedTools))
 	copy(out, sharedUnknownAgentAllowedTools)
@@ -420,6 +432,7 @@ func buildInvariantTable(ctx InvariantContext) ([]platformInvariant, error) {
 		platformInvariant{kind: "exact", path: "gateway.controlUi.allowInsecureAuth", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "gateway.controlUi.dangerouslyDisableDeviceAuth", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback", value: false},
+		platformInvariant{kind: "exact", path: "logging.consoleStyle", value: "json"},
 		platformInvariant{kind: "exact", path: "logging.redactSensitive", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "secrets.providers.octogee-mattermost", value: map[string]any{
 			"source": "file",

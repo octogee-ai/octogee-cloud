@@ -327,11 +327,13 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 			if l, ok := c.Config["Labels"]; ok {
 				labels = l
 			}
+			image, _ := c.Config["Image"].(string)
 			out = append(out, map[string]any{
-				"Id":     name,
-				"Names":  []string{"/" + name},
-				"Labels": labels,
-				"Mounts": mounts,
+				"Id":      name,
+				"ImageID": image[strings.IndexByte(image, '@')+1:],
+				"Names":   []string{"/" + name},
+				"Labels":  labels,
+				"Mounts":  mounts,
 			})
 		}
 		return &DockerResponse{Status: 200, Body: out}, nil
@@ -427,6 +429,17 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		_ = json.Unmarshal(raw, &upd)
 		c.Config["HostConfig"].(map[string]any)["RestartPolicy"] = upd["RestartPolicy"]
 		return &DockerResponse{Status: 200, Body: map[string]any{}}, nil
+	}
+	if hasSuffix(basePath, "/stop") {
+		c, ok := f.containers[nameOf(reqPath)]
+		if !ok {
+			return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, nil
+		}
+		if !c.Running {
+			return &DockerResponse{Status: 304, Body: ""}, nil
+		}
+		c.Running = false
+		return &DockerResponse{Status: 204, Body: ""}, nil
 	}
 	if hasSuffix(reqPath, "/pause") || hasSuffix(reqPath, "/unpause") {
 		f.containers[nameOf(reqPath)].Paused = hasSuffix(reqPath, "/pause")

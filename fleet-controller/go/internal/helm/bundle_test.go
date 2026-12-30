@@ -335,3 +335,49 @@ func TestRenderRuntimeBundleProjectsAllowPasswordlessSudo(t *testing.T) {
 		t.Fatalf("expected allowPasswordlessSudo=true in bundle, got %v", optInBundle["allowPasswordlessSudo"])
 	}
 }
+
+func TestRenderRuntimeBundleZeroGSAOmitsMetadataTokenVolumesAndEnv(t *testing.T) {
+	manifest := fixtureManifest(bundleFixture(t)) +
+		"      volumes:\n" +
+		"      - name: octogee-api-sa-token\n" +
+		"        projected:\n" +
+		"          sources:\n" +
+		"          - serviceAccountToken:\n" +
+		"              audience: octogee-api\n" +
+		"      - name: k8s-api-token\n" +
+		"        projected:\n" +
+		"          sources:\n" +
+		"          - serviceAccountToken:\n" +
+		"              path: token\n"
+
+	for _, sa := range []string{"", "none", " NONE "} {
+		in := bundleFixture(t)
+		in.ServiceAccountEmail = sa
+		bundle, err := RenderRuntimeBundle(t.Context(), in, manifest)
+		if err != nil {
+			t.Fatalf("RenderRuntimeBundle(%q) failed: %v", sa, err)
+		}
+		for _, rawVol := range bundle["volumes"].([]any) {
+			vol := rawVol.(map[string]any)
+			if vol["kind"] == "identityToken" || vol["kind"] == "kubernetesApi" {
+				t.Fatalf("zero-GSA bundle(%q) leaked GCE metadata volume %+v", sa, vol)
+			}
+		}
+		for _, rawContainer := range bundle["containers"].([]any) {
+			c := rawContainer.(map[string]any)
+			if c["name"] != "gateway-edge" {
+				continue
+			}
+			env := c["env"].(map[string]any)
+			for _, forbidden := range []string{
+				"GATEWAY_COMPUTER_SERVICE_ACCOUNT_EMAIL",
+				"GATEWAY_COMPUTER_PROJECT_ID",
+				"GATEWAY_COMPUTER_INSTANCE_ID",
+			} {
+				if _, ok := env[forbidden]; ok {
+					t.Fatalf("zero-GSA gateway-edge env(%q) unexpectedly set %s=%v", sa, forbidden, env[forbidden])
+				}
+			}
+		}
+	}
+}

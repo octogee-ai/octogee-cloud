@@ -24,6 +24,10 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 # shellcheck source=scripts/lib/gitea-token-convergence.sh
 source "$SCRIPT_DIR/lib/gitea-token-convergence.sh"
+source "$SCRIPT_DIR/lib/secret-manager-versions.sh"
+source "$SCRIPT_DIR/lib/shell-env.sh"
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
+source "$SCRIPT_DIR/lib/port-forward.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -131,102 +135,6 @@ status() {
   fi
 }
 
-save_env() {
-  local key="$1" val="$2"
-  if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
-    local tmpfile; tmpfile=$(mktemp)
-    grep -v "^${key}=" "$ENV_FILE" > "$tmpfile"
-    echo "${key}=${val}" >> "$tmpfile"
-    mv "$tmpfile" "$ENV_FILE"
-  else
-    echo "${key}=${val}" >> "$ENV_FILE"
-  fi
-}
-
-secret_manager_destroy_superseded_versions() {
-  local name="$1" project="$2"
-  local listing version state newest=0 newest_state="" failures=0
-  listing="$(mktemp)"
-  if ! gcloud secrets versions list "$name" --project="$project" --format='value(name,state)' >"$listing"; then
-    rm -f "$listing"
-    printf 'Could not list Secret Manager versions for %s/%s\n' "$project" "$name" >&2
-    return 1
-  fi
-  while IFS=$'\t' read -r version state || [[ -n "$version" ]]; do
-    version="${version##*/}"
-    if [[ ! "$version" =~ ^[0-9]+$ || "$state" == "DESTROYED" ]]; then
-      continue
-    fi
-    if (( version > newest )); then
-      newest="$version"
-      newest_state="$state"
-    fi
-  done <"$listing"
-  if [[ "$newest_state" != "ENABLED" ]]; then
-    rm -f "$listing"
-    printf 'Refusing to prune %s/%s: newest live version is %s\n' "$project" "$name" "${newest_state:-absent}" >&2
-    return 1
-  fi
-  while IFS=$'\t' read -r version state || [[ -n "$version" ]]; do
-    version="${version##*/}"
-    if [[ ! "$version" =~ ^[0-9]+$ || "$state" == "DESTROYED" ]]; then
-      continue
-    fi
-    if (( version >= newest )); then
-      continue
-    fi
-    if ! gcloud secrets versions destroy "$version" --secret="$name" --project="$project" --quiet >/dev/null; then
-      printf 'Failed to destroy superseded Secret Manager version %s/%s/%s\n' "$project" "$name" "$version" >&2
-      failures=$((failures + 1))
-    fi
-  done <"$listing"
-  rm -f "$listing"
-  if (( failures > 0 )); then
-    return 1
-  fi
-  return 0
-}
-
-secret_manager_persist_version_file() {
-  local name="$1" file="$2" project="$3"
-  local current
-  if ! gcloud secrets describe "$name" --project="$project" >/dev/null 2>&1; then
-    if ! gcloud secrets create "$name" --data-file="$file" --project="$project" \
-      --replication-policy=user-managed --locations="$TARGET_REGION" --quiet >/dev/null; then
-      printf 'Could not create Secret Manager secret %s/%s\n' "$project" "$name" >&2
-      return 1
-    fi
-    return 0
-  fi
-  current="$(mktemp)"
-  chmod 600 "$current"
-  if gcloud secrets versions access latest --secret="$name" --project="$project" >"$current" 2>/dev/null \
-    && cmp -s "$current" "$file"; then
-    rm -f "$current"
-    return 0
-  fi
-  rm -f "$current"
-  if ! gcloud secrets versions add "$name" --data-file="$file" --project="$project" --quiet >/dev/null; then
-    printf 'Could not add Secret Manager version for %s/%s\n' "$project" "$name" >&2
-    return 1
-  fi
-  if ! secret_manager_destroy_superseded_versions "$name" "$project"; then
-    printf 'Superseded Secret Manager versions remain for %s/%s\n' "$project" "$name" >&2
-  fi
-  return 0
-}
-
-secret_manager_persist_value() {
-  local name="$1" value="$2" project="$3"
-  local payload status=0
-  payload="$(mktemp)"
-  chmod 600 "$payload"
-  printf '%s' "$value" >"$payload"
-  secret_manager_persist_version_file "$name" "$payload" "$project" || status=$?
-  rm -f "$payload"
-  return "$status"
-}
-
 gitea_field() {
   local response="$1" field="$2" json_file value
   json_file=$(mktemp)
@@ -270,13 +178,9 @@ if [[ "$ENV" == "custom" ]]; then
   GITEA_ADMIN_PASSWORD_SM_KEY="gitea-admin-password-${INTERNAL_SECRET_SUFFIX}"
   GITEA_API_TOKEN_SM_KEY="gitea-api-token-${INTERNAL_SECRET_SUFFIX}"
 fi
-GITEA_ADMIN_PASS=$(gcloud secrets versions access latest \
-  --secret="$GITEA_ADMIN_PASSWORD_SM_KEY" --project="$TARGET_CLOUD_SQL_PROJECT" 2>/dev/null || echo "")
-
+GITEA_ADMIN_PASS="$(secret_manager_stored_value "$GITEA_ADMIN_PASSWORD_SM_KEY" "$TARGET_CLOUD_SQL_PROJECT")"
 if [[ -z "$GITEA_ADMIN_PASS" ]]; then
-  # Fall back to the secret embedded in the K8s secret
-  GITEA_ADMIN_PASS=$(kubectl get secret gitea-admin -n "$K8S_NAMESPACE" \
-    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  GITEA_ADMIN_PASS="$(kubernetes_stored_value gitea-admin password)"
 fi
 
 [[ -n "$GITEA_ADMIN_PASS" ]] || fail "Could not find Gitea admin password. Check Secret Manager: $GITEA_ADMIN_PASSWORD_SM_KEY"
@@ -284,22 +188,19 @@ ok "Admin password retrieved"
 
 # ── 2. Wait for Gitea ────────────────────────────────────────────────────
 info "Checking if Gitea is deployed..."
-kubectl get deployment -n "$K8S_NAMESPACE" -l "app.kubernetes.io/name=gitea" >/dev/null 2>&1 || \
+kubectl get deployment -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -l "app.kubernetes.io/name=gitea" >/dev/null 2>&1 || \
   fail "Gitea not deployed. Helm owns infra state; run helm upgrade/install first, then re-run this script for bootstrap state."
 
 info "Waiting for Gitea (up to 120s)..."
 kubectl wait --for=condition=available \
   deployment -l "app.kubernetes.io/name=gitea" \
-  -n "$K8S_NAMESPACE" --timeout=120s 2>/dev/null || fail "Gitea not ready after 120s"
+  -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --timeout=120s 2>/dev/null || fail "Gitea not ready after 120s"
 ok "Gitea ready"
 
 # ── 3. Port-forward + API calls ──────────────────────────────────────────
-info "Port-forwarding Gitea (localhost:13000)..."
-pkill -f "port-forward svc/$GITEA_SVC" 2>/dev/null || true
-sleep 1
-kubectl port-forward "svc/$GITEA_SVC" -n "$K8S_NAMESPACE" 13000:3000 &
-PF_PID=$!
-trap "kill $PF_PID 2>/dev/null || true" EXIT
+info "Port-forwarding Gitea..."
+trap stop_port_forward EXIT
+start_port_forward "$GITEA_SVC" 3000 || fail "Could not forward a local port to Gitea"
 
 # Wait for Gitea HTTP — check if the server is responding at all.
 # Accept 200 (public) or 403 (REQUIRE_SIGNIN_VIEW=true) as "Gitea is up".
@@ -307,7 +208,7 @@ trap "kill $PF_PID 2>/dev/null || true" EXIT
 GITEA_READY=false
 for attempt in $(seq 1 20); do
   STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-    "http://localhost:13000/api/v1/settings/api" 2>/dev/null || echo "000")
+    "$PORT_FORWARD_URL/api/v1/settings/api" 2>/dev/null || echo "000")
   [[ "$STATUS" == "200" || "$STATUS" == "403" ]] && { GITEA_READY=true; break; }
   sleep 3
   info "  Waiting for Gitea HTTP (attempt $attempt/20, status=$STATUS)..."
@@ -319,10 +220,10 @@ ok "Gitea HTTP ready (status=$STATUS)"
 # The API returns 403 when must_change_password is true, so we MUST use the
 # Gitea CLI inside the pod to reset the password and clear the flag first.
 info "Ensuring admin account is accessible..."
-GITEA_POD=$(kubectl get pod -n "$K8S_NAMESPACE" -l "app.kubernetes.io/name=gitea" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+GITEA_POD=$(kubectl get pod -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -l "app.kubernetes.io/name=gitea" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
 if [[ -n "$GITEA_POD" ]]; then
   # Reset password + clear must_change_password in one CLI call
-  kubectl exec -n "$K8S_NAMESPACE" "$GITEA_POD" -- \
+  kubectl exec -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" "$GITEA_POD" -- \
     gitea admin user change-password \
       --username octogee-admin \
       --password "$GITEA_ADMIN_PASS" \
@@ -335,7 +236,7 @@ fi
 info "Checking 'octogee' org..."
 ORG_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
   -u "octogee-admin:$GITEA_ADMIN_PASS" \
-  "http://localhost:13000/api/v1/orgs/octogee" 2>/dev/null || echo "000")
+  "$PORT_FORWARD_URL/api/v1/orgs/octogee" 2>/dev/null || echo "000")
 ORG_REACHABLE=""
 
 if [[ "$ORG_STATUS" == "200" ]]; then
@@ -345,7 +246,7 @@ else
   ORG_RESP=$(curl -s -w "\n%{http_code}" -X POST \
     -u "octogee-admin:$GITEA_ADMIN_PASS" \
     -H "Content-Type: application/json" \
-    "http://localhost:13000/api/v1/orgs" \
+    "$PORT_FORWARD_URL/api/v1/orgs" \
     -d '{"username":"octogee","visibility":"private","repo_admin_change_team_access":true}' 2>/dev/null)
   ORG_CODE=$(echo "$ORG_RESP" | tail -1)
   [[ "$ORG_CODE" == "201" ]] || fail "Failed to create org (HTTP $ORG_CODE): $ORG_RESP"
@@ -356,9 +257,7 @@ fi
 # ── 5. Gitea API token: test cached first, only rotate if broken ─────────
 info "Checking Gitea API token state..."
 
-# Read cached token from K8s secret (empty if missing)
-CACHED_TOKEN=$(kubectl get secret gitea-token -n "$K8S_NAMESPACE" \
-  -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+CACHED_TOKEN="$(kubernetes_stored_value gitea-token token)"
 $MIGRATION_QUIESCED && CACHED_TOKEN=""
 
 token_is_valid() {
@@ -366,11 +265,11 @@ token_is_valid() {
   [[ -z "$tok" ]] && return 1
   local who who_response issue_status
   who_response=$(curl -s -H "Authorization: token $tok" \
-    "http://localhost:13000/api/v1/user" 2>/dev/null || true)
+    "$PORT_FORWARD_URL/api/v1/user" 2>/dev/null || true)
   who=$(gitea_field "$who_response" login 2>/dev/null || echo "")
   issue_status=$(curl -s -o /dev/null -w "%{http_code}" \
     -H "Authorization: token $tok" \
-    "http://localhost:13000/api/v1/repos/issues/search?limit=1" 2>/dev/null || echo "000")
+    "$PORT_FORWARD_URL/api/v1/repos/issues/search?limit=1" 2>/dev/null || echo "000")
   [[ "$who" == "octogee-admin" && "$issue_status" == "200" ]]
 }
 
@@ -382,12 +281,12 @@ else
   # Delete existing token with same name (idempotent)
   curl -s -X DELETE \
     -u "octogee-admin:$GITEA_ADMIN_PASS" \
-    "http://localhost:13000/api/v1/users/octogee-admin/tokens/octogee-gateway-token" >/dev/null 2>&1 || true
+    "$PORT_FORWARD_URL/api/v1/users/octogee-admin/tokens/octogee-gateway-token" >/dev/null 2>&1 || true
 
   TOKEN_RESP=$(curl -s -w "\n%{http_code}" -X POST \
     -u "octogee-admin:$GITEA_ADMIN_PASS" \
     -H "Content-Type: application/json" \
-    "http://localhost:13000/api/v1/users/octogee-admin/tokens" \
+    "$PORT_FORWARD_URL/api/v1/users/octogee-admin/tokens" \
     -d '{"name":"octogee-gateway-token","scopes":["write:repository","write:issue","write:organization","write:user","write:admin"]}' 2>/dev/null)
   TOKEN_CODE=$(echo "$TOKEN_RESP" | tail -1)
   TOKEN_BODY=$(echo "$TOKEN_RESP" | head -1)
@@ -399,7 +298,7 @@ else
 fi
 
 # ── 6. Save token ─────────────────────────────────────────────────────────
-save_env "GIT_API_TOKEN" "$GIT_API_TOKEN"
+save_env_file_value "$ENV_FILE" GIT_API_TOKEN "$GIT_API_TOKEN"
 ok "Token saved to $ENV_FILE"
 
 SM_TOKEN_PERSIST_STATUS=0
@@ -407,14 +306,14 @@ secret_manager_persist_value "$GITEA_API_TOKEN_SM_KEY" "$GIT_API_TOKEN" "$TARGET
 if [[ "$SM_TOKEN_PERSIST_STATUS" -eq 0 ]]; then
   ok "Token saved to Secret Manager: $GITEA_API_TOKEN_SM_KEY"
 else
-  warn "Could not save token to Secret Manager — it's in $ENV_FILE"
+  warn "Could not save token to Secret Manager; continuing so that the running services get it"
 fi
 
 # ── 7. Apply K8s secret (atomic) ─────────────────────────────────────────
 info "Applying gitea-token K8s secret..."
-kubectl create secret generic gitea-token -n "$K8S_NAMESPACE" \
+kubectl create secret generic gitea-token -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
   --from-literal=token="$GIT_API_TOKEN" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
 ok "gitea-token K8s secret applied"
 
 if $MIGRATION_QUIESCED; then
@@ -423,33 +322,24 @@ else
   restart_gitea_token_consumers
 fi
 
-# Kill port-forward
-kill $PF_PID 2>/dev/null || true
-trap - EXIT
+stop_port_forward
+
+[[ "$SM_TOKEN_PERSIST_STATUS" -eq 0 ]] || fail "$GITEA_API_TOKEN_SM_KEY in Secret Manager does not hold the current token. Re-run this script before setup-secrets.sh, which would restore the old one"
 
 echo ""
 echo -e "${CYAN}Gitea bootstrap summary${NC}"
 status "Gitea admin password present" "$GITEA_ADMIN_PASS"
 status "Org 'octogee' reachable" "$ORG_REACHABLE"
 status "GIT_API_TOKEN created" "$GIT_API_TOKEN"
-status "gitea-token secret materialized" "$(kubectl get secret gitea-token -n "$K8S_NAMESPACE" -o jsonpath='{.metadata.name}' 2>/dev/null || true)"
+status "gitea-token secret materialized" "$(kubectl get secret gitea-token -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.metadata.name}' 2>/dev/null || true)"
 
 echo ""
-if [[ -n "$GIT_API_TOKEN" ]]; then
-  ok "Gitea bootstrap state looks healthy"
-  echo ""
-  echo "  Next (canonical sequence — see teardown-env.sh --env=$ENV$TARGET_ARG for the full 9 steps):"
-  echo "    5. ./scripts/setup-secrets.sh --env=$ENV$TARGET_ARG --phase=launch"
-  echo "    6. firebase deploy --project $GCP_PROJECT"
-  echo "    7. ./scripts/verify-env.sh --env=$ENV$TARGET_ARG"
-else
-  warn "Gitea bootstrap is incomplete"
-  echo ""
-  echo "  Next steps:"
-  echo "    1. Review the token/org warnings above"
-  echo "    2. Re-run ./scripts/setup-gitea.sh --env=$ENV$TARGET_ARG"
-  echo "    3. Do not trust repo provisioning until gitea-token is present"
-fi
+ok "Gitea bootstrap state looks healthy"
+echo ""
+echo "  Next (canonical sequence — see teardown-env.sh --env=$ENV$TARGET_ARG for the full 9 steps):"
+echo "    5. ./scripts/setup-secrets.sh --env=$ENV$TARGET_ARG --phase=launch"
+echo "    6. firebase deploy --project $GCP_PROJECT"
+echo "    7. ./scripts/verify-env.sh --env=$ENV$TARGET_ARG"
 
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════════════════════════${NC}"

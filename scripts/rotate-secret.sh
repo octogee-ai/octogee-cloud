@@ -140,7 +140,8 @@ echo -e "${CYAN}═════════════════════�
 echo ""
 
 # ── kubectl context ────────────────────────────────────────────────────────
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
+gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" >/dev/null \
+  || fail "Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT"
 kubectl config use-context "$K8S_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$K8S_CONTEXT" ]] || fail "Wrong kubectl context"
 ok "kubectl context: $K8S_CONTEXT"
@@ -149,10 +150,10 @@ echo ""
 rollout_restart() {
   local deploys=("$@")
   for d in "${deploys[@]}"; do
-    kubectl rollout restart "deployment/$d" -n "$K8S_NAMESPACE" 2>/dev/null && ok "Restarted: $d" || warn "Could not restart: $d"
+    kubectl rollout restart "deployment/$d" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" 2>/dev/null && ok "Restarted: $d" || warn "Could not restart: $d"
   done
   for d in "${deploys[@]}"; do
-    kubectl rollout status "deployment/$d" -n "$K8S_NAMESPACE" --timeout=180s 2>/dev/null || warn "Rollout did not complete: $d"
+    kubectl rollout status "deployment/$d" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --timeout=180s 2>/dev/null || warn "Rollout did not complete: $d"
   done
 }
 
@@ -202,9 +203,9 @@ case "$SECRET" in
     ok "Secret Manager updated"
 
     info "Updating K8s secret octogee-anthropic..."
-    kubectl create secret generic octogee-anthropic -n "$K8S_NAMESPACE" \
+    kubectl create secret generic octogee-anthropic -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
       --from-literal=api_key="$NEW_VALUE" \
-      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
     ok "K8s secret octogee-anthropic updated"
 
     # llm-broker is the SOLE consumer of octogee-anthropic — the platform
@@ -219,7 +220,7 @@ case "$SECRET" in
     rollout_restart llm-broker
 
     info "Verifying llm-broker startup..."
-    kubectl logs -n "$K8S_NAMESPACE" -l 'app=llm-broker' \
+    kubectl logs -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -l 'app=llm-broker' \
       --tail=15 --max-log-requests=20 2>/dev/null | grep -iE 'boot|anthropic|auth|error' || true
     ok "Rotation complete"
     ;;
@@ -240,9 +241,9 @@ case "$SECRET" in
     ok "Secret Manager updated"
 
     info "Updating K8s secret gateway-model-key-issuer..."
-    kubectl create secret generic gateway-model-key-issuer -n "$K8S_NAMESPACE" \
+    kubectl create secret generic gateway-model-key-issuer -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
       --from-literal=bearer_token="$NEW_VALUE" \
-      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
     ok "K8s secret gateway-model-key-issuer updated"
 
     info "Restarting octogee-api and glm-controller so both sides pick up the new token..."
@@ -266,9 +267,9 @@ case "$SECRET" in
     ok "Secret Manager updated"
 
     info "Updating K8s secret social-notification-bearer..."
-    kubectl create secret generic social-notification-bearer -n "$K8S_NAMESPACE" \
+    kubectl create secret generic social-notification-bearer -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
       --from-literal=bearer-token="$NEW_VALUE" \
-      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
     ok "K8s secret social-notification-bearer updated"
 
     info "Restarting octogee-api so its env picks up the new social-notification-bearer Secret..."
@@ -285,7 +286,7 @@ case "$SECRET" in
     info "Clearing cached tokens from mattermost-gateway secret to force rotation..."
     # We overwrite admin_token with an empty string, then run
     # setup-mattermost.sh which will detect the empty cache and mint a new one.
-    EXISTING=$(kubectl get secret mattermost-gateway -n "$K8S_NAMESPACE" -o json 2>/dev/null)
+    EXISTING=$(kubectl get secret mattermost-gateway -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -o json 2>/dev/null)
     if [[ -n "$EXISTING" ]]; then
       echo "$EXISTING" | python3 -c "
 import sys, json, base64
@@ -294,7 +295,7 @@ data = d.get('data', {})
 data['admin_token'] = base64.b64encode(b'').decode()
 d['data'] = data
 print(json.dumps(d))
-" | kubectl apply -f - >/dev/null
+" | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
       ok "Cached tokens cleared"
     else
       warn "mattermost-gateway secret not found; setup-mattermost will do a full bootstrap"
@@ -315,9 +316,9 @@ print(json.dumps(d))
     confirm "Rotate Gitea API token (octogee-api and glm-controller must restart)?" || { info "Cancelled"; exit 0; }
 
     info "Clearing cached token from gitea-token secret to force rotation..."
-    kubectl create secret generic gitea-token -n "$K8S_NAMESPACE" \
+    kubectl create secret generic gitea-token -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
       --from-literal=token="" \
-      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
     ok "Cached token cleared"
 
     info "Running setup-gitea.sh..."

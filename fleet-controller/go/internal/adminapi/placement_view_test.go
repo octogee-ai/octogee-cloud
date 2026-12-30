@@ -360,6 +360,19 @@ func TestPostgresPlacementView(t *testing.T) {
 		expectPlacement(t, placementItems(body, "gateways")[0], placementRow{"gatewayId": "shared-a", "gatewayClass": "shared"})
 	})
 
+	run("a held assignment preserves custody without selecting a gateway", func(t *testing.T, f *placementFixture) {
+		f.root("shared-a", nil)
+		f.user("uid-ada", "ada", "", placementRow{"openclaw": placementRow{"managedBy": "operator"}})
+		f.assignment("shared-a", "uid-ada", "ada", "serving", 5)
+		body := f.get()
+		if gateways := placementItems(body, "gateways"); len(gateways) != 1 || gateways[0]["gatewayId"] != "shared-a" {
+			t.Fatal(gateways)
+		}
+		expectPlacement(t, placementItems(body, "users")[0], placementRow{
+			"assignedGatewayId": nil, "policyTargetGatewayId": "", "rosterRevisionId": "shared-a", "rosterEpoch": float64(5), "driftState": "healthy",
+		})
+	})
+
 	run("reports each gateway's observed status", func(t *testing.T, f *placementFixture) {
 		f.root("shared-ready", nil)
 		f.runtime("shared-ready", f.ready(), nil)

@@ -138,17 +138,15 @@ func testRetiredBuilderLogins(t *testing.T, db *platformstate.Store) {
 				t.Fatalf("gateway %s: migration present = %v, want %v", id, found, expect)
 			}
 		}
-		got, err := retiredBuilderLogins(ctx, tx, current, slug)
+		bound, err := tx.Gateways.GetRoot(ctx, current.id)
+		check(err)
+		got, err := retiredBuilderLogins(ctx, tx, current, bound)
 		if err != nil {
 			return err
 		}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v want %v", got, want)
 		}
-		got, err = retiredBuilderLogins(ctx, tx, current, "other")
-		if len(got) != 0 {
-			t.Fatal("accepted a changed owner")
-		}
-		return err
+		return nil
 	}))
 }

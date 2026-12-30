@@ -30,7 +30,7 @@ var (
 
 // ExpectedSharedOpenShellWorkspace derives the deterministic OpenShell
 // workspace name ("ocw-" + sha256(agentID)[:15]) matching
-// gateway/apply-gateway-class-policy.mjs and scripts/go/internal/openshellqualification.
+// gateway-supervisor/go/internal/classpolicy and scripts/go/internal/openshellqualification.
 func ExpectedSharedOpenShellWorkspace(agentID string) (string, error) {
 	trimmed := strings.TrimSpace(agentID)
 	if trimmed == "" || trimmed != agentID || strings.ContainsAny(agentID, " \t\r\n\v\f\x00") {

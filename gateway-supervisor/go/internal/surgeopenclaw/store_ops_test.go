@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -113,9 +112,7 @@ func TestWaitForGatewayOwnerRelease(t *testing.T) {
 }
 
 func TestInspectConfiguredUserAgentStoresAndHeldFiles(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node required for anchor creation")
-	}
+	t.Setenv("PATH", "/usr/bin:/bin")
 	rootRaw := t.TempDir()
 	root, err := filepath.EvalSymlinks(rootRaw)
 	if err != nil {
@@ -202,9 +199,7 @@ func TestInspectConfiguredUserAgentStoresAndHeldFiles(t *testing.T) {
 }
 
 func TestPreservePrelaunchAgentAnchors(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node required for anchor creation")
-	}
+	t.Setenv("PATH", "/usr/bin:/bin")
 	rootRaw := t.TempDir()
 	root, err := filepath.EvalSymlinks(rootRaw)
 	if err != nil {
@@ -302,8 +297,7 @@ func TestPreservePrelaunchAgentAnchors(t *testing.T) {
 func TestPrepareConfiguredIsolatedTargetCallsPureGoSubcommands(t *testing.T) {
 	var recorded [][]string
 	err := PrepareConfiguredIsolatedTarget(context.Background(), map[string]string{
-		"OCTOGEE_SUPERVISOR_BIN":    "/bin/octogee-sup",
-		"GATEWAY_CLASS_POLICY_PATH": "/opt/policy.mjs",
+		"OCTOGEE_SUPERVISOR_BIN": "/bin/octogee-sup",
 	}, func(_ context.Context, cmd string, args []string, env map[string]string) error {
 		if env["GATEWAY_CLASS"] != "isolated" {
 			t.Fatalf("expected GATEWAY_CLASS=isolated, got %q", env["GATEWAY_CLASS"])
@@ -316,7 +310,7 @@ func TestPrepareConfiguredIsolatedTargetCallsPureGoSubcommands(t *testing.T) {
 	}
 	if len(recorded) != 4 ||
 		recorded[0][0] != "/bin/octogee-sup" || recorded[0][1] != "pre-boot-config" ||
-		recorded[1][1] != "/opt/policy.mjs" ||
+		recorded[1][0] != "/bin/octogee-sup" || recorded[1][1] != "apply-gateway-class-policy" ||
 		recorded[2][0] != "/bin/octogee-sup" || recorded[2][1] != "ensure-configured-agent-runtime-dirs" ||
 		recorded[3][0] != "/bin/octogee-sup" || recorded[3][1] != "clean-user-project-placeholders" {
 		t.Fatalf("unexpected commands: %+v", recorded)

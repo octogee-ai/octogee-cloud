@@ -338,14 +338,14 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 	if p.kind == "sharedSource" {
 		return p.attestSharedSource()
 	}
-	if err := p.m.rlockConfig(ctx); err != nil {
+	if err := p.m.rlockConfig(ctx, p.kind == "sharedEligibility"); err != nil {
 		return nil, err
 	}
 	defer p.m.runlockConfig()
 	if err := p.check(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(p.m.OpenClawDir, "openclaw.json")
+	path := p.m.activeConfigPath()
 	if p.kind == "sharedEligibility" {
 		raw, err := os.ReadFile(path)
 		if err != nil {

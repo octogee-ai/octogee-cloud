@@ -479,3 +479,68 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresTransferLeaseAndReceipt(t *testing.T) {
+	db := newMigrationDB(t)
+	db.through(44)
+	db.exec(`INSERT INTO $schema.migration_transfer_tasks
+ (id, kind, migration_id, slug, mode, source_gateway_id, target_gateway_id, status, attempt, attempt_id, created_at, updated_at, started_at, completed_at)
+ SELECT 'move-'||i||'__keys', 'gateway-rsync-transfer', 'move-'||i, 'alice', 'keys',
+        'shared-a', 'shared-b', 'succeeded', 1, 'copy', 10, 20, 10, 20 FROM generate_series(1, 2000) i`)
+	const update = "UPDATE $schema.migration_transfer_tasks SET "
+	const one = " WHERE migration_id = 'move-1'"
+	// Transfer status and paired pod identity are enforced even before migration 45.
+	db.refuses("23514", update+"status = 'pending'"+one)
+	db.refuses("23514", update+"lease_pod_uid = 'stale'"+one)
+	db.exec(update + "completed_at = 9" + one)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade accepted a receipt predating its claim: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "44")
+	db.want("SELECT completed_at::text FROM $schema.migration_transfer_tasks"+one, "9")
+	db.exec(update + "completed_at = 20" + one)
+	db.through(0)
+	for _, bad := range []string{
+		"attempt_id = ''", "completed_at = NULL", "completed_at = 9", "error = 'failed'",
+		"status = 'failed'", "lease_owner = 'stale'", "lease_expires_at = 1",
+		"lease_pod_name = 'stale', lease_pod_uid = 'other'", "lease_restart_count = 0",
+		"status = 'running', completed_at = NULL",
+		"status = 'running', completed_at = NULL, lease_owner = ''",
+		"status = 'running', lease_owner = 'owner'",
+		"status = 'running', completed_at = NULL, lease_owner = 'owner', error = 'failed'",
+	} {
+		db.refuses("23514", update+bad+one)
+	}
+	db.exec(update + "status = 'running', lease_owner = 'owner', completed_at = NULL" + one)
+	db.exec(update + "status = 'failed', lease_owner = NULL, completed_at = 10, error = 'lost reply'" + one)
+	db.want("SELECT count(*)::text FROM $schema.migration_transfer_tasks WHERE status = 'succeeded'", "1999")
+}
+
+func TestPostgresPlacementOwnership(t *testing.T) {
+	db := newMigrationDB(t)
+	// The version 3 triggers only checked new writes. An earlier selection
+	// can still be dangling even on a version 45 database.
+	db.through(2)
+	db.exec("INSERT INTO $schema.users(uid,gateway_id) VALUES ('alice','shared-old')")
+	db.through(45)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23503" {
+		t.Fatalf("upgrade with a missing assignment: %v", err)
+	}
+	db.want("SELECT gateway_id FROM $schema.users WHERE uid='alice'", "shared-old")
+	db.exec("UPDATE $schema.users SET gateway_id=NULL WHERE uid='alice'")
+	db.exec(gatewayRow, "iso", "isolated", "isolated")
+	const set = "UPDATE $schema.gateways SET "
+	db.exec(set + "owner_uid='alice', allocation_generation=1, allocation_lease_id='lease', allocation_claimed_by_uid='bob'")
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade with two owners: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "45")
+	// Migration 1 already pairs lease and claimant nullability.
+	db.refuses("23514", set+"allocation_claimed_by_uid=NULL")
+	db.exec(set + "allocation_claimed_by_uid=owner_uid")
+	db.through(0)
+	for _, change := range []string{"owner_uid=NULL", "allocation_claimed_by_uid=''", "owner_uid='bob'", "allocation_claimed_by_uid='bob'", "owner_uid='', allocation_claimed_by_uid=''", "allocation_lease_id=''"} {
+		db.refuses("23514", set+change)
+	}
+	db.exec(set + "allocation_claimed_by_uid=NULL, allocation_generation=NULL, allocation_lease_id=NULL")
+}

@@ -47,11 +47,9 @@ assert_release_ownership() {
   local namespace="${3:-}"
   local args=(get "$resource" "$name" --context "$TARGET_KUBE_CONTEXT")
   [[ -n "$namespace" ]] && args+=(--namespace "$namespace")
-  local release release_namespace managed_by
-  release="$(kubectl "${args[@]}" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}')"
-  release_namespace="$(kubectl "${args[@]}" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-namespace}')"
-  managed_by="$(kubectl "${args[@]}" -o jsonpath='{.metadata.labels.app\.kubernetes\.io/managed-by}')"
-  [[ "$release" == "grafana" && "$release_namespace" == "monitoring" && "$managed_by" == "Helm" ]] || {
+  local ownership
+  ownership="$(kubectl "${args[@]}" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace} {.metadata.labels.app\.kubernetes\.io/managed-by}')"
+  [[ "$ownership" == "grafana monitoring Helm" ]] || {
     echo "Unowned first-party monitoring resource: $resource/$name" >&2
     exit 1
   }
@@ -125,12 +123,12 @@ if (down.length > 0) {
 '
 fi
 rules_count=0
-while IFS= read -r rules_file; do
+while IFS= read -r rules_file <&3; do
   rules_name="$(awk '/^metadata:/ { in_metadata = 1; next } in_metadata && /^  name:/ { print $2; exit }' "$rules_file")"
   [[ -n "$rules_name" ]] || { echo "No ClusterRules name in $rules_file" >&2; exit 1; }
   assert_release_ownership clusterrules "$rules_name"
   rules_count=$((rules_count + 1))
-done < <(find "$MONITORING_CHART" -path "$MONITORING_CHART/templates" -prune -o -type f -name gmp-rules.yaml -print | sort)
+done 3< <(find "$MONITORING_CHART" -path "$MONITORING_CHART/templates" -prune -o -type f -name gmp-rules.yaml -print | sort)
 [[ "$rules_count" -gt 0 ]] || { echo "No alert rule sources found" >&2; exit 1; }
 prod_namespace="$(octogee_deployment_target_field --environment=prod namespace)"
 test_namespace="$(octogee_deployment_target_field --environment=test namespace)"
@@ -204,11 +202,11 @@ if $IAP_ENABLED; then
 fi
 
 dashboard_count=0
-while IFS= read -r json; do
+while IFS= read -r json <&3; do
   name="grafana-dash-$(basename "$json" .json | tr '[:upper:]_' '[:lower:]-')"
   assert_release_ownership configmap "$name" monitoring
   dashboard_count=$((dashboard_count + 1))
-done < <(find "$MONITORING_CHART/dashboards" -type f -name '*.json' -print | sort)
+done 3< <(find "$MONITORING_CHART/dashboards" -type f -name '*.json' -print | sort)
 [[ "$dashboard_count" -gt 0 ]] || { echo "No Grafana dashboard sources found" >&2; exit 1; }
 
 all_configmaps="$(kubectl get configmap --namespace monitoring --context "$TARGET_KUBE_CONTEXT" \
@@ -216,10 +214,10 @@ all_configmaps="$(kubectl get configmap --namespace monitoring --context "$TARGE
   echo "Could not list monitoring ConfigMaps" >&2
   exit 1
 }
-while IFS= read -r dashboard; do
+while IFS= read -r dashboard <&3; do
   [[ "$dashboard" == grafana-dash-* ]] || continue
   assert_release_ownership configmap "$dashboard" monitoring
-done <<<"$all_configmaps"
+done 3<<<"$all_configmaps"
 
 actual_filter="$(kubectl get operatorconfig config --namespace gmp-public --context "$TARGET_KUBE_CONTEXT" -o json)"
 node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$MONITORING_CHART" --verify <<<"$actual_filter"

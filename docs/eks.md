@@ -396,11 +396,27 @@ scripts/ops/eks-install.sh down
 
 This deletes the namespace and waits for its EBS volumes to be released, then
 the database without a final snapshot, along with its automated backups, its
-subnet group and security group, then the cluster with its VPC and NAT
-gateway, the launch template, both buckets with everything in them, the blob
-store user and its keys, and the state directory. The data goes with them. It
-skips what is already gone, and it stops at the first deletion AWS refuses,
-keeping the state directory; fix the cause and run it again.
+subnet group and security group, then the cluster with its VPC and NAT gateway,
+the EBS volumes that the installation made and the cluster did not release, the
+launch template, both buckets with everything in them, the blob store user and
+its keys, and the state directory. The data goes with them. It stops at the
+first deletion AWS refuses or lookup that fails. The state directory goes last,
+after `down` has looked up every resource again and found none. A stopped
+`down` lists what is left and keeps the state directory. Fix the cause and run
+it again; it skips what is already gone. A volume with reclaim policy `Retain`,
+a disk that you bound to a volume yourself and a volume of another storage
+driver are kept: `down` does not delete them, and lists them at the end,
+because they can still cost money. A volume that you bound with policy `Delete`
+can go with its claim, as Kubernetes does with any such volume.
+
+If the cluster no longer answers, `down` stops, because it cannot list the
+volumes. Delete the cluster yourself:
+
+```bash
+eksctl delete cluster --name octogee --region "$AWS_REGION" --wait
+```
+
+Then run `down` again, and check for leftover disks.
 
 If the account exists only for the platform, closing the account removes
 everything at once.

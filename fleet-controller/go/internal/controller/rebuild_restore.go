@@ -46,11 +46,29 @@ func checkFreshStores(ctx context.Context, tx *platformstate.Store, op *platform
 		used[textField(a, "storeId")] = true
 		used[textField(a, "schema")] = true
 	}
+	// Once the isolated target owns the assignment, ordinary allocated
+	// reports carry generation instead of epoch. load checked the serving
+	// assignment's epoch and operation in this transaction. Still require
+	// the acknowledged restore for that epoch and exactly the bound stores.
+	attempt := op.RestoreAttempt
+	allocatedReport := generation != nil && *generation > 0 && op.CutoverCommittedAt != nil &&
+		attempt["phase"] == "acknowledged" && attempt["operationId"] == op.ID &&
+		attempt["gatewayId"] == to && attempt["uid"] == uid && number(attempt["assignmentEpoch"]) == int64(epoch)
 	for _, a := range rows {
-		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != epoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+		validEpoch := a.AssignmentEpoch != nil && *a.AssignmentEpoch == epoch
+		if a.AssignmentEpoch == nil {
+			validEpoch = allocatedReport && a.RecordedAt >= number(receipt["boundAt"])
+		}
+		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || !validEpoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
+		// An ordinary allocated report can add the gateway's own fallback
+		// agent after cutover. It must pass custody and collision checks,
+		// but cannot satisfy any store in the customer's restore receipt.
+		if allocatedReport && a.AssignmentEpoch == nil && a.RecordedAt >= *op.CutoverCommittedAt && migration.ValidFallbackStore(a) {
+			continue
+		}
 		byID[a.StoreID] = a
 	}
 	verify := func(raw any, kind string) bool {
@@ -311,6 +329,17 @@ func sameAgentSet(a, b any) bool {
 		delete(seen, s)
 	}
 	return len(seen) == 0
+}
+func agentSubset(part, whole []any) bool {
+	seen := map[string]bool{}
+	for _, raw := range part {
+		id, ok := raw.(string)
+		if !ok || seen[id] || !slices.Contains(whole, raw) {
+			return false
+		}
+		seen[id] = true
+	}
+	return len(part) > 0
 }
 func (r *rebuildRun) milestone(ctx context.Context, phase, key string) error {
 	return r.tx(ctx, func(tx *platformstate.Store) error {

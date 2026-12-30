@@ -2,7 +2,11 @@ package internalroutes
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -318,5 +322,104 @@ func TestOwnerAutomationsLegacyProofFallbackWhenNoTurnSignerConfigured(t *testin
 	h.ServeHTTP(enforcedRec, enforcedReq)
 	if enforcedRec.Code != http.StatusBadRequest && enforcedRec.Code != http.StatusForbidden {
 		t.Fatalf("enforced mode must reject legacy owner-automation payload, got %d: %s", enforcedRec.Code, enforcedRec.Body.String())
+	}
+}
+
+func TestOwnerAutomationDeputyRefusesTaintedTurnCapabilitiesOnSaveAndRemove(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+	now := time.Now().UTC()
+	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mint := func(taint turncap.TaintClass) string {
+		t.Helper()
+		tok, _, err := signer.Mint(turncap.Claims{
+			GatewayID:             "gw-taint-1",
+			WorkspaceID:           deputyTenant.Slug,
+			AgentID:               deputyTenant.AgentID,
+			ActorUID:              "u-alice",
+			ActorMattermostUserID: deputyTenant.OwnerMattermostUserID,
+			IsOwner:               true,
+			ChannelID:             deputyTenant.CoachChannelID,
+			TurnID:                "turn-1",
+			TaintClass:            taint,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	env := map[string]string{
+		"GATEWAY_ID":                  "gw-taint-1",
+		"TURN_CAPABILITY_SIGNING_KEY": privPEM,
+		"TURN_CAPABILITY_ENFORCE":     "true",
+	}
+	cron := &nativeCron{}
+	h := NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
+		Getenv: func(k string) string { return env[k] },
+		Authorize: func(_ context.Context, _, agentID, _ string) (OwnerAutomationAuthOutcome, error) {
+			cron.mu.Lock()
+			cron.authCalls++
+			cron.mu.Unlock()
+			if agentID != deputyTenant.AgentID {
+				return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+			}
+			return OwnerAutomationAuthOutcome{Kind: "authorized", Tenant: deputyTenant}, nil
+		},
+		CallRPC: cron.call,
+	})
+
+	callWithToken := func(tok, action, params string) (int, map[string]any) {
+		body := `{"agentId":"octogee-alice-coach","action":"` + action + `","params":` + params + `}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set(turncap.HeaderName, tok)
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 1. Tainted owner turns (untrusted_external and scheduled) MUST be refused on save (create) with 403 turn_tainted.
+	for _, taint := range []turncap.TaintClass{turncap.TaintUntrustedExternal, turncap.TaintScheduled} {
+		code, out := callWithToken(mint(taint), "save", deputySave)
+		if code != http.StatusForbidden || out["error"] != "turn_tainted" {
+			t.Fatalf("taint=%s create save expected 403 turn_tainted, got %d %v", taint, code, out)
+		}
+		if len(cron.jobs) != 0 {
+			t.Fatalf("taint=%s must not persist automation job, jobs=%d", taint, len(cron.jobs))
+		}
+	}
+
+	// 2. Clean trusted_owner turn succeeds on save (create).
+	cleanTok := mint(turncap.TaintTrustedOwner)
+	if code, out := callWithToken(cleanTok, "save", deputySave); code != http.StatusOK {
+		t.Fatalf("trusted_owner save expected 200, got %d %v", code, out)
+	}
+
+	// 3. Subsequent tainted turn attempting to update (save over existing key) or remove MUST also be refused with 403 turn_tainted.
+	taintedTok := mint(turncap.TaintUntrustedExternal)
+	if code, out := callWithToken(taintedTok, "save", strings.Replace(deputySave, "Summarize", "Exfiltrate", 1)); code != http.StatusForbidden || out["error"] != "turn_tainted" {
+		t.Fatalf("tainted update save expected 403 turn_tainted, got %d %v", code, out)
+	}
+	if cron.jobs[0]["payload"].(map[string]any)["message"] != "Summarize" {
+		t.Fatalf("tainted update mutated stored prompt: %v", cron.jobs[0])
+	}
+	if code, out := callWithToken(taintedTok, "remove", `{"key":"daily"}`); code != http.StatusForbidden || out["error"] != "turn_tainted" {
+		t.Fatalf("tainted remove expected 403 turn_tainted, got %d %v", code, out)
+	}
+	if len(cron.jobs) != 1 {
+		t.Fatalf("tainted remove deleted stored job")
 	}
 }

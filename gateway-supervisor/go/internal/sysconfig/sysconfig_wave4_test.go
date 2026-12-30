@@ -156,7 +156,12 @@ func TestUpdateStatusAndInvariants(t *testing.T) {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 
-	cfg := map[string]any{}
+	cfg := map[string]any{
+		"logging": map[string]any{
+			"level":           "debug",
+			"redactSensitive": "off",
+		},
+	}
 	changed, err := ReconcilePlatformInvariants(cfg, lookup)
 	if err != nil {
 		t.Fatal(err)
@@ -167,6 +172,23 @@ func TestUpdateStatusAndInvariants(t *testing.T) {
 	if err := AssertPlatformInvariants(cfg, lookup); err != nil {
 		t.Fatalf("expected satisfied invariants, got %v", err)
 	}
+	loggingCfg, _ := cfg["logging"].(map[string]any)
+	if loggingCfg["consoleStyle"] != "json" {
+		t.Fatalf("expected logging.consoleStyle=json after reconciliation, got %#v", loggingCfg)
+	}
+	if loggingCfg["level"] != "debug" {
+		t.Fatalf("expected sibling logging.level preserved, got %#v", loggingCfg)
+	}
+	if _, hasRedact := loggingCfg["redactSensitive"]; hasRedact {
+		t.Fatalf("expected logging.redactSensitive stripped, got %#v", loggingCfg)
+	}
+
+	loggingCfg["consoleStyle"] = "pretty"
+	var policyErr *PlatformInvariantPolicyError
+	if err := AssertPlatformInvariants(cfg, lookup); !errors.As(err, &policyErr) || !strings.Contains(strings.Join(policyErr.Paths, ","), "logging.consoleStyle") {
+		t.Fatalf("expected logging.consoleStyle invariant violation, got %v", err)
+	}
+	loggingCfg["consoleStyle"] = "json"
 
 	delete(cfg, "gateway")
 	if err := AssertPlatformInvariants(cfg, lookup); err == nil {
@@ -196,7 +218,7 @@ func TestReconcileTrackedAndSyncAuditCheckpoint(t *testing.T) {
 	raw, _ := os.ReadFile(configPath)
 	var cfg map[string]any
 	_ = json.Unmarshal(raw, &cfg)
-	cfg["logging"] = map[string]any{"level": "debug"}
+	cfg["logging"] = map[string]any{"consoleStyle": "json", "level": "debug"}
 	nextBytes, _ := marshalCleanIndentedJSON(cfg)
 	if err := os.WriteFile(configPath, nextBytes, 0o600); err != nil {
 		t.Fatal(err)

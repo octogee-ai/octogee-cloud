@@ -482,6 +482,64 @@ func checkUsageLedgerSpendScope(t *testing.T, ledger UsageLedger, now int64) {
 		t.Fatalf("refused charge debited the balance: %v err=%v", got, err)
 	}
 	spent("neighbor-b", window, 1)
+
+	// Replaying an existing event_id with a mismatched funded-budget owner/binding must STILL fail closed with ErrFundedLedgerMismatch.
+	collidingMismatch := model.ModelBrokerUsageLedgerEntry{
+		EventID:     "ev-1",
+		OwnerKey:    "neighbor-b",
+		CreatedAt:   now,
+		ExpiresAt:   now + 1000,
+		TotalTokens: 10,
+		CostUsd:     1,
+		ChargeUsd:   1,
+		Event:       map[string]any{},
+		FundedBudget: &model.ModelBrokerUsageLedgerFundedBudgetCharge{
+			LedgerKey:   "starter",
+			OwnerUID:    "neighbor-b",
+			Binding:     map[string]any{"grantId": "g-wrong"},
+			ExpiresAtMs: now + 1000,
+		},
+	}
+	if ok, err := ledger.Record(ctx, collidingMismatch); ok || !errors.Is(err, ErrFundedLedgerMismatch) {
+		t.Fatalf("expected colliding event_id with mismatched funded budget to fail closed with ErrFundedLedgerMismatch, got ok=%v err=%v", ok, err)
+	}
+
+	// Reusing an AdjustBalance idempotency key with a different owner or different delta must fail closed with ErrBalanceAdjustmentConflict.
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID:       "neighbor-b",
+		DeltaUsd:       5.0,
+		IdempotencyKey: "topup-1",
+		NowMs:          now,
+	}); !errors.Is(err, ErrBalanceAdjustmentConflict) {
+		t.Fatalf("expected cross-owner idempotency key reuse to fail with ErrBalanceAdjustmentConflict, got %v", err)
+	}
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID:       owner,
+		DeltaUsd:       99.0,
+		IdempotencyKey: "topup-1",
+		NowMs:          now,
+	}); !errors.Is(err, ErrBalanceAdjustmentConflict) {
+		t.Fatalf("expected mismatched-delta idempotency key reuse to fail with ErrBalanceAdjustmentConflict, got %v", err)
+	}
+
+	// Duplicate SpendPeriods in a single Record entry must fail closed.
+	dupPeriods := model.ModelBrokerUsageLedgerEntry{
+		EventID:     "dup-periods",
+		OwnerKey:    "neighbor-a",
+		CreatedAt:   now,
+		ExpiresAt:   now + 1000,
+		TotalTokens: 10,
+		CostUsd:     0.1,
+		ChargeUsd:   0.1,
+		Event:       map[string]any{},
+		SpendPeriods: []model.SpendPeriodEntry{
+			{Period: model.PeriodWindow, StartMs: window},
+			{Period: model.PeriodWindow, StartMs: window},
+		},
+	}
+	if _, err := ledger.Record(ctx, dupPeriods); err == nil {
+		t.Fatal("expected duplicate SpendPeriods in a single entry to fail closed")
+	}
 }
 
 func newPipeHTTPClient(handler http.Handler) (*http.Client, func()) {

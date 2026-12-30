@@ -19,7 +19,7 @@ ADMIN_EMAIL="local-admin@octogee.com"
 BUCKET_NAME="platform"
 
 cluster_exists() {
-  kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"
+  kind get clusters 2>/dev/null | grep -x "${CLUSTER_NAME}" >/dev/null
 }
 
 require_cluster() {

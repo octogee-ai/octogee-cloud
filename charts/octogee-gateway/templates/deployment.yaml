@@ -48,12 +48,21 @@
 {{- $isolatedControlUiEnabled := and $isolatedClass (.Values.builderAccess.controlUiEnabled | default false) -}}
 {{- $controlIdentity := ternary (.Values.builderAccess.controlIdentity | default "shared-operator") "shared-operator" $isolatedClass -}}
 {{- $sharedOpenShellEnabled := include "octogee-gateway.openshellSharedEnabled" . -}}
+{{- $turnCapabilityEnforce := false -}}
+{{- if and (hasKey .Values.env "turnCapabilityEnforce") (not (kindIs "invalid" .Values.env.turnCapabilityEnforce)) -}}
+{{- if kindIs "bool" .Values.env.turnCapabilityEnforce -}}
+{{- $turnCapabilityEnforce = .Values.env.turnCapabilityEnforce -}}
+{{- else -}}
+{{- $turnCapabilityEnforce = ne (lower (trim (toString .Values.env.turnCapabilityEnforce))) "false" -}}
+{{- end -}}
+{{- end -}}
 {{- if $sharedOpenShellEnabled -}}
 {{- include "octogee-gateway.validateOpenShellShared" . -}}
 {{- end -}}
 {{- if not $preset -}}
 {{- fail (printf "octogee-gateway: no preset defined for sizingTier=%q (add it under .Values.tiers in values.yaml)" $tier) -}}
 {{- end -}}
+{{- if not .Values.warmPoolManaged }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -190,21 +199,22 @@ spec:
             - -c
             - |
               set -eu
+              {{- /* The VM agent prepares volume ownership and starts init as the runtime user. */}}
+              {{- if not $vmIsolated }}
               chown 1000:1000 /home/node
               chmod 0755 /home/node
-              {{- if $x11Desktop }}
-              chown 1000:1000 /run/user/1000
-              chmod 0700 /run/user/1000
-              {{- end }}
               exec setpriv --reuid=1000 --regid=1000 --keep-groups sh -c '
                 set -eu
+              {{- end }}
                 cp -rn /etc/skel/. /home/node/
                 mkdir -p /home/node/.npm-cache
                 {{- if $vmIsolated }}
                 /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prepare-project-storage.ts
                 {{- end }}
                 install -m 0500 /octogee/scripts/secret-resolver.mjs /octogee-secret-resolver/secret-resolver.mjs
+              {{- if not $vmIsolated }}
               '
+              {{- end }}
           env:
             {{- if $vmIsolated }}
             - name: GATEWAY_ID
@@ -452,6 +462,8 @@ spec:
               value: {{ join "," (required "gatewayEdge.publicAppOrigins is required" .Values.gatewayEdge.publicAppOrigins) | quote }}
             - name: OPENCLAW_LOG_LEVEL
               value: {{ .Values.env.openclawLogLevel | default "info" | quote }}
+            - name: TURN_CAPABILITY_ENFORCE
+              value: {{ $turnCapabilityEnforce | toString | quote }}
             - name: FLEET_CONTROLLER_PORT
               value: {{ .Values.env.fleetControllerPort | default "3003" | quote }}
             {{- if $isolatedClass }}
@@ -674,7 +686,11 @@ spec:
                   - sh
                   - -c
                   - |
-                    remaining={{ add (.Values.preStopFlush.timeoutSeconds | default 10) 2 }}
+                    {{- $edgePreStopTimeout := .Values.preStopFlush.timeoutSeconds | default 10 }}
+                    {{- if and $isolatedClass (eq (int $edgePreStopTimeout) 10) }}
+                    {{- $edgePreStopTimeout = .Values.preStopFlush.isolatedTimeoutSeconds | default 20 }}
+                    {{- end }}
+                    remaining={{ add $edgePreStopTimeout 2 }}
                     while [ ! -f /home/node/.openclaw/prestop-finished ] && [ "$remaining" -gt 0 ]; do
                       sleep 1
                       remaining=$((remaining - 1))
@@ -818,6 +834,8 @@ spec:
                 secretKeyRef:
                   name: byot-sync-internal
                   key: public-key
+            - name: TURN_CAPABILITY_ENFORCE
+              value: {{ $turnCapabilityEnforce | toString | quote }}
             {{- with (.Values.turnCapability).secretName }}
             # Ed25519 signing key for per-turn capability tokens. Mounted ONLY in
             # gateway-edge — strictly absent from the prompt-injection-reachable
@@ -1048,3 +1066,4 @@ spec:
               - key: policy.yaml
                 path: policy.yaml
         {{- end }}
+{{- end }}

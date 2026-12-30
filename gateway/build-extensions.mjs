@@ -79,7 +79,6 @@ function bundle(dir) {
     "--minify-syntax",
     '--define:process.env.WS_NO_BUFFER_UTIL="1"',
     '--define:process.env.WS_NO_UTF_8_VALIDATE="1"',
-    `--alias:@octogee/core=${path.resolve(path.dirname(esbuild), "../@octogee/core/dist")}`,
     `--alias:@octogee/shared=${path.resolve(path.dirname(esbuild), "../@octogee/shared/dist")}`,
     '--banner:js=import { createRequire as createExtensionRequire } from "node:module"; const require = createExtensionRequire(import.meta.url);',
     "--external:openclaw",

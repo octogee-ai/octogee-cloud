@@ -23,6 +23,7 @@ import (
 
 const (
 	giteaBuildersTeam   = "builders"
+	giteaPlatformAdmin  = "octogee-admin"
 	giteaPageSize       = 50
 	maxHTTPTokenPages   = 100
 	defaultHTTPTokenTTL = 5 * time.Minute
@@ -184,6 +185,27 @@ func (g *GiteaGitHost) send(ctx context.Context, method, path string, body any, 
 		_ = json.Unmarshal(data, &parsedJSON)
 	}
 	return &giteaResponse{status: resp.StatusCode, raw: data, json: parsedJSON}, nil
+}
+
+func (g *GiteaGitHost) VerifyPlatformAccess(ctx context.Context) error {
+	identity, err := g.send(ctx, http.MethodGet, "/user", nil, nil)
+	if err != nil {
+		return err
+	}
+	if !isStatusOK(identity.status) {
+		return fmt.Errorf("Gitea authentication returned HTTP %d", identity.status)
+	}
+	if user, _ := identity.json.(map[string]any); user["login"] != giteaPlatformAdmin {
+		return fmt.Errorf("Gitea authentication did not resolve %s", giteaPlatformAdmin)
+	}
+	issues, err := g.send(ctx, http.MethodGet, "/repos/issues/search?limit=1", nil, nil)
+	if err != nil {
+		return err
+	}
+	if !isStatusOK(issues.status) {
+		return fmt.Errorf("Gitea issue access returned HTTP %d", issues.status)
+	}
+	return nil
 }
 
 func isStatusOK(status int, also ...int) bool {

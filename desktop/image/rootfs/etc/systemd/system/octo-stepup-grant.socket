@@ -1,0 +1,13 @@
+[Unit]
+Description=Step-up sudo grant socket for gateway-edge
+
+[Socket]
+ListenStream=/run/octogee-stepup/grant.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

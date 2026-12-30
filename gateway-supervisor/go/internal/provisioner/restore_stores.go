@@ -46,6 +46,25 @@ type freshStores struct {
 }
 
 var errFreshStore = errors.New("fresh restore cannot establish exclusive target store custody")
+
+type storeRefusal struct {
+	check string
+	cause error
+}
+
+func (r *storeRefusal) Error() string { return r.cause.Error() }
+func (r *storeRefusal) Unwrap() error { return r.cause }
+
+func refused(check string) error { return refusedBy(check, errFreshStore) }
+
+func refusedBy(check string, cause error) error {
+	var named *storeRefusal
+	if errors.As(cause, &named) {
+		return cause
+	}
+	return &storeRefusal{check: check, cause: cause}
+}
+
 var archiveName = regexp.MustCompile(`^[\w.-]+\.jsonl\.(reset|deleted)\.[\w.:-]+$`)
 
 func (s *freshStores) marker() string {
@@ -55,7 +74,7 @@ func (s *freshStores) retainMarker(create bool) error {
 	a := s.authority
 	path := s.marker()
 	if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
-		return err
+		return refusedBy("marker-path", err)
 	}
 	expected := map[string]any{"attemptId": a.AttemptID, "uid": a.UID, "assignmentEpoch": a.AssignmentEpoch, "agents": s.ids}
 	raw, err := json.Marshal(expected)
@@ -64,28 +83,34 @@ func (s *freshStores) retainMarker(create bool) error {
 	}
 	if create {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return err
+			return refusedBy("marker-write", err)
 		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err == nil {
 			defer f.Close()
 			if _, err = f.Write(raw); err != nil {
-				return err
+				return refusedBy("marker-write", err)
 			}
-			return f.Sync()
+			if err = f.Sync(); err != nil {
+				return refusedBy("marker-write", err)
+			}
+			return nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return err
+			return refusedBy("marker-write", err)
 		}
 	}
 	found, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return refused("marker-missing")
+	}
 	var stored map[string]json.RawMessage
 	if err != nil || json.Unmarshal(found, &stored) != nil {
-		return errFreshStore
+		return refused("marker-unreadable")
 	}
 	canonical, err := json.Marshal(stored)
 	if err != nil || !bytes.Equal(canonical, raw) {
-		return errFreshStore
+		return refused("marker-changed")
 	}
 	return nil
 }
@@ -95,22 +120,25 @@ func (s *freshStores) local(ctx context.Context) ([]fleetbroker.AgentAnchor, err
 	for _, id := range s.ids {
 		path := runtimerestore.AgentStorePath(s.root, id)
 		if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
-			return nil, err
+			return nil, refusedBy("store-path", err)
 		}
 		for _, ext := range []string{"-wal", "-shm", "-journal"} {
 			if _, err := os.Lstat(path + ext); !errors.Is(err, os.ErrNotExist) {
-				return nil, errFreshStore
+				return nil, refused("leftover-store-file")
 			}
 		}
 		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 			count++
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, errFreshStore
+			return nil, refused("store-file")
 		}
 	}
 	rows, err := runtimerestore.ReadLocalAgentAnchors(ctx, s.ops, s.root, s.ids)
-	if err != nil || len(rows) != count {
-		return nil, errFreshStore
+	if err != nil {
+		return nil, refused("local-anchors-unreadable")
+	}
+	if len(rows) != count {
+		return nil, refused("local-anchor-count")
 	}
 	return rows, nil
 }
@@ -261,15 +289,15 @@ func (s *freshStores) prepare(ctx context.Context) error {
 	s.ids = slices.Clone(s.ids)
 	slices.Sort(s.ids)
 	if !a.FreshRuntimeStores || a.UID == "" || a.AttemptID == "" || a.MigrationID == "" || a.AssignmentEpoch < 1 || !slices.Contains(s.ids, "octogee-"+a.Slug+"-coach") {
-		return errFreshStore
+		return refused("authority")
 	}
 	for i, id := range s.ids {
 		if !sysconfig.AgentIDBelongsToSlug(id, a.Slug) || i > 0 && s.ids[i-1] == id {
-			return errFreshStore
+			return refused("roster")
 		}
 	}
 	if err := s.current(); err != nil {
-		return err
+		return refusedBy("custody", err)
 	}
 	local, err := s.local(ctx)
 	if err != nil {
@@ -280,19 +308,22 @@ func (s *freshStores) prepare(ctx context.Context) error {
 	}
 	observed, err := s.broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{UID: a.UID, Slug: a.Slug, ConfiguredAgentIDs: s.ids, FreshRuntimeStoreRestore: s.scope()})
 	if err != nil {
-		return err
+		return refusedBy("read-anchors", err)
 	}
 	if observed.SourceAnchorFingerprints == nil || observed.Anchors == nil {
-		return errFreshStore
+		return refused("anchors-incomplete")
 	}
 	if observed.FreshRuntimeStoreState == "bound" {
 		s.bound = true
 		slices.SortFunc(observed.Anchors, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
-		if len(local) != len(s.ids) || !slices.Equal(local, observed.Anchors) {
-			return errFreshStore
+		if len(local) != len(s.ids) {
+			return refused("bound-store-count")
+		}
+		if !slices.Equal(local, observed.Anchors) {
+			return refused("bound-anchors-changed")
 		}
 	} else if observed.FreshRuntimeStoreState != "staging" && (observed.FreshRuntimeStoreState != "new" || len(local) != 0) || len(observed.Anchors) != 0 || observed.TranscriptSources == nil {
-		return errFreshStore
+		return refused("store-state")
 	}
 	s.previous = map[string]bool{}
 	for _, v := range observed.SourceAnchorFingerprints {
@@ -301,25 +332,28 @@ func (s *freshStores) prepare(ctx context.Context) error {
 	s.sources = observed.TranscriptSources
 	if len(s.sources) > 0 {
 		if len(s.sources) != len(s.ids) {
-			return errFreshStore
+			return refused("transcript-source-count")
 		}
 		slices.SortFunc(s.sources, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
 		for i, row := range s.sources {
 			if row.AgentID != s.ids[i] || !runtimerestore.IsAgentAnchorValid(row) {
-				return errFreshStore
+				return refused("transcript-source-invalid")
 			}
 			for _, fp := range fingerprints(row.StoreID, row.Schema) {
 				if !s.previous[fp] {
-					return errFreshStore
+					return refused("transcript-source-unknown")
 				}
 			}
 		}
 	}
 	s.initial = local
 	if err := s.verify(ctx, local, false); err != nil {
-		return err
+		return refusedBy("verify-stores", err)
 	}
-	return s.current()
+	if err := s.current(); err != nil {
+		return refusedBy("custody", err)
+	}
+	return nil
 }
 
 func (s *freshStores) report(ctx context.Context) error {

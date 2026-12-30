@@ -94,7 +94,7 @@ func testDisposableReset(t *testing.T, host string, interrupted bool) {
 	execSQL := func(c *pgx.Conn, sql string) { t.Helper(); _, err := c.Exec(ctx, sql); must(err) }
 	reset := func(want string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "psql", "-XqAtw", "-p", port, "-v", "ON_ERROR_STOP=1", "-h", host, "-U", admin, "-d", db, "-f", "../../../../core/src/agent-store-reset.sql")
+		cmd := exec.CommandContext(ctx, "psql", "-XqAtw", "-p", port, "-v", "ON_ERROR_STOP=1", "-h", host, "-U", admin, "-d", db, "-f", "../../../../scripts/ops/agent-store-reset.sql")
 		cmd.Env = []string{"PGPASSWORD=" + password, "PGSSLMODE=disable", "LC_ALL=C"}
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr

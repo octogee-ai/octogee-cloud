@@ -63,7 +63,7 @@ kmsKeyName: ""
 gatewayChart: /charts/octogee-gateway
 
 # A deployment target registry for an installation outside the bundled
-# targets, in the shape of core/src/deployment-targets.json. Empty uses the
+# targets, in the shape of core/go/deploymenttarget/deployment-targets.json. Empty uses the
 # bundled registry.
 deploymentTargets: {}
 deploymentTargetsPath: ""
@@ -174,8 +174,7 @@ resources:
     memory: "1Gi"
 
 # The fleet controller HTTP — admin / fleet API surface served from the control
-# plane. Mounts the same admin-fleet-router factory gateway-edge uses,
-# so the admin Gateways tab keeps responding when no gateway pods are
+# plane, so the admin Gateways tab keeps responding when no gateway pods are
 # booted. The public API host's Ingress (in gateway-edge chart)
 # routes specific fleet paths to this Service.
 http:
@@ -194,6 +193,17 @@ backendConfig:
 disposableGateway:
   idleMs: "900000"
   idleWarningMs: "300000"
+
+# Environment Spot-first ComputeClass used for isolated and warm-pool gateway pods.
+gatewayComputeClass: ""
+
+# Isolated cluster gateway idle sleep & warm-pool configuration.
+sleep:
+  driver: ""
+  idleMs: ""
+  warmPoolHomeGcsBucket: ""
+  warmPoolSReplicas: ""
+  warmPoolReconcileMs: ""
 
 computerParking:
   disposable: false

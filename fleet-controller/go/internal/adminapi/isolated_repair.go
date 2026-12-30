@@ -188,7 +188,7 @@ func (q isolatedRepair) recoveryFence(ctx context.Context, deps *ServerDeps, dry
 			return err
 		}
 		if root == nil || root.GatewayClass == "shared" || root.DesiredStatus == "retired" || ptrStringValue(root.OwnerUID) != q.uid ||
-			ptrStringValue(root.BuilderSlug) != q.slug || !q.matchAllocation(root) {
+			ptrStringValue(root.BuilderSlug) != q.slug || root.Allocation == nil || root.Allocation.LeaseID != q.id || root.Allocation.Generation != q.generation {
 			return leaseConflict("gateway no longer matches unreachable recovery demand")
 		}
 		owner, err := tx.Users.Get(ctx, q.uid)
@@ -264,11 +264,6 @@ func (q isolatedRepair) recoveryFence(ctx context.Context, deps *ServerDeps, dry
 		}
 		return tx.Gateways.PatchRoot(ctx, q.target, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": placementPolicyActor + ":" + q.operation}, &platformstate.GatewayRootFence{Revision: root.Revision})
 	})
-}
-
-func (q isolatedRepair) matchAllocation(root *platformstate.GatewayRoot) bool {
-	a := root.Allocation
-	return a != nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid && a.LeaseID == q.id && a.Generation == q.generation
 }
 
 func (q isolatedRepair) recover(ctx context.Context, deps *ServerDeps) (map[string]any, MutationClassification, error) {

@@ -83,52 +83,10 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 			out = deletionResult{code: 409, reason: "workspace_busy"}
 			return nil
 		}
-		ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
-		if err != nil {
+		req := platformstate.DeletionRequest{UID: uid, Actor: uid, Now: now, ProductContext: product}
+		plan := platformstate.DeletionPlan{DeletionID: id, SuspensionOperationID: suspend, ErasureOperationID: erase, EraseAfter: after}
+		if err := tx.ClaimDeletion(ctx, u, req, plan); err != nil {
 			return err
-		}
-		for _, op := range ops {
-			if op.MigrationBlocksDeletion() {
-				out = deletionResult{code: 409, reason: "workspace_busy"}
-				return nil
-			}
-			if op.Kind == "suspend-user" || op.Kind == "erase-user" {
-				out = deletionResult{code: 409, reason: "conflict"}
-				return nil
-			}
-		}
-		if err := tx.CancelQueuedMigrations(ctx, uid, id, now); err != nil {
-			return err
-		}
-		var gateway, slug any
-		if u.Slug != nil {
-			slug = *u.Slug
-		}
-		patch := map[string]any{"accountLifecycle": map[string]any{"status": "deletion_scheduled", "deletionId": id, "suspendedAt": now, "eraseAfter": after}}
-		if u.Gateway != nil && u.Gateway.GatewayID != "" {
-			gateway = u.Gateway.GatewayID
-			patch["gateway"] = map[string]any{"gatewayId": platformstate.Clear, "gatewayAssignedAt": platformstate.Clear, "gatewayProfile": platformstate.Clear, "controlUiEnabled": platformstate.Clear}
-		}
-		if err := tx.Users.Patch(ctx, uid, patch, &platformstate.UserFence{Revision: u.Revision}); err != nil {
-			return err
-		}
-		if gateway != nil {
-			if err := tx.Gateways.DeleteAssignment(ctx, u.Gateway.GatewayID, uid, nil); err != nil {
-				return err
-			}
-		}
-		job := map[string]any{"deletionId": id, "version": 1, "uid": uid, "slug": slug, "status": "suspension_pending", "requestedBy": uid, "requestedAt": now, "eraseAfter": after, "currentGatewayId": gateway, "suspensionOperationId": suspend, "erasureOperationId": erase, "productContext": product}
-		if err := tx.Jobs.CreateDeletion(ctx, job); err != nil {
-			return err
-		}
-		for _, item := range []struct{ kind, id string }{{"suspend-user", suspend}, {"erase-user", erase}} {
-			op := map[string]any{"id": item.id, "kind": item.kind, "status": "pending", "createdBy": uid, "createdAt": now, "startedAt": nil, "completedAt": nil, "input": map[string]any{"uid": uid, "deletionId": id}, "inputUid": uid, "steps": []any{}}
-			if item.kind == "erase-user" {
-				op["nextAttemptAt"] = after
-			}
-			if err := tx.Journal.CreateOperation(ctx, op); err != nil {
-				return err
-			}
 		}
 		mutation := map[string]any{"kind": "schedule-user-deletion", "uid": uid, "eraseNow": false}
 		raw, _ := json.Marshal(mutation)
@@ -148,5 +106,12 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 		out = deletionResult{code: 200, id: id, eraseAfter: after}
 		return nil
 	})
+	var conflict *platformstate.DeletionConflictError
+	if errors.As(err, &conflict) && conflict.WorkspaceBusy {
+		return deletionResult{code: 409, reason: "workspace_busy"}, nil
+	}
+	if errors.Is(err, platformstate.ErrDeletionConflict) {
+		return deletionResult{code: 409, reason: "conflict"}, nil
+	}
 	return out, err
 }

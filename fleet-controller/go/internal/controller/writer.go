@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"maps"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
 type writerObserver interface {
@@ -35,8 +37,9 @@ func observeWriter(ctx context.Context, root platformstate.GatewayRoot, pods []k
 	}
 	w, a := root.EphemeralWriter, root.Allocation
 	name, uid := textField(w, "podName"), textField(w, "podUid")
+	ephemeralHome := (a != nil && a.EphemeralHomeGiB != nil && *a.EphemeralHomeGiB > 0) || strings.HasPrefix(name, sleepdriver.WarmSlotPodPrefix)
 	if name == "" || uid == "" || w["exclusion"] != nil || root.Revision == "" || root.GatewayID == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.CreatedAt <= 0 || root.CreatedAt > now ||
-		a == nil || a.Kind != "disposable-builder" || a.Generation < 1 || a.LeaseID == "" || a.ClaimedByUID == "" || a.ClaimedByUID != value(root.OwnerUID) || a.EphemeralHomeGiB == nil || *a.EphemeralHomeGiB <= 0 {
+		a == nil || a.Kind != "disposable-builder" || a.Generation < 1 || a.LeaseID == "" || a.ClaimedByUID == "" || a.ClaimedByUID != value(root.OwnerUID) || !ephemeralHome {
 		return false, nil
 	}
 	// Once bound, the informer only suppresses redundant API calls. No

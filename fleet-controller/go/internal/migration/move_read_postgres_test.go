@@ -97,10 +97,7 @@ func (f *sharedCutoverFixture) readMoveBuild(t *testing.T, stage string) sharedC
 		f.readMoveQueuedRetry(t, m)
 		return m
 	}
-	auth, err := ReadSourceAuthority(ctx, db, from)
-	sharedCutoverCheck(t, err)
-	m.in.Anchors, err = auth.Anchors()
-	sharedCutoverCheck(t, err)
+	m.in.Anchors = fixtureAnchors(uid, slug, store)
 	m.in.ClaimStartedAt = 101
 	h := map[string]any{"migrationId": m.in.MigrationID + ":scheduler:1:claim:101", "uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": to, "scheduleTransfer": true}
 	output := map[string]any{"sharedMoveVersion": "1", "identity": "fixture-identity", "targetEndpoint": map[string]any{"name": "target-pod", "uid": "target-pod-uid"}, "sourcePodUid": "source-pod-uid"}
@@ -147,7 +144,8 @@ func (f *sharedCutoverFixture) readMoveBuild(t *testing.T, stage string) sharedC
 		return m
 	}
 	f.completeTransferTasks(t, m.in)
-	sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+	f.reloadMoveOperation(t, &m)
+	sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 	done = append(done, finalStep)
 	f.readMovePatch(t, m, map[string]any{"steps": readMoveSteps(done, readMoveStep(restoreStep, "running", 105))})
 	if stage == readRestoring {
@@ -402,7 +400,6 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		f.sharedCutoverGateway(t, id)
 		return id
 	}
-	unanchored := map[string]string{readRetry: scope}
 
 	var cases []readMoveCase
 	add := func(c readMoveCase) { cases = append(cases, c) }
@@ -475,12 +472,12 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		f.sharedCutoverExec(t, "UPDATE $schema.gateway_assignments SET slug = $1 WHERE uid = $2", m.otherSlug, m.in.UID)
 	}})
 	add(readMoveCase{name: "reads after the database refuses a negative assignment epoch", change: refused("23514", "UPDATE $schema.gateway_assignments SET epoch = -1 WHERE uid = $1 AND $2 <> ''")})
-	add(readMoveCase{name: "reads after the database refuses a user mirroring a gateway it is not assigned to", change: refused("23514", "UPDATE $schema.users SET gateway_id = $2 WHERE uid = $1")})
+	add(readMoveCase{name: "reads after the database refuses a user mirroring a gateway it is not assigned to", change: refused("23503", "UPDATE $schema.users SET gateway_id = $2 WHERE uid = $1")})
 	add(readMoveCase{name: "refuses an assignment in shared forward recovery", want: scope, change: patchHeld(map[string]any{"sharedSurgeForwardRecovery": map[string]any{"phase": "source-flushed"}})})
-	add(readMoveCase{name: "refuses a user and assignment moved to a third gateway", stages: []string{readQueued, readRetry, readQuiescing, readRestoring}, want: anchorUnusable, at: unanchored, change: moveUserTo(third)})
-	add(readMoveCase{name: "refuses a user and assignment moved to the target before the commit", stages: []string{readQueued, readRetry, readQuiescing}, want: unavailable, at: unanchored, change: moveUserTo(func(_ *testing.T, m *sharedCutoverMove) string { return m.in.To })})
+	add(readMoveCase{name: "refuses a user and assignment moved to a third gateway", stages: []string{readQueued, readRetry, readQuiescing, readRestoring}, want: anchorUnusable, at: map[string]string{readRetry: scope}, change: moveUserTo(third)})
+	add(readMoveCase{name: "refuses a user and assignment moved to the target before the commit", stages: []string{readQueued, readRetry, readQuiescing}, want: unavailable, change: moveUserTo(func(_ *testing.T, m *sharedCutoverMove) string { return m.in.To })})
 	add(readMoveCase{name: "refuses a user and assignment moved back to the source after the commit", stages: []string{readRestoring}, want: anchorUnusable, change: moveUserTo(func(_ *testing.T, m *sharedCutoverMove) string { return m.in.From })})
-	add(readMoveCase{name: "refuses a queued assignment that is quiescing", stages: []string{readQueued, readRetry, readPreparing}, want: scope, at: map[string]string{readQueued: anchorUnusable}, change: patchHeld(map[string]any{"state": "quiescing"})})
+	add(readMoveCase{name: "refuses a queued assignment that is quiescing", stages: []string{readQueued, readRetry, readPreparing}, want: scope, change: patchHeld(map[string]any{"state": "quiescing"})})
 
 	add(readMoveCase{name: "refuses a queued retry whose attempt is not recorded", stages: []string{readRetry}, want: scope, change: patchOp(map[string]any{"attempts": platformstate.Clear})})
 	add(readMoveCase{name: "refuses a queued retry whose handoff names another attempt", stages: []string{readRetry}, want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
@@ -568,7 +565,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		msg := m.op.AttemptHistory[0].(map[string]any)["error"]
 		patchHistory("steps", []any{map[string]any{"name": preStep, "status": "failed", "error": msg}})(t, m)
 	}})
-	add(readMoveCase{name: "refuses a queued retry whose user moved to a gateway its history names", stages: []string{readRetry}, want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
+	add(readMoveCase{name: "refuses a queued retry whose user moved to a gateway its history names", stages: []string{readRetry}, want: anchorUnusable, change: func(t *testing.T, m *sharedCutoverMove) {
 		id := ""
 		moveUserTo(func(t *testing.T, m *sharedCutoverMove) string {
 			id = third(t, m)
@@ -592,7 +589,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		add(readMoveCase{name: "refuses a shared " + which + " with an owner", want: scope, change: patchRoot(which, map[string]any{"ownerUid": "read-stranger"})})
 		add(readMoveCase{name: "refuses a shared " + which + " with a builder slug", want: scope, change: patchRoot(which, map[string]any{"builderSlug": "stranger"})})
 		add(readMoveCase{name: "refuses a shared " + which + " with an allocation", want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
-			patchRoot(which, map[string]any{"allocation": map[string]any{"leaseId": "lease-stray", "generation": 1, "claimedByUid": m.in.UID}})(t, m)
+			patchRoot(which, map[string]any{"ownerUid": m.in.UID, "allocation": map[string]any{"leaseId": "lease-stray", "generation": 1, "claimedByUid": m.in.UID}})(t, m)
 		}})
 		add(readMoveCase{name: "refuses a " + which + " isolated for another user", want: scope, change: patchRoot(which, map[string]any{"gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": "read-stranger", "builderSlug": "stranger", "allocation": map[string]any{"leaseId": "lease-stranger", "generation": 1, "claimedByUid": "read-stranger"}})})
 		add(readMoveCase{name: "refuses a " + which + " with a runtime restart fence", want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
@@ -689,7 +686,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		setFence("migration", fixed(map[string]any{"operationId": m.in.OperationID, "state": "moving"}))(t, m)
 	}})
 
-	add(readMoveCase{name: "refuses a migration fence held by another operation", stages: []string{readQueued, readRetry, readPreparing, readRestoring}, want: scope, at: map[string]string{readQueued: anchorUnusable}, change: setFence("migration", fixed(map[string]any{"operationId": "other-op", "state": "preparing", "phase": "preparing", "startedAt": 101}))})
+	add(readMoveCase{name: "refuses a migration fence held by another operation", stages: []string{readQueued, readRetry, readPreparing, readRestoring}, want: scope, change: setFence("migration", fixed(map[string]any{"operationId": "other-op", "state": "preparing", "phase": "preparing", "startedAt": 101}))})
 	add(readMoveCase{name: "refuses a released migration fence", stages: []string{readPreparing}, want: scope, change: setFence("migration", fixed(platformstate.Clear))})
 	add(readMoveCase{name: "refuses a serving assignment under a moving fence", stages: []string{readPreparing}, want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
 		setFence("migration", marker(map[string]any{"state": "moving"}))(t, m)

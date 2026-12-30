@@ -259,6 +259,9 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 	if opts.EphemeralHomeGiB != nil {
 		payload["ephemeralHomeGiB"] = *opts.EphemeralHomeGiB
 	}
+	if opts.WarmPoolManaged {
+		payload["warmPoolManaged"] = true
+	}
 	if opts.SharedOpenShell != nil {
 		payload["sharedOpenShell"] = opts.SharedOpenShell
 	}

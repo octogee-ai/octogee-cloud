@@ -78,7 +78,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return nil, refuse
 	}
 	a := root.Allocation
-	if a == nil || a.Generation < 1 || a.ClaimedByUID != uid || a.LeaseID == "" || a.EphemeralHomeGiB != nil {
+	if a == nil || a.EphemeralHomeGiB != nil {
 		return nil, refuse
 	}
 	user, err := tx.Users.Get(ctx, uid)
@@ -121,14 +121,18 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 	}
 	if h.Computer != nil {
-		if reusing || upgradingArchived || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
+		if reusing || upgradingArchived || !user.Admitted || !retained || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
 			return nil, refuse
 		}
 		if err := detachedDemand(ctx, tx, root, user); err != nil {
 			return nil, err
 		}
 	}
-	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
+	stale, err := adminapi.ReplacedHomeBackup(ctx, tx, user)
+	if err != nil {
+		return nil, err
+	}
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil && !stale) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -144,7 +148,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 func firstSource(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord) error {
 	refuse := errors.New("first boot source assignment or activation changed")
 	id, uid, a := root.GatewayID, value(root.OwnerUID), root.Allocation
-	if user == nil || user.Gateway == nil || a == nil || a.ClaimedByUID != uid || user.UID != uid || user.Gateway.GatewayID == id || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+	if user == nil || user.Gateway == nil || a == nil || user.UID != uid || user.Gateway.GatewayID == id || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return refuse
 	}
 	source := user.Gateway.GatewayID
@@ -176,11 +180,16 @@ func firstSource(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 		return refuse
 	}
-	l := user.ActivationLease
-	if l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) || l["targetGatewayId"] != id || l["status"] != "provisioning" || l["sourceGatewayId"] != source || l["sourceAssignmentEpoch"] == nil || number(l["sourceAssignmentEpoch"]) != int64(assigned.Epoch) {
+	if !provisioningLeaseMatches(root, user, *assigned) {
 		return refuse
 	}
 	return nil
+}
+
+func provisioningLeaseMatches(root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord, source platformstate.GatewayAssignment) bool {
+	l := user.ActivationLease
+	return allocationMatchesLease(root, l) && l["status"] == "provisioning" && l["sourceGatewayId"] == source.GatewayID &&
+		l["sourceAssignmentEpoch"] != nil && number(l["sourceAssignmentEpoch"]) == int64(source.Epoch)
 }
 
 var imageProject = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
@@ -577,6 +586,14 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 				}
 				home["homeArchive"] = restored
 				home["homeCheckpoint"] = platformstate.Clear
+			} else if owner.Gateway != nil && owner.Gateway.GatewayID != id {
+				stale, e := adminapi.ReplacedHomeBackup(ctx, tx, owner)
+				if e != nil {
+					return e
+				}
+				if stale {
+					home["homeCheckpoint"] = platformstate.Clear
+				}
 			}
 			volumes, _ := bundle["volumes"].([]any)
 			for _, item := range volumes {
@@ -588,16 +605,29 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			instance := deploymentInstance(opts, root)
 			patch := map[string]any{"vmInstance": instance, "vm": state}
 			// Only this transaction can attest that the operator move
-			// provisioned a new disk, before persisting it as the owner's home.
-			if root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
-				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && owner.Home.HomeDisk == nil &&
-				owner.Home.Computer == nil && owner.Home.HomeMigration == nil && owner.Home.HomeArchive == nil &&
-				owner.Home.HomeCheckpoint == nil && owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
-				move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
-				if err != nil {
-					return err
+			// provisioned this computer, on a new disk or on the disk that a
+			// replacement kept, before persisting it as the owner's home.
+			if h := owner.Home; root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
+				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && h.Computer == nil && h.HomeArchive == nil &&
+				owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				previous := nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer")
+				attested := h.HomeDisk == nil && h.HomeMigration == nil && h.HomeCheckpoint == nil
+				if !attested {
+					if attested, err = adminapi.ReplacedComputer(ctx, tx, textField(previous, "gatewayId"), owner); err != nil {
+						return err
+					}
 				}
-				instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+				if attested {
+					move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
+					if err != nil {
+						return err
+					}
+					receipt := firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+					if h.HomeDisk != nil {
+						receipt["replacedInstanceId"] = textField(previous, "instanceId")
+					}
+					instance["firstOperatorHome"] = receipt
+				}
 			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)
@@ -716,7 +746,7 @@ func (d *deploymentReconciler) reconcileArchivedFirstBootUpgrade(ctx context.Con
 		}
 	}
 	if vm.Status != "RUNNING" {
-		return errors.New("waiting for a running first boot guest")
+		return convergenceWait("waiting for a running first boot guest")
 	}
 	bridge, err := d.bridgeIP(ctx)
 	if err != nil {
@@ -789,7 +819,7 @@ func (d *deploymentReconciler) reconcileArchivedFirstBootUpgrade(ctx context.Con
 		}); err != nil {
 			return err
 		}
-		return errors.New("waiting for first guest boot proof")
+		return convergenceWait("waiting for first guest boot proof")
 	}
 	return d.admitFirstVM(ctx, root, vm)
 }
@@ -817,9 +847,16 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
+		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
+		if err != nil {
+			return err
+		}
+		if failure := vmhealth.RepeatedInitFailure(rt, bundle, d.now().UnixMilli()); failure != "" {
+			return errors.New("first boot guest cannot start: " + failure)
+		}
 		initialBoot := root.LiveRelease == nil && root.DesiredRelease == 1 && rt != nil && (rt.Release == 0 || rt.VMHome["durableRebuildCandidate"] != nil) && rt.Lifecycle == "provisioning"
 		archivedUpgrade := root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt != nil && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["durableRebuildCandidate"] == nil
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || !rt.VMOwnedBy(value(root.OwnerUID), value(root.BuilderSlug)) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))
@@ -854,10 +891,6 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 				return errors.New("first boot storage changed")
 			}
 		}
-		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
-		if err != nil {
-			return err
-		}
 		rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {
 			return err
@@ -867,7 +900,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		if candidate != nil {
 			if number(bundle["renderedAt"]) > number(rt.VMImages["observedAt"]) || !adminapi.HeldRebuildGuest(root, rt, rel.Payload, d.now().UnixMilli()) {
-				return errors.New("waiting for a verified held candidate")
+				return convergenceWait("waiting for a verified held candidate")
 			}
 			return tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision})
 		}
@@ -876,11 +909,11 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if initialBoot && rt.VMInstance["firstOperatorHome"] != nil && rt.VM["provisioningModel"] == "SPOT" {
 			boot := number(rt.VM["startedAt"])
 			if boot <= 0 || number(rt.Heartbeat["startedAt"]) < boot || number(rt.Heartbeat["lastHeartbeatAt"]) < boot {
-				return errors.New("waiting for current first Spot heartbeat")
+				return convergenceWait("waiting for current first Spot heartbeat")
 			}
 		}
 		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), "") {
-			return errors.New("waiting for first guest boot proof")
+			return convergenceWait("waiting for first guest boot proof")
 		}
 		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 			return err

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/classpolicy"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
@@ -38,14 +39,13 @@ import (
 )
 
 const (
-	gatewayOwnerReleaseWait      = 4 * time.Minute
-	gatewayOwnerPollInterval     = 5 * time.Second
-	procRootPath                 = "/proc"
-	deletedLinkSuffix            = " (deleted)"
-	unmatchedRouteAgentID        = "octogee-unmatched-route"
-	safeDefaultAgentID           = "octogee-unmatched-route"
-	prelaunchPolicyDefaultScript = "/octogee/gateway/apply-gateway-class-policy.mjs"
-	builderStoreMigrationFile    = ".builder-store-migration.json"
+	gatewayOwnerReleaseWait   = 4 * time.Minute
+	gatewayOwnerPollInterval  = 5 * time.Second
+	procRootPath              = "/proc"
+	deletedLinkSuffix         = " (deleted)"
+	unmatchedRouteAgentID     = "octogee-unmatched-route"
+	safeDefaultAgentID        = "octogee-unmatched-route"
+	builderStoreMigrationFile = ".builder-store-migration.json"
 )
 
 var (
@@ -1307,27 +1307,14 @@ func prepareIsolatedPrelaunchConfig(ctx context.Context, openclawDir, slug strin
 		return err
 	}
 
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	policyScript := prelaunchPolicyDefaultScript
-	if override := strings.TrimSpace(env["GATEWAY_CLASS_POLICY_PATH"]); override != "" {
-		policyScript = override
-	}
 	policyEnv := maps.Clone(env)
 	policyEnv["GATEWAY_CLASS"] = "isolated"
 	policyEnv["OPENCLAW_DIR"] = openclawDir
-	policyCmd := exec.CommandContext(ctx, nodeBin, policyScript, tmpCfgPath)
-	policyCmd.Env = envSliceFromMap(policyEnv)
-	var pStderr bytes.Buffer
-	policyCmd.Stderr = &pStderr
-	if err := policyCmd.Run(); err != nil {
-		msg := strings.TrimSpace(pStderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return fmt.Errorf("Gateway class policy failed: %s", msg)
+	if _, err := classpolicy.Apply(ctx, classpolicy.Options{
+		ConfigPath: tmpCfgPath,
+		LookupEnv:  envLookupMap(policyEnv),
+	}); err != nil {
+		return fmt.Errorf("Gateway class policy failed: %s", err.Error())
 	}
 	appliedBytes, err := os.ReadFile(tmpCfgPath)
 	if err != nil {

@@ -97,3 +97,84 @@ func TestTenantEnforcementAdmitsConfiguredSlugThroughBootstrapGate(t *testing.T)
 		})
 	}
 }
+
+func TestConfiguredBootstrapWarmPodBinding(t *testing.T) {
+	const warmPod = "octogee-warm-slot42"
+	const warmUID = "warm-uid-42"
+
+	cases := []struct {
+		name     string
+		podName  string
+		podUID   string
+		writer   map[string]any
+		expected bool
+	}{
+		{
+			name:     "claimed warm pod matching name and uid",
+			podName:  warmPod,
+			podUID:   warmUID,
+			writer:   map[string]any{"podName": warmPod, "podUid": warmUID},
+			expected: true,
+		},
+		{
+			name:     "claimed warm pod matching name with empty caller uid rejected",
+			podName:  warmPod,
+			podUID:   "",
+			writer:   map[string]any{"podName": warmPod, "podUid": warmUID},
+			expected: false,
+		},
+		{
+			name:     "claimed warm pod with empty recorded writer uid rejected",
+			podName:  warmPod,
+			podUID:   warmUID,
+			writer:   map[string]any{"podName": warmPod},
+			expected: false,
+		},
+		{
+			name:     "claimed warm pod uid mismatch rejected",
+			podName:  warmPod,
+			podUID:   "warm-uid-other",
+			writer:   map[string]any{"podName": warmPod, "podUid": warmUID},
+			expected: false,
+		},
+		{
+			name:     "excluded warm pod rejected",
+			podName:  warmPod,
+			podUID:   warmUID,
+			writer:   map[string]any{"podName": warmPod, "podUid": warmUID, "exclusion": map[string]any{"method": "terminal-pod"}},
+			expected: false,
+		},
+		{
+			name:     "unbound warm pod name rejected",
+			podName:  "octogee-warm-unclaimed",
+			podUID:   warmUID,
+			writer:   map[string]any{"podName": warmPod, "podUid": warmUID},
+			expected: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := configuredGatewayRoot(func(r *platformstate.GatewayRoot) {
+				r.EphemeralWriter = tc.writer
+			})
+			store := &mockTenantStore{roots: map[string]*platformstate.GatewayRoot{"walter": root}}
+			admitted := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+			})
+			h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: store}, admitted)
+			req := httptest.NewRequest(http.MethodPost, "/internal/gitea/http-token", strings.NewReader(`{"slug":"alice"}`))
+			req.Header.Set("Content-Type", "application/json")
+			bound := BoundTenant{Kind: "gateway", GatewayID: "walter", PodName: tc.podName, PodUID: tc.podUID}
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, req.WithContext(WithBoundTenant(req.Context(), bound)))
+			want := http.StatusForbidden
+			if tc.expected {
+				want = http.StatusOK
+			}
+			if res.Code != want {
+				t.Errorf("status = %d, want %d: %s", res.Code, want, res.Body.String())
+			}
+		})
+	}
+}

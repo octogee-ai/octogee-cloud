@@ -133,7 +133,7 @@ func retirementProof(u platformstate.PlatformUserRecord, vm retirementRecord, ta
 	image := retirementObject(disk, "bootImage")
 	prev := retirementObject(image, "sourceComputer")
 	p.ImageID, p.ImageName, p.Project, p.ImageOperation = retirementText(image, "id"), retirementText(image, "name"), retirementText(image, "project"), retirementText(image, "operationId")
-	if !instanceNumber.MatchString(p.ImageID) || p.ImageName == "" || p.Project == "" || p.ImageOperation == "" || image["homeAdmission"] != true || image["homeId"] != r["homeDiskId"] || prev["name"] != p.Name || prev["zone"] != p.Zone || prev["gatewayId"] != r["sourceGatewayId"] && prev["gatewayId"] != target || !instanceNumber.MatchString(retirementText(prev, "instanceId")) {
+	if !instanceNumber.MatchString(p.ImageID) || p.ImageName == "" || p.Project == "" || p.ImageOperation == "" || image["homeAdmission"] != true || image["homeId"] != r["homeDiskId"] || prev["name"] != p.Name || prev["zone"] != p.Zone || retirementText(prev, "gatewayId") == "" || !instanceNumber.MatchString(retirementText(prev, "instanceId")) {
 		return nil, errRetirement
 	}
 	hasReceipt := false
@@ -152,6 +152,8 @@ func retirementProof(u platformstate.PlatformUserRecord, vm retirementRecord, ta
 		}
 		return p, nil
 	}
+	// A start that failed elsewhere leaves the returned computer labelled with
+	// that gateway. The instance or the carried receipt still identifies it.
 	if hasReceipt || prev["instanceId"] == r["instanceId"] {
 		return p, nil
 	}
@@ -250,7 +252,7 @@ func ReadSchedulerRetirement(ctx context.Context, tx *platformstate.Store, u pla
 	if err != nil {
 		return nil, err
 	}
-	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != u.UID || u.Slug == nil || rt.VMInstance["builderSlug"] != *u.Slug || retirementTime(rt.VMInstance, "replicas") != 1 || rt.VMStopOnPark != nil {
+	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || u.Slug == nil || !rt.VMOwnedBy(u.UID, *u.Slug) || retirementTime(rt.VMInstance, "replicas") != 1 || rt.VMStopOnPark != nil {
 		return nil, errRetirement
 	}
 	return readRetirementHistory(ctx, tx, u, rt.VM, target, now)

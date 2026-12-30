@@ -48,6 +48,13 @@ func (d *deploymentReconciler) closingComputer(ctx context.Context, id string) (
 	return &closingComputer{root: *root, live: live}, nil
 }
 
+// closingPod reports the owner's own pod with an ephemeral home. Its supervisor
+// unmounts nobody who is still mounted, so its retirement shuts the writer out.
+func (d *deploymentReconciler) closingPod(ctx context.Context, id, uid string) (bool, error) {
+	root, err := d.store.Gateways.GetRoot(ctx, id)
+	return root != nil && root.GatewayClass == "isolated" && value(root.OwnerUID) == uid && root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil, err
+}
+
 func ownComputer(live *platformstate.FleetRegistryRecord) bool {
 	return live != nil && value(live.Runtime) == "gce-vm" &&
 		(live.VMHome["durableRebuildCandidate"] == nil || nestedMap(live.VMHome, "durableRebuildCandidate")["phase"] == "promoted")

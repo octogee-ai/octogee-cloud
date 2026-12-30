@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -21,25 +21,20 @@ const (
 	ContainerRoleLabel                       = "ai.octogee.role"
 	UserSlugLabel                            = "ai.octogee.builder-slug"
 	HomeRestoreLabel                         = "ai.octogee.home-restore"
-	EdgeUID                                  = 998
-	EdgeGID                                  = 998
-	GatewayUID                               = 999
-	GatewayGID                               = 999
 	DesktopUID                               = 1000
 	DesktopGID                               = 1000
-	SharedVolumeGID                          = 1999
-	SharedThreeWayVolumeGID                  = 1998
-	EdgeRuntimeUID                           = "998:998"
-	GatewayRuntimeUID                        = "999:999"
-	DesktopRuntimeUID                        = "1000:1000"
-	RuntimeUID                               = DesktopRuntimeUID
+	RuntimeUID                               = "1000:1000"
+	EdgeUID                                  = 998
+	EdgeGID                                  = 60998
+	EdgeRuntimeUID                           = "998:60998"
+	EdgeViewRoot                             = "/run/octogee-edge-view"
+	EdgeContainer                            = "gateway-edge"
 	ServiceRestartPolicy                     = "on-failure"
 	TokenFile                                = "token"
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
-	HostEdgeDesktopControlSecretDir          = "/run/octogee-desktop-control-edge"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
-	GatewayMirroredDesktopAuthDir            = "/run/octogee/gateway-openclaw-vnc"
+	HostSudoGrantSocketDir                   = "/run/octogee-stepup"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
 	olderPlatformOwnerEnv                    = "GATEWAY_OWNER_UID"
 	x11ShmBytes                        int64 = 256 * 1024 * 1024
@@ -77,7 +72,6 @@ type DockerHostConfig struct {
 	PidMode       string              `json:"PidMode,omitempty"`
 	Privileged    bool                `json:"Privileged,omitempty"`
 	CapDrop       *[]string           `json:"CapDrop,omitempty"`
-	GroupAdd      []string            `json:"GroupAdd,omitempty"`
 	SecurityOpt   *[]string           `json:"SecurityOpt,omitempty"`
 	Binds         *[]string           `json:"Binds,omitempty"`
 	Mounts        []DockerMount       `json:"Mounts,omitempty"`
@@ -101,17 +95,37 @@ type DockerContainerConfig struct {
 type DockerContainerSpec struct {
 	Name   string
 	Config DockerContainerConfig
+	// Views are the folders this container reaches through the edge's mapped view.
+	Views []EdgeView
 }
+
+// EdgeView shows a folder of the person's user to the edge's user as its own.
+// Source is a host path, or the name of a Docker volume when Volume is set.
+// EdgeView is one mapped view. With Sub it shows that folder of Source, which
+// the helper pins inside the view named Parent.
+type EdgeView struct {
+	Name   string
+	Source string
+	Volume bool
+	Sub    string
+	Parent string
+}
+
+var edgeViewSubPath = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)
 
 type BundlePlan struct {
 	Init     *DockerContainerSpec
 	Services []DockerContainerSpec
+	EdgeUser bool
 }
 
 type PlanContext struct {
 	StateRoot   string
 	InstanceID  string
 	DesktopAuth bool
+	// EdgeUser runs the edge as its own user. The gateway and the desktop run
+	// model-driven code as the person's user, and the edge holds the credentials.
+	EdgeUser bool
 }
 
 func homeRestoreVersion(bundle *GatewayVmRuntimeBundle) string {
@@ -391,12 +405,17 @@ type containerSpecHashInput struct {
 	Entrypoint      *[]string        `json:"Entrypoint,omitempty"`
 	Cmd             *[]string        `json:"Cmd,omitempty"`
 	HostConfig      DockerHostConfig `json:"HostConfig"`
+	Namespace       string           `json:"namespace,omitempty"`
 	BuilderSlug     string           `json:"builderSlug,omitempty"`
 	HomeRestore     string           `json:"homeRestore,omitempty"`
 	OpenShellPolicy string           `json:"openshellPolicy,omitempty"`
 }
 
 func ContainerSpecVersion(config DockerContainerConfig) string {
+	var namespace string
+	if config.Labels[ContainerRoleLabel] == JournalForwardRole {
+		namespace = config.Labels[NamespaceLabel]
+	}
 	payload := containerSpecHashInput{
 		Image:           config.Image,
 		User:            config.User,
@@ -405,6 +424,7 @@ func ContainerSpecVersion(config DockerContainerConfig) string {
 		Entrypoint:      config.Entrypoint,
 		Cmd:             config.Cmd,
 		HostConfig:      config.HostConfig,
+		Namespace:       namespace,
 		BuilderSlug:     config.Labels[UserSlugLabel],
 		HomeRestore:     config.Labels[HomeRestoreLabel],
 		OpenShellPolicy: config.Labels[OpenShellPolicyLabel],
@@ -459,12 +479,126 @@ func containerBinds(
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
 	}
 	if edgeService {
-		binds = append(binds, HostEdgeDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
+		binds = append(binds,
+			HostDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro",
+			HostSudoGrantSocketDir+":"+HostSudoGrantSocketDir+":ro",
+		)
 	}
 	if desktopService {
 		binds = append(binds, GatewayDesktopRuntimeDir+":"+GatewayDesktopRuntimeDir, "/tmp/.X11-unix:/tmp/.X11-unix:ro")
 	}
 	return binds, nil
+}
+
+// edgeOwnsVolume reports whether a folder is used by the edge alone, so that it
+// can belong to the edge's user on disk.
+func edgeOwnsVolume(bundle *GatewayVmRuntimeBundle, volume GatewayVmRuntimeVolume) bool {
+	if volume.Kind != "emptyDir" {
+		return false
+	}
+	users := make([]GatewayVmRuntimeContainer, 0, len(bundle.Containers)+1)
+	if bundle.Init != nil {
+		users = append(users, *bundle.Init)
+	}
+	users = append(users, bundle.Containers...)
+	edge := false
+	for _, c := range users {
+		for _, m := range c.Mounts {
+			if m.Volume != volume.Name {
+				continue
+			}
+			if c.Name != EdgeContainer {
+				return false
+			}
+			edge = true
+		}
+	}
+	return edge
+}
+
+// edgeUserMounts gives the edge every folder it shares through a mapped view.
+// The files stay with the person's user on disk, so the owner-only files that
+// the gateway and the edge write for each other keep working unchanged.
+func edgeUserMounts(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntimeContainer, ctx PlanContext) ([]string, []DockerMount, []EdgeView, error) {
+	binds := []string{}
+	var mounts []DockerMount
+	var views []EdgeView
+	seen := make(map[string]bool)
+	for _, mount := range container.Mounts {
+		vol, err := VolumeByName(bundle, mount.Volume)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		sub := ""
+		if mount.SubPath != nil && *mount.SubPath != "" {
+			sub = "/" + *mount.SubPath
+		}
+		if edgeOwnsVolume(bundle, vol) {
+			suffix := ""
+			if mount.ReadOnly {
+				suffix = ":ro"
+			}
+			hostPath, err := VolumeHostPath(ctx.StateRoot, vol)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			binds = append(binds, hostPath+sub+":"+mount.MountPath+suffix)
+			continue
+		}
+		if !seen[vol.Name] {
+			seen[vol.Name] = true
+			view := EdgeView{Name: vol.Name}
+			if vol.Kind == "ephemeral" {
+				owner, err := ScratchOwner(bundle, ctx.InstanceID, vol.Name)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if view.Source, err = ScratchVolumeName(owner, vol.Name); err != nil {
+					return nil, nil, nil, err
+				}
+				view.Volume = true
+			} else if view.Source, err = VolumeHostPath(ctx.StateRoot, vol); err != nil {
+				return nil, nil, nil, err
+			}
+			views = append(views, view)
+		}
+		name := vol.Name
+		if sub != "" {
+			// Docker follows a link in a bind's source on the host. A folder the
+			// person's user can replace is therefore mounted as a view of its own.
+			if !edgeViewSubPath.MatchString(*mount.SubPath) {
+				return nil, nil, nil, fmt.Errorf("unsupported subPath %q for the edge's view of %s", *mount.SubPath, vol.Name)
+			}
+			name += "." + strings.ReplaceAll(*mount.SubPath, "/", ".")
+			if !seen[name] {
+				seen[name] = true
+				root := views[slices.IndexFunc(views, func(v EdgeView) bool { return v.Name == vol.Name })]
+				views = append(views, EdgeView{Name: name, Source: root.Source, Volume: root.Volume, Sub: *mount.SubPath, Parent: vol.Name})
+			}
+		}
+		mounts = append(mounts, DockerMount{Type: "bind", Source: EdgeViewRoot + "/" + name, Target: mount.MountPath, ReadOnly: mount.ReadOnly})
+	}
+	// The sudo grant socket is root's and open to every user, so it needs no view.
+	binds = append(binds, HostSudoGrantSocketDir+":"+HostSudoGrantSocketDir+":ro")
+	const control = "desktop-control"
+	views = append(views, EdgeView{Name: control, Source: HostDesktopControlSecretDir})
+	mounts = append(mounts, DockerMount{Type: "bind", Source: EdgeViewRoot + "/" + control, Target: GatewayEdgeDesktopControlSecretDir, ReadOnly: true})
+	return binds, mounts, views, nil
+}
+
+// The edge's image knows only the person's user, whose home Docker used to set.
+func edgeUserEnv(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntimeContainer, env []string) []string {
+	if _, set := container.Env["HOME"]; set {
+		return env
+	}
+	for _, mount := range container.Mounts {
+		if mount.Volume == HomeVolumeName {
+			env = append(env, "HOME="+mount.MountPath)
+			sort.Strings(env)
+			break
+		}
+	}
+	return env
 }
 
 func containerLabels(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntimeContainer, role string) (map[string]string, error) {
@@ -495,23 +629,12 @@ func containerLabels(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntime
 	return labels, nil
 }
 
-func bundleSharesNonX11Documents(bundle *GatewayVmRuntimeBundle) bool {
-	if bundle == nil || (bundle.Desktop != nil && *bundle.Desktop == "x11") {
-		return false
-	}
-	for _, c := range bundle.Containers {
-		if c.Name == "gateway" {
-			return true
-		}
-	}
-	return false
-}
-
 func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeContainer, ctx PlanContext, role string) (DockerContainerSpec, error) {
 	desktopService := role == "service" && container.Name == GatewayDesktopNodeContainer
 	gatewayService := role == "service" && container.Name == "gateway"
-	edgeService := role == "service" && container.Name == "gateway-edge"
+	edgeService := role == "service" && container.Name == EdgeContainer
 	x11Gateway := gatewayService && bundle.Desktop != nil && *bundle.Desktop == "x11"
+	edgeUser := edgeService && ctx.EdgeUser
 
 	bound := container
 	if x11Gateway {
@@ -524,7 +647,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if gatewayService && ctx.DesktopAuth && !x11Gateway {
 		mounts = append(mounts, DockerMount{
 			Type:     "bind",
-			Source:   GatewayMirroredDesktopAuthDir,
+			Source:   GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc",
 			Target:   GatewayHostDesktopAuthDir,
 			ReadOnly: true,
 		})
@@ -536,6 +659,15 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	binds, err := containerBinds(bundle, &bound, ctx, desktopService, gatewayService, edgeService, x11Gateway)
 	if err != nil {
 		return DockerContainerSpec{}, err
+	}
+	user := RuntimeUID
+	var views []EdgeView
+	if edgeUser {
+		user = EdgeRuntimeUID
+		if binds, mounts, views, err = edgeUserMounts(bundle, &bound, ctx); err != nil {
+			return DockerContainerSpec{}, err
+		}
+		envSlice = edgeUserEnv(bundle, &bound, envSlice)
 	}
 	logged, err := LoggedLabelsFor(bundle)
 	if err != nil {
@@ -556,16 +688,10 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		v := x11ShmBytes
 		shmSize = &v
 	}
+	// The computer tool lists only windows whose process it can see.
 	pidMode := ""
-	initX11 := role == "init" && bundle.Desktop != nil && *bundle.Desktop == "x11"
-	user := GatewayRuntimeUID
-	switch {
-	case edgeService:
-		user = EdgeRuntimeUID
-	case desktopService, x11Gateway, initX11:
-		user = DesktopRuntimeUID
-	case gatewayService, role == "init":
-		user = GatewayRuntimeUID
+	if desktopService {
+		pidMode = "host"
 	}
 	hostAliasesKeys := make([]string, 0, len(bundle.HostAliases))
 	for host := range bundle.HostAliases {
@@ -580,29 +706,6 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if role == "service" {
 		restartName = ServiceRestartPolicy
 	}
-	groupSet := make(map[int]bool)
-	if (gatewayService || desktopService) && bundleSharesNonX11Documents(bundle) {
-		groupSet[SharedVolumeGID] = true
-	}
-	for _, m := range bound.Mounts {
-		_, gid, _, _ := volumeOwnerIDs(bundle, m.Volume)
-		if gid == SharedVolumeGID || gid == SharedThreeWayVolumeGID {
-			groupSet[gid] = true
-		}
-	}
-	var groupAdd []string
-	if len(groupSet) > 0 {
-		gids := make([]int, 0, len(groupSet))
-		for gid := range groupSet {
-			gids = append(gids, gid)
-		}
-		sort.Ints(gids)
-		groupAdd = make([]string, len(gids))
-		for i, gid := range gids {
-			groupAdd[i] = strconv.Itoa(gid)
-		}
-	}
-
 	config := DockerContainerConfig{
 		Image:      container.Image,
 		User:       user,
@@ -613,7 +716,6 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 			NetworkMode:   "host",
 			PidMode:       pidMode,
 			CapDrop:       &capDrop,
-			GroupAdd:      groupAdd,
 			SecurityOpt:   &secOpts,
 			Binds:         &binds,
 			Mounts:        mounts,
@@ -628,7 +730,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		Labels: labels,
 	}
 	config.Labels[ContainerSpecLabel] = ContainerSpecVersion(config)
-	return DockerContainerSpec{Name: ContainerName(container.Name), Config: config}, nil
+	return DockerContainerSpec{Name: ContainerName(container.Name), Config: config, Views: views}, nil
 }
 
 func SpecVersion(spec DockerContainerSpec) string {
@@ -659,7 +761,7 @@ func PlanBundle(bundle *GatewayVmRuntimeBundle, ctx PlanContext) (BundlePlan, er
 		svc.Config.Labels[InitSpecLabel] = initSpec
 		services[i] = svc
 	}
-	return BundlePlan{Init: initSpecObj, Services: services}, nil
+	return BundlePlan{Init: initSpecObj, Services: services, EdgeUser: ctx.EdgeUser}, nil
 }
 
 func PlanInitSpec(plan BundlePlan) string {

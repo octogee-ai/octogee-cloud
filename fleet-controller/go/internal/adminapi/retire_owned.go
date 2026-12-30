@@ -108,7 +108,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	if e != nil {
 		return nil, e
 	}
-	if root == nil || ptrStringValue(root.OwnerUID) != q.uid || ptrStringValue(root.BuilderSlug) != q.slug || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.Allocation.ClaimedByUID != q.uid || root.Allocation.Generation != q.generation || q.id != "" && root.Allocation.LeaseID != q.id {
+	if root == nil || ptrStringValue(root.OwnerUID) != q.uid || ptrStringValue(root.BuilderSlug) != q.slug || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.Generation != q.generation || q.id != "" && root.Allocation.LeaseID != q.id {
 		return block(fmt.Sprintf("gateway %s no longer matches isolated allocation for %s", q.target, q.uid))
 	}
 	id := q.retirementID()
@@ -221,7 +221,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		}
 	}
 	options := map[string]any{"uid": q.uid, "userSlug": q.slug, "reason": q.reason}
-	if err := claimRetirement(ctx, tx, root, id, placementActor, now, options, dry); err != nil {
+	if err := claimRetirement(ctx, tx, root, id, placementActor, now, options, dry, ""); err != nil {
 		if _, ok := err.(retirementRefusal); ok {
 			return block(err.Error())
 		}
@@ -234,7 +234,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 // completed for its current allocation, with no pod left.
 func RecoveredWithoutWorkload(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) (bool, error) {
 	a := root.Allocation
-	if a == nil || a.Generation < 1 || a.LeaseID == "" || a.ClaimedByUID == "" || a.ClaimedByUID != ptrStringValue(root.OwnerUID) {
+	if a == nil {
 		return false, nil
 	}
 	rec, err := tx.Journal.GetRecoveryReceipt(ctx, leaseCommand{target: root.GatewayID, generation: a.Generation}.canonical("recover"))
@@ -243,7 +243,7 @@ func RecoveredWithoutWorkload(ctx context.Context, tx *platformstate.Store, root
 	}
 	in, _ := rec["input"].(map[string]any)
 	proof, _ := rec["recovery_receipt"].(map[string]any)
-	return rec["kind"] == "recover-unreachable-disposable" && rec["status"] == "succeeded" && in["uid"] == a.ClaimedByUID && in["gatewayId"] == root.GatewayID && in["leaseId"] == a.LeaseID &&
+	return rec["kind"] == "recover-unreachable-disposable" && rec["status"] == "succeeded" && in["uid"] == *root.OwnerUID && in["gatewayId"] == root.GatewayID && in["leaseId"] == a.LeaseID &&
 		rollbackNumber(in["generation"]) == int64(a.Generation) && rollbackNumber(proof["schemaVersion"]) == 1 && rollbackNumber(proof["pods"]) == 0, nil
 }
 

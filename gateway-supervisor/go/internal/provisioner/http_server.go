@@ -30,6 +30,7 @@ type ServerOptions struct {
 	GatewayID          string
 	Version            string
 	OpenClawVersion    string
+	OpenClawVersionFn  func() string
 	OpenClawDir        string
 	PublicKey          string
 	InternalServiceKey string
@@ -322,12 +323,18 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			migrating = []string{}
 		}
 		configured := configuredUserReport(opts.OpenClawDir, opts.GatewayID)
+		ocVersion := opts.OpenClawVersion
+		if opts.OpenClawVersionFn != nil {
+			if live := strings.TrimSpace(opts.OpenClawVersionFn()); live != "" {
+				ocVersion = live
+			}
+		}
 		resp := map[string]any{
 			"status":            rtStatus,
 			"gatewayId":         opts.GatewayID,
 			"podUid":            podUID,
 			"version":           opts.Version,
-			"openclawVersion":   opts.OpenClawVersion,
+			"openclawVersion":   ocVersion,
 			"startedAt":         startedAt,
 			"customers":         users,
 			"migratingIn":       migrating,
@@ -466,6 +473,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey, opts.SubscriptionCall)
 	mountProfileSync(mux, opts.InternalServiceKey, opts.SyncProfiles)
 	mountSleepLifecycleRoutes(mux, opts, lookup, probeHealthz, logFn)
+	mountArchiveHomeRoute(mux, opts, lookup, logFn)
 	return mux
 }
 

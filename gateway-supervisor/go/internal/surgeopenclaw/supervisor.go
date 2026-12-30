@@ -1343,14 +1343,6 @@ func PrepareConfiguredIsolatedTarget(
 	if supervisorBin == "" {
 		supervisorBin = "/usr/local/bin/octogee-supervisor"
 	}
-	policy := env["GATEWAY_CLASS_POLICY_PATH"]
-	if policy == "" {
-		policy = "/octogee/gateway/apply-gateway-class-policy.mjs"
-	}
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
 	userEnv := make(map[string]string, len(env)+1)
 	for k, v := range env {
 		userEnv[k] = v
@@ -1360,7 +1352,7 @@ func PrepareConfiguredIsolatedTarget(
 	if err := run(ctx, supervisorBin, []string{"pre-boot-config"}, userEnv); err != nil {
 		return err
 	}
-	if err := run(ctx, nodeBin, []string{policy}, userEnv); err != nil {
+	if err := run(ctx, supervisorBin, []string{"apply-gateway-class-policy"}, userEnv); err != nil {
 		return err
 	}
 	if err := run(ctx, supervisorBin, []string{"ensure-configured-agent-runtime-dirs"}, userEnv); err != nil {

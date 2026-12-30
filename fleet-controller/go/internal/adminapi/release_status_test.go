@@ -40,6 +40,24 @@ func TestReleaseStatusObservations(t *testing.T) {
 			r.ImageProfile = "isolated"
 		}},
 		{"bad override", "invalid-root", func(r *root, _ *runtime, _ map[string]string) { r.BuilderAccess = map[string]any{"unknown": true} }},
+		{"revision as gateway ID", "invalid-root", func(r *root, _ *runtime, _ map[string]string) { r.GatewayID = "shared-a-r2" }},
+		{"own service account", "converged", func(r *root, _ *runtime, _ map[string]string) {
+			name := "octogee-gw-shared-a"
+			r.ServiceAccountName = &name
+		}},
+		{"custom service account", "converged", func(r *root, _ *runtime, _ map[string]string) {
+			name := "custom-operator"
+			r.ServiceAccountName = &name
+		}},
+		{"service account of another gateway", "invalid-root", func(r *root, _ *runtime, _ map[string]string) {
+			name := "octogee-gw-shared-b"
+			r.ServiceAccountName = &name
+		}},
+		{"service account of the platform", "invalid-root", func(r *root, _ *runtime, _ map[string]string) { name := "octogee-api"; r.ServiceAccountName = &name }},
+		{"malformed service account", "invalid-root", func(r *root, _ *runtime, _ map[string]string) { name := "invalid_name"; r.ServiceAccountName = &name }},
+		{"negative spend limit", "invalid-root", func(r *root, _ *runtime, _ map[string]string) {
+			r.ModelBrokerLimits = map[string]any{"spendWeekUsd": -1.0}
+		}},
 		{"allowPasswordlessSudo bool", "converged", func(r *root, _ *runtime, _ map[string]string) {
 			r.BuilderAccess = map[string]any{"allowPasswordlessSudo": true}
 		}},

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -224,14 +225,26 @@ func main() {
 	defer pool.Close()
 
 	var encryptor secretstore.Encryptor
+	prevRootKey := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY_PREVIOUS", "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS")
 	if keyName := firstNonEmptyEnv("OCTOGEE_KMS_KEY_NAME"); keyName != "" {
-		encryptor, err = secretstore.NewCloudKMSEncryptor(keyName)
+		var fallbackEnc secretstore.Encryptor
+		if rootKey := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY", "SECRET_STORE_ROOT_KEY"); rootKey != "" {
+			fallbackEnc, err = secretstore.NewRootKeyEncryptor(rootKey, prevRootKey)
+		}
+		if err == nil {
+			encryptor, err = secretstore.NewCloudKMSEncryptorWithOptions(keyName, secretstore.CloudKMSOptions{
+				Fallback: fallbackEnc,
+			})
+		}
 	} else if key := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY", "SECRET_STORE_ROOT_KEY"); key != "" {
-		encryptor, err = secretstore.NewRootKeyEncryptor(key, firstNonEmptyEnv("ENCRYPTION_ROOT_KEY_PREVIOUS", "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
+		encryptor, err = secretstore.NewRootKeyEncryptor(key, prevRootKey)
 	}
 	if err != nil {
 		logger.Error("Failed to initialize credential encryptor", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
+	}
+	if closer, ok := encryptor.(io.Closer); ok {
+		defer closer.Close()
 	}
 	store := platformstate.NewStore(platformstate.StoreOptions{
 		Pool:      pool,
@@ -313,7 +326,12 @@ func main() {
 	}
 	var vm *middleware.GCEIdentityReviewerOptions
 	if vmConfig != nil {
-		vm = &middleware.GCEIdentityReviewerOptions{ProjectID: vmConfig.ProjectID, ServiceAccountEmail: vmConfig.ServiceAccountEmail, Namespace: namespace}
+		vm = &middleware.GCEIdentityReviewerOptions{
+			ProjectID:            vmConfig.ProjectID,
+			ServiceAccountEmail:  vmConfig.ServiceAccountEmail,
+			Namespace:            namespace,
+			DisableSidecarBroker: middleware.RejectGCESidecarBrokerFromEnv(os.Getenv),
+		}
 	}
 	reviewers := middleware.NewGatewayIdentityReviewers(k8sauth.KubernetesTokenReviewerOptions{
 		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
@@ -692,7 +710,7 @@ func main() {
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		WebLedger:           ledger,
 		WorkspaceAccess:     brokers.WorkspaceAccess{Runtime: runtimeDeps},
-		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
+		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, Product: productModelAccess, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,

@@ -136,6 +136,7 @@ func NewServer(opts ServerOptions) *Router {
 	return NewRouter(RouterOptions{
 		Namespace:              gatewayNamespace,
 		Log:                    opts.Log,
+		Warn:                   opts.Warn,
 		TargetOriginForGateway: GatewayTargetOrigin(gatewayNamespace, edgePort, resolveVMOrigin),
 		UpstreamConnectTimeout: opts.UpstreamConnectTimeout,
 		UpstreamIdleTimeout:    opts.UpstreamIdleTimeout,

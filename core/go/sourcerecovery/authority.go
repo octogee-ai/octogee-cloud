@@ -210,14 +210,9 @@ func CaptureFor(ctx context.Context, tx *platformstate.Store, r *platformstate.G
 			return a, ErrConflict
 		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running"})
-	if err != nil {
-		return
+	busy, err := tx.MigrationTasks.InFlight(ctx, &gw, nil)
+	if busy {
+		return a, ErrConflict
 	}
-	for _, task := range tasks {
-		if task.SourceGatewayID == gw || task.TargetGatewayID == gw {
-			return a, ErrConflict
-		}
-	}
-	return a, nil
+	return a, err
 }

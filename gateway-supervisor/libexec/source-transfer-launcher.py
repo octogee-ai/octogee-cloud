@@ -21,6 +21,10 @@ AOT_ADDRESS_SPACE = 16384 * MIB
 CURRENT_PHASE = 'admission'
 
 
+class Interrupted(BaseException):
+    pass
+
+
 def is_aot_openclaw(path=OPENCLAW):
     resolved = os.path.realpath(path)
     if resolved.startswith('/opt/openclaw-aot/'):
@@ -162,7 +166,7 @@ def run_child(argv, env, scratch, output, deadline, address_space=1536 * MIB):
 
 def install_signal_handlers():
     def interrupted(_signum, _frame):
-        raise InterruptedError('transfer interrupted')
+        raise Interrupted('transfer interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGALRM, interrupted)

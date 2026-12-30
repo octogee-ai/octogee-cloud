@@ -17,7 +17,7 @@ func TestPostgresStoreRightsChangesWaitForEachOther(t *testing.T) {
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
-	catalog, err := migration.LoadCatalog("../../../../core/src/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog("../../catalogs/agent-store-routines.json")
 	if err != nil {
 		t.Fatal(err)
 	}

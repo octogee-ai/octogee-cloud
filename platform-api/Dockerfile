@@ -7,11 +7,12 @@ ARG TARGETARCH
 WORKDIR /go-src
 COPY core/go/go.mod core/go/go.sum ./core/go/
 COPY platform-api/go/go.mod platform-api/go/go.sum ./platform-api/go/
-RUN cd platform-api/go && go mod download
+RUN --mount=type=cache,target=/go/pkg/mod cd platform-api/go && go mod download
 COPY core/go/ ./core/go/
 COPY platform-api/go/ ./platform-api/go/
 WORKDIR /go-src/platform-api/go
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-api ./cmd/octogee-api
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-api ./cmd/octogee-api
 
 FROM node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS builder
 RUN rm -rf /usr/local/lib/node_modules/npm
@@ -30,7 +31,7 @@ RUN --network=none set -eu; \
     && cp build/Release/better_sqlite3.node /tmp/better_sqlite3.node
 
 FROM node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
-ARG OS_PACKAGE_REFRESH=2026-12-21
+ARG OS_PACKAGE_REFRESH=2026-12-30
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx

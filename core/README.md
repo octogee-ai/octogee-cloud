@@ -1,90 +1,29 @@
-# @octogee/core
+# core
 
-Use this server-side library to work with [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud)
-platform state, chat and Git hosts, or gateway operations. Import the modules
-your service needs. Install [`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared)
-at the same version.
+The Go services of [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud)
+share the packages in [`core/go`](go): platform state, secrets, chat and Git
+hosts, deployment targets and the operator commands. Services use the module
+through a `replace` line in their `go.mod`, so build them from one checkout.
 
-## Upgrading agent-store operators
+The npm packages `@octogee/core` and `@octogee/core-testing` end at version
+0.6.2. See [upgrading to 0.7.0](../shared/README.md#upgrading-to-070) for what
+replaces them.
 
-This release removes the `@octogee/core/agent-store-credentials` subpath.
-That includes its revocation, ownership transfer and custody helpers.
-Check downstream imports before upgrading. Gateway login issuance and
-retirement run in the Go fleet controller.
+## Packages
 
-It also removes the `agent-store-inventory`, `broker-user-snapshot` and
-`platform-state-user-accounts` subpaths. The Go services own those reads.
-
-## Migrating PostgreSQL key rotation
-
-`createPostgresSecretStore` is no longer part of this library. The Go
-services read and write those secrets. The Go operator command owns key
-rotation and returns a JSON report with the `rotated` count.
-
-For an approved rotation, use the selected deployment's `PLATFORM_DB_*`
-settings and `DEPLOYMENT_TARGET_ID`. Supply the current and previous keys
-through `SECRET_STORE_ROOT_KEY` and `SECRET_STORE_PREVIOUS_ROOT_KEY`.
-With the PostgreSQL backend selected, run
-`npm --prefix scripts run rotate-secret-store-key -- --apply` from the
-Cloud repository root. This command writes to the selected database.
-
-## Find a project's Gitea repository
-
-Which repository holds Lin's Garden Planner project if her username differs
-from her workspace slug? Run this in an empty directory with Node.js 24 and
-npm. It uses a sample user record and makes no Git requests.
-
-```bash
-npm init -y
-npm install --save-exact @octogee/core@0.4.3 @octogee/shared@0.4.3
-node --input-type=module <<'JS'
-import { primaryWorkspaceSlug } from '@octogee/core/workspace-slugs';
-import { workspaceGiteaOrg, projectRepoName, giteaUsername } from '@octogee/core/gitea-naming';
-
-const user = { username: 'lin-new', provisioning: { openclaw: { slug: 'lin' } } };
-const slug = primaryWorkspaceSlug(user);
-if (!slug) throw new Error('No workspace slug');
-console.log(`${workspaceGiteaOrg(slug)}/${projectRepoName('garden')}`);
-console.log(giteaUsername(slug));
-JS
-```
-
-The repository path is `lin/garden` and the Gitea username is `ws-lin`.
-`primaryWorkspaceSlug` prefers the provisioned slug and falls back to the
-username when that slug is absent. Use the repository link returned by the
-platform API when presenting a project to an authenticated teammate.
-
-## Choose an import
-
-The following table describes the source tree. Check the `exports` map in
-your installed package for available imports. For in-memory test fixtures,
-see [`@octogee/core-testing`](https://www.npmjs.com/package/@octogee/core-testing).
-
-| Area | Modules | What it is |
-| --- | --- | --- |
-| Platform state | `platform-state/`, `platform-state/postgres/` | `PlatformStateStore`: users, gateways, assignments, operations, the operations journal, schedule and VM approval ledgers, platform configuration, and the single `PostgresWatch` `LISTEN/NOTIFY` multiplexer in PostgreSQL (with schema migrations, including sticky `agentStoreShardId` migration 36) |
-| Secrets | `secret-manager`, `encryptor`, `cloud-kms-encryptor` | Encryption under a root key or Cloud KMS, and the Google Secret Manager `SecretStore` |
-| Chat and git hosts | `channel-host/`, `mattermost/`, `git-host/` | The `ChannelHost` and `GitHost` interfaces, with their Mattermost and Gitea adapters (provisioning itself is owned by `provisioning-service/`) |
-| Identity | `operator-token`, `user-identity-provider` | Signing of audience-bound (`FLEET_OPERATOR_TOKEN_AUDIENCE`) operator-key tokens, and the interface a product implements for user sign-in. The Go fleet controller owns operator sign-in |
-| Admin API | `admin-fleet-router`, `admin-user-router`, `admin-user-directory-router`, `admin-sizing-profile-router`, `admin-shared-pool-router`, `admin-vm-router`, `admin-logs-router` | The Express routers behind the fleet controller's rate-limited `/api/admin` |
-| Agent stores | `agent-store-cells`, `agent-store-*`, `agent-postgres` | Horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750-user least-loaded allocator), per-slot `octogee_shared_<hash>` roles (preserving `legacyPoolRole` only for draining pre-Wave-1 logins), Go fleet controller login limits of 80 connections per Shared login and 40 per isolated login, sharded credential locks, `CREATE ON DATABASE` revocation on retirement/erasure, inventory, recovery and reset |
-| Fleet operations | `user-migration-v2`, `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Single migration engine (`user-migration-v2`, including `<2s` anchor-only Shared-to-Shared fast quiesce), v1 method/path/timestamp-bound HMAC calls (`signFleetHttpRequest` / `verifyFleetHttpRequest` with controller-side 401 legacy retry), gateway releases and restarts |
-| Deployment targets | `deployment-targets.json`, the Go package `core/go/deploymenttarget` | The registry of installs the platform can target, and the Helm values each renders |
-
-## What it talks to
-
-From inside whichever service calls it, code in core reaches:
-
-- PostgreSQL, with `pg`: platform state, the PostgreSQL secret store and the
-  agent stores;
-- Google Secret Manager and Cloud KMS, when the secret store or the encryptor
-  is configured for them;
-- the Mattermost and Gitea APIs, through the host adapters;
-- gateways, through the signed RPC helpers.
+| Area | Packages in `core/go` |
+| --- | --- |
+| Platform state | `platformstate`: users, gateways, assignments, the operations journal, configuration, and the schema migrations |
+| Secrets | `secretstore`: encryption under a root key or Cloud KMS, in PostgreSQL or Google Secret Manager |
+| Chat and Git hosts | `hosts` |
+| Deployment targets | `deploymenttarget`: the installs the platform can target and the Helm values each one renders |
+| Models and usage | `modelcatalog`, `usageledger`, `turncap` |
+| OpenShell | `openshell*` |
+| Operator commands | `cmd/` |
 
 ## Configuration
 
-Core reads its configuration from the calling service's environment.
+The packages read their configuration from the calling service's environment.
 
 | Variable | What it is |
 | --- | --- |
@@ -94,63 +33,29 @@ Core reads its configuration from the calling service's environment.
 | `SECRET_STORE_BACKEND` | `postgres`, the default, or `secret-manager` |
 | `SECRET_STORE_ROOT_KEY`, `SECRET_STORE_PREVIOUS_ROOT_KEY` | The root key the PostgreSQL secret store encrypts under, and the one a rotation moves from |
 
-`src/platform-state/postgres/connection.ts` reads the database variables, and
-the Go package `core/go/secretstore` reads the secret store variables. The platform chart sets them for each service from the
+The platform chart sets them for each service from the
 `platform-state-postgres` Secret and the root key Secret; see
 `charts/octogee/charts/glm-controller/templates/_platform-state.tpl`.
 
-## Develop in the Cloud checkout
+## Rotate the secret store key
 
-Inside the `octogee-cloud` `pnpm@12.23.0` workspace, consumers depend on
-`@octogee/core` with `"workspace:*"` and reference `../core` through TypeScript
-Project References:
-
-```json
-{
-  "dependencies": {
-    "@octogee/core": "workspace:*",
-    "@octogee/shared": "workspace:*"
-  }
-}
-```
-
-```ts
-import { primaryWorkspaceSlug } from "@octogee/core/workspace-slugs";
-```
-
-Resolution uses the `exports` map for NodeNext consumers and `typesVersions` for
-node10 consumers. `@octogee/shared` is a peer dependency, so each consumer
-installs it beside core. Published releases rewrite `workspace:*` to the exact
-release version.
+For an approved rotation, use the selected deployment's `PLATFORM_DB_*`
+settings and `DEPLOYMENT_TARGET_ID`. Supply the current and previous keys
+through `SECRET_STORE_ROOT_KEY` and `SECRET_STORE_PREVIOUS_ROOT_KEY`.
+With the PostgreSQL backend selected, run
+`npm --prefix scripts run rotate-secret-store-key -- --apply` from the
+repository root. This command writes to the selected database and prints a
+JSON report with the `rotated` count.
 
 ## Build and test
 
-From the repository root:
-
 ```bash
-pnpm install --frozen-lockfile
-pnpm run build:libs
-pnpm --filter @octogee/core run typecheck
-pnpm --filter @octogee/core test
+cd core/go
+go vet ./...
+go test -race ./...
 ```
 
-`vitest.config.ts` resolves `@octogee/core/<module>` to `src/`, so the helpers
-from `@octogee/core-testing` and the specs share one copy of core. Specs named
-`*.integration.spec.ts` need PostgreSQL. `node scripts/ci/core-postgres.mjs`
-starts a throwaway PostgreSQL 16 server and runs them; it expects PostgreSQL 16
-and pgvector under `/usr/lib/postgresql/16`, as on the CI runner.
-
-`qualify-agent-store-routines.mjs` checks the agent store routines against an
-OpenClaw checkout and a disposable database.
-
-## Changing core
-
-`dist/` is built locally and in CI via `pnpm run build:libs` (`pnpm --filter @octogee/core build`)
-and is never committed to git. Modules with runtime dependencies declare them
-in `package.json`, pinned in the root `pnpm-lock.yaml`.
-
-## Layout
-
-- `src/<module>.ts`: one file per public package subpath.
-- `src/<module>.spec.ts`: Vitest specs against source.
-- `dist/`: generated `.js` and `.d.ts` output (gitignored, built by `pnpm run build:libs`).
+Tests named `TestPostgres*` skip without `OCTOGEE_TEST_POSTGRES_DSN`.
+`node scripts/ci/core-postgres.mjs --only=go-other` starts a throwaway server
+and runs them. It expects PostgreSQL 16 and pgvector under
+`/usr/lib/postgresql/16`, as on the CI runner.

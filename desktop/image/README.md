@@ -121,8 +121,8 @@ An SSH key alone does not give root. A VM in warm standby has no user to
 authorize `sudo`, so it refuses `octo` until an operator sets the instance
 attribute `acceptance-passwordless-sudo=true`, which is how `test.sh` runs its
 root checks. `octo-gateway-agent.service` applies the attribute only while the
-VM has no gateway binding, removes the grant when the attribute is removed or
-a binding arrives, and never changes a sudo mode that the registration agent
+VM has no gateway binding, turns passwordless sudo off again when the attribute
+is removed or a binding arrives, and never changes a sudo mode that the registration agent
 set for a bound gateway. uid 1000 cannot reach the metadata server.
 
 ## Test
@@ -209,7 +209,7 @@ the VM gateway agent writes both from the gateway's bootstrap payload (name,
 agent name and look), rendering the shared character drawing, and
 keeps the stored `note`. Until the agent has written them the control API
 serves the shipped default drawing (`desk/character.svg`, pinned to the shared
-drawing by `scripts/__tests__/desktop-desk-page.spec.ts`) and the default note.
+drawing by `scripts/go/desktop`) and the default note.
 The agent changes the note with `octo-desk note "<text>"` and the style with
 `octo-desktop-style familiar|omarchy` from its gateway container; both reach
 `POST /desk/note` and `POST /style` through gateway-edge's internal VM
@@ -256,16 +256,29 @@ and Chromium actually showing the Desk.
 | `octo-desktop.service` | as `octo`, on the user manager's session bus `/run/user/1000/bus` with AT-SPI running: Hyprland on the `vkms` output at 1440x900, wayvnc, noVNC over websockify, the control API, Chromium with its accessibility tree exposed; everything bound to 127.0.0.1 |
 | `octo-desktop-lifecycle.service` | root-only Unix socket for checkpoint freeze/thaw and restore stop/start of the desktop plus applications in `user@1000.service`; `stop-home` allows a full-home restore only behind a closed restore gate with the desktop, user manager and sshd inactive and no `octo` processes, and `start` refuses while the gate exists, then starts the user manager, `octo-home-migrate` and the desktop in that order, and sshd whether or not they started |
 | `octo-metadata-ssh-keys.service` | installs `octo:` keys from GCE metadata before sshd |
-| `octo-gateway-agent.service` | blocks the metadata server for uid 1000, polls instance metadata until `gateway-id`, `gateway-image`, and `octogee-api-url` are set, then pulls the gateway image with the VM's service account and runs the registration agent (`vm-gateway-agent/`) from that image against the host Docker socket, with the home disk mounted at `/srv/octogee` and no view of the boot disk's `/home/octo`. It wants `octo-home-migrate` without requiring it, so it still restarts after a failed migration; Docker keeps requiring the migration. A new image pull requires at least 16 GiB free on the Docker boot filesystem; an already-cached image can start below that threshold. It restarts the agent only when the metadata server answers with a different binding; while the server is unreachable, as it can be for a while after a resume, it keeps the bound agent and retries. Stopping the agent is bounded at 40 seconds, so a Docker daemon that does not answer cannot hold the restart |
+| `octo-gateway-agent.service` | blocks the metadata server for uid 1000, polls instance metadata until `gateway-id`, `gateway-image`, and `octogee-api-url` are set, then pulls the gateway image with the VM's service account and runs the registration agent (`vm-gateway-agent/`) from that image against the host Docker socket, with the home disk mounted at `/srv/octogee` and no view of the boot disk's `/home/octo`. It wants `octo-home-migrate` without requiring it, so it still restarts after a failed migration; Docker keeps requiring the migration. A new image pull requires at least 16 GiB free on the Docker boot filesystem. When space is short, the script first removes the images that no container uses; an already-cached image can start below that threshold. It restarts the agent only when the metadata server answers with a different binding; while the server is unreachable, as it can be for a while after a resume, it keeps the bound agent and retries. Stopping the agent is bounded at 40 seconds, so a Docker daemon that does not answer cannot hold the restart |
+| `octo-stepup-grant.socket` | Unix socket `/run/octogee-stepup/grant.sock`, which starts the root `octo-stepup-grant.service` on first use; it reports the current sudo state, and records a sudo grant for a token that octogee-api confirms. Every container on the VM runs as `octo`, so the service trusts the token and not the caller |
 | `docker.service` | hosts the gateway and gateway-edge containers the agent manages |
 
 Power: `HandlePowerKey=poweroff`, so a GCE stop completes on the ACPI signal
 instead of waiting for the timeout. `sudo` and the polkit rule
 (`/etc/polkit-1/rules.d/49-octogee-builder.rules`) both ask
-`octo-pam-stepup`, which allows `octo` after a fresh step-up authorization by
-the VM's user, or without one when that user's gateway settings allow
-passwordless sudo. Neither ever raises a password prompt: this is the user's
-own VM and the isolated class is full power.
+`octo-pam-stepup`. It allows `octo` when the user's gateway settings allow
+passwordless sudo, or while a sudo grant is live. Both answers come from files
+only root can write, so no `sudo` command waits for the network. Only root can
+read the grant; the polkit rule runs its check as polkit's own user, so that
+check asks the root service behind `octo-stepup-grant.socket`.
+
+To get a grant, the user signs in again in the app that manages the VM and
+gateway-edge passes the resulting token to `octo-stepup-grant.socket`. The root
+service behind it asks octogee-api whether the token belongs to the VM's user
+and to a sign-in less than 5 minutes old, then writes
+`/run/octogee/sudo-grant.json`. The grant ends 15 minutes after the sign-in and
+covers only that user and gateway. The token is never stored. Without a grant,
+`sudo` never asks for a password: it fails and prints that the VM's user must
+authorize it in the app and run the command again. The polkit rule then leaves
+the decision to the system's own polkit policy.
+
 greetd is masked because this image's desktop service owns the display. The
 runtime-directory dependency prevents logind from mounting over live Wayland
 sockets when the first SSH session opens.
@@ -315,8 +328,8 @@ boot and home disks at rest.
 
 | Input | Where |
 | --- | --- |
-| Omarchy 4.6.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
-| Omarchy `4.6.0-1` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/12/02/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
+| Omarchy 4.6.2 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
+| Omarchy `4.6.2-1` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/12/22/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
 | wlrctl 0.2.2 release archive + sha256 | `../rootfs/usr/share/omarchy/octo-desktop/fetch-wlrctl.sh`; Debian's copy of the upstream release |
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |
@@ -409,17 +422,29 @@ An installation without a pin uses its configured family. Retained disks, checkp
 After acceptance, publish the image by assigning that exact image to the
 `octogee-computer` family of the project the VMs boot from, the
 `imageFamily` in the platform chart's `global.computer.vmSpec`. Existing boot
-disks do not change when a family advances; the fleet controller moves a
-stopped VM to the current image on its next boot. To replace a VM at once,
-call the Admin API's `POST /api/admin/gateways/<gateway-id>/vm/replace`; the
+disks do not change when a family advances, and a stopped VM starts again
+from its own boot disk. A VM gets the current image when it is replaced: call
+the Admin API's `POST /api/admin/gateways/<gateway-id>/vm/replace`; the
 replacement checkpoints the home and restores it onto the new VM. Enlarge a
 boot disk and cold-start the VM to apply the new capacity; a suspended VM does
 not run `octo-grow-root` until a cold boot.
 
+A parked VM whose user is served by a Shared gateway can be rebuilt from its
+home disk, also after a failed update or retirement. Call
+`POST /api/admin/users/<uid>/vm/replace` with
+`{"force": true, "acceptBootDataLoss": true}`. The request ends a background
+update of that VM, powers the VM off, deletes it with its boot disk, keeps the
+home disk and retires the VM's gateway, including a retirement that failed
+earlier. The user's next start creates a gateway and a VM from the current
+image and attaches the home disk. Everything outside the home disk is lost,
+along with whatever a suspended VM held in memory. The request is refused, and
+changes nothing, while a move, restore, reset or erasure of that user is
+unfinished, or while the home still has an archive.
+
 `test.sh --smoke` is the shorter check: boot health and the identities of the
 preloaded images, without the UI or the stop and start. Both forms first
 require the fresh VM to refuse `sudo`, then opt it in with
-`acceptance-passwordless-sudo=true` and wait for the grant.
+`acceptance-passwordless-sudo=true` and wait until it works.
 
 ## Automation
 

@@ -40,7 +40,7 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"publish-agent-retained-unrecognized-store", "publish-agent-retained-unrecognized-auth",
 		"publish-agent-retained-unrecognized-models", "publish-agent-retained-unrecognized-other",
 		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-dir-missing", "publish-agent-retained-held-mismatch",
-		"publish-agent-retained-held-missing",
+		"publish-agent-retained-held-missing", "publish-agent-retained-held-invalid",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
 		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack",

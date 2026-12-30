@@ -116,6 +116,10 @@ func (w *activityWriter) claim(digest string) (fields, error) {
 			}
 		}
 	}
+	return w.claimAt(digest, anchor)
+}
+
+func (w *activityWriter) claimAt(digest, anchor string) (fields, error) {
 	input := fields{"eventKey": w.key, "payloadDigest": digest, "historyAnchorPostId": anchor, "leaseOwner": fmt.Sprintf("%s:%d", w.broker.gatewayID, os.Getpid()), "now": time.Now().UnixMilli(), "leaseMs": 30000}
 	claim, err := w.call("claim", fields{"input": input})
 	if err == leased {

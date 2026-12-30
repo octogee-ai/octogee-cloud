@@ -486,6 +486,16 @@ func (r *JournalRepo) ListLegacyBuilderRetirements(ctx context.Context, uid stri
 	return decodeOperationRows(rows), nil
 }
 
+// ListActiveOperationsForUID includes legacy operations that only recorded input.uid.
+func (r *JournalRepo) ListActiveOperationsForUID(ctx context.Context, uid string) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.activeForUID", `SELECT * FROM $schema.operations
+ WHERE (input_uid = $1 OR input_uid_raw = $1) AND status IN ('pending','running') ORDER BY id`, uid)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
 func (r *JournalRepo) ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	conds := []string{"input_uid = " + params.Add(uid, "text")}
@@ -624,6 +634,10 @@ func (r *JournalRepo) PatchAudit(ctx context.Context, auditID string, patch map[
 		}
 	}
 	return UpdateRecord(ctx, r.session, "journal.audits.patch", RecordTarget{Table: operationAuditsTable, Key: []any{auditID}}, patch, checks)
+}
+
+func (r *JournalRepo) ListUnfinishedAudits(ctx context.Context, kind string) ([]map[string]any, error) {
+	return SelectRecords(ctx, r.session, "journal.audits.listUnfinished", "SELECT * FROM $schema.operation_audits WHERE status = 'in-progress' AND mutation ->> 'kind' = $1::text ORDER BY created_at, id", kind)
 }
 
 func (r *JournalRepo) GetRecoveryReceipt(ctx context.Context, receiptID string) (map[string]any, error) {

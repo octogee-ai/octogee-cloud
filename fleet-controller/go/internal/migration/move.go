@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -33,9 +34,13 @@ type SharedMove struct {
 type moveSession struct {
 	SharedMove
 	MoveState
-	phase   string
-	retired bool
-	stopped *compute.GuestDisks
+	moveEdge
+	wake      *MoveState // pinned source-only recovery while the target sleeps
+	phase     string
+	src, dst  surge.MoveEndpoint
+	snapshot  *platformstate.ScheduleTransfer
+	scheduler string
+	stopped   *compute.GuestDisks
 }
 
 const (
@@ -65,12 +70,9 @@ func (m *moveSession) identity() string {
 	raw, _ := json.Marshal([]any{m.Request, m.SharedMove.Source, target})
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
-func (m *moveSession) handoff() map[string]any {
+func (m *moveSession) handoffAt(phase string) map[string]any {
 	in := m.Request
-	attempt := 1
-	if m.Operation.Attempts != nil {
-		attempt += *m.Operation.Attempts
-	}
+	attempt := 1 + *cmp.Or(m.Operation.Attempts, new(int))
 	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:%d:claim:%d", in.MigrationID, attempt, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
 	if in.ReturnInstance != "" {
 		delete(h, "scheduleTransfer")
@@ -79,85 +81,52 @@ func (m *moveSession) handoff() map[string]any {
 		if ack := m.Operation.SchedulerHandoff["builderAcknowledgment"]; ack != nil {
 			h["builderAcknowledgment"] = ack
 		}
-	} else if m.phase == finalStep || m.phase == verifyDisklessStep || m.phase == cutoverDisklessStep || m.Operation.CutoverCommittedAt != nil {
+	} else if phase == finalStep || phase == verifyDisklessStep || phase == cutoverDisklessStep || m.Operation.CutoverCommittedAt != nil {
 		h["forwardRecovery"] = map[string]any{"schemaVersion": float64(1), "phase": "source-flushed", "sourceEpoch": float64(in.Epoch)}
 	}
 	return h
 }
-func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
-	s, err := readMove(ctx, tx, m.Operation, m.lostDisklessTarget())
+func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) (MoveState, error) {
+	lost := m.lostDisklessTarget()
+	s, err := readMove(ctx, tx, m.Operation, lost)
 	if err != nil {
-		return err
+		return s, err
 	}
 	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || !SameGateway(s.Source, m.MoveState.Source) || !SameGateway(s.Target, m.MoveState.Target) || !reflect.DeepEqual(s.Transfer, m.Transfer) {
-		return errors.New("migration state changed")
+		return s, errors.New("migration state changed")
 	}
 	// Check before starting the copy and on both sides of the pre-drain
 	// while Shared is still serving. A failed restore must not silence it.
 	beforeDrain := m.phase == "" || m.phase == drainStep && s.User.Fences.Migration["phase"] == "waiting"
-	if beforeDrain && s.Assignment.State == "serving" && s.Operation.CutoverCommittedAt == nil {
+	if beforeDrain {
 		if _, err := checkReplayBoundary(ctx, tx, m.Request); err != nil {
-			return err
+			return s, err
 		}
 	}
-	if m.Request.Diskless && !m.lostDisklessTarget() {
+	if m.Request.Diskless && !lost {
 		root, pod := m.disklessPod()
 		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
-			return errDisklessWriter
+			return s, errDisklessWriter
 		}
 	}
 	if m.Request.ReturnInstance != "" && m.Operation.CutoverCommittedAt != nil {
 		if !reflect.DeepEqual(s.User.Home.HomeDisk, m.User.Home.HomeDisk) || !reflect.DeepEqual(s.User.Home.HomeStorage, m.User.Home.HomeStorage) {
-			return errors.New("native return home changed")
+			return s, errors.New("native return home changed")
 		}
 		empty, err := tx.Gateways.IsEmpty(ctx, s.Request.From)
-		if err != nil {
-			return err
-		}
-		if !empty {
-			return errors.New("native source still assigned")
+		if err != nil || !empty {
+			return s, cmp.Or(err, errors.New("native source still assigned"))
 		}
 	}
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
-		drain := m.phase
-		if drain == resumeStep {
-			steps := s.Operation.Steps
-			if len(steps) < 2 {
-				return errors.New("missing deferred source drain")
-			}
-			previous, _ := steps[len(steps)-2].(map[string]any)
-			drain, _ = previous["name"].(string)
-			if previous["status"] != "skipped" || drain != drainStep && drain != stopStep || drain == stopStep && s.Request.ReturnInstance != "" {
-				return errors.New("invalid deferred source drain")
-			}
-		}
-		if s.Transfer != nil || s.Operation.CutoverCommittedAt != nil || s.Operation.SchedulerHandoff["forwardRecovery"] != nil ||
-			drain == drainStep && s.Assignment.State != "serving" || drain == stopStep && s.Assignment.State != "quiescing" {
-			return errors.New("source drain authority changed")
-		}
-		for _, mode := range []string{"keys", "pre"} {
-			if mode == "pre" && s.Request.ReturnInstance != "" {
-				continue
-			}
-			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(s.Request.MigrationID, mode))
-			if err != nil {
-				return err
-			}
-			if !completedTask(task, s.Request) {
-				return errors.New("source drain lost transfer evidence")
-			}
-		}
+		// Run pinned the full handoff to this operation revision. The
+		// transfer tasks have independent revisions and must be reread.
+		return s, s.Request.verifyTransfers(ctx, tx, s.Operation, false)
 	}
-	return nil
+	return s, nil
 }
 func (m *moveSession) check(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := m.CheckPair(ctx, m.MoveState); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.move-check"}, func(tx *platformstate.Store) error { return m.read(ctx, tx) })
+	return m.update(ctx, "migration.move-check", nil)
 }
 
 // Keep the latest 20 complete busy retries. A legacy or unrelated step
@@ -188,179 +157,188 @@ func boundDrainHistory(steps []any) []any {
 	return steps
 }
 
-func (m *moveSession) advance(ctx context.Context, next string, snapshot *platformstate.ScheduleTransfer) error {
+func (m *moveSession) claim(ctx context.Context, tx *platformstate.Store, fields map[string]any, now int64) error {
+	in, op := m.Request, m.Operation
+	if op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil || op.Input["sharedSourceRepairId"] != nil {
+		if m.VerifyRetry == nil {
+			return errors.New("missing Shared retry authority")
+		}
+		if err := m.VerifyRetry(ctx, tx, m.MoveState, now); err != nil {
+			return err
+		}
+	}
+	in.ClaimStartedAt = now
+	m.Request = in
+	fields["startedAt"] = now
+	// The fenced claim consumes any pending readiness backoff.
+	fields["nextAttemptAt"] = platformstate.Clear
+	if op.FirstStartedAt == nil {
+		fields["firstStartedAt"] = now
+	}
+	if m.QueuedRetry {
+		fields["schedulerHandoffReleasedAt"] = platformstate.Clear
+		fields["error"] = platformstate.Clear
+	}
+	fields["status"] = "running"
+	agents := make([]string, len(in.Anchors))
+	for i, anchor := range in.Anchors {
+		agents[i] = anchor.AgentID
+	}
+	out := map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourceEndpoint": m.SharedMove.Source, "sourcePodUid": m.SharedMove.Source.UID}
+	if in.Diskless {
+		root, _ := m.disklessPod()
+		out["disklessWriter"] = disklessPin(root)
+	}
+	if in.ReturnInstance != "" {
+		out["returnInstance"] = in.ReturnInstance
+	}
+	if in.BuilderLease != "" {
+		out["targetPodUid"] = m.SharedMove.Target.UID
+		if m.retirement != nil {
+			out["priorSchedulerDigest"] = m.retirement.digest()
+		}
+	}
+	fields["output"] = out
+	// The broker allows the serving source to converge its activation
+	// manifest during preparation and drain only. Quiescence closes it.
+	return tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "phase": "preparing", "startedAt": now}, m.ExpectedPreparation())
+}
+
+// sourceState writes the assignment and the corresponding user fence together.
+// Resuming a busy source or restoring ingress during wake keeps a preparation
+// fence. Completing rollback clears it.
+func (m *moveSession) sourceState(ctx context.Context, tx *platformstate.Store, next string, now int64) error {
+	in, a := m.Request, m.Assignment
+	state := "serving"
+	var marker any = platformstate.Clear
+	switch next {
+	case drainStep:
+		waiting := maps.Clone(m.User.Fences.Migration)
+		waiting["state"], waiting["phase"] = "preparing", "waiting"
+		marker = waiting
+	case stopStep:
+		state = "quiescing"
+		marker = map[string]any{"state": "moving", "phase": "transferring", "operationId": m.Operation.ID, "startedAt": in.ClaimStartedAt}
+	default:
+		if m.phase != revertStep {
+			return nil
+		}
+	}
+	if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
+		return err
+	}
+	if a.State == state {
+		return nil
+	}
+	return tx.Gateways.PatchAssignment(ctx, in.From, in.UID, map[string]any{"state": state, "updatedByOperationId": m.Operation.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{a.State}})
+}
+
+// Revalidate the endpoints and operation snapshot in the transaction that
+// uses them. A nil callback performs just the read-only check.
+func (m *moveSession) update(ctx context.Context, label string, apply func(*platformstate.Store, MoveState) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
 		return err
 	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.advance"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: label, ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
+		state, err := m.read(ctx, tx)
+		if err == nil && apply != nil {
+			return apply(tx, state)
 		}
-		in, op, a := m.Request, m.Operation, m.Assignment
+		m.sourceRuntime = state.sourceRuntime
+		return err
+	})
+}
+
+func moveProgress(op platformstate.OperationRecord, now int64) map[string]any {
+	fields := map[string]any{"lastProgressAt": now}
+	if waitsToPause(op) {
+		fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
+	}
+	return fields
+}
+
+var closingStatus = map[string]string{resumeStep: "skipped", retryNativeStep: "failed", stopNativeStep: "failed", revertStep: "failed"}
+
+// Execution, cancellation and replacement journal the same transition.
+// A claim only opens a step. A terminal transition only closes one.
+func moveSteps(op platformstate.OperationRecord, next string, now int64, note map[string]any) []any {
+	steps := slices.Clone(op.Steps)
+	if op.Status == "running" {
+		last := currentStep(op)
+		status := cmp.Or(closingStatus[next], "done")
+		if next == flushStep && last["name"] == flushStep {
+			status = "failed"
+		}
+		done := map[string]any{}
+		maps.Copy(done, note)
+		done["name"], done["status"], done["startedAt"], done["completedAt"] = last["name"], status, last["startedAt"], now
+		steps[len(steps)-1] = done
+		if last["name"] == resumeStep {
+			steps = boundDrainHistory(steps)
+		}
+	}
+	if next != "" {
+		steps = append(steps, map[string]any{"name": next, "status": "running", "startedAt": now})
+	}
+	return steps
+}
+
+func (m *moveSession) advance(ctx context.Context, next string, failure error) error {
+	return m.update(ctx, "migration.advance", func(tx *platformstate.Store, state MoveState) error {
+		in, op := m.Request, m.Operation
 		// A competing worker may already have started writing the destination.
 		// Once a final import exists only its normal recovery path can proceed.
-		if m.phase == finalStep && next == revertStep && in.BuilderLease != "" {
+		if m.phase == finalStep && next == revertStep {
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-			if err != nil {
-				return err
-			}
-			if task != nil {
-				return ErrWakePending
+			if err != nil || task != nil {
+				return cmp.Or(err, ErrWakePending)
 			}
 		}
 		now := m.Worker.Now().UnixMilli()
-		fields := map[string]any{"lastProgressAt": now}
-		if waitsToPause(op) {
-			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
-		}
-		steps := slices.Clone(op.Steps)
+		fields := moveProgress(op, now)
+		var note map[string]any
 		if m.phase == "" {
-			if op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil || op.Input["sharedSourceRepairId"] != nil {
-				if m.VerifyRetry == nil {
-					return errors.New("missing Shared retry authority")
-				}
-				if err := m.VerifyRetry(ctx, tx, m.MoveState, now); err != nil {
-					return err
-				}
-			}
-			in.ClaimStartedAt = now
-			m.Request = in
-			fields["startedAt"] = now
-			// The fenced claim consumes any pending readiness backoff.
-			fields["nextAttemptAt"] = platformstate.Clear
-			if op.FirstStartedAt == nil {
-				fields["firstStartedAt"] = now
-			}
-			if m.QueuedRetry {
-				fields["schedulerHandoffReleasedAt"] = platformstate.Clear
-				fields["error"] = platformstate.Clear
-			}
-			fields["status"] = "running"
-			agents := make([]string, len(in.Anchors))
-			for i, anchor := range in.Anchors {
-				agents[i] = anchor.AgentID
-			}
-			fields["output"] = map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourceEndpoint": m.SharedMove.Source, "sourcePodUid": m.SharedMove.Source.UID}
-			if in.Diskless {
-				root, _ := m.disklessPod()
-				fields["output"].(map[string]any)["disklessWriter"] = disklessPin(root)
-			}
-			if in.ReturnInstance != "" {
-				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
-			}
-			if in.BuilderLease != "" {
-				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
-				if m.retirement != nil {
-					fields["output"].(map[string]any)["priorSchedulerDigest"] = m.retirement.digest()
-				}
-			}
-			fields["schedulerHandoff"] = m.handoff()
-			fields["schedulerHandoffReleased"] = false
-			// The broker allows the serving source to converge its activation
-			// manifest during preparation and drain only. Quiescence closes it.
-			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "phase": "preparing", "startedAt": now}, m.ExpectedPreparation()); err != nil {
+			if err := m.claim(ctx, tx, fields, now); err != nil {
 				return err
 			}
-		} else {
-			if in.Diskless {
-				root, _ := m.disklessPod()
-				pin := disklessPin(root)
-				if !reflect.DeepEqual(op.Output["disklessWriter"], pin) {
-					output := maps.Clone(op.Output)
-					output["disklessWriter"] = pin
-					fields["output"] = output
-				}
+		} else if in.Diskless {
+			root, _ := m.disklessPod()
+			pin := disklessPin(root)
+			if !reflect.DeepEqual(op.Output["disklessWriter"], pin) {
+				output := maps.Clone(op.Output)
+				output["disklessWriter"] = pin
+				fields["output"] = output
 			}
-			last := steps[len(steps)-1].(map[string]any)
-			status := "done"
-			if next == resumeStep {
-				status = "skipped"
-			}
-			if next == retryNativeStep || next == stopNativeStep || next == revertStep || m.phase == flushStep && next == flushStep {
-				status = "failed"
-			}
-			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": status, "startedAt": last["startedAt"], "completedAt": now}
 		}
-		if snapshot != nil {
-			expected := removeStep
-			if in.ReturnInstance != "" {
-				expected = flushStep
-			} else if next == revertStep {
-				// Snapshotting fences movable jobs before the supervisor knows
-				// whether every other job can move. Save those original records
-				// and the failed step atomically for a source-only restoration.
-				expected = revertStep
-				ids, err := JobIDs(in, snapshot.Records)
-				if err != nil {
-					return err
-				}
-				blocked := scheduleSkipError(ids, snapshot.Skipped)
-				if blocked == nil {
-					return errors.New("unexpected schedule rollback")
-				}
-				steps[len(steps)-1].(map[string]any)["error"] = blocked.Error()
-				if snapshot.Skipped == nil {
-					// The journal requires an array. The missing list is recorded
-					// on the failed step and can never authorize a forward move.
-					snapshot.Skipped = []any{}
-				}
+		if m.snapshot != nil {
+			// A blocked snapshot may already have fenced jobs. Keep it with
+			// the failed step so rollback can restore them on the source.
+			if failure != nil {
+				note = map[string]any{"error": failure.Error()}
 			}
-			if m.phase != stopStep || next != expected || m.Transfer != nil {
-				return errors.New("schedule snapshot already present")
-			}
-			if err := tx.ScheduleTransfers.Create(ctx, *snapshot); err != nil {
+			if err := tx.ScheduleTransfers.Create(ctx, *m.snapshot); err != nil {
 				return err
 			}
 		}
-		if next == drainStep {
-			marker := maps.Clone(m.User.Fences.Migration)
-			marker["phase"] = "waiting"
-			if m.phase == resumeStep {
-				// Preserve this claim and the staged transfer. Only publish a
-				// serving assignment after the matching ingress resume receipt.
-				if a.State == "quiescing" {
-					if err := tx.Gateways.PatchAssignment(ctx, in.From, in.UID, map[string]any{"state": "serving", "updatedByOperationId": op.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{"quiescing"}}); err != nil {
-						return err
-					}
-				}
-				marker["state"] = "preparing"
-				fields["waitingOn"], fields["nextAttemptAt"] = waitForIdle, now+15_000
-				steps = boundDrainHistory(steps)
-			}
-			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
-				return err
-			}
+		if err := m.sourceState(ctx, tx, next, now); err != nil {
+			return err
 		}
-		if next == stopStep || next == "" && m.phase == revertStep {
-			marker := any(platformstate.Clear)
-			state := "serving"
-			if next == stopStep {
-				state = "quiescing"
-				marker = map[string]any{"state": "moving", "phase": "transferring", "operationId": op.ID, "startedAt": in.ClaimStartedAt}
-			}
-			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
-				return err
-			}
-			if a.State != state {
-				if err := tx.Gateways.PatchAssignment(ctx, in.From, in.UID, map[string]any{"state": state, "updatedByOperationId": op.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{a.State}}); err != nil {
-					return err
-				}
-			}
+		if m.phase == resumeStep {
+			fields["waitingOn"], fields["nextAttemptAt"] = waitForIdle, now+15_000
 		}
-		if next == finalStep {
-			m.phase = next
-			fields["schedulerHandoff"] = m.handoff()
+		if m.phase == "" || next == finalStep {
+			fields["schedulerHandoff"] = m.handoffAt(next)
 			fields["schedulerHandoffReleased"] = false
 		}
 		if in.ReturnInstance != "" {
-			if err := m.nativeTransition(ctx, tx, next, fields, now); err != nil {
+			if err := m.nativeTransition(ctx, tx, state, next, fields, now); err != nil {
 				return err
 			}
 		}
-		if next == restoreStep && m.retirement != nil {
-			if m.phase != retirePriorStep || !m.retired || op.CutoverCommittedAt == nil || m.User.Gateway.GatewayID != in.To {
-				return errRetirement
-			}
+		if m.phase == retirePriorStep {
 			if err := tx.Users.SetFence(ctx, in.UID, "pendingNativeSchedulerRetirement", platformstate.Clear, m.retirement.Receipt); err != nil {
 				return err
 			}
@@ -369,48 +347,45 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			output["retiredSchedulerMigrationId"] = m.retirement.Receipt["migrationId"]
 			fields["output"] = output
 		}
-		schedulesPending := m.phase == revertStep && m.sourceReplaced() && m.Transfer != nil && len(m.Transfer.Records) > 0
-		if m.phase == restoreStep || next == "" && m.phase == revertStep && m.Transfer != nil && m.Transfer.RestoredTo == "" && !schedulesPending {
-			at := in.To
-			if m.phase == revertStep {
-				at = in.From
-			}
-			if m.Transfer == nil {
-				return errors.New("missing transfer")
-			}
-			if err := tx.ScheduleTransfers.Patch(ctx, in.UID, in.MigrationID, map[string]any{"restoreAttemptedTo": at, "restoreAttemptedAt": now, "restoreFailures": []any{}, "restoredTo": at, "restoredAt": now}, m.Transfer.Revision); err != nil {
+		rollingBack := m.phase == revertStep
+		restoreSource := rollingBack && m.Transfer != nil && m.Transfer.RestoredTo == ""
+		pending := restoreSource && m.sourceReplaced() && len(m.Transfer.Records) != 0
+		// The live assignment still belongs to the source on rollback and
+		// belongs to the target before restoration.
+		if m.phase == restoreStep || restoreSource && !pending {
+			if err := m.recordRestoration(ctx, tx, m.Assignment.GatewayID, now); err != nil {
 				return err
 			}
 		}
 		if next == "" {
-			fields["completedAt"] = now
-			fields["schedulerHandoffReleased"] = true
-			fields["schedulerHandoffReleasedAt"] = now
-			fields["status"] = "succeeded"
-			fields["rolledBack"] = false
-			if m.phase == revertStep {
-				fields["rolledBack"] = true
+			fields["completedAt"], fields["schedulerHandoffReleased"], fields["schedulerHandoffReleasedAt"] = now, true, now
+			fields["status"], fields["rolledBack"] = "succeeded", rollingBack
+			if rollingBack {
 				fields["status"] = "failed"
 				reason := "shared migration failed before final sync"
-				if cancelledRevert(op.Steps) {
+				cancelled := cancelledRevert(op.Steps)
+				if cancelled {
 					reason = cancelledRolledBack
-					if prior, _ := op.Steps[len(op.Steps)-2].(map[string]any); prior["name"] == finalStep {
+					if stepFromEnd(m.Operation.Steps, 2)["name"] == finalStep {
 						reason = cancelledUncommittedFinal
 					}
 				}
 				fields["error"] = reason + "; source retained"
-				if schedulesPending {
+				if pending {
 					fields["error"] = reason + "; source retained on a replaced pod; schedules await restore from the schedule transfer"
-				} else if reason != cancelledRolledBack && reason != cancelledUncommittedFinal && (m.discardsReplacedTarget() || m.lostDisklessTarget()) {
+				} else if !cancelled && (m.discardsReplacedTarget() || m.lostDisklessTarget()) {
 					fields["error"] = "isolated target pod replaced before cutover; source retained"
 				}
 			}
-		} else {
-			steps = append(steps, map[string]any{"name": next, "status": "running", "startedAt": now})
 		}
-		fields["steps"] = steps
+		fields["steps"] = moveSteps(op, next, now, note)
 		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
+}
+
+func (m *moveSession) recordRestoration(ctx context.Context, tx *platformstate.Store, at string, now int64) error {
+	in := m.Request
+	return tx.ScheduleTransfers.Patch(ctx, in.UID, in.MigrationID, map[string]any{"restoreAttemptedTo": at, "restoreAttemptedAt": now, "restoreFailures": []any{}, "restoredTo": at, "restoredAt": now}, m.Transfer.Revision)
 }
 
 // ReadMove checks the saved preparation against this exact operation, lease
@@ -418,8 +393,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 func (s MoveState) operatorRebind() *surge.OperatorRebind {
 	in := s.Request
 	if s.Operation.Input["source"] != "operator-isolated-gateway" ||
-		s.Operation.CutoverCommittedAt != nil || s.Operation.Status != "running" ||
-		!validMoveOwner(in, s.Source, s.Target, s.User, s.Operation, s.retirement) {
+		s.Operation.CutoverCommittedAt != nil || s.Operation.Status != "running" {
 		return nil
 	}
 	proof := &surge.OperatorRebind{UID: in.UID, LeaseID: in.BuilderLease, SourceGatewayID: in.From, SourceEpoch: in.Epoch, ClaimStartedAt: in.ClaimStartedAt}
@@ -438,7 +412,8 @@ func (s MoveState) operatorRebind() *surge.OperatorRebind {
 	return proof
 }
 
-func (m *moveSession) transfer(ctx context.Context, mode string) error {
+func (m *moveSession) transfer(ctx context.Context) error {
+	mode := transferMode[m.phase]
 	w, in := m.Worker, m.Request
 	task, err := w.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
 	if err != nil {
@@ -448,9 +423,9 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		if mode != "final" || !verifiesImport(in) {
 			return nil
 		}
-		return w.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: m.SharedMove.Source, TargetPod: m.SharedMove.Target})
+		return m.verifyImport(ctx)
 	}
-	if m.first != nil && (mode == "pre" || mode == "final") {
+	if m.first != nil && mode != "keys" {
 		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {
 			return err
 		}
@@ -460,421 +435,363 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	w.TargetHeld = m.TargetHeld
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
+
+var locksSource = map[string]bool{drainStep: true, stopStep: true, removeStep: true, resumeStep: true, revertStep: true}
+
 func (m *moveSession) do(ctx context.Context) error {
-	if m.Request.BuilderLease != "" {
-		switch m.phase {
-		case drainStep, stopStep, removeStep, resumeStep, revertStep:
-			return withBuilderSource(ctx, m.Worker, m.Request, m.runStep)
-		}
+	if m.Request.BuilderLease != "" && locksSource[m.phase] {
+		return withBuilderSource(ctx, m.Worker, m.Request, m.runStep)
 	}
 	return m.runStep(ctx)
 }
 
 func (m *moveSession) runStep(ctx context.Context) error {
-	in, client := m.Request, m.Worker.Client
-	src := surge.MoveEndpoint{Pod: m.SharedMove.Source, GatewayID: in.From, MigrationID: in.MigrationID, Slug: in.Slug}
-	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
-	if err := m.check(ctx); err != nil {
-		return err
-	}
-	if m.warm != nil && (m.phase == "" || m.phase == finalStep) {
-		if err := m.warm.verify(ctx, m.VM, in, dst.Pod); err != nil {
-			return err
-		}
+	in := m.Request
+	if (m.phase == "" || m.phase == finalStep) && (m.warm != nil || m.retirement != nil) {
 		if err := m.check(ctx); err != nil {
 			return err
 		}
-	}
-	if m.retirement != nil {
-		// Verify physical custody before admission and again before cutover. The
-		// retirement RPC needs the committed target's running OpenClaw process.
-		if m.phase == "" || m.phase == finalStep {
-			if err := m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
-				return err
-			}
-			if err := m.check(ctx); err != nil {
-				return err
-			}
-		} else if m.Operation.CutoverCommittedAt != nil && m.phase != retirePriorStep {
-			return errRetirement
-		}
-	}
-	if m.phase == resumeStep {
-		if err := client.Resume(ctx, src, false); err != nil {
-			return err
-		}
-		return m.advance(ctx, drainStep, nil)
-	}
-	if m.phase == drainStep {
-		if m.sharedPair() {
-			if ready, err := m.nextToLeave(ctx); err != nil || !ready {
-				return err
-			}
-		}
-		err := client.Drain(ctx, src, true)
-		if errors.Is(err, surge.ErrDrainPending) {
-			return m.advance(ctx, resumeStep, nil)
+		// A retained warm guest has no pending scheduler retirement.
+		var err error
+		if m.warm != nil {
+			err = m.warm.verify(ctx, m.VM, in, m.dst.Pod)
+		} else {
+			err = m.retirement.verify(ctx, m.VM, m.dst.Pod)
 		}
 		if err != nil {
-			if in.ReturnInstance != "" {
-				return err
-			}
-			return errors.Join(err, m.advance(ctx, revertStep, nil))
+			return err
 		}
-		return m.advance(ctx, stopStep, nil)
 	}
+	// advance revalidates both endpoints and ownership in the write path.
+	if m.run == nil {
+		return m.advance(ctx, m.next, nil)
+	}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	if in.ReturnInstance != "" && m.Park == nil {
+		return errors.New("native return dependencies missing")
+	}
+	if m.phase == drainStep && m.sharedPair() {
+		if ready, err := m.nextToLeave(ctx); err != nil || !ready {
+			return err
+		}
+	}
+	// An in-place commit writes ownership itself. Reload the same checkpoint
+	// on the target side, without appending a second journal entry.
+	if err := m.run(m, ctx); err != nil || m.next == m.phase {
+		return err
+	}
+	return m.advance(ctx, m.next, nil)
+}
+
+func (m *moveSession) begin(ctx context.Context) error {
+	return m.Worker.Client.NativeSourceReady(ctx, m.src)
+}
+
+var transferMode = map[string]string{keysStep: "keys", preStep: "pre", finalStep: "final"}
+
+func (m *moveSession) earlyCopy(ctx context.Context) error {
+	cause := m.transfer(ctx)
+	// Every early Shared failure keeps this step running until the
+	// controller spends its retry budget, regardless of the task status.
+	if cause == nil || m.sharedPair() && retirementTime(m.Operation.Output, "retryCount") < earlyCopyRetries {
+		return cause
+	}
+	task, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, transferMode[m.phase]))
+	if err != nil || !m.Request.matchesTransfer(task) || task.Status != "failed" {
+		return errors.Join(err, cause)
+	}
+	return m.abortOnError(ctx, cause)
+}
+
+// A released snapshot claim is terminal. The busy backoff makes the latest
+// completed resume a stable retry boundary, including after a worker restart.
+// Keep the durable scheduler handoff unchanged.
+func (m *moveSession) snapshotClaim() string {
+	for _, raw := range slices.Backward(m.Operation.Steps) {
+		step, _ := raw.(map[string]any)
+		if step["name"] == keysStep {
+			break
+		}
+		if step["name"] == resumeStep && step["status"] == "done" {
+			return fmt.Sprintf("%s:resume:%d", m.scheduler, retirementTime(step, "completedAt"))
+		}
+	}
+	return m.scheduler
+}
+
+func (m *moveSession) resume(ctx context.Context) error {
+	// If snapshot never committed, only the source knows which jobs it paused.
+	var release string
+	if m.Transfer == nil && (m.phase == revertStep || m.Assignment.State == "quiescing") {
+		release = m.snapshotClaim()
+	}
+	return m.Worker.Client.Resume(ctx, m.src, false, release)
+}
+
+func (m *moveSession) drain(ctx context.Context) error {
+	err := m.Worker.Client.Drain(ctx, m.src, m.phase == drainStep)
+	if errors.Is(err, surge.ErrDrainPending) {
+		m.next = resumeStep
+		return nil
+	}
+	if m.Request.ReturnInstance == "" {
+		return m.abortOnError(ctx, err)
+	}
+	return err
+}
+
+func (m *moveSession) abortOnError(ctx context.Context, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return errors.Join(cause, m.advance(ctx, revertStep, cause))
+}
+
+func (m *moveSession) capture(ctx context.Context) error {
+	if err := m.drain(ctx); err != nil || m.next == resumeStep {
+		return err
+	}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src, m.snapshotClaim())
+	if err == nil {
+		var captured map[string]bool
+		if _, captured, err = m.Request.captureJobs(records); err == nil {
+			m.snapshot = m.newSnapshot(records, skipped, nil)
+			err = scheduleSkipError(captured, skipped)
+		}
+	}
+	return m.abortOnError(ctx, err)
+}
+
+func (m *moveSession) newSnapshot(records, skipped []any, export map[string]any) *platformstate.ScheduleTransfer {
+	in := m.Request
+	return &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: skipped, NativeExport: export}
+}
+
+func (m *moveSession) removeJobs(ctx context.Context) error {
+	err := m.Worker.Client.RemoveJobs(ctx, m.src, m.jobIDs)
+	if err == nil {
+		err = m.Preflight(ctx, m.Request, m.check)
+		var busy *storeLockWaitError
+		if errors.As(err, &busy) {
+			return err // keep this checkpoint while the other move finishes
+		}
+	}
+	return m.abortOnError(ctx, err)
+}
+
+func (m *moveSession) flush(ctx context.Context) error {
+	attempts, removed := 0, false
+	for _, raw := range m.Operation.Steps {
+		st, _ := raw.(map[string]any)
+		if st["name"] == removeStep && st["status"] == "done" {
+			removed = true
+		}
+		if st["name"] == flushStep {
+			attempts++
+		}
+	}
+	if !removed {
+		return errors.New("source schedule removal not checkpointed")
+	}
+	err := m.Worker.Client.Flush(ctx, m.src)
+	if !errors.Is(err, surge.ErrFlushRejected) {
+		return err
+	}
+	if attempts < 3 {
+		return errors.Join(err, m.advance(ctx, flushStep, nil))
+	}
+	return m.abortOnError(ctx, err)
+}
+
+func (m *moveSession) startTarget(ctx context.Context) error {
+	return m.Worker.Client.Resume(ctx, m.dst, true, "")
+}
+
+func (m *moveSession) verifyTarget(ctx context.Context) error {
+	return m.Worker.Client.VerifyDisklessTarget(ctx, m.dst, m.Request.BuilderLease != "")
+}
+
+func (m *moveSession) disklessCommit(ctx context.Context) error {
+	if !verifiedDisklessCutover(m.Operation) {
+		return errDisklessWriter
+	}
+	if m.Operation.CutoverCommittedAt == nil {
+		return m.commit(ctx)
+	}
+	return nil
+}
+
+func (m *moveSession) retirePrior(ctx context.Context) error {
+	return m.retirement.retire(ctx, m.VM, m.dst.Pod, m.check, m.Worker.Client.CallSchedulerMigration)
+}
+
+func (m *moveSession) restoreJobs(ctx context.Context) error {
+	return m.Worker.Client.RestoreJobs(ctx, m.dst, m.Transfer.Records)
+}
+
+func (m *moveSession) verifyImport(ctx context.Context) error {
+	in := m.Request
+	return m.Worker.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug, TargetPod: m.dst.Pod, SourcePod: m.src.Pod})
+}
+
+func (m *moveSession) cleanup(ctx context.Context) error {
+	in := m.Request
 	if in.ReturnInstance != "" {
-		return m.native(ctx, src, dst)
+		return m.verifyImport(ctx)
 	}
+	err := m.Worker.Client.Unmount(ctx, m.src.Pod, in.From, in.MigrationID, in.Slug)
+	if err == nil && in.ReturnLease != "" {
+		m.UnmountedSourcePodUID = m.src.Pod.UID
+	}
+	return err
+}
+
+func (m *moveSession) finalCopy(ctx context.Context) error {
+	in := m.Request
 	var err error
-	next := ""
-	var snapshot *platformstate.ScheduleTransfer
-	switch m.phase {
-	case "":
-		next = keysStep
-	case keysStep:
-		if err = m.transfer(ctx, "keys"); err != nil {
-			return m.failedTransfer(ctx, "keys", err)
-		}
-		next = preStep
-	case preStep:
-		if err = m.transfer(ctx, "pre"); err != nil {
-			return m.failedTransfer(ctx, "pre", err)
-		}
-		next = drainStep
-	case stopStep:
-		err = client.Drain(ctx, src, false)
-		if errors.Is(err, surge.ErrDrainPending) {
-			return m.advance(ctx, resumeStep, nil)
-		}
-		if err == nil {
-			if err = m.check(ctx); err != nil {
-				return err
-			}
-			var records, skipped []any
-			records, skipped, err = client.SnapshotJobs(ctx, src)
-			if err == nil {
-				var ids []string
-				ids, err = JobIDs(in, records)
-				if err == nil {
-					snapshot = &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: skipped}
-					if blocked := scheduleSkipError(ids, skipped); blocked != nil {
-						return errors.Join(blocked, m.advance(ctx, revertStep, snapshot))
-					}
-				}
-			}
-		}
-		next = removeStep
-	case removeStep:
-		if m.Transfer == nil || m.Transfer.RestoredTo != "" {
-			return errors.New("missing schedule snapshot")
-		}
-		ids, e := JobIDs(in, m.Transfer.Records)
-		if e != nil {
-			return e
-		}
-		if err = client.RemoveJobs(ctx, src, ids); err == nil {
-			err = m.Preflight(ctx, in, m.check)
-			// Another move between these gateways is still working. Keep this
-			// step running: the controller repeats it and counts the failure.
-			var busy *storeLockWaitError
-			if errors.As(err, &busy) {
-				return err
-			}
-		}
-		next = flushStep
-	case flushStep:
-		if m.Transfer == nil || m.Transfer.RestoredTo != "" || m.Operation.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" {
-			return errors.New("source flush lost migration authority")
-		}
-		attempts := 0
-		removed := false
-		for _, raw := range m.Operation.Steps {
-			st, _ := raw.(map[string]any)
-			if st["name"] == removeStep && st["status"] == "done" {
-				removed = true
-			}
-			if st["name"] == flushStep {
-				attempts++
-			}
-		}
-		if !removed {
-			return errors.New("source schedule removal not checkpointed")
-		}
-		if err = client.Flush(ctx, src); err != nil {
-			if !errors.Is(err, surge.ErrFlushRejected) {
-				return err
-			}
-			if attempts < 3 {
-				return errors.Join(err, m.advance(ctx, flushStep, nil))
-			}
-		}
-		next = finalStep
-	case finalStep:
-		if m.Operation.CutoverCommittedAt == nil {
-			// A restart after draining Shared can find the destination asleep.
-			// Restore the source before starting a final import in that case.
-			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
-				if _, err = checkReplayBoundary(ctx, m.Worker.DB, in); errors.Is(err, ErrWakePending) {
-					task, readErr := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-					if readErr != nil {
-						return readErr
-					}
-					if task != nil {
-						return ErrWakePending
-					}
-					return m.advance(ctx, revertStep, nil)
-				} else if err != nil {
-					return err
-				}
-			}
-			if err = m.transfer(ctx, "final"); err != nil {
-				return err
-			}
-			if in.Diskless && in.ReturnLease != "" {
-				return m.advance(ctx, verifyDisklessStep, nil)
-			}
-			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
-				return nil
-			}
-			// The final transfer can outlive an image proof. Recheck the physical
-			// replacement and current claim just before committing ownership.
-			if m.retirement != nil && m.retirement.ImageID != "" {
-				if err = m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
-					return err
-				}
-			}
-			if err = m.check(ctx); err != nil {
-				return err
-			}
-			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
-		}
-		if in.BuilderLease != "" {
-			if err = client.Resume(ctx, dst, true); err != nil {
-				return err
-			}
-			if in.Diskless {
-				return m.advance(ctx, verifyDisklessStep, nil)
-			}
-			if m.retirement != nil {
-				return m.advance(ctx, retirePriorStep, nil)
-			}
-		}
-		next = restoreStep
-	case verifyDisklessStep:
-		// A prepared Builder starts only after cutover and target resume.
-		// On return the Shared import must be verified before committing.
-		activating := in.BuilderLease != ""
-		if !in.Diskless || activating != (m.Operation.CutoverCommittedAt != nil) || m.Transfer == nil || m.Transfer.RestoredTo != "" {
-			return errDisklessWriter
-		}
-		if err := client.VerifyDisklessTarget(ctx, dst, activating); err != nil {
+	// A restart after draining Shared can find the destination asleep.
+	// Restore the source before starting a final import in that case.
+	awaitingAck := in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil
+	if awaitingAck {
+		if _, err = checkReplayBoundary(ctx, m.Worker.DB, in); errors.Is(err, ErrWakePending) {
+			// advance rechecks the absence of a final import under the claim fence.
+			return m.advance(ctx, revertStep, nil)
+		} else if err != nil {
 			return err
 		}
-		next = cutoverDisklessStep
-		if activating {
-			next = restoreStep
-		}
-	case cutoverDisklessStep:
-		if !in.Diskless || in.ReturnLease == "" || !verifiedDisklessCutover(m.Operation) {
-			return errDisklessWriter
-		}
-		if m.Operation.CutoverCommittedAt == nil {
-			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
-		}
-		next = restoreStep
-	case retirePriorStep:
-		if m.retirement == nil || m.Operation.CutoverCommittedAt == nil || m.Transfer == nil || m.Transfer.RestoredTo != "" {
-			return errRetirement
-		}
-		if err = m.retirement.retire(ctx, m.VM, dst.Pod, m.check, client.CallSchedulerMigration); err != nil {
+	}
+	if err = m.transfer(ctx); err != nil || m.next == verifyDisklessStep || awaitingAck {
+		return err
+	}
+	// The final transfer can outlive an image proof. Recheck the physical
+	// replacement and current claim just before committing ownership.
+	if m.retirement != nil && m.retirement.ImageID != "" {
+		if err = m.retirement.verify(ctx, m.VM, m.dst.Pod); err != nil {
 			return err
 		}
-		m.retired = true
-		next = restoreStep
-	case restoreStep:
-		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil {
-			return errors.New("attempted schedule restore before cutover")
+	}
+	if err = m.check(ctx); err != nil {
+		return err
+	}
+	return m.commit(ctx)
+}
+
+func (m *moveSession) commit(ctx context.Context) error {
+	return CommitSharedCutover(ctx, m.Worker.DB, m.Request, m.Worker.Now().UnixMilli(), m.Operation.Revision)
+}
+
+func (m *moveSession) rollback(ctx context.Context) error {
+	in := m.Request
+	tasks, err := in.rollbackTasks(ctx, m.Worker.DB)
+	if err != nil {
+		return err
+	}
+	replaced := m.discardsReplacedTarget()
+	for _, mode := range in.transferModes() {
+		task := tasks[mode]
+		if task == nil {
+			continue
 		}
-		if err = client.RestoreJobs(ctx, dst, m.Transfer.Records); err != nil {
-			return err
-		}
-		next = cleanupStep
-	case cleanupStep:
-		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil || m.Transfer.RestoredTo != in.To {
-			return errors.New("source unmount before schedule restoration")
-		}
-		if err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug); err != nil {
-			return err
-		}
-		if in.ReturnLease != "" && in.ReturnInstance == "" {
-			m.UnmountedSourcePodUID = src.Pod.UID
-		}
-	case revertStep:
-		if m.Operation.CutoverCommittedAt != nil || m.Operation.SchedulerHandoff["forwardRecovery"] != nil {
-			return errors.New("cannot reverse committed migration")
-		}
-		finalTaskSeen := false
-		for _, mode := range []string{"keys", "pre", "final"} {
-			task, e := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
-			if e != nil {
+		final := mode == "final"
+		if task.Status == "running" && (!final || replaced || m.TargetGone) {
+			reason := "move rolled back before cutover"
+			if m.TargetGone {
+				reason = "target gateway has no pod"
+			} else if replaced {
+				reason = "target pod replaced before cutover"
+			}
+			if e := m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 				return e
 			}
-			if mode == "final" && task != nil {
-				finalTaskSeen = true
-			}
-			if task != nil && task.Status == "running" && (mode != "final" || m.discardsReplacedTarget() || m.TargetGone) {
-				reason := "move rolled back before cutover"
-				if m.TargetGone {
-					reason = "target gateway has no pod"
-				} else if m.discardsReplacedTarget() {
-					reason = "target pod replaced before cutover"
-				}
-				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
-					return e
-				}
-			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() && !m.lostDisklessTarget() &&
-				!((cancelledRevert(m.Operation.Steps) || m.TargetGone) && in.BuilderLease != "" && task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil) {
+		} else if final && !replaced && !m.lostDisklessTarget() {
+			failedImport := task.Status == "failed" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil
+			if !failedImport || in.BuilderLease == "" || !(cancelledRevert(m.Operation.Steps) || m.TargetGone) {
 				return errors.New("target import still holds state")
 			}
 		}
-		if !m.TargetGone {
-			if err = client.Unmount(ctx, dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
-				return err
-			}
-		}
-		priorDrainFailed := false
-		if n := len(m.Operation.Steps); n >= 2 {
-			prior, _ := m.Operation.Steps[n-2].(map[string]any)
-			priorDrainFailed = (prior["name"] == drainStep || prior["name"] == resumeStep) && prior["status"] == "failed"
-		}
-		// The rights belong to the gateway, so a replaced source pod needs them too.
-		if finalTaskSeen && m.Assignment.State == "quiescing" && m.RevertStores != nil {
-			if err = m.RevertStores(ctx, in, m.check); err != nil {
-				return err
-			}
-		}
-		if (m.Assignment.State == "quiescing" || priorDrainFailed) && !m.sourceReplaced() {
-			if err = m.check(ctx); err != nil {
-				return err
-			}
-			if err = client.Resume(ctx, src, false); err != nil {
-				return err
-			}
-			if m.Transfer != nil {
-				if err = m.check(ctx); err != nil {
-					return err
-				}
-				if err = client.RestoreJobs(ctx, src, m.Transfer.Records); err != nil {
-					return err
-				}
-			}
-		}
-	default:
-		return errors.New("invalid migration checkpoint")
 	}
-	if err != nil {
-		return errors.Join(err, m.advance(ctx, revertStep, nil))
+	if !m.TargetGone {
+		if err = m.Worker.Client.Unmount(ctx, m.dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
+			return err
+		}
 	}
-	return m.advance(ctx, next, snapshot)
+	prior := stepFromEnd(m.Operation.Steps, 2)
+	priorDrainFailed := (prior["name"] == drainStep || prior["name"] == resumeStep) && prior["status"] == "failed"
+	// The rights belong to the gateway, so a replaced source pod needs them too.
+	if tasks["final"] != nil && m.Assignment.State == "quiescing" && m.RevertStores != nil {
+		if err = m.RevertStores(ctx, in, m.check); err != nil {
+			return err
+		}
+	}
+	if (m.Assignment.State == "quiescing" || priorDrainFailed) && !m.sourceReplaced() {
+		return m.restoreSource(ctx)
+	}
+	return nil
 }
 
 func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) error {
 	if sm.CheckPair == nil || sm.Preflight == nil || sm.Worker.Now == nil || sm.Worker.Client == nil || sm.Worker.DB == nil || sm.Worker.PrepareStores == nil || sm.Worker.Pod.UID == "" || sm.Worker.Pod.Name == "" {
 		return errors.New("shared migration dependencies missing")
 	}
-	for i := 0; i < 14; i++ {
-		if op.NextAttemptAt != nil && *op.NextAttemptAt > sm.Worker.Now().UnixMilli() {
-			return nil
-		}
+	if op.NextAttemptAt != nil && *op.NextAttemptAt > sm.Worker.Now().UnixMilli() {
+		return nil
+	}
+	const stepLimit = 14
+	for i := 0; ; i++ {
+		// After an effect, decide whether to continue and plan the next
+		// step from one serializable snapshot. Only entry is caller-pinned.
 		var state MoveState
 		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error {
-			var e error
-			state, e = readMove(ctx, tx, op, sm.TargetGone)
-			return e
+			current, err := tx.Journal.GetOperation(ctx, op.ID)
+			if err != nil {
+				return err
+			}
+			if current == nil || i == 0 && current.Revision != op.Revision {
+				return errMoveScope
+			}
+			if i > 0 && (current.Status != "running" || i < stepLimit && current.NextAttemptAt != nil && *current.NextAttemptAt > sm.Worker.Now().UnixMilli()) {
+				state = MoveState{}
+				return nil
+			}
+			if i == stepLimit {
+				return errors.New("migration step limit reached")
+			}
+			state, err = ReadMoveState(ctx, tx, current, sm.TargetGone)
+			return err
 		})
-		if err != nil {
+		if err != nil || state.Operation.ID == "" {
 			return err
 		}
 		m := moveSession{SharedMove: sm, MoveState: state}
-		if op.Status == "running" {
-			if len(op.Steps) == 0 {
-				return errors.New("shared migration has no checkpoint")
-			}
-			last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
-			m.phase, _ = last["name"].(string)
-			if m.phase == "" || last["status"] != "running" || !reflect.DeepEqual(op.SchedulerHandoff, m.handoff()) {
-				return errors.New("migration checkpoint mismatch")
-			}
+		phase, run := m.plan()
+		if run == nil {
+			return errMoveCheckpoint
 		}
-		phaseName := m.phase
-		if phaseName == "" {
-			phaseName = "claim"
-		} else if phaseName == finalStep && m.Operation.CutoverCommittedAt != nil && m.Request.ReturnInstance != "" {
-			phaseName = "checkpoint"
+		started := sm.Worker.Now()
+		err = run(ctx)
+		status := "done"
+		if errors.Is(err, errAwaitingCheckpoint) {
+			status = "waiting"
+			err = nil
+		} else if err != nil {
+			status = "failed"
 		}
-		phaseStart := sm.Worker.Now()
-		if op.Status == "running" && op.Output["identity"] != m.identity() {
-			rebind := m.rebindDestination
-			rebindPhase := "rebind"
-			if m.reversible() || cancelledRevert(m.Operation.Steps) || m.TargetGone && m.phase == revertStep || m.lostDisklessTarget() {
-				rebind = m.reverse
-				rebindPhase = "rollback"
-			}
-			if err := rebind(ctx); err != nil {
-				if sm.OnPhase != nil {
-					sm.OnPhase(rebindPhase, "failed", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
-				}
-				return err
-			}
-			if sm.OnPhase != nil {
-				sm.OnPhase(rebindPhase, "done", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
-			}
-		} else if err := m.do(ctx); err != nil {
-			if errors.Is(err, errAwaitingCheckpoint) {
-				if sm.OnPhase != nil {
-					sm.OnPhase(phaseName, "waiting", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
-				}
-				return nil
-			}
-			if sm.OnPhase != nil {
-				sm.OnPhase(phaseName, "failed", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
-			}
-			return err
-		} else if sm.OnPhase != nil {
-			sm.OnPhase(phaseName, "done", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
+		if sm.OnPhase != nil {
+			sm.OnPhase(phase, status, max(int64(0), sm.Worker.Now().Sub(started).Milliseconds()))
 		}
-		current, err := sm.Worker.DB.Journal.GetOperation(ctx, op.ID)
-		if err != nil {
+		if status != "done" {
 			return err
 		}
-		if current == nil {
-			return errors.New("migration lost")
-		}
-		if current.Status != "running" {
-			return nil
-		}
-		op = *current
 	}
-	return errors.New("migration step limit reached")
-}
-
-func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause error) error {
-	task, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, mode))
-	if err != nil || task == nil || task.Status != "failed" || task.StartedAt < m.Request.ClaimStartedAt || task.Slug != m.Request.Slug || task.SourceGatewayID != m.Request.From || task.TargetGatewayID != m.Request.To {
-		return errors.Join(err, cause)
-	}
-	// A failed automatic Shared move ends its drain until an operator repairs it.
-	// Keep this step running: the controller repeats it and counts the failure.
-	if m.sharedPair() && retirementTime(m.Operation.Output, "retryCount") < earlyCopyRetries {
-		return cause
-	}
-	return errors.Join(cause, m.advance(ctx, revertStep, nil))
 }
 
 func (m *moveSession) sharedPair() bool {
-	return m.MoveState.Source.GatewayClass == "shared" && m.MoveState.Target.GatewayClass == "shared" &&
-		m.Request.BuilderLease == "" && m.Request.ReturnLease == "" && m.Request.ReturnInstance == ""
+	return m.MoveState.Source.GatewayClass == "shared" && m.MoveState.Target.GatewayClass == "shared"
 }
 
 func (m *moveSession) sourceReplaced() bool {
@@ -883,36 +800,34 @@ func (m *moveSession) sourceReplaced() bool {
 }
 
 func (m *moveSession) reversible() bool {
-	in, op := m.Request, m.Operation
+	op := m.Operation
 	uid, _ := op.Output["sourcePodUid"].(string)
-	target := m.MoveState.Target.GatewayClass == "shared" && in.BuilderLease == "" ||
-		m.MoveState.Target.GatewayClass == "isolated" && in.BuilderLease != "" && (m.TargetPodBacked && m.Assignment.State == "quiescing" || m.onlySourceChanged() && (m.Assignment.State == "serving" || m.phase != finalStep))
-	return uid != "" && op.CutoverCommittedAt == nil && op.SchedulerHandoff["forwardRecovery"] == nil && in.ReturnLease == "" && in.ReturnInstance == "" &&
-		m.MoveState.Source.GatewayClass == "shared" && target
+	if uid == "" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || m.MoveState.Source.GatewayClass != "shared" {
+		return false
+	}
+	// A pre-commit final edge always holds a quiescing source.
+	return m.MoveState.Target.GatewayClass == "shared" || m.TargetPodBacked && m.Assignment.State == "quiescing" ||
+		m.phase != finalStep && m.onlySourceChanged()
 }
 
 func (m *moveSession) discardsReplacedTarget() bool {
 	_, replaced := m.Operation.Output["replacedTargetEndpoint"]
-	return replaced && m.Request.BuilderLease != "" && m.TargetPodBacked && (!m.sourceReplaced() || m.phase == revertStep)
+	// Called only while rolling back. Only an isolated target can be pod-backed.
+	return replaced && m.TargetPodBacked
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
-	if m.Request.BuilderLease != "" && !m.lostDisklessTarget() {
+	// Non-Builder final copies already carry the forward recovery fence.
+	if m.phase == finalStep && !m.lostDisklessTarget() && (m.sourceReplaced() || !m.targetChanged()) {
 		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
 		if err != nil {
 			return err
 		}
-		if final != nil && m.phase == finalStep && (m.sourceReplaced() || !m.targetChanged()) {
+		if final != nil {
 			return m.rebindDestination(ctx)
 		}
 	}
-	if err := m.CheckPair(ctx, m.MoveState); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.reverse-replaced-pod"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
-		}
+	return m.update(ctx, "migration.reverse-replaced-pod", func(tx *platformstate.Store, _ MoveState) error {
 		op := m.Operation
 		now := m.Worker.Now().UnixMilli()
 		output := maps.Clone(op.Output)
@@ -927,63 +842,43 @@ func (m *moveSession) reverse(ctx context.Context) error {
 			}
 		}
 		output["identity"], output["targetEndpoint"] = m.identity(), m.SharedMove.Target
-		fields := map[string]any{"output": output, "lastProgressAt": now}
-		if waitsToPause(op) {
-			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
-		}
+		fields := moveProgress(op, now)
+		fields["output"] = output
 		if m.phase != revertStep {
-			steps := slices.Clone(op.Steps)
-			last := steps[len(steps)-1].(map[string]any)
-			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": "failed", "startedAt": last["startedAt"], "completedAt": now, "error": "gateway pod replaced"}
-			fields["steps"] = append(steps, map[string]any{"name": revertStep, "status": "running", "startedAt": now})
+			fields["steps"] = moveSteps(op, revertStep, now, map[string]any{"error": "gateway pod replaced"})
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		return tx.Journal.PatchOperation(ctx, op.ID, fields, runningMoveFence(op))
 	})
 }
 
-func (m *moveSession) rebindFlushedSource(ctx context.Context, blocked error) error {
+func (m *moveSession) rebindSource(ctx context.Context) error {
 	op, in := m.Operation, m.Request
-	builder := in.BuilderLease != ""
-	if builder && !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.onlySourceChanged() {
-		return blocked
+	if m.MoveState.Source.GatewayClass != "shared" {
+		return errMoveCheckpoint
 	}
-	prior, err := recordedPod(op.Output["targetEndpoint"])
-	if err != nil {
-		return err
+	pod := m.SharedMove.Source
+	fields := map[string]any{"sourceEndpoint": pod, "reboundSourcePodUid": pod.UID}
+	if op.CutoverCommittedAt != nil {
+		return m.update(ctx, "migration.rebind-committed-source", func(tx *platformstate.Store, _ MoveState) error {
+			return m.recordRebind(ctx, tx, fields)
+		})
 	}
-	prior.Ready = m.SharedMove.Target.Ready
-	if prior != m.SharedMove.Target || builder && op.Output["targetPodUid"] != prior.UID {
-		return blocked
+	if m.phase != finalStep || m.targetChanged() || in.BuilderLease != "" && !m.TargetPodBacked {
+		return errMoveCheckpoint
 	}
-	flushed := func(tx *platformstate.Store) error {
+	return m.update(ctx, "migration.rebind-flushed-source", func(tx *platformstate.Store, _ MoveState) error {
 		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-		if err != nil {
-			return err
+		if err != nil || !completedTask(task, in) {
+			return cmp.Or(err, errMoveCheckpoint)
 		}
-		if builder {
+		if in.BuilderLease != "" {
+			pod := m.SharedMove.Target.UID
 			ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
-			if !completedTask(task, in) || !validBuilderAck(ack, in, prior.UID, task.AttemptID) {
-				return blocked
+			if op.Output["targetPodUid"] != pod || !ValidBuilderAck(ack, in, pod, task.AttemptID) {
+				return errMoveCheckpoint
 			}
-		} else if !completedTask(task, in) {
-			return blocked
 		}
-		return nil
-	}
-	if err := flushed(m.Worker.DB); err != nil {
-		return err
-	}
-	if err := m.CheckPair(ctx, m.MoveState); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-flushed-source"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
-		}
-		if err := flushed(tx); err != nil {
-			return err
-		}
-		return m.recordReboundSource(ctx, tx)
+		return m.recordRebind(ctx, tx, fields)
 	})
 }
 
@@ -1006,27 +901,12 @@ func (m *moveSession) onlySourceChanged() bool {
 	return op.Output["identity"] == before.identity()
 }
 
-func (m *moveSession) rebindCommittedSource(ctx context.Context, blocked error) error {
-	in := m.Request
-	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceChanged() {
-		return blocked
-	}
-	if err := m.CheckPair(ctx, m.MoveState); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-committed-source"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
-		}
-		return m.recordReboundSource(ctx, tx)
-	})
-}
-
-func (m *moveSession) recordReboundSource(ctx context.Context, tx *platformstate.Store) error {
+func (m *moveSession) recordRebind(ctx context.Context, tx *platformstate.Store, changes map[string]any) error {
 	op := m.Operation
 	output := maps.Clone(op.Output)
-	output["identity"], output["sourceEndpoint"], output["reboundSourcePodUid"] = m.identity(), m.SharedMove.Source, m.SharedMove.Source.UID
-	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	maps.Copy(output, changes)
+	output["identity"] = m.identity()
+	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, runningMoveFence(op))
 }
 
 func recordedPod(v any) (surge.SurgePod, error) {
@@ -1038,37 +918,40 @@ func recordedPod(v any) (surge.SurgePod, error) {
 	return pod, json.Unmarshal(raw, &pod)
 }
 
+// RecoverableTransfer binds a persisted transfer task to the current move and phase.
+func (in HandoffRequest) RecoverableTransfer(task *platformstate.MigrationTransferTask, mode string) bool {
+	return in.matchesTransfer(task) && task.Mode == mode && (task.Status == "failed" || task.Status == "running")
+}
+
 func (m *moveSession) rebindDestination(ctx context.Context) error {
 	op, in := m.Operation, m.Request
-	blocked := errors.New("migration checkpoint mismatch")
-	if op.CutoverCommittedAt != nil {
-		return m.rebindCommittedSource(ctx, blocked)
+	if m.onlySourceChanged() {
+		return m.rebindSource(ctx)
 	}
-	if in.BuilderLease != "" && !m.TargetPodBacked && !m.onlySourceChanged() {
-		return m.rebindUpgradedBuilderTarget(ctx, blocked)
+	if op.CutoverCommittedAt != nil || m.TargetPodBacked {
+		return errMoveCheckpoint
 	}
-	if in.BuilderLease != "" || m.onlySourceChanged() {
-		return m.rebindFlushedSource(ctx, blocked)
+	old, err := recordedPod(op.Output["targetEndpoint"])
+	current := m.SharedMove.Target
+	if err != nil || old.Name == "" || old.UID == "" || current.GatewayContainerID == "" ||
+		current.EdgeContainerID == "" || current.Terminating || current.CrashLooping || !current.GatewayContainerRunning {
+		return errMoveCheckpoint
 	}
-	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
-		return blocked
+	for _, images := range [][2]string{{old.ObservedGatewayImage, current.ObservedGatewayImage}, {old.ObservedEdgeImage, current.ObservedEdgeImage}} {
+		before, after := surge.ImmutableImage(images[0]), surge.ImmutableImage(images[1])
+		if before == "" || after == "" || in.BuilderLease == "" && before != after {
+			return errMoveCheckpoint
+		}
 	}
-	var old surge.SurgePod
-	raw, err := json.Marshal(op.Output["targetEndpoint"])
-	if err != nil || json.Unmarshal(raw, &old) != nil {
-		return blocked
+	if in.BuilderLease != "" {
+		return m.rebindUpgradedBuilderTarget(ctx, old)
 	}
 	prior := *m
 	prior.SharedMove.Target = old
-	current := m.SharedMove.Target
-	if op.Output["identity"] != prior.identity() || old.Name == "" || old.UID == "" || current.Name == "" || current.UID == "" || current.UID == old.UID || current.GatewayContainerID == "" || current.GatewayContainerID == old.GatewayContainerID || current.EdgeContainerID == "" || current.EdgeContainerID == old.EdgeContainerID || !current.Ready || current.Terminating || current.CrashLooping || !current.GatewayContainerRunning {
-		return blocked
-	}
-	for _, images := range [][2]string{{old.ObservedGatewayImage, current.ObservedGatewayImage}, {old.ObservedEdgeImage, current.ObservedEdgeImage}} {
-		before := surge.ImmutableImage(images[0])
-		if before == "" || before != surge.ImmutableImage(images[1]) {
-			return blocked
-		}
+	if m.ProveReplacement == nil || m.phase != finalStep || op.Output["identity"] != prior.identity() ||
+		current.Name == "" || current.UID == "" || current.UID == old.UID || !current.Ready ||
+		current.GatewayContainerID == old.GatewayContainerID || current.EdgeContainerID == old.EdgeContainerID {
+		return errMoveCheckpoint
 	}
 	if err := m.check(ctx); err != nil {
 		return err
@@ -1076,177 +959,123 @@ func (m *moveSession) rebindDestination(ctx context.Context) error {
 	if err := m.ProveReplacement(ctx, m.MoveState, old); err != nil {
 		return err
 	}
-	taskID := platformstate.MigrationTransferTaskID(in.MigrationID, "final")
-	task, err := m.Worker.DB.MigrationTasks.Get(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	if task != nil {
-		if task.Kind != "gateway-rsync-transfer" || task.Mode != "final" || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < in.ClaimStartedAt || task.AttemptID == "" || task.Attempt < 1 || task.Status != "failed" && task.Status != "running" || m.Worker.Recover == nil {
-			return blocked
-		}
-		if err := m.Worker.Recover(ctx, *task, current); err != nil {
-			return err
-		}
-	}
-	if err := m.CheckPair(ctx, m.MoveState); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.replace-destination"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
-		}
-		live, err := tx.MigrationTasks.Get(ctx, taskID)
-		if err != nil {
-			return err
-		}
-		if (task == nil) != (live == nil) || live != nil && task.Revision != live.Revision {
-			return blocked
-		}
-		output := maps.Clone(op.Output)
-		output["identity"], output["targetEndpoint"], output["replacedPodUid"] = m.identity(), current, old.UID
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
-	})
+	return m.replaceTarget(ctx, "final", "replacedPodUid", old.UID, nil)
 }
 
-func (m *moveSession) rebindUpgradedBuilderTarget(ctx context.Context, blocked error) error {
+func (m *moveSession) rebindUpgradedBuilderTarget(ctx context.Context, old surge.SurgePod) error {
 	op, in := m.Operation, m.Request
-	target := m.MoveState.Target
-	if op.CutoverCommittedAt != nil || in.BuilderLease == "" || m.TargetPodBacked || in.Diskless ||
-		in.ReturnLease != "" || in.ReturnInstance != "" || m.sourceReplaced() ||
-		op.Input["source"] != "builder-activation-lease" || op.SchedulerHandoff["builderAcknowledgment"] != nil ||
-		target.GatewayClass != "isolated" || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease ||
-		in.ToRelease != target.DesiredRelease || in.ToRelease <= 1 {
-		return blocked
+	// The caller selected an uncommitted, non-pod Builder. readMove
+	// already pinned ToRelease to the live isolated target.
+	if m.phase == revertStep || m.sourceReplaced() || op.Input["source"] != "builder-activation-lease" ||
+		op.SchedulerHandoff["builderAcknowledgment"] != nil || in.ToRelease <= 1 {
+		return errMoveCheckpoint
 	}
-	mode := ""
-	switch m.phase {
-	case keysStep:
-		mode = "keys"
-	case preStep:
-		mode = "pre"
-	case finalStep:
-		mode = "final"
-	case drainStep, resumeStep, stopStep, removeStep, flushStep:
-	case revertStep:
-		if !cancelledRevert(op.Steps) {
-			return blocked
+	current := m.SharedMove.Target
+	if current.UID != old.UID || op.Output["targetPodUid"] != current.UID ||
+		current.Name != old.Name || old.PodIP == "" || current.PodIP == "" {
+		return errMoveCheckpoint
+	}
+	verifyLineage := func(tx *platformstate.Store) error {
+		ok, err := m.HasBuilderAncestor(ctx, tx, func(rel *platformstate.GatewayRelease) bool {
+			prior := *m
+			prior.Request.ToRelease = rel.Release
+			prior.SharedMove.Target = old
+			return op.Output["identity"] == prior.identity()
+		})
+		if err == nil && !ok {
+			return errMoveCheckpoint
 		}
-	default:
-		return blocked
+		return err
 	}
+	if err := verifyLineage(m.Worker.DB); err != nil {
+		return err
+	}
+	return m.replaceTarget(ctx, transferMode[m.phase], "reboundTargetRelease", in.ToRelease, verifyLineage)
+}
+
+// HasBuilderAncestor follows at most 16 post-claim rollouts from the pinned
+// target. A compatible guest build and the original endpoint identity may
+// match different ancestors, but both require the same verified release chain.
+func (s MoveState) HasBuilderAncestor(ctx context.Context, tx *platformstate.Store, matches func(*platformstate.GatewayRelease) bool) (bool, error) {
+	op, in := s.Operation, s.Request
 	claimAt := retirementTime(op.StallPark, "claimStartedAt")
 	parkedAt := retirementTime(op.StallPark, "parkedAt")
 	resumedAt := retirementTime(op.StallPark, "resumedAt")
-	if op.StallPark == nil || claimAt <= 0 || claimAt != in.ClaimStartedAt || parkedAt < claimAt || resumedAt < parkedAt {
-		return blocked
+	if claimAt <= 0 || claimAt != in.ClaimStartedAt || parkedAt < claimAt || resumedAt < parkedAt {
+		return false, nil
 	}
-	old, err := recordedPod(op.Output["targetEndpoint"])
+	ops, err := tx.Journal.ListOperationsByGateway(ctx, in.To, 50)
 	if err != nil {
-		return blocked
+		return false, err
 	}
-	current := m.SharedMove.Target
-	if old.UID == "" || current.UID != old.UID || op.Output["targetPodUid"] != current.UID ||
-		old.Name == "" || current.Name != old.Name || old.PodIP == "" || current.PodIP == "" ||
-		current.GatewayContainerID == "" || current.EdgeContainerID == "" ||
-		current.Terminating || current.CrashLooping || !current.GatewayContainerRunning ||
-		surge.ImmutableImage(old.ObservedGatewayImage) == "" || surge.ImmutableImage(current.ObservedGatewayImage) == "" ||
-		surge.ImmutableImage(old.ObservedEdgeImage) == "" || surge.ImmutableImage(current.ObservedEdgeImage) == "" {
-		return blocked
-	}
-	verifyLineage := func(tx *platformstate.Store) (int, error) {
-		ops, err := tx.Journal.ListOperationsByGateway(ctx, in.To, 50)
+	// The journal query is scoped to this gateway, and each release is
+	// fetched by its composite (gateway, release) primary key.
+	for release, depth := in.ToRelease, 0; depth <= 16; depth++ {
+		rel, err := tx.Gateways.GetRelease(ctx, in.To, release)
 		if err != nil {
-			return 0, err
+			return false, err
 		}
-		curRel := in.ToRelease
-		for range 16 {
-			rel, err := tx.Gateways.GetRelease(ctx, in.To, curRel)
-			if err != nil {
-				return 0, err
-			}
-			if rel == nil || rel.GatewayID != in.To || rel.Release != curRel || rel.SourceRelease == nil ||
-				rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
-				return 0, blocked
-			}
-			prevRel := *rel.SourceRelease
-			if prevRel < 1 || prevRel >= curRel {
-				return 0, blocked
-			}
-			rolled := false
-			for _, roll := range ops {
-				if roll.Kind != "rollout" || (roll.GatewayID != nil && *roll.GatewayID != in.To) ||
-					roll.Input["gatewayId"] != in.To || retirementTime(roll.Input, "targetRelease") != int64(curRel) ||
-					roll.CreatedAt < in.ClaimStartedAt {
-					continue
-				}
-				if curRel == in.ToRelease && (roll.Status != "succeeded" || roll.CompletedAt == nil ||
-					roll.CancellationRequestedAt != nil || roll.SupersededBy != nil) {
-					continue
-				}
-				rolled = true
-				break
-			}
-			if !rolled {
-				return 0, blocked
-			}
-			prior := *m
-			prior.Request.ToRelease = prevRel
-			prior.SharedMove.Target = old
-			if op.Output["identity"] == prior.identity() {
-				return prevRel, nil
-			}
-			if prevRel == 1 {
-				break
-			}
-			curRel = prevRel
+		if rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
+			return false, nil
 		}
-		return 0, blocked
+		if depth > 0 && matches(rel) {
+			return true, nil
+		}
+		if rel.SourceRelease == nil || *rel.SourceRelease < 1 || *rel.SourceRelease >= release {
+			return false, nil
+		}
+		if !slices.ContainsFunc(ops, func(roll platformstate.OperationRecord) bool {
+			return roll.Kind == "rollout" &&
+				roll.Input["gatewayId"] == in.To && retirementTime(roll.Input, "targetRelease") == int64(release) &&
+				roll.CreatedAt >= in.ClaimStartedAt && (depth > 0 ||
+				roll.Status == "succeeded" && roll.CompletedAt != nil && roll.CancellationRequestedAt == nil && roll.SupersededBy == nil)
+		}) {
+			return false, nil
+		}
+		release = *rel.SourceRelease
 	}
-	if _, err := verifyLineage(m.Worker.DB); err != nil {
+	return false, nil
+}
+
+// Both kinds of replacement recover any pending copy and require its revision
+// to be unchanged when the new endpoint is recorded. A release upgrade must
+// additionally prove its lineage again inside the write transaction.
+func (m *moveSession) replaceTarget(ctx context.Context, mode, key string, value any, lineage func(*platformstate.Store) error) error {
+	in, target := m.Request, m.SharedMove.Target
+	read := func(tx *platformstate.Store) (*platformstate.MigrationTransferTask, error) {
+		if mode == "" {
+			return nil, nil
+		}
+		return tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+	}
+	task, err := read(m.Worker.DB)
+	if err != nil {
 		return err
 	}
-	var taskID string
-	var task *platformstate.MigrationTransferTask
-	if mode != "" {
-		taskID = platformstate.MigrationTransferTaskID(in.MigrationID, mode)
-		task, err = m.Worker.DB.MigrationTasks.Get(ctx, taskID)
-		if err != nil {
+	if task != nil && (mode == "final" || !completedTask(task, in)) {
+		if !in.RecoverableTransfer(task, mode) || m.Worker.Recover == nil {
+			return errMoveCheckpoint
+		}
+		if err := m.Worker.Recover(ctx, *task, target); err != nil {
 			return err
 		}
-		if task != nil && !(mode != "final" && completedTask(task, in)) {
-			if task.Kind != "gateway-rsync-transfer" || task.Mode != mode || task.MigrationID != in.MigrationID ||
-				task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To ||
-				task.StartedAt < in.ClaimStartedAt || task.AttemptID == "" || task.Attempt < 1 ||
-				(task.Status != "failed" && task.Status != "running") || m.Worker.Recover == nil {
-				return blocked
-			}
-			if err := m.Worker.Recover(ctx, *task, current); err != nil {
+	}
+	label := "migration.replace-destination"
+	if lineage != nil {
+		label = "migration.rebind-upgraded-builder"
+	}
+	return m.update(ctx, label, func(tx *platformstate.Store, _ MoveState) error {
+		if lineage != nil {
+			if err := lineage(tx); err != nil {
 				return err
 			}
 		}
-	}
-	if err := m.check(ctx); err != nil {
-		return err
-	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-upgraded-builder"}, func(tx *platformstate.Store) error {
-		if err := m.read(ctx, tx); err != nil {
-			return err
+		live, err := read(tx)
+		// A persisted revision is a non-null bigint. The zero value denotes absence.
+		absent := &platformstate.MigrationTransferTask{}
+		if err != nil || cmp.Or(task, absent).Revision != cmp.Or(live, absent).Revision {
+			return cmp.Or(err, errMoveCheckpoint)
 		}
-		if _, err := verifyLineage(tx); err != nil {
-			return err
-		}
-		if mode != "" {
-			live, err := tx.MigrationTasks.Get(ctx, taskID)
-			if err != nil {
-				return err
-			}
-			if (task == nil) != (live == nil) || (live != nil && task.Revision != live.Revision) {
-				return blocked
-			}
-		}
-		output := maps.Clone(op.Output)
-		output["identity"], output["targetEndpoint"], output["reboundTargetRelease"] = m.identity(), current, in.ToRelease
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		return m.recordRebind(ctx, tx, map[string]any{"targetEndpoint": target, key: value})
 	})
 }

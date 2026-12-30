@@ -1,0 +1,17 @@
+[Unit]
+Description=Step-up sudo grant service
+Requires=octo-stepup-grant.socket
+After=octo-stepup-grant.socket
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/octogee
+ExecStart=/usr/local/bin/octo-pam-stepup --serve-grant
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/octogee
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

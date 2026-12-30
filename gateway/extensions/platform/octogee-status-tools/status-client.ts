@@ -6,6 +6,7 @@
  * adds beyond the platform's own are reported as account fields, verbatim.
  */
 import { readFile } from "node:fs/promises";
+import { fetchTurnCapabilityToken, TURN_TOKEN_HEADER, type TurnTokenLookup } from "../octogee-chat-tools/turn-token.js";
 
 export interface AgentUsageStatus {
   gatewayClass: string;
@@ -70,7 +71,7 @@ const PLATFORM_FIELDS = new Set(["gatewayClass", "week", "window", "credits", "c
 
 export class StatusToolError extends Error {
   constructor(
-    readonly code: "no-agent" | "broker-error" | "malformed",
+    readonly code: "no-agent" | "auth-unavailable" | "broker-error" | "malformed",
     message: string,
   ) {
     super(message);
@@ -92,14 +93,34 @@ function defaultBrokerUrl(): string {
   return `http://octogee-api.${ns}.svc.cluster.local:3001`;
 }
 
-export async function fetchAgentUsageStatus(opts: {
+interface StatusRequest extends TurnTokenLookup {
   agentId: string;
+  senderIsOwner?: boolean;
   brokerUrl?: string;
   tokenPath?: string;
   fetchImpl?: typeof fetch;
   readTokenImpl?: (path: string) => Promise<string>;
-}): Promise<AgentUsageStatus> {
+}
+
+async function statusTurnToken(opts: StatusRequest): Promise<string | null> {
+  const { agentId, channelId, runId, turnToken, senderIsOwner } = opts;
+  const enforce = /^(true|1)$/i.test(process.env.TURN_CAPABILITY_ENFORCE?.trim() ?? "");
+  const turnId = opts.turnId?.trim() || (channelId && !enforce ? runId : undefined);
+  const token = await fetchTurnCapabilityToken(
+    { agentId, channelId, turnId, runId, turnToken },
+    { fetchImpl: opts.fetchImpl },
+  );
+  if (token) return token;
+  const legacyContext = !channelId && !turnId && senderIsOwner === undefined;
+  if (enforce || (!legacyContext && senderIsOwner !== true)) {
+    throw new StatusToolError("auth-unavailable", "Turn capability unavailable");
+  }
+  return null;
+}
+
+export async function fetchAgentUsageStatus(opts: StatusRequest): Promise<AgentUsageStatus> {
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const turnToken = await statusTurnToken(opts);
   const readTokenImpl = opts.readTokenImpl ?? ((p: string) => readFile(p, "utf8"));
   const brokerUrl = trimTrailingSlashes(opts.brokerUrl ?? defaultBrokerUrl());
   const token = (await readTokenImpl(opts.tokenPath ?? DEFAULT_TOKEN_PATH)).trim();
@@ -109,6 +130,7 @@ export async function fetchAgentUsageStatus(opts: {
     headers: {
       "content-type": "application/json",
       "x-k8s-sa-token": token,
+      ...(turnToken ? { [TURN_TOKEN_HEADER]: turnToken } : {}),
     },
     body: JSON.stringify({ agentId: opts.agentId }),
   });

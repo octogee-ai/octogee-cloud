@@ -51,6 +51,7 @@ set -euo pipefail
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --yes
 #   ./scripts/provision-namespace.sh --destroy feat-alice
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --skip-terraform
+#   OCTOGEE_NAMESPACE_TERRAFORM=<terraform root> ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha>
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --deployment-target=test-west
 #
 # SAFETY GATES:
@@ -67,6 +68,8 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # shellcheck source=scripts/lib/deployment-target.sh
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 source "$SCRIPT_DIR/lib/agent-store-postgres-secret.sh"
+# shellcheck source=scripts/lib/stored-credentials.sh
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -183,7 +186,7 @@ GITEA_DB_PASSWORD_SECRET="$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET"
 CLUSTER_NAME="$TARGET_CLUSTER_NAME"
 K8S_CONTEXT="$TARGET_KUBE_CONTEXT"
 FIREBASE_PROJECT="$TARGET_FIREBASE_PROJECT"
-TF_DIR="$REPO_DIR/terraform/environments/custom"
+TF_DIR="${OCTOGEE_NAMESPACE_TERRAFORM:-$REPO_DIR/terraform/environments/custom}"
 VALUES_TPL="$REPO_DIR/charts/octogee/values.custom.yaml.tpl"
 VALUES_OUT="$REPO_DIR/charts/octogee/values.$NAMESPACE.yaml"
 MM_DB_NAME="mattermost_${DB_SLUG}"
@@ -197,6 +200,8 @@ step() { echo ""; echo -e "${CYAN}▶ $1${NC}"; }
 
 RELEASE_VALUES=""
 if ! $DESTROY_ONLY; then
+  $SKIP_TERRAFORM || [[ -d "$TF_DIR" ]] \
+    || fail "No Terraform root at $TF_DIR (set OCTOGEE_NAMESPACE_TERRAFORM to its directory or pass --skip-terraform); nothing has been deleted"
   RELEASE_VALUES="$("$SCRIPT_DIR/distribution/render-release-helm-values.sh" "$SOURCE_SHA")"
 fi
 
@@ -263,6 +268,11 @@ if ! $DESTROY_ONLY; then
   AGENT_STORE_POSTGRES_CIDR="$(require_agent_store_postgres_secrets "$FIREBASE_PROJECT" "agent-store-postgres-$NAMESPACE")"
 fi
 
+MM_DB_PASS="$(secret_manager_stored_value "$MM_DB_PASSWORD_SECRET" "$CLOUDSQL_PROJECT")" \
+  || fail "The Mattermost DB password is unreadable; nothing has been deleted"
+GITEA_DB_PASS="$(secret_manager_stored_value "$GITEA_DB_PASSWORD_SECRET" "$CLOUDSQL_PROJECT")" \
+  || fail "The Gitea DB password is unreadable; nothing has been deleted"
+
 # ── Confirm if not --yes ───────────────────────────────────────────────────
 if ! $YES && ! $DESTROY_ONLY; then
   echo ""
@@ -287,24 +297,24 @@ destroy_namespace() {
 
   # 1b. Force-delete pods/deploys/pvcs in the namespace (cascades on namespace delete,
   #     but explicit delete is faster and avoids finalizer hangs)
-  if kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
+  if kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1; then
     info "Force-deleting deployments, statefulsets, jobs, pods, PVCs..."
-    kubectl delete deploy,sts,job --all -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
-    kubectl delete pod --all -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
-    for pvc in $(kubectl get pvc -n "$NAMESPACE" -o name 2>/dev/null); do
-      kubectl patch "$pvc" -n "$NAMESPACE" -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-      kubectl delete "$pvc" -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
+    kubectl delete deploy,sts,job --all -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+    kubectl delete pod --all -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+    for pvc in $(kubectl get pvc -n "$NAMESPACE" --context "$K8S_CONTEXT" -o name 2>/dev/null); do
+      kubectl patch "$pvc" -n "$NAMESPACE" --context "$K8S_CONTEXT" -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
+      kubectl delete "$pvc" -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
     done
 
     info "Deleting namespace $NAMESPACE..."
-    kubectl delete namespace "$NAMESPACE" --force --grace-period=0 --wait=false 2>/dev/null || true
+    kubectl delete namespace "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 --wait=false 2>/dev/null || true
     # Clear spec.finalizers via raw API (actual blocker for stuck namespaces)
-    kubectl get namespace "$NAMESPACE" -o json 2>/dev/null | \
+    kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" -o json 2>/dev/null | \
       jq '.spec.finalizers = []' 2>/dev/null | \
-      kubectl replace --raw "/api/v1/namespaces/$NAMESPACE/finalize" -f - 2>/dev/null || true
+      kubectl replace --context "$K8S_CONTEXT" --raw "/api/v1/namespaces/$NAMESPACE/finalize" -f - 2>/dev/null || true
     # Wait briefly for it to disappear
     for i in $(seq 1 15); do
-      kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 || break
+      kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1 || break
       sleep 1
     done
     ok "Namespace deleted"
@@ -318,10 +328,9 @@ destroy_namespace() {
 }
 
 drop_cloud_sql_dbs() {
-  MM_DB_PASS=$(gcloud secrets versions access latest --secret="$MM_DB_PASSWORD_SECRET" --project="$CLOUDSQL_PROJECT" 2>/dev/null || echo "")
-  GITEA_DB_PASS=$(gcloud secrets versions access latest --secret="$GITEA_DB_PASSWORD_SECRET" --project="$CLOUDSQL_PROJECT" 2>/dev/null || echo "")
+  local kept=false
   [[ -z "$MM_DB_PASS" || -z "$GITEA_DB_PASS" ]] && {
-    warn "Could not read DB passwords from Secret Manager — skipping DB drop"
+    warn "No DB passwords in Secret Manager — skipping DB drop"
     return
   }
 
@@ -336,15 +345,16 @@ drop_cloud_sql_dbs() {
   PGPASSWORD=$MM_DB_PASS psql -h 127.0.0.1 -p 5434 -U mattermost -d postgres \
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$MM_DB_NAME';" >/dev/null 2>&1 || true
   PGPASSWORD=$MM_DB_PASS psql -h 127.0.0.1 -p 5434 -U mattermost -d postgres \
-    -c "DROP DATABASE IF EXISTS $MM_DB_NAME;" >/dev/null 2>&1 && ok "Dropped DB: $MM_DB_NAME" || warn "DB drop failed: $MM_DB_NAME"
+    -c "DROP DATABASE IF EXISTS $MM_DB_NAME;" >/dev/null && ok "Dropped DB: $MM_DB_NAME" || { warn "DB drop failed: $MM_DB_NAME"; kept=true; }
 
   PGPASSWORD=$GITEA_DB_PASS psql -h 127.0.0.1 -p 5434 -U gitea -d postgres \
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$GITEA_DB_NAME';" >/dev/null 2>&1 || true
   PGPASSWORD=$GITEA_DB_PASS psql -h 127.0.0.1 -p 5434 -U gitea -d postgres \
-    -c "DROP DATABASE IF EXISTS $GITEA_DB_NAME;" >/dev/null 2>&1 && ok "Dropped DB: $GITEA_DB_NAME" || warn "DB drop failed: $GITEA_DB_NAME"
+    -c "DROP DATABASE IF EXISTS $GITEA_DB_NAME;" >/dev/null && ok "Dropped DB: $GITEA_DB_NAME" || { warn "DB drop failed: $GITEA_DB_NAME"; kept=true; }
 
   kill "$PROXY_PID" 2>/dev/null || true
   trap - EXIT
+  ! $kept || fail "The databases above still exist; fix the cause and run this command again"
 }
 
 # ── Destroy ────────────────────────────────────────────────────────────────
@@ -402,7 +412,7 @@ fi
 
 # ── 2b. Create K8s namespace ───────────────────────────────────────────────
 step "Phase 2b: Creating K8s namespace"
-kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create namespace "$NAMESPACE" --context "$K8S_CONTEXT" --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
 ok "Namespace $NAMESPACE ready"
 
 # ── 2c. Render helm values from template ───────────────────────────────────
@@ -426,6 +436,7 @@ ok "Rendered: $VALUES_OUT"
 # ── 2d. Pre-create env file so setup-secrets can load it ───────────────────
 ENV_FILE="$REPO_DIR/.env.$NAMESPACE"
 touch "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 # Seed with values pulled from .env.test (shared app secrets)
 if [[ -f "$REPO_DIR/.env.test" ]]; then
   # Copy anything that isn't MM_* or GIT_* — those are bootstrap-specific

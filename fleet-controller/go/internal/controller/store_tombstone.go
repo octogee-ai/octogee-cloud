@@ -44,11 +44,6 @@ func retiredBuilderTombstone(ctx context.Context, tx *platformstate.Store, curre
 }
 
 func expiredBuilderGuest(rt *platformstate.FleetRegistryRecord, uid string, op platformstate.OperationRecord) bool {
-	if rt == nil || rt.RetiredAt == nil || *rt.RetiredAt < op.CreatedAt || *rt.RetiredAt > *op.CompletedAt || rt.Lifecycle != "failed" || value(rt.Runtime) != "gce-vm" ||
-		rt.VM["status"] != "TERMINATED" || rt.VMInstance != nil || rt.VMStopOnPark != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
-		return false
-	}
-	candidate := nestedMap(rt.VMHome, "durableRebuildCandidate")
-	instance := textField(rt.VM, "instanceId")
-	return guestID.MatchString(instance) && candidate["instanceId"] == instance && candidate["uid"] == uid && candidate["phase"] == "preparing" && adminapi.ValidRebuildDisk(nestedMap(candidate, "home"))
+	return adminapi.ExpiredRebuildGuest(rt, uid) && *rt.RetiredAt >= op.CreatedAt && *rt.RetiredAt <= *op.CompletedAt &&
+		adminapi.ValidRebuildDisk(nestedMap(nestedMap(rt.VMHome, "durableRebuildCandidate"), "home"))
 }

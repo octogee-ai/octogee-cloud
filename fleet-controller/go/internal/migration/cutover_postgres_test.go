@@ -116,6 +116,10 @@ func (f *sharedCutoverFixture) completeTransferTasks(t *testing.T, in HandoffReq
 	}
 }
 
+func fixtureAnchors(uid, slug string, store platformstate.AgentStoreRecord) []SourceAnchor {
+	return []SourceAnchor{{UID: uid, Slug: slug, Epoch: *store.AssignmentEpoch, AgentID: store.AgentID, StoreID: store.StoreID, Schema: store.Schema}}
+}
+
 func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove {
 	t.Helper()
 	ctx, db := f.ctx, f.db
@@ -129,10 +133,7 @@ func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove
 	epoch := 0
 	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("%08x-1234-1234-1234-123456789012", n), Schema: fmt.Sprintf("agent_cutover_%d", n), RecordedAt: 100}
 	sharedCutoverCheck(t, db.AgentStores.Put(ctx, uid, store))
-	auth, err := ReadSourceAuthority(ctx, db, from)
-	sharedCutoverCheck(t, err)
-	anchors, err := auth.Anchors()
-	sharedCutoverCheck(t, err)
+	anchors := fixtureAnchors(uid, slug, store)
 	opID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 	sharedCutoverCheck(t, err)
 	sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, opID, map[string]any{"schedulerHandoff": map[string]any{"migrationId": "mig-" + opID, "scheduleTransfer": true}, "output": map[string]any{"sharedMoveVersion": "1"}}, nil))
@@ -209,9 +210,20 @@ func TestPostgresSharedCutover(t *testing.T) {
 	f := sharedCutoverDB(t)
 	ctx, db := f.ctx, f.db
 
+	t.Run("refuses a missing checkpoint revision", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		before := f.sharedCutoverSnapshot(t, m.in)
+		if err := CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""); err == nil || !strings.Contains(err.Error(), "migration checkpoint changed") {
+			t.Fatalf("commit without checkpoint revision: %v", err)
+		}
+		if !reflect.DeepEqual(before, f.sharedCutoverSnapshot(t, m.in)) {
+			t.Fatal("commit without checkpoint revision wrote state")
+		}
+	})
+
 	t.Run("commits a quiesced shared move", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.sharedCutoverAssertCommitted(t, m)
 	})
 
@@ -219,7 +231,8 @@ func TestPostgresSharedCutover(t *testing.T) {
 		m := f.sharedCutoverMove(t)
 		m.op.Input["source"] = "continuous-placement-policy"
 		sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.op.ID, map[string]any{"input": m.op.Input}, nil))
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		f.reloadMoveOperation(t, &m)
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		row, err := db.Gateways.GetAssignment(ctx, m.in.To, m.in.UID)
 		sharedCutoverCheck(t, err)
 		if row == nil || row.UpdatedByOperationID == nil || *row.UpdatedByOperationID != m.op.ID {
@@ -237,11 +250,11 @@ func TestPostgresSharedCutover(t *testing.T) {
 		var next platformstate.GatewayAssignment
 		var rebound []platformstate.AgentStoreRecord
 		sharedCutoverCheck(t, db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
-			state, err := ReadSharedCutover(ctx, tx, m.in)
+			state, err := ReadStoreHandoff(ctx, tx, m.in, sharedCutoverNow, false)
 			if err != nil {
 				return err
 			}
-			next, rebound, err = PlanSharedCutover(m.in, state, sharedCutoverNow)
+			next, rebound, err = PlanSharedCutover(state, sharedCutoverNow)
 			return err
 		}))
 		if next.GatewayID != m.in.To || next.Epoch != 1 || next.State != "serving" || len(rebound) != 1 || *rebound[0].GatewayID != m.in.To {
@@ -249,11 +262,46 @@ func TestPostgresSharedCutover(t *testing.T) {
 		}
 	})
 
+	t.Run("rollback needs a stable source but can reclaim stores from an unavailable target", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.op.ID, map[string]any{
+			"steps": []any{map[string]any{"name": revertStep, "status": "running", "startedAt": 103}},
+		}, nil))
+		f.sharedCutoverRelease(t, m.in.To, false)
+		if _, err := ReadStoreHandoff(ctx, db, m.in, sharedCutoverNow, false); err == nil {
+			t.Fatal("planned forward cutover to a target between releases")
+		}
+		state, err := ReadStoreHandoff(ctx, db, m.in, sharedCutoverNow, true)
+		sharedCutoverCheck(t, err)
+		if !reflect.DeepEqual(state.Request.Anchors, m.in.Anchors) {
+			t.Fatalf("rollback returned %+v, want original anchors %+v", state.Request.Anchors, m.in.Anchors)
+		}
+		f.sharedCutoverRelease(t, m.in.From, false)
+		if _, err := ReadStoreHandoff(ctx, db, m.in, sharedCutoverNow, true); err == nil {
+			t.Fatal("reclaimed stores for a source between releases")
+		}
+	})
+
 	t.Run("database refuses a quiescing source assignment removed under the mirror", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
-		if err := db.Gateways.DeleteAssignment(ctx, m.in.From, m.in.UID, nil); err == nil || !strings.Contains(err.Error(), "mirrors a gateway without an assignment") {
+		if err := db.Gateways.DeleteAssignment(ctx, m.in.From, m.in.UID, nil); platformstate.SQLState(err) != "23503" {
 			t.Fatalf("delete: %v", err)
 		}
+	})
+
+	t.Run("a clock regression cannot finish the final transfer or consume the claim", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		task := sharedCutoverTask(m.in, "final", 103)
+		f.sharedCutoverRetask(t, task, 0, nil)
+		live, err := db.MigrationTasks.Get(ctx, task.ID)
+		sharedCutoverCheck(t, err)
+		claim := platformstate.MigrationTransferClaim{Attempt: live.Attempt, AttemptID: live.AttemptID, LeaseOwner: *live.LeaseOwner}
+		if err := db.MigrationTasks.Finish(ctx, task.ID, claim, task.StartedAt-1, nil); platformstate.SQLState(err) != "23514" {
+			t.Fatalf("finish before start: %v", err)
+		}
+		sharedCutoverCheck(t, db.MigrationTasks.Finish(ctx, task.ID, claim, task.StartedAt, nil))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
+		f.sharedCutoverAssertCommitted(t, m)
 	})
 
 	t.Run("database refuses a transfer task under another mode", func(t *testing.T) {
@@ -266,16 +314,8 @@ func TestPostgresSharedCutover(t *testing.T) {
 	})
 
 	const (
-		claimChanged    = "migration claim changed"
-		releaseChanged  = "shared release or shard changed"
-		unavailable     = "gateway unavailable for cutover"
-		custodyChanged  = "assignment custody changed"
-		ownerChanged    = "user migration ownership changed"
-		snapshotNeeded  = "durable scheduler snapshot required"
-		anchorCustody   = "PostgreSQL anchor custody changed"
-		anchorMissing   = "PostgreSQL anchor missing"
-		proofMissing    = "missing completed transfer proof"
-		stateIncomplete = "incomplete cutover state"
+		scope        = "migration scope changed"
+		proofMissing = "missing completed transfer proof"
 	)
 	failure := "rsync exited 23"
 	patchOp := func(t *testing.T, m sharedCutoverMove, patch map[string]any) {
@@ -323,95 +363,95 @@ func TestPostgresSharedCutover(t *testing.T) {
 		want   string
 		change func(*testing.T, *sharedCutoverMove)
 	}{
-		{"empty migration key with complete transfer rows", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"empty migration key with complete transfer rows", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.MigrationID = "" })
 			m.in.MigrationID = ""
 			f.completeTransferTasks(t, m.in)
 		}},
-		{"refuses after the operation failed", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses after the operation failed", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"status": "failed", "completedAt": 103, "error": "stalled"})
 		}},
-		{"refuses a second commit", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
-			sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		{"refuses a second commit", scope, func(t *testing.T, m *sharedCutoverMove) {
+			sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		}},
-		{"refuses after the operation was claimed again", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses after the operation was claimed again", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"startedAt": 103})
 		}},
 		{"refuses a stale checkpoint revision", "migration checkpoint changed", func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"lastProgressAt": 103})
 		}},
-		{"refuses when another operation holds the migration fence", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses when another operation holds the migration fence", scope, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "migration", map[string]any{"operationId": "other-op", "state": "moving"})
 		}},
-		{"refuses when the migration fence is still preparing", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses when the migration fence is still preparing", scope, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "migration", map[string]any{"operationId": m.in.OperationID, "state": "preparing"})
 		}},
-		{"refuses when the migration fence was released", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses when the migration fence was released", scope, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "migration", platformstate.Clear)
 		}},
-		{"refuses a source assignment back to serving", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source assignment back to serving", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchSource(t, *m, map[string]any{"state": "serving"})
 		}},
-		{"refuses a source assignment quiesced by another operation", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source assignment quiesced by another operation", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchSource(t, *m, map[string]any{"updatedByOperationId": "other-op"})
 		}},
-		{"refuses a source assignment whose epoch moved", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source assignment whose epoch moved", "source recovery PostgreSQL anchor custody changed", func(t *testing.T, m *sharedCutoverMove) {
 			patchSource(t, *m, map[string]any{"epoch": 1})
 		}},
-		{"refuses a source assignment made under another slug", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source assignment made under another slug", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverExec(t, "UPDATE $schema.gateway_assignments SET slug = $1 WHERE gateway_id = $2 AND uid = $3", m.otherSlug, m.in.From, m.in.UID)
 		}},
-		{"refuses when the target already has an assignment for the user", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses when the target already has an assignment for the user", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: m.in.To, UID: m.in.UID, Slug: m.in.Slug, Source: "repair", State: "serving", Epoch: 0, CreatedAt: 103, UpdatedAt: 103}))
 		}},
-		{"refuses a paused target", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a paused target", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.To, map[string]any{"desiredStatus": "paused"})
 		}},
-		{"refuses a draining target", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a draining target", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.To, map[string]any{"desiredStatus": "draining"})
 		}},
-		{"refuses a retired target", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a retired target", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.To, map[string]any{"desiredStatus": "retired"})
 		}},
-		{"refuses a paused source", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a paused source", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.From, map[string]any{"desiredStatus": "paused"})
 		}},
-		{"refuses a retired source", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a retired source", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.From, map[string]any{"desiredStatus": "retired"})
 		}},
-		{"refuses a target with a retirement claim", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target with a retirement claim", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.To, map[string]any{"retirementClaim": map[string]any{"operationId": "retire-op", "claimedAt": 103}})
 		}},
-		{"refuses a source with a retirement claim", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source with a retirement claim", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.From, map[string]any{"retirementClaim": map[string]any{"operationId": "retire-op", "claimedAt": 103}})
 		}},
-		{"refuses a target with a runtime restart fence", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target with a runtime restart fence", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Gateways.CompareAndSetRuntimeRestartFence(ctx, m.in.To, nil, map[string]any{"operationId": "restart-op", "requestedAt": 103}))
 		}},
-		{"refuses a source with a runtime restart fence", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source with a runtime restart fence", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Gateways.CompareAndSetRuntimeRestartFence(ctx, m.in.From, nil, map[string]any{"operationId": "restart-op", "requestedAt": 103}))
 		}},
-		{"refuses a target whose desired release is ahead of its live release", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target whose desired release is ahead of its live release", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverRelease(t, m.in.To, false)
 		}},
-		{"refuses a source whose desired release is ahead of its live release", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source whose desired release is ahead of its live release", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverRelease(t, m.in.From, false)
 		}},
-		{"refuses a target serving a release other than the requested one", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target serving a release other than the requested one", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverRelease(t, m.in.To, true)
 		}},
-		{"refuses a source serving a release other than the requested one", unavailable, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a source serving a release other than the requested one", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverRelease(t, m.in.From, true)
 		}},
-		{"refuses a target isolated for another user", releaseChanged, isolate("cutover-stranger", "stranger")},
-		{"refuses a target isolated for this user without a builder lease", ownerChanged, isolate("", "")},
-		{"refuses a shared target carrying an allocation", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
-			patchRoot(t, m.in.To, map[string]any{"allocation": map[string]any{"leaseId": "lease-stray", "generation": 1, "claimedByUid": m.in.UID}})
+		{"refuses a target isolated for another user", scope, isolate("cutover-stranger", "stranger")},
+		{"refuses a target isolated for this user without a builder lease", scope, isolate("", "")},
+		{"refuses a shared target carrying an allocation", scope, func(t *testing.T, m *sharedCutoverMove) {
+			patchRoot(t, m.in.To, map[string]any{"ownerUid": m.in.UID, "allocation": map[string]any{"leaseId": "lease-stray", "generation": 1, "claimedByUid": m.in.UID}})
 		}},
-		{"refuses a target in another agent store shard", releaseChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target in another agent store shard", scope, func(t *testing.T, m *sharedCutoverMove) {
 			patchRoot(t, m.in.To, map[string]any{"agentStoreShardId": "agent_store_02"})
 		}},
-		{"refuses a target that no longer exists", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a target that no longer exists", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Gateways.DeleteRoot(ctx, m.in.To, nil))
 		}},
 		{"refuses without a keys transfer", proofMissing, func(t *testing.T, m *sharedCutoverMove) {
@@ -427,29 +467,28 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a running final transfer", proofMissing, retask("final", same, 0, nil)},
 		{"refuses a final transfer started before the claim", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a keys transfer started before the claim", proofMissing, retask("keys", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
-		{"refuses a final transfer completed before it started", proofMissing, retask("final", same, 102, nil)},
 		{"refuses a final transfer to another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.TargetGatewayID = "shared-elsewhere" }, 104, nil)},
 		{"refuses a final transfer from another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.SourceGatewayID = "shared-elsewhere" }, 104, nil)},
 		{"refuses a final transfer for another slug", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Slug = "stranger" }, 104, nil)},
 		{"refuses a final transfer of another kind", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Kind = "other-transfer" }, 104, nil)},
-		{"refuses without a schedule transfer", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses without a schedule transfer", scope, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverExec(t, "DELETE FROM $schema.schedule_transfers WHERE uid = $1", m.in.UID)
 		}},
-		{"refuses an already restored schedule transfer", snapshotNeeded, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an already restored schedule transfer", scope, func(t *testing.T, m *sharedCutoverMove) {
 			tr, err := db.ScheduleTransfers.Get(ctx, m.in.UID, m.in.MigrationID)
 			sharedCutoverCheck(t, err)
 			sharedCutoverCheck(t, db.ScheduleTransfers.Patch(ctx, m.in.UID, m.in.MigrationID, map[string]any{"restoredTo": m.in.From, "restoredAt": 103, "restoreFailures": []any{}}, tr.Revision))
 		}},
-		{"refuses a schedule transfer to another gateway", snapshotNeeded, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a schedule transfer to another gateway", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.TargetGatewayID = "shared-elsewhere" })
 		}},
-		{"refuses a schedule transfer for another slug", snapshotNeeded, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a schedule transfer for another slug", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.Slug = "stranger" })
 		}},
-		{"refuses a schedule transfer without a snapshot time", snapshotNeeded, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a schedule transfer without a snapshot time", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.SnapshotAt = 0 })
 		}},
-		{"refuses a schedule transfer with a native export", snapshotNeeded, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a schedule transfer with a native export", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.NativeExport = map[string]any{"operationId": "other-op"} })
 		}},
 		{"refuses a schedule transfer that skipped a host exec job", "incomplete schedule snapshot: host execution", func(t *testing.T, m *sharedCutoverMove) {
@@ -462,24 +501,29 @@ func TestPostgresSharedCutover(t *testing.T) {
 				tr.Records = []any{map[string]any{"sourceJobId": "job", "agentId": "octogee-stranger-coach", "job": map[string]any{"name": "test"}}}
 			})
 		}},
-		{"refuses an agent store added after the anchors", anchorCustody, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an agent store added after the anchors", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putStore(t, *m, func(s *platformstate.AgentStoreRecord) {
 				s.AgentID, s.StoreID, s.Schema = "octogee-"+m.in.Slug+"-proj-late-coach", "abcdef01-1234-1234-1234-123456789012", s.Schema+"_late"
 			})
 		}},
-		{"refuses an anchored store with a new store id", anchorCustody, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an anchored store with a new store id", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putStore(t, *m, func(s *platformstate.AgentStoreRecord) { s.StoreID = "abcdef02-1234-1234-1234-123456789012" })
 		}},
-		{"refuses an anchored store with a new schema", anchorCustody, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an anchored store with a new schema", scope, func(t *testing.T, m *sharedCutoverMove) {
 			putStore(t, *m, func(s *platformstate.AgentStoreRecord) { s.Schema += "_moved" })
 		}},
-		{"refuses an anchored store already bound to the target", anchorCustody, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an anchored store already bound to the target", "source recovery PostgreSQL anchor custody changed", func(t *testing.T, m *sharedCutoverMove) {
 			putStore(t, *m, func(s *platformstate.AgentStoreRecord) { s.GatewayID = &m.in.To })
 		}},
-		{"refuses an anchor whose store is gone", anchorMissing, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an anchor whose store is gone", "source recovery PostgreSQL roster is incomplete", func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.AgentStores.Delete(ctx, m.in.UID, m.store.AgentID))
 		}},
-		{"refuses a user mirrored to another gateway", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an extra assignment outside both endpoints", scope, func(t *testing.T, m *sharedCutoverMove) {
+			third := m.in.From + "x"
+			f.sharedCutoverGateway(t, third)
+			sharedCutoverCheck(t, db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: third, UID: m.in.UID, Slug: m.in.Slug, Source: "repair", State: "serving", CreatedAt: 103, UpdatedAt: 103}))
+		}},
+		{"refuses a user mirrored to another gateway", scope, func(t *testing.T, m *sharedCutoverMove) {
 			third := strings.TrimSuffix(m.in.From, "s") + "x"
 			f.sharedCutoverGateway(t, third)
 			sharedCutoverCheck(t, db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
@@ -489,13 +533,13 @@ func TestPostgresSharedCutover(t *testing.T) {
 				return tx.Users.Patch(ctx, m.in.UID, map[string]any{"gateway": map[string]any{"gatewayId": third, "gatewayAssignedAt": 103}}, nil)
 			}))
 		}},
-		{"refuses a user with a restore fence", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a user with a restore fence", scope, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "restoreFence", map[string]any{"operationId": "other-op"})
 		}},
-		{"refuses an activation lease already provisioning", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses an activation lease already provisioning", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Users.SetActivationLease(ctx, m.in.UID, map[string]any{"leaseId": "5b0c7f0e-3c1d-4f7a-9d55-1f6c2b9a7e01", "generation": 1, "status": "provisioning", "lastActiveAt": 103}, platformstate.ActivationLeaseFence{}))
 		}},
-		{"refuses a user whose slug changed", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+		{"refuses a user whose slug changed", scope, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Users.Patch(ctx, m.in.UID, map[string]any{"slug": m.otherSlug}, nil))
 		}},
 	}
@@ -510,7 +554,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		"refuses a running final transfer":                                "",
 		"refuses a final transfer started before the claim":               "",
 		"refuses a keys transfer started before the claim":                "",
-		"refuses a final transfer completed before it started":            "",
 		"refuses a final transfer to another gateway":                     "",
 		"refuses a final transfer from another gateway":                   "",
 		"refuses a final transfer for another slug":                       "",
@@ -529,12 +572,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
 			m := f.sharedCutoverMove(t)
-			revision := ""
-			if tc.want == "migration checkpoint changed" {
-				op, err := db.Journal.GetOperation(ctx, m.in.OperationID)
-				sharedCutoverCheck(t, err)
-				revision = op.Revision
-			}
 			tc.change(t, &m)
 			readWant, listed := moveReads[tc.name]
 			if !listed {
@@ -544,7 +581,11 @@ func TestPostgresSharedCutover(t *testing.T) {
 				t.Fatalf("move read error %v, want %q", err, readWant)
 			}
 			before := f.sharedCutoverSnapshot(t, m.in)
-			err := commitSharedCutover(ctx, db, m.in, sharedCutoverNow+1, revision)
+			revision := before.Op.Revision
+			if tc.want == "migration checkpoint changed" {
+				revision = m.op.Revision
+			}
+			err := CommitSharedCutover(ctx, db, m.in, sharedCutoverNow+1, revision)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("commit error %v, want %q", err, tc.want)
 			}
@@ -559,7 +600,7 @@ func TestPostgresSharedCutover(t *testing.T) {
 		sharedCutoverCheck(t, db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 2}}, ""))
 		f.sharedCutoverUser(t, m.other, m.otherSlug, m.in.To)
 		f.sharedCutoverUser(t, m.other+"-b", m.otherSlug+"b", m.in.To)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.sharedCutoverAssertCommitted(t, m)
 		rows, err := db.Gateways.ListAssignments(ctx, m.in.To, 0)
 		sharedCutoverCheck(t, err)

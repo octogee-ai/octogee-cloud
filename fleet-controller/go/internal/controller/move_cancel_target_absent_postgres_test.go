@@ -203,8 +203,11 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			k8s:       kube.NewClient("ns", m.cluster),
 			surge:     a.client,
 			env:       map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"},
-			revertStoreHandoff: func(ctx context.Context, _ migration.HandoffRequest, checkClaim func(context.Context) error) error {
-				return checkClaim(ctx)
+			storeHandoff: func(ctx context.Context, _ migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
+				if mode != storeRollback {
+					return nil, errors.New("unexpected forward store transfer")
+				}
+				return nil, checkClaim(ctx)
 			},
 		}
 		return m
@@ -960,7 +963,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 				if tc.sourceReplaced {
 					m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "src-2", "10.0.0.3", "Running", absentTargetImage("octogee-gateway"), true, false)}
 				}
-				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../../../core/src"
+				m.d.storeHandoff, m.d.routinesDir = nil, "../../catalogs"
 				m.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"], m.d.env["OPENCLAW_AGENT_STORE_DSN"] = dsn, dsn
 				admin, err := pgx.Connect(ctx, dsn)
 				check(err)

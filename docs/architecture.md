@@ -203,11 +203,10 @@ Each linked directory has a README that says what the component is
 responsible for, how it runs, what it talks to, how it is configured and how
 to build and test it on its own.
 
-[`core/`](../core/README.md) (including `core/go/` for Go services) and [`shared/`](../shared/README.md) are
+[`core/`](../core/README.md) (Go) and [`shared/`](../shared/README.md) are
 libraries the services share: platform state, the secret store, chat and git
-host adapters, and types. [`core-testing/`](../core-testing/README.md) holds
-the test helpers for code built on core. [`scripts/`](../scripts/README.md)
-holds operator tools and CI.
+host adapters, and types. [`scripts/`](../scripts/README.md) holds operator
+tools and CI.
 `charts/` holds the Helm charts: `octogee` for the platform,
 `octogee-gateway` for one gateway, and `monitoring`. `terraform/` holds the
 Google Cloud modules, and `install.sh` with `deploy/` is the foundation
@@ -266,7 +265,7 @@ its desired state, including recreating a preempted virtual machine.
 
 | State | Where |
 | --- | --- |
-| Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `core/go/platformstate/` (Go services) and `PlatformStateStore` in `core/src/platform-state/` (TypeScript libraries and tooling) |
+| Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `core/go/platformstate/` |
 | Secrets the platform creates | AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under the root key / Cloud KMS, or Google Secret Manager |
 | Provisioning specs, work, encrypted chat credentials and legacy Git key holders | The provisioning service's PostgreSQL schema |
 | Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), gateway logins default to 80 connections for Shared and 40 for isolated, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
@@ -278,8 +277,9 @@ During a rolling replacement both Shared pods connect as the same PostgreSQL log
 
 Credential refresh and assigned Shared replacement upgrade the old managed limits of 16 and 40. The controller checks the slot owner and adjusts the limit before handoff even when the gateway reuses its existing Secret. A zero-connection hold or a custom limit below 40 blocks handoff before the controller pauses builders. Other tighter custom limits stay in place and can still constrain busy replacements.
 
-The platform needs no Firebase project. `scripts/__tests__/firebase-reach.spec.ts`
-fails if a platform entrypoint loads the Firebase SDK.
+The platform needs no Firebase project. The repository check in
+`scripts/go/internal/repocheck` fails if a platform source file loads the
+Firebase SDK.
 
 ## Who authenticates how
 
@@ -299,9 +299,8 @@ fails if a platform entrypoint loads the Firebase SDK.
 
 ### User authentication without Firebase
 
-The stock platform installs a [`UserIdentityProvider`](../core/src/user-identity-provider.ts).
-Its `verifyBearer` method identifies the caller, and `loadUser` loads the Cloud
-account. By default the API verifies the user's session or personal access
+The API identifies each caller with a [`TokenVerifier`](../platform-api/go/internal/middleware/auth_user.go).
+By default the API verifies the user's session or personal access
 token with Mattermost and maps the immutable Mattermost account ID to the
 provisioned platform UID. PostgreSQL holds the account and project membership.
 Gitea uses its own sign-in. Project home uses the Mattermost session and the
@@ -324,7 +323,7 @@ replace. In code they are these interfaces:
 | Git host | `GitHost` in `provisioning-service/go/internal/hosts/hosts.go` |
 | Chat host | `ChatHost` in `provisioning-service/go/internal/hosts/hosts.go` |
 | Operator identity | `IdentityProvider` in `fleet-controller/go/internal/adminapi/auth.go` |
-| User identity | `UserIdentityProvider` in `core/src/user-identity-provider.ts` |
+| User identity | `TokenVerifier` in `platform-api/go/internal/middleware/auth_user.go` |
 | Secret store | `SecretStore` in `core/go/secretstore/postgres_store.go` |
 | Encryption | `Encryptor` in `core/go/secretstore/encryptor.go` |
 
@@ -344,9 +343,6 @@ Each platform service compiles to a Go binary from its `go/` module:
 | LLM broker | `buildAppDeps` in `llm-broker/go/main.go` | A rail registry (`ModelBrokerRail` in `llm-broker/go/internal/broker/rails.go`): how each call is gated, metered and charged |
 | Edge | `gateway-edge/go/cmd/gateway-edge/main.go` (`server.New` in `gateway-edge/go/internal/server/`) | Nothing; the edge serves only its own gateway's routes |
 
-`scripts/src/main.ts` exposes an extension hook (`OCTOGEE_SCRIPTS_EXTENSION_MODULE`)
-that loads a product's CLI commands, deployment targets and entitlement resolvers
-at runtime (`registerScriptsExtension`).
 Most service images build static Go binaries onto
 `gcr.io/distroless/static-debian12:nonroot` (`gateway-edge` uses
 `debian:bookworm-slim`); `platform-api` uses

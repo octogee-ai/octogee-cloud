@@ -1,36 +1,40 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-// Default-deny new backend paths, including services that don't exist yet.
-// Existing paths outside fully migrated areas can be edited until their port lands.
-const exempt = [
-  "gateway/extensions/",
+// Backend code, its tests and its tools are written in Go. TypeScript belongs to the OpenClaw plugins
+// and the types that clients share.
+const folders = [
   "gateway/bundled-extensions/",
   "gateway/extension-sdk-types/",
+  "gateway/extensions/",
   "gateway/openclaw-plugin-types/",
-  "desktop/acceptance/",
-  "scripts/ci/"
+  "shared/types/",
 ];
 
-export function violations(paths, previous) {
-  const existing = new Set(previous);
-  return paths.filter(path => /\.[cm]?tsx?$/i.test(path)
-    && (path.startsWith("provisioning-service/") || !existing.has(path))
-    && !exempt.some(prefix => path.startsWith(prefix)));
-}
+// Single files that plugins load or that check OpenClaw from elsewhere.
+const files = new Set([
+  "desktop/acceptance/openclaw-browser.mts",
+  "desktop/acceptance/openclaw-bundled-runtime.mts",
+  "desktop/acceptance/openclaw-computer-browser.mts",
+  "gateway/stamp-claude-first-run.d.mts",
+  "shared/server/internal-fetch.spec.ts",
+  "shared/server/internal-fetch.ts",
+  "shared/server/service-logger.spec.ts",
+  "shared/server/service-logger.ts",
+  "shared/server/user-claim.spec.ts",
+  "shared/server/user-claim.ts",
+]);
 
-function files(...args) {
-  return execFileSync("/usr/bin/git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).split("\0");
+export function violations(paths) {
+  return paths.filter(path => /\.[cm]?tsx?$/i.test(path) && !files.has(path) && !folders.some(folder => path.startsWith(folder)));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const base = process.argv[2];
-  if (!base) throw new Error("Expected a base commit for the backend TypeScript check");
-  const oldFiles = files("ls-tree", "--full-tree", "-rz", "--name-only", base);
-  const added = violations(files("ls-files", "-z", "--full-name", "--", ":/"), oldFiles);
-  if (added.length) {
-    console.error("Use Go for backend code and tests. New TypeScript paths:");
-    for (const path of added) console.error(JSON.stringify(path));
+  const tracked = execFileSync("/usr/bin/git", ["ls-files", "-z", "--full-name", "--", ":/"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+  const found = violations(tracked.split("\0"));
+  if (found.length) {
+    console.error("Use Go for backend code, its tests and its tools. TypeScript found:");
+    for (const path of found) console.error(JSON.stringify(path));
     process.exitCode = 1;
   }
 }

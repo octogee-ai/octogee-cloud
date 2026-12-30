@@ -45,7 +45,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mattermost
-          image: mattermost/mattermost-team-edition@sha256:08c0b4b93a14196b0850f62faa4a437d2643533f009cac4868a0b793aad61fc3
+          image: mattermost/mattermost-team-edition@sha256:140e1ece4eed3352a9475a73a4a9635ae4ed9edc61b20bbe2c545971c9c396dc
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

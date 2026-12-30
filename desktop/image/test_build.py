@@ -22,7 +22,7 @@ if 'ssh' in args and os.environ.get('BUILD_CASE') == 'pipeline-died':
     if 'tail -n +2 ' in args[-1]: print("  [guest] fatal: unable to access 'https://source.example/tool/': The requested URL returned error: 503")
     if 'kill -0' in args[-1]: print('dead')
 elif 'ssh' in args and 'tail -n' in args[-1]: print('PIPELINE_DONE')
-if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.6.0-1')
+if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.6.2-1')
 '''
 DEFAULT_REGISTRY = 'ghcr.io/octogee-ai/octogee-cloud'
 REGISTRY = 'registry.example/operator'
@@ -214,12 +214,12 @@ class CandidateBuildTests(unittest.TestCase):
             image = calls[registration]
             self.assertEqual(image[image.index('--source-disk') + 1], 'builder-x-image')
             self.assertEqual(image[image.index('--source-disk-zone') + 1], 'us-central1-b')
-            self.assertIn('omarchy=4-6-0-1', image[image.index('--labels') + 1])
-            self.assertIn('omarchy-iso=4-6-0', image[image.index('--labels') + 1])
+            self.assertIn('omarchy=4-6-2-1', image[image.index('--labels') + 1])
+            self.assertIn('omarchy-iso=4-6-2', image[image.index('--labels') + 1])
             self.assertIn('home-admission=retained-v1', image[image.index('--labels') + 1].split(','))
             self.assertIn('home-restore=gated-v1', image[image.index('--labels') + 1].split(','))
             self.assertNotIn('--source-uri', image)
-            delete = calls.index(['compute', 'instances', 'delete', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet'])
+            delete = calls.index(['compute', 'instances', 'delete', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet', '--async'])
             self.assertGreater(delete, registration)
 
     def test_dead_pipeline_prints_the_lines_it_wrote_before_dying(self):
@@ -252,8 +252,8 @@ class CandidateBuildTests(unittest.TestCase):
             'etc/pam.d/sudo',
             'etc/pam.d/polkit-1',
             'etc/polkit-1/rules.d/49-octogee-builder.rules',
-            'etc/systemd/system/octo-stepup-verify.socket',
-            'etc/systemd/system/octo-stepup-verify.service',
+            'etc/systemd/system/octo-stepup-grant.socket',
+            'etc/systemd/system/octo-stepup-grant.service',
             'usr/local/bin/octo-pam-stepup',
         }
         mock_gcloud = '''#!/usr/bin/env python3
@@ -277,7 +277,7 @@ if args[:3] == ['compute', 'images', 'describe']:
     fp = os.environ['EXPECTED_FP']
     print(f'READY\\t{fp[:32]}\\t{fp[32:]}')
 elif 'ssh' in args and 'omarchy version' in args[-1]:
-    print('4.6.0-1')
+    print('4.6.2-1')
 elif args[:3] == ['auth', 'print-access-token']:
     print('fake-token')
 '''
@@ -308,8 +308,8 @@ elif args[:3] == ['auth', 'print-access-token']:
                 timeout=30,
             )
             fp = subprocess.check_output(
-                ['python3', str(image_dir / 'base-fingerprint.py'), str(payload), '4.6.0',
-                 '84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55', '40'],
+                ['python3', str(image_dir / 'base-fingerprint.py'), str(payload), '4.6.2',
+                 '69f49dca35f5a5e2c3d3573b7fc86cfd4dea57ad335cc8ebb3d962a9c037ae90', '40'],
                 text=True,
             ).strip()
 
@@ -346,7 +346,7 @@ elif args[:3] == ['auth', 'print-access-token']:
             self.assertIn('chmod 0755 /usr/local/bin/octo-pam-stepup', seal)
             self.assertIn('systemctl daemon-reload', seal)
             self.assertLess(seal.index('systemctl daemon-reload'), seal.index('systemctl enable '))
-            self.assertIn('octo-stepup-verify.socket', seal)
+            self.assertIn('octo-stepup-grant.socket', seal)
 
 
 if __name__ == '__main__':

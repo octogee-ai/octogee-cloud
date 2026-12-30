@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TARGETS_FILE="${OCTOGEE_DEPLOYMENT_TARGETS:-${REPO_ROOT}/core/src/deployment-targets.json}"
+TARGETS_FILE="${OCTOGEE_DEPLOYMENT_TARGETS:-${REPO_ROOT}/core/go/deploymenttarget/deployment-targets.json}"
 PVC_NAMES=("gitea-shared-storage" "mattermost-data")
 
 for argument in "$@"; do
@@ -148,9 +148,9 @@ verify_target_snapshots() {
   done
 }
 
-while IFS= read -r target_json; do
+while IFS= read -r target_json <&3; do
   verify_target_snapshots "${target_json}"
-done < <(jq -c '.[]' <<<"${ACTIVE_TARGETS_JSON}")
+done 3< <(jq -c '.[]' <<<"${ACTIVE_TARGETS_JSON}")
 
 active_regions="$(jq -r '[.[].region] | unique | join("|")' <<<"${ACTIVE_TARGETS_JSON}")"
 active_clusters="$(jq -r '[.[].clusterName] | unique | join("|")' <<<"${ACTIVE_TARGETS_JSON}")"

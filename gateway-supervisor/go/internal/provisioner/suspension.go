@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
 // Fleet verifies the completed round trip and deletion claim. The supervisor
@@ -67,7 +70,10 @@ func (l *LifecycleService) evictionComplete(ctx context.Context, slug, uid, pod,
 		return false
 	}
 	entries, err := os.ReadDir(filepath.Dir(file))
-	if err != nil || len(entries) != 1 || entries[0].Name() != "retired.json" {
+	if err != nil || len(entries) == 0 || len(entries) > 2 || entries[0].Name() != "retired.json" {
+		return false
+	}
+	if len(entries) == 2 && (entries[1].Name() != "schedule-fence.json" || !l.retiredScheduleFence(slug, outbound)) {
 		return false
 	}
 	// Detached agent stores and customer keys must survive suspension. The
@@ -104,6 +110,53 @@ func (l *LifecycleService) evictionComplete(ctx context.Context, slug, uid, pod,
 	}
 	bound, err := l.Broker.Base.UIDForSlug(ctx, slug)
 	return err == nil && bound == "" && l.LookupEnv("POD_UID") == pod && !slices.Contains(l.Runtime.MountedUsers(), slug)
+}
+
+// Committed moves remove source jobs but retain their snapshot for replay.
+// Fleet has verified both scheduler handoffs. Only attest to the retired
+// move's receipt here, without adopting a claim or resuming any job.
+func (l *LifecycleService) retiredScheduleFence(slug, outbound string) bool {
+	path, err := publicationFile(l.OpenClawDir, slug, "schedule-fence.json")
+	var raw json.RawMessage
+	if err != nil || readBoundedReceipt(path, &raw, SchedulerMaxJSONBodyBytes) != nil {
+		return false
+	}
+	var f scheduleFence
+	if json.Unmarshal(raw, &f) != nil || f.Gateway != l.GatewayID || f.Migration != outbound || f.Enabled == nil {
+		return false
+	}
+	// This private file is written by scheduleFence.save. Require its exact
+	// encoding to exclude missing, duplicate or unrecognized fields.
+	canonical, err := json.Marshal(f)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return false
+	}
+	tail, ok := strings.CutPrefix(f.Claim, outbound+":scheduler:")
+	attempt, started, found := strings.Cut(tail, ":claim:")
+	if !ok || !found {
+		return false
+	}
+	for _, field := range []string{attempt, started} {
+		n, err := strconv.ParseUint(field, 10, 53)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != field {
+			return false
+		}
+	}
+	if f.Releasing != nil {
+		// Only close writes a terminal release with all pause intent cleared.
+		return len(f.Releasing) == 0 && len(f.Enabled) == 0 && f.Paused == nil
+	}
+	for id, agent := range f.Enabled {
+		if strings.TrimSpace(id) == "" || !sysconfig.AgentIDBelongsToSlug(agent, slug) {
+			return false
+		}
+	}
+	for id, stamp := range f.Paused {
+		if f.Enabled[id] == "" || stamp <= 0 || stamp >= 1<<53 || stamp != float64(int64(stamp)) {
+			return false
+		}
+	}
+	return f.Paused != nil
 }
 
 func absentFromSharedConfig(cfg map[string]any, slug string) bool {

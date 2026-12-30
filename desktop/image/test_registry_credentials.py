@@ -265,25 +265,33 @@ class CredentialHelperTests(unittest.TestCase):
 
 
 class GatewayAgentImagePullTests(unittest.TestCase):
-    def ensure_image(self, cached=False, token_fails=False, free_kib=20 * 1024 * 1024):
+    def ensure_image(self, cached=False, token_fails=False, free_kib=20 * 1024 * 1024, unused_kib=0, prune_failures=0, attempts=1):
         body = AGENT.read_text().split('ensure_image() {', 1)[1].split('\nwaiting=0', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'state').mkdir()
             docker = root / 'docker'
             docker.write_text('#!/bin/bash\nprintf "%s\\t%s\\n" "$*" "${OCTOGEE_REGISTRY_TOKEN:-}" >> "$RECORD"\n'
-                              'if [[ "$1 $2" == "image inspect" && "$TEST_CACHED" == 0 ]]; then exit 1; fi\nexit 0\n')
+                              'if [[ "$1 $2" == "image inspect" && "$TEST_CACHED" == 0 ]]; then exit 1; fi\n'
+                              'if [[ "$1 $2" == "image prune" ]]; then\n'
+                              '  if (( $(grep -c "^image prune" "$RECORD") <= TEST_PRUNE_FAILURES )); then exit 1; fi\n'
+                              '  echo $(( $(cat "$TEST_FREE_KIB") + $(cat "$TEST_UNUSED_KIB") )) > "$TEST_FREE_KIB"; echo 0 > "$TEST_UNUSED_KIB"\n'
+                              'fi\nexit 0\n')
             docker.chmod(0o755)
             df = root / 'df'
-            df.write_text('#!/bin/bash\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\nfixture 0 0 %s 0%% /\\n" "$TEST_FREE_KIB"\n')
+            df.write_text('#!/bin/bash\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\nfixture 0 0 %s 0%% /\\n" "$(cat "$TEST_FREE_KIB")"\n')
+            (root / 'free').write_text(str(free_kib))
+            (root / 'unused').write_text(str(unused_kib))
             df.chmod(0o755)
             script = ('set -euo pipefail\nSTATE_ROOT="$TEST_STATE_ROOT"\n'
                       'meta() { [[ "$TEST_TOKEN_FAILS" == 0 ]] || return 7; printf \'{"access_token":"fixture-token"}\'; }\n'
-                      'ensure_image() {' + body + '\nensure_image "$TEST_IMAGE" && echo ENSURED\n')
+                      'ensure_image() {' + body + '\nfor ((n = 1; n < TEST_ATTEMPTS; n++)); do ensure_image "$TEST_IMAGE" || true; done\n'
+                      'ensure_image "$TEST_IMAGE" && echo ENSURED\n')
             result = subprocess.run(['bash', '-c', script], env={
                 **os.environ, 'PATH': f'{root}:{os.environ["PATH"]}', 'RECORD': str(root / 'calls'),
                 'TEST_STATE_ROOT': str(root / 'state'), 'TEST_IMAGE': IMAGE,
-                'TEST_CACHED': str(int(cached)), 'TEST_TOKEN_FAILS': str(int(token_fails)), 'TEST_FREE_KIB': str(free_kib)}, capture_output=True, text=True, timeout=10)
+                'TEST_CACHED': str(int(cached)), 'TEST_TOKEN_FAILS': str(int(token_fails)), 'TEST_FREE_KIB': str(root / 'free'),
+                'TEST_UNUSED_KIB': str(root / 'unused'), 'TEST_PRUNE_FAILURES': str(prune_failures), 'TEST_ATTEMPTS': str(attempts)}, capture_output=True, text=True, timeout=10)
             calls = [line.split('\t') for line in (root / 'calls').read_text().splitlines()] if (root / 'calls').exists() else []
             cache = (root / 'state/gateway-image-cache').read_text() if (root / 'state/gateway-image-cache').exists() else ''
             return result, calls, cache
@@ -313,11 +321,29 @@ class GatewayAgentImagePullTests(unittest.TestCase):
         result, calls, cache = self.ensure_image(free_kib=1024 * 1024)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('boot disk', result.stderr)
-        self.assertEqual([args for args, _ in calls], [f'image inspect {IMAGE}'])
+        self.assertFalse([args for args, _ in calls if args.startswith('pull')])
         self.assertEqual(cache, '')
         cached, calls, _ = self.ensure_image(cached=True, free_kib=0)
         self.assertEqual(cached.returncode, 0, cached.stderr)
         self.assertEqual(calls, [[f'image inspect {IMAGE}', '']])
+
+    def test_unused_images_make_room_for_a_new_image(self):
+        for failures, attempts in [(0, 1), (1, 2)]:
+            with self.subTest(prune_failures=failures):
+                result, calls, cache = self.ensure_image(free_kib=1024 * 1024, unused_kib=30 * 1024 * 1024, prune_failures=failures, attempts=attempts)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([args for args, _ in calls if args.startswith('pull')], [f'pull -q {IMAGE}'])
+                self.assertEqual(cache, IMAGE + '\n')
+
+    def test_a_disk_that_stays_full_is_cleaned_only_once(self):
+        result, calls, _ = self.ensure_image(free_kib=1024 * 1024, unused_kib=1024 * 1024, attempts=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.count('boot disk needs at least 16 GiB free'), 5)
+        self.assertEqual([args for args, _ in calls if 'inspect' not in args], ['image prune -af'])
+
+    def test_enough_room_keeps_unused_images(self):
+        _, calls, _ = self.ensure_image(unused_kib=30 * 1024 * 1024)
+        self.assertFalse([args for args, _ in calls if 'prune' in args])
 
 
 if __name__ == '__main__':

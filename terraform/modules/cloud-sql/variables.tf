@@ -34,3 +34,15 @@ variable "agent_store_db_name" {
   description = "Database for the environment's shared PostgreSQL agent stores"
   type        = string
 }
+
+variable "use_write_only_passwords" {
+  description = "Rotate database passwords using the write-only path. Enable in both modules together and keep their version counters synchronized."
+  type        = bool
+  default     = false
+}
+
+variable "password_wo_version" {
+  description = "Write-only password version for mattermost and gitea SQL users; increment to rotate"
+  type        = number
+  default     = 1
+}

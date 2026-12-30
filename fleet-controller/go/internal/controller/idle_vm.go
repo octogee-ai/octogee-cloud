@@ -298,11 +298,11 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	s := nestedMap(rt.VMHome, "idleSleep")
 	// Fresh connectivity alone does not prove that missed work was
 	// replayed. Resume this same guest even if enrollment was removed.
+	idleEligible := root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.Allocation != nil && root.EphemeralWriter == nil &&
+		rt.VMHome["returnOperationId"] == nil && rt.VMHome["durableRebuildRetiredHome"] == nil && rt.VMHome["durableRebuildCandidate"] == nil
 	pending := nestedMap(rt.VMHome, "idleDisconnected")
-	if s == nil && pending != nil && pending["instanceId"] == rt.VM["instanceId"] && pending["uid"] == value(root.OwnerUID) &&
-		pending["slug"] == value(root.BuilderSlug) && rt.HasWakeOwner() && root.GatewayClass == "isolated" && root.DesiredStatus == "running" &&
-		root.Allocation != nil && root.Allocation.Kind == "disposable-builder" && root.EphemeralWriter == nil &&
-		rt.VMHome["returnOperationId"] == nil && rt.VMHome["durableRebuildRetiredHome"] == nil && rt.VMHome["durableRebuildCandidate"] == nil {
+	if idleEligible && s == nil && pending != nil && pending["instanceId"] == rt.VM["instanceId"] && pending["uid"] == value(root.OwnerUID) &&
+		pending["slug"] == value(root.BuilderSlug) && rt.HasWakeOwner() {
 		err := d.retireStaleIdleVM(ctx, root, rt)
 		if !errors.Is(err, errIdleVMDeferred) {
 			return true, err
@@ -326,10 +326,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 			return true, d.retireStaleIdleVM(ctx, root, rt)
 		}
 	}
-	if root.GatewayClass != "isolated" || root.DesiredStatus != "running" ||
-		root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.EphemeralWriter != nil ||
-		root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Release != root.DesiredRelease ||
-		rt.VMHome["returnOperationId"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil || rt.VMHome["durableRebuildCandidate"] != nil {
+	if !idleEligible || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Release != root.DesiredRelease {
 		return false, nil
 	}
 	now := d.now().UnixMilli()

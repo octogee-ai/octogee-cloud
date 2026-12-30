@@ -17,9 +17,11 @@ import (
 )
 
 type TrustedCatalog struct {
-	Family                          string `json:"family,omitempty"`
-	SourceSHA                       string `json:"sourceSha"`
-	Routines, Triggers, Expressions map[string][]string
+	SourceSHA   string              `json:"sourceSha"`
+	Family      string              `json:"family,omitempty"`
+	Routines    map[string][]string `json:"routines"`
+	Triggers    map[string][]string `json:"triggers"`
+	Expressions map[string][]string `json:"expressions"`
 }
 
 func LoadCatalog(file string) (TrustedCatalog, error) {
@@ -34,12 +36,20 @@ func loadCatalog(file, family, pin string) (TrustedCatalog, error) {
 	if err != nil {
 		return out, err
 	}
-	if json.Unmarshal(raw, &out) != nil || !commitSHA.MatchString(out.SourceSHA) || out.Family != family || len(out.Expressions) == 0 ||
-		family == "" && (len(out.Routines) == 0 || len(out.Triggers) == 0) ||
-		family == "state" && (pin != out.SourceSHA || out.Routines == nil || out.Triggers == nil || len(out.Routines) > 0 || len(out.Triggers) > 0) {
+	if json.Unmarshal(raw, &out) != nil || !out.complete(family) || family == "state" && pin != out.SourceSHA {
 		return TrustedCatalog{}, errors.New("missing native schema catalog")
 	}
 	return out, nil
+}
+
+func (c TrustedCatalog) complete(family string) bool {
+	if !commitSHA.MatchString(c.SourceSHA) || c.Family != family || len(c.Expressions) == 0 {
+		return false
+	}
+	if family == "state" {
+		return c.Routines != nil && c.Triggers != nil && len(c.Routines) == 0 && len(c.Triggers) == 0
+	}
+	return len(c.Routines) > 0 && len(c.Triggers) > 0
 }
 
 func catalogFingerprint(fields ...any) string {
@@ -69,19 +79,25 @@ func normalizeSchema(value, schema string) string {
 	value = strings.ReplaceAll(value, pgx.Identifier{schema}.Sanitize()+".", "$schema.")
 	return strings.ReplaceAll(value, schema+".", "$schema.")
 }
-func (c TrustedCatalog) verifyExpressions(ctx context.Context, tx pgx.Tx, query, schema string, views []uint32) error {
-	args := []any{schema}
-	if views != nil {
-		args = append(args, views)
+
+type visitDefinition func(key, fingerprint string) error
+
+func trusted(known map[string][]string, refusal string) visitDefinition {
+	return func(key, fingerprint string) error {
+		if !slices.Contains(known[key], fingerprint) {
+			return errors.New(refusal)
+		}
+		return nil
 	}
-	rows, err := tx.Query(ctx, query, args...)
+}
+
+func readExpressions(ctx context.Context, tx pgx.Tx, schema string, visit visitDefinition, query string, args ...any) error {
+	rows, err := tx.Query(ctx, query, append([]any{schema}, args...)...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var count int
 	for rows.Next() {
-		count++
 		var kind, table, name, def string
 		if err := rows.Scan(&kind, &table, &name, &def); err != nil {
 			return err
@@ -93,37 +109,14 @@ func (c TrustedCatalog) verifyExpressions(ctx context.Context, tx pgx.Tx, query,
 		if key == "default:memory_index_chunks_vec:embedding_bits" {
 			def = normalizeDimensions(def, dimensionCast)
 		}
-		if !slices.Contains(c.Expressions[key], catalogFingerprint(kind, table, name, def)) {
-			return errors.New("unknown native schema expression")
+		if err := visit(key, catalogFingerprint(kind, table, name, def)); err != nil {
+			return err
 		}
-	}
-	if views != nil && len(views) != count {
-		return errors.New("unsupported native view")
 	}
 	return rows.Err()
 }
-func (c TrustedCatalog) verifyCatalog(ctx context.Context, tx pgx.Tx, schema string, views []uint32) error {
-	if views == nil {
-		views = []uint32{}
-	}
-	var reason string
-	err := tx.QueryRow(ctx, unsafeObjectsSQL, schema, views).Scan(&reason)
-	if err == nil {
-		return fmt.Errorf("unsafe agent schema: %s", reason)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if err := c.verifyExpressions(ctx, tx, expressionsSQL, schema, nil); err != nil {
-		return err
-	}
-	err = tx.QueryRow(ctx, unsafeTypesSQL, schema).Scan(&reason)
-	if err == nil {
-		return errors.New("unknown native column type")
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
+
+func readRoutines(ctx context.Context, tx pgx.Tx, schema string, visit visitDefinition) error {
 	rows, err := tx.Query(ctx, routinesSQL, schema)
 	if err != nil {
 		return err
@@ -144,26 +137,68 @@ func (c TrustedCatalog) verifyCatalog(ctx context.Context, tx pgx.Tx, schema str
 		if name == "memory_index_chunks_vec_sync" {
 			source = normalizeDimensions(source, dimensionCall)
 		}
-		if !slices.Contains(c.Routines[name], catalogFingerprint(name, args, result, lang, volatility, strict, security, parallel, leak, config, source)) {
-			return errors.New("unknown native routine")
+		if err := visit(name, catalogFingerprint(name, args, result, lang, volatility, strict, security, parallel, leak, config, source)); err != nil {
+			return err
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	triggers, err := tx.Query(ctx, triggersSQL, schema)
+	return rows.Err()
+}
+
+func readTriggers(ctx context.Context, tx pgx.Tx, schema string, visit visitDefinition) error {
+	rows, err := tx.Query(ctx, triggersSQL, schema)
 	if err != nil {
 		return err
 	}
-	defer triggers.Close()
-	for triggers.Next() {
+	defer rows.Close()
+	for rows.Next() {
 		var name, table, def string
-		if err := triggers.Scan(&name, &table, &def); err != nil {
+		if err := rows.Scan(&name, &table, &def); err != nil {
 			return err
 		}
-		if !slices.Contains(c.Triggers[name], catalogFingerprint(name, table, normalizeSchema(def, schema))) {
-			return errors.New("unknown native trigger")
+		if err := visit(name, catalogFingerprint(name, table, normalizeSchema(def, schema))); err != nil {
+			return err
 		}
 	}
-	return triggers.Err()
+	return rows.Err()
+}
+
+func (c TrustedCatalog) verifyViews(ctx context.Context, tx pgx.Tx, schema string, views []uint32) error {
+	var count int
+	known := trusted(c.Expressions, "unknown native schema expression")
+	err := readExpressions(ctx, tx, schema, func(key, fingerprint string) error {
+		count++
+		return known(key, fingerprint)
+	}, viewsSQL, views)
+	if err == nil && len(views) != count {
+		return errors.New("unsupported native view")
+	}
+	return err
+}
+
+func (c TrustedCatalog) verifyCatalog(ctx context.Context, tx pgx.Tx, schema string, views []uint32) error {
+	if views == nil {
+		views = []uint32{}
+	}
+	var reason string
+	err := tx.QueryRow(ctx, unsafeObjectsSQL, schema, views).Scan(&reason)
+	if err == nil {
+		return fmt.Errorf("unsafe agent schema: %s", reason)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := readExpressions(ctx, tx, schema, trusted(c.Expressions, "unknown native schema expression"), expressionsSQL); err != nil {
+		return err
+	}
+	err = tx.QueryRow(ctx, unsafeTypesSQL, schema).Scan(&reason)
+	if err == nil {
+		return errors.New("unknown native column type")
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := readRoutines(ctx, tx, schema, trusted(c.Routines, "unknown native routine")); err != nil {
+		return err
+	}
+	return readTriggers(ctx, tx, schema, trusted(c.Triggers, "unknown native trigger"))
 }

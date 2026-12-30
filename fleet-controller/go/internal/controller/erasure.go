@@ -139,7 +139,11 @@ func unstartedOperatorMove(op platformstate.OperationRecord) bool {
 		len(op.Input) == 5 && value(op.InputUID) != "" && op.Input["uid"] == value(op.InputUID) &&
 		value(op.GatewayID) != "" && op.Input["toGatewayId"] == value(op.GatewayID) &&
 		strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") && textField(op.Input, "userSlug") != "" &&
-		op.StartedAt == nil && op.FirstStartedAt == nil && op.LastResumedAt == nil &&
+		hasNoMoveExecution(op)
+}
+
+func hasNoMoveExecution(op platformstate.OperationRecord) bool {
+	return op.StartedAt == nil && op.FirstStartedAt == nil && op.LastResumedAt == nil &&
 		(op.Attempts == nil || *op.Attempts == 0) && (op.ResumeCount == nil || *op.ResumeCount == 0) &&
 		len(op.Steps) == 0 && len(op.AttemptHistory) == 0 && len(op.Progress) == 0 && len(op.Output) == 0 &&
 		op.CancellationRequestedAt == nil && op.RetryRequestedAt == nil &&
@@ -289,7 +293,11 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 			if err != nil {
 				return err
 			}
-			if !retired && !sleeping {
+			pod, err := d.closingPod(ctx, gateway, *j.UID)
+			if err != nil {
+				return err
+			}
+			if !retired && !sleeping && !pod {
 				if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
 					return d.confirmReturnedEviction(ctx, op, j, err)
 				}
@@ -424,7 +432,11 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 		proofs[home] = proof
 		return false, d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"retiredGatewayProofs": proofs, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
 	}
-	if home != "" && proofs[home]["runtime"] != "gce-vm" || home == "" && (owner.Home.HomeDisk != nil || owner.Home.HomeArchive != nil || owner.Home.Computer != nil) {
+	if home == "" {
+		_, err := d.homeWithoutComputer(ctx, owner, proofs)
+		return err == nil, err
+	}
+	if proofs[home]["runtime"] != "gce-vm" {
 		return false, errDeletionChanged
 	}
 	return true, nil
@@ -595,6 +607,9 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 		default:
 			return errDeletionChanged
 		}
+	}
+	if err := d.eraseHomeWithoutComputer(ctx, op); err != nil {
+		return err
 	}
 	if err := check(); err != nil {
 		return err

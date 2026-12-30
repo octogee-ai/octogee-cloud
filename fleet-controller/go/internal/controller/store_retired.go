@@ -9,18 +9,12 @@ import (
 
 // retiredBuilderLogins returns evidence for the caller's membership check,
 // never a grant. A missing gateway alone does not establish its former owner.
-// Read all witnesses in the same transaction as the current Builder.
-func retiredBuilderLogins(ctx context.Context, tx *platformstate.Store, current gatewayStore, slug string) ([]string, error) {
-	if current.uid == "" || current.id == "" || current.scope == "" || slug == "" {
+// resolveStore already bound the current root to its user in this transaction.
+func retiredBuilderLogins(ctx context.Context, tx *platformstate.Store, current gatewayStore, root *platformstate.GatewayRoot) ([]string, error) {
+	if current.uid == "" {
 		return nil, nil
 	}
-	root, err := tx.Gateways.GetRoot(ctx, current.id)
-	if err != nil {
-		return nil, err
-	}
-	if root == nil || root.GatewayClass != "isolated" || value(root.OwnerUID) != current.uid || value(root.BuilderSlug) != slug || root.RetirementClaim != nil || root.DesiredStatus == "retired" {
-		return nil, nil
-	}
+	slug := value(root.BuilderSlug)
 	retired, err := tx.Journal.ListLegacyBuilderRetirements(ctx, current.uid)
 	if err != nil || len(retired) == 0 {
 		return nil, err

@@ -1,0 +1,340 @@
+{{- if (.Values.pgbouncer).enabled }}
+{{- $pgb := .Values.pgbouncer }}
+{{- $replicas := 2 -}}
+{{- if not (kindIs "invalid" $pgb.replicas) -}}
+{{- $replicas = int $pgb.replicas -}}
+{{- end -}}
+{{- $port := int ($pgb.port | default 5432) -}}
+{{- $upstreamPort := int ($pgb.upstreamPort | default 5432) -}}
+{{- $upstreamDbName := $pgb.upstreamDbName | default "platform" -}}
+{{- $authSecretName := $pgb.authSecretName | default "platform-state-postgres" -}}
+{{- $serviceAccountName := $pgb.serviceAccountName | default "pgbouncer" -}}
+{{- $poolMode := $pgb.poolMode | default "transaction" -}}
+{{- $maxClientConn := int ($pgb.maxClientConn | default 600) -}}
+{{- $defaultPoolSize := int ($pgb.defaultPoolSize | default 25) -}}
+{{- $minPoolSize := 2 -}}
+{{- if not (kindIs "invalid" $pgb.minPoolSize) -}}
+{{- $minPoolSize = int $pgb.minPoolSize -}}
+{{- end -}}
+{{- $reservePoolSize := 5 -}}
+{{- if not (kindIs "invalid" $pgb.reservePoolSize) -}}
+{{- $reservePoolSize = int $pgb.reservePoolSize -}}
+{{- end -}}
+{{- $tlsMode := $pgb.tlsMode | default "verify-ca" -}}
+{{- $verifyTLS := or (eq $tlsMode "verify-ca") (eq $tlsMode "verify-full") -}}
+{{- $authSecretRevision := $pgb.authSecretRevision | default "" -}}
+{{- $pgCidr := .Values.networkPolicy.platformStatePostgresCidr | default .Values.networkPolicy.privateServicesCidr -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $serviceAccountName }}
+  labels:
+    app: pgbouncer
+    {{- include "octogee.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer
+  labels:
+    app: pgbouncer
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: pgbouncer
+  template:
+    metadata:
+      labels:
+        app: pgbouncer
+      annotations:
+        # Offline helm template renders without live Secret lookup; bump pgbouncer.authSecretRevision when rotating Secret credentials or ca-cert to trigger a rollout.
+        checksum/pgbouncer-config: {{ list $authSecretName $authSecretRevision ($pgb.upstreamHost | default "") $upstreamPort $upstreamDbName $port $poolMode $maxClientConn $defaultPoolSize $minPoolSize $reservePoolSize $tlsMode | toJson | sha256sum | trunc 16 | quote }}
+    spec:
+      {{- with (.Values.global).nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if gt $replicas 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: pgbouncer
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: pgbouncer
+                topologyKey: topology.kubernetes.io/zone
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: pgbouncer
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: {{ $serviceAccountName }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pgbouncer
+          image: "{{ required "pgbouncer.image.repository is required" $pgb.image.repository }}:{{ required "pgbouncer.image.tag is required" $pgb.image.tag }}@{{ required "pgbouncer.image.digest is required" $pgb.image.digest }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              mkdir -p /tmp/pgbouncer
+              esc() { printf '%s' "$1" | sed 's/"/""/g'; }
+              printf '"%s" "%s"\n' "$(esc "$PGBOUNCER_AUTH_USER")" "$(esc "$PGBOUNCER_AUTH_PASSWORD")" > /tmp/pgbouncer/userlist.txt
+              ca_line=""
+              if [ -n "${PGBOUNCER_CA_CERT:-}" ]; then
+                printf '%s\n' "$PGBOUNCER_CA_CERT" > /tmp/pgbouncer/ca.crt
+                ca_line="server_tls_ca_file = /tmp/pgbouncer/ca.crt"
+              {{- if $verifyTLS }}
+              else
+                echo "pgbouncer: PGBOUNCER_CA_CERT is required when tlsMode={{ $tlsMode }}" >&2
+                exit 1
+              {{- end }}
+              fi
+              cat > /tmp/pgbouncer/pgbouncer.ini <<EOF
+              [databases]
+              {{ $upstreamDbName }} = host=${PGBOUNCER_UPSTREAM_HOST} port={{ $upstreamPort }} dbname={{ $upstreamDbName }}
+
+              [pgbouncer]
+              listen_addr = 0.0.0.0
+              listen_port = {{ $port }}
+              unix_socket_dir = /tmp/pgbouncer
+              pool_mode = {{ $poolMode }}
+              max_client_conn = {{ $maxClientConn }}
+              default_pool_size = {{ $defaultPoolSize }}
+              min_pool_size = {{ $minPoolSize }}
+              reserve_pool_size = {{ $reservePoolSize }}
+              server_tls_sslmode = {{ $tlsMode }}
+              ${ca_line}
+              auth_type = scram-sha-256
+              auth_file = /tmp/pgbouncer/userlist.txt
+              ignore_startup_parameters = extra_float_digits
+              tcp_keepalive = 1
+              EOF
+              exec pgbouncer /tmp/pgbouncer/pgbouncer.ini
+          ports:
+            - name: postgres
+              containerPort: {{ $port }}
+              protocol: TCP
+          env:
+            - name: PGBOUNCER_UPSTREAM_HOST
+              {{- if $pgb.upstreamHost }}
+              value: {{ $pgb.upstreamHost | quote }}
+              {{- else }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecretName }}
+                  key: host
+              {{- end }}
+            - name: PGBOUNCER_AUTH_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecretName }}
+                  key: runtime-user
+            - name: PGBOUNCER_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecretName }}
+                  key: runtime-password
+            - name: PGBOUNCER_CA_CERT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecretName }}
+                  key: ca-cert
+                  {{- if not $verifyTLS }}
+                  optional: true
+                  {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: postgres
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: postgres
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml $pgb.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgbouncer
+  labels:
+    app: pgbouncer
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: pgbouncer
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer
+  labels:
+    app: pgbouncer
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app: pgbouncer
+  ports:
+    - name: postgres
+      port: {{ $port }}
+      targetPort: postgres
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer-network-policy
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: pgbouncer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - octogee-api
+                  - llm-broker
+                  - glm-controller
+                  {{- if ((.Values.global).platformState).expirySweepEnabled }}
+                  - platform-state-expiry
+                  {{- end }}
+                  {{- if (.Values.provisioningService).enabled }}
+                  - provisioning-service
+                  {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+  egress:
+    - to:
+        {{- if $pgCidr }}
+        - ipBlock:
+            cidr: {{ $pgCidr }}
+        {{- end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app: cloud-sql-proxy
+      ports:
+        - protocol: TCP
+          port: {{ $upstreamPort }}
+    - to:
+        {{- with .Values.networkPolicy.nodeLocalDnsCidr }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- if .Values.networkPolicy.enforceDefaultDeny }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer-callers-egress
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - octogee-api
+          - llm-broker
+          - glm-controller
+          {{- if ((.Values.global).platformState).expirySweepEnabled }}
+          - platform-state-expiry
+          {{- end }}
+          {{- if (.Values.provisioningService).enabled }}
+          - provisioning-service
+          {{- end }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: pgbouncer
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+{{- end }}
+{{- end }}

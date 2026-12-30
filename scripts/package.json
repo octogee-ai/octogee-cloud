@@ -8,7 +8,7 @@
   "scripts": {
     "with-platform-state": "sh ops/with-platform-state.sh",
     "rotate-secret-store-key": "go -C ../core/go run ./cmd/rotate-secret-store-key",
-    "test": "go -C go test -race ./... && npx vitest run __tests__",
+    "test": "go -C go test -race -count=1 ./...",
     "retire-legacy-alertmanager": "go -C ../core/go run ./cmd/retire-legacy-alertmanager",
     "sweep-orphaned-vms": "go -C ../core/go run ./cmd/sweep-orphaned-vms",
     "audit-coverage": "go -C go run ./cmd/audit-coverage",
@@ -16,26 +16,17 @@
     "qualify:openshell": "sh ops/qualify-openshell.sh",
     "verify:mattermost-capability": "go -C go run ./cmd/verify-mattermost-capability",
     "audit-duplication": "node ops/audit-duplication.mjs",
-    "gate": "tsx ci/factory-deny-list-scan.ts ..",
+    "gate": "go -C go run ./cmd/deny-list ../..",
     "typecheck": "tsc --noEmit && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)"
   },
   "nativeModules": [],
   "dependencies": {
-    "@octogee/core": "workspace:*",
     "@octogee/shared": "workspace:*",
-    "@streamparser/json": "0.0.26",
-    "google-auth-library": "^11.4.1",
-    "picocolors": "1.1.1",
-    "tsx": "^4.23.16",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@octogee/core-testing": "workspace:*",
     "@types/node": "^26.6.12",
-    "@types/supertest": "^7.2.1",
     "esbuild": "^0.28.1",
-    "supertest": "^7.3.2",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "typescript": "^7.1.2"
   }
 }

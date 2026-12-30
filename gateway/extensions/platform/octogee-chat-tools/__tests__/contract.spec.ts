@@ -26,10 +26,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 const sessionContext = vi.hoisted(() => ({
   authorizeDispatch: vi.fn(),
+  readRunControl: vi.fn(),
   read: vi.fn(),
 }));
 
@@ -49,6 +50,7 @@ vi.mock("../session-context-client.js", async (importOriginal) => {
     ...original,
     createSessionContextClient: () => ({
       authorizeDispatch: sessionContext.authorizeDispatch,
+      readRunControl: sessionContext.readRunControl,
       read: sessionContext.read,
     }),
   };
@@ -108,6 +110,527 @@ const ownerToolContext = {
     to: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
   },
 };
+
+describe("verified Mattermost run relay", () => {
+  const channel = "c".repeat(26);
+  const senderId = "s".repeat(26);
+  const root = "r".repeat(26);
+  const reply = "i".repeat(26);
+  const agentId = "octogee-alice-coach";
+  const sessionKey = `agent:${agentId}:mattermost:channel:${channel}`;
+  const ctx = {
+    agentId, sessionKey, senderId, chatId: channel, channel: "mattermost", accountId: "alice-coach",
+    messageProvider: "mattermost", trigger: "user", runId: "first",
+    channelContext: { chat: { id: channel, inputPostId: root, rootPostId: root } },
+  };
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  async function setup() {
+    vi.stubEnv("GATEWAY_EDGE_INTERNAL_URL", "http://127.0.0.1:3001");
+    vi.stubEnv("OCTOGEE_POD_RELAY_TOKEN", "relay-token");
+    const fetch = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    sessionContext.read.mockReset().mockResolvedValue({ authorized: true });
+    const { default: plugin } = await import("../index.js");
+    const { api, hooks } = buildFakeApi();
+    plugin.register(api);
+    const service = api.registerService.mock.calls[0][0];
+    await service.start();
+    const emit = api.runtime.events.onAgentEvent.mock.calls[0][0];
+    const start = hooks.find(h => h.name === "before_agent_run")!.handler;
+    sessionContext.readRunControl.mockReset().mockResolvedValue({ sessionKey, isOwner: false });
+    const [[, lookup], [, control]] = api.registerGatewayMethod.mock.calls;
+    const origin = (sessionKey: string, runId?: string) => {
+      const respond = vi.fn();
+      lookup({ params: { sessionKey, runId }, respond });
+      return respond.mock.calls[0][1];
+    };
+    const starter = () => origin(sessionKey, ctx.runId).starterMmUserId;
+    const authorize = async (mode: "queue" | "steer") => {
+      const respond = vi.fn();
+      await control({
+        client: { internal: { pluginRuntimeOwnerId: "mattermost" } },
+        params: { sessionKey, runId: ctx.runId, senderId, mode },
+        respond,
+      });
+      return respond.mock.calls[0][1].allowed;
+    };
+    return { start, emit, service, fetch, starter, authorize, origin };
+  }
+
+  it("awaits registration and closes overlapping runs in one thread independently", async () => {
+    const { start, emit, service, fetch } = await setup();
+    let complete!: (response: Response) => void;
+    fetch.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const settled = vi.fn();
+    const pending = start({ prompt: "must not reach edge" }, ctx).then(settled);
+    const second = { ...ctx, runId: "second", channelContext: { chat: { ...ctx.channelContext.chat, inputPostId: reply } } };
+    await start({}, second);
+    await start({}, second);
+    expect(settled).not.toHaveBeenCalled();
+    complete(new Response(null, { status: 204 }));
+    await pending;
+    emit({ sessionKey, runId: "second", stream: "lifecycle", data: { phase: "end" } });
+    await service.stop();
+    const expected = { schemaVersion: 1, agentId, senderId, sessionKey, mainChannelId: channel, mainRootPostId: root };
+    expect(fetch.mock.calls.map(([url, request]) => {
+      expect(url).toBe("http://127.0.0.1:3001/internal/openclaw/activity/v1/native-turn");
+      expect(request).toMatchObject({ method: "POST", redirect: "error", headers: { authorization: "Bearer relay-token" } });
+      return JSON.parse(String(request?.body));
+    })).toEqual([
+      { ...expected, runId: "first", inputPostId: root, phase: "started" },
+      { ...expected, runId: "second", inputPostId: reply, phase: "started" },
+      { ...expected, runId: "second", inputPostId: reply, phase: "finished" },
+      { ...expected, runId: "first", inputPostId: root, phase: "finished" },
+    ]);
+  });
+
+  it("requires trusted matching metadata and successful authorization", async () => {
+    const { start, service, fetch } = await setup();
+    for (const fields of [
+      { trigger: "cron" }, { runId: undefined }, { senderId: undefined }, { agentId: "other" },
+      { channelContext: undefined }, { channel: "slack" }, { sessionKey: sessionKey + ":thread:" + reply },
+      { chatId: senderId }, { channelContext: { chat: { id: channel, rootPostId: root } } },
+    ]) {
+      await start({ channelContext: ctx.channelContext, prompt: "rootPostId=" + root }, { ...ctx, ...fields });
+    }
+    await expect(start({ senderId: "z".repeat(26) }, ctx)).resolves.toMatchObject({ outcome: "block" });
+    await start({ senderId }, { ...ctx, senderId: undefined });
+    sessionContext.read.mockRejectedValueOnce(new Error("denied"));
+    await expect(start({}, ctx)).resolves.toMatchObject({ outcome: "block" });
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("prevents a late session read from registering after its run was aborted", async () => {
+    const { start, emit, service, fetch } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    expect(sessionContext.read).toHaveBeenCalledOnce();
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    read.resolve({ authorized: true });
+    await pending;
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("preserves one authorization across a transient attempt error and failover", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    await start({}, ctx);
+    lifecycle("error");
+    await vi.advanceTimersByTimeAsync(14_999);
+    lifecycle("start");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    lifecycle("end");
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase)).toEqual(["started", "finished"]);
+  });
+
+  it("closes an unresumed error after the pinned runtime's grace period and settled errors immediately", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await start({}, { ...ctx, runId: "settled" });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    emit({ sessionKey, runId: "settled", stream: "lifecycle", data: { phase: "error", executionSettled: true } });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetch.mock.calls[2][1]?.body))).toMatchObject({ phase: "finished", runId: "settled" });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await service.stop();
+  });
+
+  it.each([true, false])("bounds revocation retries and drains them during shutdown (recovered %s)", async recovered => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    fetch.mockRejectedValueOnce(new Error("network error"));
+    if (!recovered) fetch.mockImplementation(async () => new Response(null, { status: 503 }));
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await vi.advanceTimersByTimeAsync(1);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    const stopping = service.stop();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stopping;
+    const [initial, ...finishes] = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(finishes).toHaveLength(recovered ? 2 : 3);
+    for (const finish of finishes) expect(finish).toEqual({ ...initial, phase: "finished" });
+  });
+
+  it("ignores a different session's terminal event during verification", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    emit({ sessionKey: "wrong", runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    read.resolve({ authorized: true });
+    await pending;
+    expect(starter()).toBe(senderId);
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry an interrupted start after terminal while verification is pending", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    fetch.mockRejectedValueOnce(new Error("disconnected"));
+    await start({}, ctx);
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    read.resolve({ authorized: true });
+    await pending;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase)).toEqual(["started", "finished"]);
+  });
+
+  it("keeps a closed origin absent during and after delayed revocation", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    await start({}, ctx);
+    expect(starter()).toBe(senderId);
+    const finish = Promise.withResolvers<Response>();
+    fetch.mockReturnValueOnce(finish.promise);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const late = start({}, ctx);
+    finish.resolve(new Response(null, { status: 204 }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    read.resolve({ authorized: true });
+    await late;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains starter control across native idle expiry until the channel run ends", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter, authorize } = await setup();
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(starter()).toBe(senderId);
+    expect(await authorize("queue")).toBe(true);
+    expect(await authorize("steer")).toBe(true);
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "end" } });
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    expect(starter()).toBeNull();
+    expect(await authorize("steer")).toBe(false);
+    await service.stop();
+  });
+
+  it("reclaims a lost terminal after a full day without run activity", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const hour = 60 * 60_000;
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(23 * hour);
+    expect(starter()).toBe(senderId);
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(2 * hour);
+    expect(starter()).toBe(senderId);
+    await vi.advanceTimersByTimeAsync(22 * hour);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed renewal on later progress before the original grant expires", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    progress();
+    await vi.advanceTimersByTimeAsync(1);
+    for (let i = 0; i < 20; i++) progress();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    progress();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch"]);
+    await service.stop();
+  });
+
+  it("makes a single bounded renewal retry during a silent gap", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockRejectedValueOnce(new Error("disconnected")).mockRejectedValueOnce(new Error("still offline"));
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "start" } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch"]);
+    await service.stop();
+  });
+
+  it("retries only the identical failed start once on concurrent verified re-entry", async () => {
+    const { start, emit, service, fetch } = await setup();
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    await start({}, { ...ctx, channelContext: { chat: { ...ctx.channelContext.chat, inputPostId: reply } } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await Promise.all([start({}, ctx), start({}, ctx)]);
+    await start({}, ctx);
+    const requests = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual({ ...requests[0], phase: "started" });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["abort", "expiry", "retry"])("tracks an attempt error during verification through %s", async outcome => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    lifecycle("error");
+    read.resolve({ authorized: true });
+    await pending;
+    expect(starter()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    if (outcome === "abort") lifecycle("abort");
+    if (outcome === "expiry") await vi.advanceTimersByTimeAsync(15_000);
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(fetch).toHaveBeenCalledTimes(outcome === "retry" ? 1 : 0);
+    expect(starter()).toBe(outcome === "retry" ? senderId : null);
+    await service.stop();
+  });
+
+  it("selects only a non-grace run for an implicit channel lookup", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, origin } = await setup();
+    await start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    await start({}, { ...ctx, runId: "second" });
+    expect(origin(sessionKey)).toEqual({ runId: "second", starterMmUserId: senderId });
+    expect(origin(sessionKey, ctx.runId)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "start" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    await service.stop();
+  });
+
+  it("retires expired renewals despite continuous progress and retains starter control", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("still offline"));
+    progress();
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    for (let i = 0; i < 3; i++) {
+      progress();
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    await start({}, ctx);
+    expect(starter()).toBe(senderId);
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch", "finished"]);
+  });
+
+  it("keeps a global SDK run ID bound to one session for sessionless events", async () => {
+    const { start, emit, service, fetch, origin } = await setup();
+    const other = "m".repeat(26);
+    const otherSession = sessionKey.replace(channel, other);
+    await start({}, ctx);
+    await start({}, {
+      ...ctx, sessionKey: otherSession, chatId: other,
+      channelContext: { chat: { ...ctx.channelContext.chat, id: other } },
+    });
+    expect(origin(otherSession)).toEqual({ starterMmUserId: null });
+    expect(origin(sessionKey)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a resumed verification alive across the previous attempt deadline", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const old = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(old.promise);
+    const first = start({}, ctx);
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    lifecycle("error");
+    old.resolve({ authorized: true });
+    await first;
+    await vi.advanceTimersByTimeAsync(14_500);
+    const fresh = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(fresh.promise);
+    const retry = start({}, ctx);
+    lifecycle("start");
+    await vi.advanceTimersByTimeAsync(1_000);
+    fresh.resolve({ authorized: true });
+    await retry;
+    expect(starter()).toBe(senderId);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await service.stop();
+  });
+
+  it("keeps abort authoritative between lifecycle restart and the fresh hook", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    const pending = start({}, ctx);
+    for (const phase of ["error", "start", "abort"]) {
+      emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    }
+    await pending;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("suppresses implicit attribution for overflow until that untracked run ends", async () => {
+    const { start, emit, service, origin } = await setup();
+    const other = "m".repeat(26);
+    const otherSession = sessionKey.replace(channel, other);
+    const partial = { ...ctx, channelContext: undefined };
+    await start({}, partial);
+    for (let i = 0; i < 1023; i++) {
+      await start({}, { ...partial, sessionKey: otherSession, chatId: other, runId: "filler" + i });
+    }
+    await start({}, { ...partial, runId: "overflow" });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    expect(origin(sessionKey, ctx.runId)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ sessionKey: otherSession, runId: "filler0", stream: "lifecycle", data: { phase: "end" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    emit({ sessionKey, runId: "overflow", stream: "lifecycle", data: { phase: "end" } });
+    expect(origin(sessionKey)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    await service.stop();
+  });
+
+  it("admits a later complete verified context only for the same starter", async () => {
+    const { start, service, fetch, starter } = await setup();
+    await start({ senderId }, { ...ctx, senderId: undefined });
+    expect(starter()).toBe(senderId);
+    await start({}, { ...ctx, senderId: "x".repeat(26) });
+    await start({}, { ...ctx, channelContext: undefined });
+    expect(fetch).not.toHaveBeenCalled();
+    await start({}, ctx);
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ phase: "started", senderId, inputPostId: root });
+    await service.stop();
+  });
+
+  it.each(["active", "aborted"])("coalesces progress during an in-flight renewal retry when %s", async state => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    const retry = Promise.withResolvers<Response>();
+    fetch.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(retry.promise);
+    progress();
+    await vi.advanceTimersByTimeAsync(5_000);
+    progress();
+    progress();
+    if (state === "aborted") emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    retry.resolve(new Response(null, { status: 503 }));
+    await vi.advanceTimersByTimeAsync(4_999);
+    const count = () => fetch.mock.calls.filter(([, req]) => JSON.parse(String(req?.body)).phase === "touch").length;
+    expect(count()).toBe(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(count()).toBe(state === "active" ? 3 : 2);
+    await service.stop();
+  });
+
+  it("waits for the in-flight terminal acknowledgement before stopping", async () => {
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    vi.useFakeTimers();
+    const finish = Promise.withResolvers<Response>();
+    fetch.mockReturnValueOnce(finish.promise);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    const settled = vi.fn();
+    const stopped = service.stop().then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    finish.resolve(new Response(null, { status: 204 }));
+    await stopped;
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces early activity into one renewal and drops queued renewals on abort", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "assistant", data: { delta: "hello" } });
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    progress();
+    progress();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    progress();
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "finished"]);
+  });
+
+  it("retires an idle run after a missing terminal event without closing an active peer", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await start({}, { ...ctx, runId: "second" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    emit({ sessionKey: "wrong", runId: "first", stream: "tool", data: { phase: "start" } });
+    for (const phase of ["start", "update", "end"]) {
+      emit({ sessionKey, runId: "second", stream: "tool", data: { phase } });
+    }
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    const phases = () => fetch.mock.calls.map(([, req]) => {
+      const { phase, runId } = JSON.parse(String(req?.body));
+      return [phase, runId];
+    });
+    expect(phases()).toEqual([["started", "first"], ["started", "second"], ["touch", "second"], ["finished", "first"]]);
+    const payloads = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(payloads[2]).toEqual({ ...payloads[1], phase: "touch" });
+    await service.stop();
+    expect(phases().at(-1)).toEqual(["finished", "second"]);
+  });
+
+  it("keeps direct sender and channel distinct and closes the run even after a lost acknowledgement", async () => {
+    const { start, emit, service, fetch } = await setup();
+    fetch.mockRejectedValueOnce(new Error("lost response"));
+    const direct = `agent:${agentId}:mattermost:direct:${senderId}`;
+    await expect(start({}, { ...ctx, sessionKey: direct })).resolves.toBeUndefined();
+    emit({ sessionKey: direct, runId: "first", stream: "lifecycle", data: { phase: "abort" } });
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)))).toEqual(
+      ["started", "finished"].map(phase => expect.objectContaining({ phase, sessionKey: direct, mainChannelId: channel, senderId })),
+    );
+  });
+});
 
 describe("plugin contract", () => {
   it("registers the chat tools and agent identity tool", async () => {

@@ -24,7 +24,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	catalog, err := migration.LoadCatalog("../../../../core/src/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog("../../catalogs/agent-store-routines.json")
 	check(err)
 	db, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -36,7 +36,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 	defer tx.Rollback(ctx)
 	sql := func(query string) { t.Helper(); _, err := tx.Exec(ctx, query); check(err) }
 	suffix := fmt.Sprint(time.Now().UnixNano())
-	uid := "fixture-" + suffix
+	uid, slug := "fixture-"+suffix, "alice-"+suffix
 	schema := "state_" + suffix
 	gateway := gatewayStore{id: "builder-" + suffix, uid: uid, scope: db.Config().Database, owner: "builder:" + uid}
 	current := func() error { return nil }
@@ -75,8 +75,8 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 	check(gateway.revoke(ctx, tx, current))
 	var bound []migration.ErasureTarget
 	custody := migration.ErasureCustody{
-		BuilderStateCatalogPath: "../../../../core/src/builder-state-routines.json",
-		UID:                     uid, Slug: "alice", Owner: owner, AssertCurrent: current,
+		BuilderStateCatalogPath: "../../catalogs/builder-state-routines.json",
+		UID:                     uid, Slug: slug, Owner: owner, AssertCurrent: current,
 		AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) {
 			if len(targets) != 1 || targets[0].Schema != schema || targets[0].Owner != owner {
 				return nil, errors.New("unexpected state scope")
@@ -99,7 +99,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 		claim, agent := custody, catalog
 		switch name {
 		case "agent":
-			sql("UPDATE " + schema + ".schema_meta SET role='agent',agent_id='octogee-alice-coach'")
+			sql("UPDATE " + schema + ".schema_meta SET role='agent',agent_id='octogee-" + slug + "-coach'")
 			sql("UPDATE " + schema + ".openclaw_schema_meta SET store='agent'")
 		case "member-owned":
 			// Discovery includes legacy child roles. Membership alone cannot
@@ -114,7 +114,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 		case "wrong-pin":
 			agent.SourceSHA = "1234567890123456789012345678901234567890"
 		case "wrong-family":
-			claim.BuilderStateCatalogPath = "../../../../core/src/agent-store-routines.json"
+			claim.BuilderStateCatalogPath = "../../catalogs/agent-store-routines.json"
 		case "unexpected-default":
 			sql("ALTER TABLE " + schema + ".acp_replay_events ALTER COLUMN estimated_bytes SET DEFAULT 999")
 		case "retirement-lost":

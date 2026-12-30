@@ -1,6 +1,6 @@
 ARG GATEWAY_BASE_IMAGE=octogee-gateway-base
 ARG GATEWAY_SYSTEM_IMAGE=${GATEWAY_BASE_IMAGE}
-ARG OPENCLAW_RUNTIME_MODE=node
+ARG BUILDER_DESKTOP_PROFILE=workstation
 FROM ${GATEWAY_BASE_IMAGE} AS openclaw-runtime
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-inputs
@@ -14,6 +14,7 @@ FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-toolchain-validation
 
 ARG BUILDER_TOOLCHAIN_LOCK_SHA256
 ARG BUILDER_TOOL_GROUPS_SHA256
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
 USER root
 RUN mkdir -p /tmp/isolated-toolchain-validation \
@@ -26,16 +27,24 @@ COPY --chown=node:node gateway/isolated-toolchain/groups.json /tmp/isolated-tool
 USER node
 WORKDIR /tmp/isolated-toolchain-validation
 RUN set -eu; \
+    case "$BUILDER_DESKTOP_PROFILE" in \
+      workstation|headless) ;; \
+      *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \
+    esac; \
     echo "$BUILDER_TOOLCHAIN_LOCK_SHA256  package-lock.json" | sha256sum -c -; \
     echo "$BUILDER_TOOL_GROUPS_SHA256  groups.json" | sha256sum -c -; \
     npm ci --omit=dev --include=optional --no-audit --no-fund --prefer-offline; \
     CLAUDE_VERSION="$(node -p "require('./package.json').dependencies['@anthropic-ai/claude-code']")"; \
     CODEX_VERSION="$(node -p "require('./package.json').dependencies['@openai/codex']")"; \
-    CHROMIUM_VERSION="$(node -p "require('./package.json').dependencies['@sparticuz/chromium']")"; \
     node_modules/.bin/claude --version | grep -F "$CLAUDE_VERSION"; \
     node_modules/.bin/codex --version | grep -F "$CODEX_VERSION"; \
-    test "$CHROMIUM_VERSION" = "$(node -p "require('./node_modules/@sparticuz/chromium/package.json').version")"; \
-    test -s node_modules/@sparticuz/chromium/bin/chromium.br; \
+    if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+      CHROMIUM_VERSION="$(node -p "require('./package.json').dependencies['@sparticuz/chromium']")"; \
+      test "$CHROMIUM_VERSION" = "$(node -p "require('./node_modules/@sparticuz/chromium/package.json').version")"; \
+      test -s node_modules/@sparticuz/chromium/bin/chromium.br; \
+    else \
+      rm -rf node_modules/@sparticuz; \
+    fi; \
     node_modules/.bin/firebase --version; \
     node_modules/.bin/tsc --version; \
     node_modules/.bin/tsx --version; \
@@ -120,11 +129,17 @@ RUN set -eu; \
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-system
 
+ARG BUILDER_DESKTOP_PROFILE=workstation
+
 USER root
 COPY --from=isolated-base-inputs --chown=node:node /tmp/isolated-base-inputs.json /octogee/toolchain/base-inputs.json
 
 RUN set -eu; \
-    DEBIAN_PACKAGES="$(node -e 'const m=require("/octogee/toolchain/base-inputs.json"); process.stdout.write(m.groups.filter((g)=>g.enabled&&g.delivery==="base").flatMap((g)=>g.debianPackages||[]).join(" "))')"; \
+    case "$BUILDER_DESKTOP_PROFILE" in \
+      workstation|headless) ;; \
+      *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \
+    esac; \
+    DEBIAN_PACKAGES="$(BUILDER_DESKTOP_PROFILE="$BUILDER_DESKTOP_PROFILE" node -e 'const m=require("/octogee/toolchain/base-inputs.json"); const headless=process.env.BUILDER_DESKTOP_PROFILE==="headless"; const skipGroups=new Set(["computer","media"]); const skipPkgs=new Set(["pandoc","ffmpeg","imagemagick","chromium","dbus-bin","wtype","fonts-liberation","fonts-noto-color-emoji"]); process.stdout.write(m.groups.filter((g)=>g.enabled&&g.delivery==="base"&&(!headless||!skipGroups.has(g.id))).flatMap((g)=>g.debianPackages||[]).filter((p)=>!headless||!skipPkgs.has(p)).join(" "))')"; \
     PYTHON_PACKAGES="$(node -e 'const m=require("/octogee/toolchain/base-inputs.json"); process.stdout.write(m.pythonPackages.join(" "))')"; \
     test -n "$DEBIAN_PACKAGES"; \
     test -n "$PYTHON_PACKAGES"; \
@@ -144,7 +159,7 @@ RUN set -eu; \
     HELM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.helm.version)')"; \
     TERRAFORM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.terraform.version)')"; \
     YQ_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.yq.version)')"; \
-    BASE_COMMANDS="$(node -e 'const m=require("/octogee/toolchain/base-inputs.json"); process.stdout.write(m.groups.filter((g)=>g.enabled&&g.delivery==="base").flatMap((g)=>g.commands||[]).join(" "))')"; \
+    BASE_COMMANDS="$(BUILDER_DESKTOP_PROFILE="$BUILDER_DESKTOP_PROFILE" node -e 'const m=require("/octogee/toolchain/base-inputs.json"); const headless=process.env.BUILDER_DESKTOP_PROFILE==="headless"; const skipGroups=new Set(["computer","media"]); const skipCmds=new Set(["pandoc","convert","ffmpeg","ffprobe","identify","dbus-send","wtype"]); process.stdout.write(m.groups.filter((g)=>g.enabled&&g.delivery==="base"&&(!headless||!skipGroups.has(g.id))).flatMap((g)=>g.commands||[]).filter((c)=>!headless||!skipCmds.has(c)).join(" "))')"; \
     for command in $BASE_COMMANDS; do command -v "$command" >/dev/null; done; \
     gcloud --version | grep -F "Google Cloud SDK ${GCLOUD_VERSION}"; \
     gh --version | grep -F "gh version ${GH_VERSION}"; \
@@ -156,6 +171,7 @@ FROM isolated-base-system AS isolated-base-toolchain
 
 ARG BUILDER_TOOLCHAIN_LOCK_SHA256
 ARG BUILDER_TOOL_GROUPS_SHA256
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
 USER root
 
@@ -189,21 +205,12 @@ ENV OCTOGEE_BUILDER_TOOL_GROUPS_PATH=/octogee/toolchain/groups.json
 ENV OCTOGEE_BUILDER_TOOL_GROUPS_SHA256=${BUILDER_TOOL_GROUPS_SHA256}
 ENV OCTOGEE_BUILDER_NPM_PROXY_REGISTRY=https://us-central1-npm.pkg.dev/octogee/octogee-npm-cache/
 ENV OCTOGEE_BUILDER_NPM_FALLBACK_REGISTRY=https://registry.npmjs.org/
-
-FROM isolated-base-toolchain AS isolated-openclaw-node
-
-COPY --link --from=openclaw-runtime /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
-COPY --link --from=openclaw-runtime --chown=1000:1000 /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
-RUN ln -sfn ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
-    && openclaw --version
-
-FROM isolated-base-toolchain AS isolated-openclaw-bun-aot
+ENV BUILDER_DESKTOP_PROFILE=${BUILDER_DESKTOP_PROFILE}
 
 COPY --link --from=openclaw-runtime /opt/openclaw-aot /opt/openclaw-aot
 COPY --link --from=openclaw-runtime --chown=1000:1000 /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
 RUN ln -sfn /opt/openclaw-aot/openclaw /usr/local/bin/openclaw \
+    && test ! -e /usr/local/lib/node_modules/openclaw \
     && openclaw --version
-
-FROM isolated-openclaw-${OPENCLAW_RUNTIME_MODE}
 
 USER node

@@ -44,7 +44,7 @@ metadata:
   labels:
     app: glm-controller
 spec:
-  replicas: {{ .Values.replicaCount | default 2 }}
+  replicas: {{ include "glm-controller.replicas" . }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -345,6 +345,31 @@ spec:
               value: {{ (.Values.disposableGateway).idleMs | default "900000" | quote }}
             - name: DISPOSABLE_GATEWAY_IDLE_WARNING_MS
               value: {{ (.Values.disposableGateway).idleWarningMs | default "300000" | quote }}
+            {{- with .Values.gatewayComputeClass }}
+            - name: GATEWAY_COMPUTE_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- $sleep := .Values.sleep | default dict }}
+            {{- with $sleep.driver }}
+            - name: SLEEP_DRIVER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $sleep.idleMs)) (ne (toString $sleep.idleMs | trim) "") }}
+            - name: SLEEP_IDLE_MS
+              value: {{ toString $sleep.idleMs | trim | quote }}
+            {{- end }}
+            {{- with $sleep.warmPoolHomeGcsBucket }}
+            - name: WARM_POOL_HOME_GCS_BUCKET
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $sleep.warmPoolSReplicas)) (ne (toString $sleep.warmPoolSReplicas | trim) "") }}
+            - name: WARM_POOL_S_REPLICAS
+              value: {{ toString $sleep.warmPoolSReplicas | trim | quote }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $sleep.warmPoolReconcileMs)) (ne (toString $sleep.warmPoolReconcileMs | trim) "") }}
+            - name: WARM_POOL_RECONCILE_MS
+              value: {{ toString $sleep.warmPoolReconcileMs | trim | quote }}
+            {{- end }}
             # Single source of truth: parent `.Values.global.fleetControllerPort`.
             # The umbrella's gateway-fleet.yaml renders Service +
             # BackendConfig + Ingress paths off the same value, so a

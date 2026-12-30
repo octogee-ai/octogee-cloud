@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,9 +31,10 @@ const (
 	ImagePruneDeferMs             = int64(5 * 60 * 1000)
 	ImagePruneImmediateFreeBytes  = int64(20) * 1024 * 1024 * 1024
 	MinBootDiskFreeBytes          = int64(16) * 1024 * 1024 * 1024
+	UnansweredHoldBoundMs         = int64(60_000)
 	ParallelPullExtraImageBytes   = int64(8) * 1024 * 1024 * 1024
-	AgentUID                      = GatewayUID
-	AgentGID                      = GatewayGID
+	AgentUID                      = DesktopUID
+	AgentGID                      = DesktopGID
 	defaultSudoModeFile           = "/run/octogee/allow-passwordless-sudo"
 	defaultBuilderIdentityFile    = "/run/octogee/builder-identity.json"
 	AgentContainer                = "octo-gateway-agent"
@@ -78,6 +80,7 @@ type restoreBackoffState struct {
 type VmAgentDeps struct {
 	CheckOpenShell             func(context.Context) error
 	openShellSample            atomic.Pointer[GatewayVmOpenShellSample]
+	initFailure                atomic.Pointer[GatewayVmInitFailure]
 	GatewayID                  string
 	APIUrl                     string
 	StateRoot                  string
@@ -103,9 +106,9 @@ type VmAgentDeps struct {
 	PreemptionFlushTimeout     time.Duration
 	SudoModeFile               string
 	BuilderIdentityFile        string
-	DesktopVNCAuthSourceDir    string
-	DesktopVNCAuthTargetDir    string
 	OnPreempted                func(ctx context.Context)
+
+	unansweredHoldSince atomic.Int64
 
 	bootRecoveryMu      sync.Mutex
 	lastBootRecoveryLog string
@@ -127,21 +130,9 @@ type VmAgentDeps struct {
 	sudoMu         sync.Mutex
 	sudoGeneration uint64
 
-	vncAuthMu         sync.Mutex
-	vncAuthConfigured bool
-	vncAuthEnabled    bool
-	vncAuthGeneration uint64
-}
-
-func (d *VmAgentDeps) setDesktopVNCAuthDesired(enabled bool) {
-	if d == nil {
-		return
-	}
-	d.vncAuthMu.Lock()
-	d.vncAuthConfigured = true
-	d.vncAuthEnabled = enabled
-	d.vncAuthGeneration++
-	d.vncAuthMu.Unlock()
+	edgeUserMu sync.Mutex
+	edgeUser   *bool
+	edgeViewMu sync.Mutex
 }
 
 func (d *VmAgentDeps) brokerDeps() BrokerClientDeps {
@@ -224,6 +215,11 @@ func diskReport(deps *VmAgentDeps) *GatewayVmDiskSample {
 		deps.Log(fmt.Sprintf("[vm-agent] disk usage unavailable for %s: %s", deps.StateRoot, err.Error()))
 		return nil
 	}
+	if boot, err := deps.Fs.DiskUsage("/"); err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] disk usage unavailable for /: %s", err.Error()))
+	} else {
+		usage.BootSizeBytes, usage.BootFreeBytes = boot.SizeBytes, boot.FreeBytes
+	}
 	return &usage
 }
 
@@ -234,6 +230,7 @@ func imageReport(ctx context.Context, deps *VmAgentDeps) *GatewayVmImageSample {
 		return nil
 	}
 	sample.OpenShell = deps.openShellSample.Load()
+	sample.InitFailure = deps.initFailure.Load()
 	return &sample
 }
 
@@ -337,124 +334,6 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 		CheckpointCursor: cursor,
 		HomeCheckpoint:   ParseHomeCheckpointSignal(parsed.HomeCheckpoint),
 	}, nil
-}
-
-func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid int, dirMode, fileMode os.FileMode) {
-	var usedByEdge, usedByGateway, usedByDesktop bool
-	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
-	gwUID, gwGID := GatewayUID, GatewayGID
-	if x11 {
-		gwUID, gwGID = DesktopUID, DesktopGID
-	}
-	if bundle != nil {
-		check := func(c *GatewayVmRuntimeContainer) {
-			if c == nil {
-				return
-			}
-			for _, m := range c.Mounts {
-				if m.Volume != volumeName {
-					continue
-				}
-				switch c.Name {
-				case "gateway-edge":
-					usedByEdge = true
-				case GatewayDesktopNodeContainer, "desktop":
-					usedByDesktop = true
-				default:
-					usedByGateway = true
-				}
-			}
-		}
-		check(bundle.Init)
-		for i := range bundle.Containers {
-			check(&bundle.Containers[i])
-		}
-	}
-	switch {
-	case usedByEdge && !usedByGateway && !usedByDesktop:
-		return EdgeUID, EdgeGID, 0o700, 0o600
-	case usedByDesktop && !usedByGateway && !usedByEdge:
-		return DesktopUID, DesktopGID, 0o700, 0o600
-	case usedByGateway && !usedByEdge && !usedByDesktop:
-		return gwUID, gwGID, 0o700, 0o600
-	case usedByGateway && usedByEdge && !usedByDesktop:
-		return gwUID, EdgeGID, 0o770, 0o640
-	case usedByDesktop && usedByEdge && !usedByGateway:
-		return DesktopUID, EdgeGID, 0o770, 0o640
-	case usedByGateway && usedByDesktop && !usedByEdge:
-		if x11 {
-			return DesktopUID, DesktopGID, 0o700, 0o600
-		}
-		return gwUID, SharedVolumeGID, 0o770, 0o640
-	case usedByGateway && usedByEdge && usedByDesktop:
-		return gwUID, SharedThreeWayVolumeGID, 0o770, 0o640
-	default:
-		return gwUID, gwGID, 0o700, 0o600
-	}
-}
-
-func SyncDesktopVNCAuth(deps *VmAgentDeps) error {
-	return syncDesktopVNCAuth(deps, false, 0)
-}
-
-func syncDesktopVNCAuthIfCurrent(deps *VmAgentDeps, expectedGen uint64) error {
-	return syncDesktopVNCAuth(deps, true, expectedGen)
-}
-
-func syncDesktopVNCAuth(deps *VmAgentDeps, checkGen bool, expectedGen uint64) error {
-	if deps == nil || deps.Fs == nil || strings.TrimSpace(deps.DesktopVNCAuthTargetDir) == "" {
-		return nil
-	}
-	deps.vncAuthMu.Lock()
-	defer deps.vncAuthMu.Unlock()
-	if (deps.vncAuthConfigured && !deps.vncAuthEnabled) || (checkGen && deps.vncAuthGeneration != expectedGen) {
-		return nil
-	}
-	targetDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthTargetDir), "/")
-	if err := deps.Fs.Mkdir(targetDir); err != nil {
-		return err
-	}
-	if err := deps.Fs.Chown(targetDir, GatewayUID, GatewayGID); err != nil {
-		return err
-	}
-	if err := deps.Fs.Chmod(targetDir, 0o700); err != nil {
-		return err
-	}
-	sourceDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthSourceDir), "/")
-	if sourceDir == "" {
-		sourceDir = GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc"
-	}
-	srcRaw, err := deps.Fs.ReadFile(sourceDir + "/password")
-	if err != nil {
-		return err
-	}
-	targetFile := targetDir + "/password"
-	if srcRaw == nil || strings.TrimSpace(*srcRaw) == "" {
-		return deps.Fs.Remove(targetFile)
-	}
-	curRaw, err := deps.Fs.ReadFile(targetFile)
-	if err != nil || curRaw == nil || *curRaw != *srcRaw {
-		if err := deps.Fs.WriteFile(targetFile, *srcRaw, 0o400); err != nil {
-			return err
-		}
-	}
-	if err := deps.Fs.Chown(targetFile, GatewayUID, GatewayGID); err != nil {
-		return err
-	}
-	return deps.Fs.Chmod(targetFile, 0o400)
-}
-
-func RemoveDesktopVNCAuth(deps *VmAgentDeps) error {
-	if deps == nil || deps.Fs == nil || strings.TrimSpace(deps.DesktopVNCAuthTargetDir) == "" {
-		return nil
-	}
-	deps.vncAuthMu.Lock()
-	defer deps.vncAuthMu.Unlock()
-	deps.vncAuthConfigured = true
-	deps.vncAuthEnabled = false
-	deps.vncAuthGeneration++
-	targetDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthTargetDir), "/")
-	return deps.Fs.Remove(targetDir + "/password")
 }
 
 func EnsureSudoPrivilegeMode(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
@@ -699,6 +578,9 @@ func inspectRunningContainerUser(ctx context.Context, engine DockerEngine, name 
 		Config *struct {
 			User string `json:"User,omitempty"`
 		} `json:"Config,omitempty"`
+		HostConfig *struct {
+			Mounts []DockerMount `json:"Mounts,omitempty"`
+		} `json:"HostConfig,omitempty"`
 	}](resp)
 	if err != nil {
 		return 0, 0, false, err
@@ -709,6 +591,12 @@ func inspectRunningContainerUser(ctx context.Context, engine DockerEngine, name 
 	u, g, ok := parseContainerNumericUser(insp.Config.User)
 	if !ok {
 		return 0, 0, false, nil
+	}
+	// A container that reads through the edge's view reads as the person's user.
+	if insp.HostConfig != nil && slices.ContainsFunc(insp.HostConfig.Mounts, func(m DockerMount) bool {
+		return strings.HasPrefix(m.Source, EdgeViewRoot+"/")
+	}) {
+		return DesktopUID, DesktopGID, true, nil
 	}
 	return u, g, true, nil
 }
@@ -789,125 +677,53 @@ func (d *VmAgentDeps) effectivePendingTokenContainersLocked(extra map[string]boo
 	return merged
 }
 
-func expectedContainerUID(bundle *GatewayVmRuntimeBundle, containerName string) int {
-	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
-	switch containerName {
-	case "gateway-edge":
-		return EdgeUID
-	case GatewayDesktopNodeContainer, "desktop":
-		return DesktopUID
-	default:
-		if x11 {
-			return DesktopUID
-		}
-		return GatewayUID
-	}
-}
-
 func tokenVolumeOwnerIDs(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid int, dirMode, fileMode os.FileMode, err error) {
 	return tokenVolumeOwnerIDsWithPending(ctx, deps, bundle, volumeName, nil)
 }
 
+// A container that an earlier version started as another user keeps reading its
+// tokens until it is replaced.
 func tokenVolumeOwnerIDsWithPending(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, volumeName string, startingContainers map[string]bool) (uid, gid int, dirMode, fileMode os.FileMode, err error) {
-	uid, gid, dirMode, fileMode = volumeOwnerIDs(bundle, volumeName)
+	uid, gid, dirMode, fileMode = DesktopUID, DesktopGID, 0o700, 0o600
 	if deps == nil || deps.Engine == nil || bundle == nil {
 		return uid, gid, dirMode, fileMode, nil
 	}
-	var (
-		anyMismatch          bool
-		mismatchUID          int
-		mismatchGID          int
-		nonEdgeMismatch      bool
-		nonEdgeMismatchUID   int
-		edgeMismatch         bool
-		edgeMismatchUID      int
-		edgeMismatchGID      int
-		primaryActiveTarget  bool
-		otherActiveAtTarget  bool
-		otherActiveTargetGID int
-	)
+	type user struct{ uid, gid int }
+	var current, oldEdge, oldOther *user
 	for _, c := range bundle.Containers {
-		mountsVol := false
-		for _, m := range c.Mounts {
-			if m.Volume == volumeName {
-				mountsVol = true
-				break
-			}
-		}
-		if !mountsVol {
+		if !slices.ContainsFunc(c.Mounts, func(m GatewayVmRuntimeMount) bool { return m.Volume == volumeName }) {
 			continue
 		}
-		cName := ContainerName(c.Name)
-		expectedUID := expectedContainerUID(bundle, c.Name)
-		runUID, runGID, hasRunningUser, err := inspectRunningContainerUser(ctx, deps.Engine, cName)
+		name := ContainerName(c.Name)
+		runUID, runGID, running, err := inspectRunningContainerUser(ctx, deps.Engine, name)
 		if err != nil {
 			return 0, 0, 0, 0, err
 		}
-		if !hasRunningUser {
-			if startingContainers[cName] {
-				if c.Name != "gateway-edge" && expectedUID == uid {
-					primaryActiveTarget = true
-				}
-				otherActiveAtTarget = true
-				otherActiveTargetGID = expectedUID
-			}
-			continue
-		}
-		if runUID != expectedUID {
-			anyMismatch = true
-			mismatchUID = runUID
-			mismatchGID = runGID
-			if c.Name == "gateway-edge" {
-				edgeMismatch = true
-				edgeMismatchUID = runUID
-				edgeMismatchGID = runGID
-			} else {
-				nonEdgeMismatch = true
-				nonEdgeMismatchUID = runUID
-			}
-		} else {
-			if c.Name != "gateway-edge" && runUID == uid {
-				primaryActiveTarget = true
-			}
-			otherActiveAtTarget = true
-			otherActiveTargetGID = runGID
+		switch {
+		case !running && startingContainers[name]:
+			current = &user{DesktopUID, DesktopGID}
+		case !running:
+		case runUID == DesktopUID:
+			current = &user{runUID, runGID}
+		case c.Name == EdgeContainer:
+			oldEdge = &user{runUID, runGID}
+		default:
+			oldOther = &user{runUID, runGID}
 		}
 	}
-	if !anyMismatch {
+	owner, group := oldOther, current
+	if owner == nil {
+		owner = oldEdge
+	} else if group == nil && oldEdge != nil && oldEdge.uid != owner.uid {
+		group = oldEdge
+	}
+	if owner == nil {
 		return uid, gid, dirMode, fileMode, nil
 	}
-	// Single-owner private volumes preserve the still-running container's actual
-	// UID/GID in either migration direction (1000->999/998 or 999->1000) until
-	// it is stopped for replacement. If a distinct co-mounter is also running at
-	// target UID (e.g. non-X11 gateway 999 transitioning to X11 alongside desktop
-	// 1000), temporarily grant group access to the co-mounter's GID.
-	if dirMode&0o070 == 0 {
-		if otherActiveAtTarget && otherActiveTargetGID != mismatchGID {
-			return mismatchUID, otherActiveTargetGID, 0o770, 0o640, nil
-		}
-		return mismatchUID, mismatchGID, dirMode, fileMode, nil
+	if group == nil {
+		return owner.uid, owner.gid, dirMode, fileMode, nil
 	}
-	// Shared volumes with a dedicated shared group ALWAYS preserve the computed
-	// shared GID so non-mismatched co-mounting containers retain group
-	// read/traverse while the mismatched running container gets owner access.
-	if gid == SharedVolumeGID || gid == SharedThreeWayVolumeGID {
-		return mismatchUID, gid, dirMode, fileMode, nil
-	}
-	// For 2-way volumes sharing via EdgeGID (998):
-	if nonEdgeMismatch {
-		if edgeMismatch && edgeMismatchUID != nonEdgeMismatchUID {
-			return nonEdgeMismatchUID, edgeMismatchGID, dirMode, fileMode, nil
-		}
-		return nonEdgeMismatchUID, gid, dirMode, fileMode, nil
-	}
-	// Only gateway-edge is running under a mismatched UID (e.g. legacy 1000).
-	// If the primary owner is already running or about to start at target UID
-	// (distinct from edge's running UID), grant owner access to primary UID and
-	// group access to edge's running GID so neither is locked out.
-	if uid == mismatchUID || !primaryActiveTarget {
-		return mismatchUID, gid, dirMode, fileMode, nil
-	}
-	return uid, mismatchGID, dirMode, fileMode, nil
+	return owner.uid, group.gid, 0o770, 0o640, nil
 }
 
 func reconcileTokenOwnership(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, startingContainers ...string) error {
@@ -1078,7 +894,7 @@ func writeTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		if err := deps.Fs.Chown(tokensRoot, 0, 0); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
 		}
-		if err := deps.Fs.Chmod(tokensRoot, 0o711); err != nil {
+		if err := deps.Fs.Chmod(tokensRoot, 0o700); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
 		}
 		pending := deps.effectivePendingTokenContainersLocked(nil)
@@ -1784,6 +1600,30 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	return ensureVolumes(ctx, deps, bundle, vmID, nil, true)
 }
 
+// ownedBy reports whether a folder needs no repair. The repair hands over the
+// folder itself last, so its owner tells whether the contents are done.
+func ownedBy(afs AgentFs, stateRoot, dir string, uid, gid int) bool {
+	if preflightHostDir(afs, stateRoot, dir) != nil {
+		return false
+	}
+	info, err := afs.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid && int(st.Gid) == gid
+}
+
+func handOverFolder(afs AgentFs, stateRoot, dir string) error {
+	if err := preflightHostDir(afs, stateRoot, dir); err != nil {
+		return err
+	}
+	if !isOSAgentFs(afs) {
+		return afs.Chown(dir, DesktopUID, DesktopGID)
+	}
+	return migrateScratchDirWithHooks(dir, DesktopUID, DesktopGID, 0o700, scratchMigrateHooks{rootOnly: true})
+}
+
 func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, vmID string, plan *BundlePlan, forceShared bool) error {
 	quiescer := newVolumeQuiescer(deps, bundle, plan)
 	var errs []error
@@ -1829,11 +1669,7 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 					selected := groups[owner]
 					owners := make(map[string]ScratchOwnerPerm, len(selected))
 					for _, rawName := range selected {
-						uid, gid, dirMode, _ := volumeOwnerIDs(bundle, rawName)
-						if dirMode == 0 {
-							dirMode = 0o755
-						}
-						owners[rawName] = ScratchOwnerPerm{UID: uid, GID: gid, Mode: dirMode}
+						owners[rawName] = ScratchOwnerPerm{UID: DesktopUID, GID: DesktopGID, Mode: 0o700}
 					}
 					err := PrepareScratchVolumes(ctx, PrepareScratchInput{
 						Engine:       deps.Engine,
@@ -1877,26 +1713,38 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			errs = append(errs, err)
 			continue
 		}
-		uid, gid, dirMode, _ := volumeOwnerIDs(bundle, volume.Name)
 		volName := volume.Name
-		if err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, dir, uid, gid, dirMode, forceShared, func() error {
+		uid, gid := DesktopUID, DesktopGID
+		edgeOnly := edgeOwnsVolume(bundle, volume)
+		if plan != nil && plan.EdgeUser && edgeOnly {
+			uid, gid = EdgeUID, EdgeGID
+		}
+		// A folder of the edge alone changes hands in both directions, so its
+		// owner does not tell whether a change that was cut short got through.
+		if !edgeOnly && ownedBy(deps.Fs, deps.StateRoot, dir, uid, gid) {
+			continue
+		}
+		if err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, dir, uid, gid, 0o700, forceShared, func() error {
 			return quiescer.stopConsumers(ctx, []string{volName})
 		}); err != nil {
 			failedVolumes[volName] = true
 			errs = append(errs, err)
 		}
 	}
-	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	for _, c := range bundle.Containers {
 		if c.Name == "gateway" {
 			documents := deps.StateRoot + "/desktop-home/Documents"
-			docUID, docGID, docMode := GatewayUID, SharedVolumeGID, os.FileMode(0o770)
-			if x11 {
-				docUID, docGID, docMode = DesktopUID, DesktopGID, 0o700
+			if ownedBy(deps.Fs, deps.StateRoot, documents, DesktopUID, DesktopGID) {
+				break
 			}
-			if err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, documents, docUID, docGID, docMode, forceShared, func() error {
+			err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, documents, DesktopUID, DesktopGID, 0o700, forceShared, func() error {
 				return quiescer.stopContainers(ctx, []string{ContainerName("gateway")})
-			}); err != nil {
+			})
+			if err != nil {
+				deps.Log(fmt.Sprintf("[vm-agent] some files in Documents may still belong to an earlier version's user: %s", err.Error()))
+				err = handOverFolder(deps.Fs, deps.StateRoot, documents)
+			}
+			if err != nil {
 				failedDocuments = true
 				errs = append(errs, err)
 			}
@@ -2240,7 +2088,7 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	if err := deps.Fs.Mkdir(dir); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+	if err := deps.Fs.Chown(dir, DesktopUID, DesktopGID); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(claim)
@@ -2250,7 +2098,7 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	if err := deps.Fs.WriteFile(file, string(raw)+"\n", 0o600); err != nil {
 		return err
 	}
-	return deps.Fs.Chown(file, AgentUID, AgentGID)
+	return deps.Fs.Chown(file, DesktopUID, DesktopGID)
 }
 
 var prelaunchArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
@@ -2369,18 +2217,35 @@ func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 	return nil
 }
 
+var errBootDiskHeadroom = errors.New("boot disk needs at least 16 GiB free before pulling an image")
+
 func assertBootDiskHeadroom(deps *VmAgentDeps) (int64, error) {
 	boot, err := deps.Fs.DiskUsage("/")
 	if err != nil {
 		return 0, err
 	}
 	if boot.FreeBytes < MinBootDiskFreeBytes {
-		return 0, errors.New("boot disk needs at least 16 GiB free before pulling an image")
+		return 0, errBootDiskHeadroom
 	}
 	return boot.FreeBytes, nil
 }
 
-func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error {
+func makeBootDiskHeadroom(ctx context.Context, deps *VmAgentDeps, wanted []string) (int64, error) {
+	freeBytes, err := assertBootDiskHeadroom(deps)
+	if !errors.Is(err, errBootDiskHeadroom) {
+		return freeBytes, err
+	}
+	removed, removeErr := RemoveUnusedImagesExcept(ctx, deps.Engine, wanted)
+	if removeErr != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] image reclaim before pulling failed: %s", removeErr.Error()))
+	}
+	if removed > 0 {
+		deps.Log(fmt.Sprintf("[vm-agent] removed %d unused image(s) to make room before pulling", removed))
+	}
+	return assertBootDiskHeadroom(deps)
+}
+
+func ensureImages(ctx context.Context, deps *VmAgentDeps, images, wanted []string) error {
 	var missing []string
 	for _, img := range images {
 		has, err := HasImmutableImage(ctx, deps.Engine, img)
@@ -2394,7 +2259,7 @@ func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error
 	if len(missing) == 0 {
 		return nil
 	}
-	freeBytes, err := assertBootDiskHeadroom(deps)
+	freeBytes, err := makeBootDiskHeadroom(ctx, deps, wanted)
 	if err != nil {
 		return err
 	}
@@ -2433,7 +2298,7 @@ func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error
 	}
 	for i, img := range missing {
 		if i > 0 {
-			if _, err := assertBootDiskHeadroom(deps); err != nil {
+			if _, err := makeBootDiskHeadroom(ctx, deps, wanted); err != nil {
 				return err
 			}
 		}
@@ -2460,6 +2325,7 @@ func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *G
 		return err
 	}
 	if gateway == nil || gateway.State == nil || !gateway.State.Running {
+		deps.unansweredHoldSince.Store(0)
 		return nil
 	}
 	if gateway.State.Paused {
@@ -2481,8 +2347,21 @@ func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *G
 	}
 	startedAt := deps.Now()
 	if err := deps.HoldOpenClaw(ctx, hostPath+"/.openclaw"); err != nil {
-		return err
+		// The supervisor opens its socket before it starts OpenClaw. While
+		// nothing accepts a connection there is no process to hold.
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, fs.ErrNotExist) {
+			deps.unansweredHoldSince.Store(0)
+			return err
+		}
+		deps.unansweredHoldSince.CompareAndSwap(0, startedAt+1)
+		if startedAt+1-deps.unansweredHoldSince.Load() < UnansweredHoldBoundMs {
+			return err
+		}
+		deps.unansweredHoldSince.Store(0)
+		deps.Log(fmt.Sprintf("[vm-agent] gateway supervisor accepted no hold request for %ds; replacing it without a hold", UnansweredHoldBoundMs/1000))
+		return nil
 	}
+	deps.unansweredHoldSince.Store(0)
 	deps.Log(fmt.Sprintf("[vm-agent] Native supervisor stopped gateway for replacement in %dms", deps.Now()-startedAt))
 	return nil
 }
@@ -2516,13 +2395,18 @@ func runPlanInit(ctx context.Context, deps *VmAgentDeps, initSpec *DockerContain
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("init container %s exited %d", initSpec.Name, code)
+		output, err := initOutput(ctx, deps.Engine, *initSpec)
+		if err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] init output unavailable: %s", err.Error()))
+		}
+		return &initExitError{name: initSpec.Name, code: code, output: output}
 	}
 	return RemoveContainer(ctx, deps.Engine, initSpec.Name)
 }
 
 func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan, preflight, prepareVolumes func() error) error {
-	if err := ensureImages(ctx, deps, ImagesToPull(bundle)); err != nil {
+	images := ImagesToPull(bundle)
+	if err := ensureImages(ctx, deps, images, images); err != nil {
 		return err
 	}
 	if preflight != nil {
@@ -2591,6 +2475,9 @@ func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 }
 
 func replaceContainersConcurrently(ctx context.Context, deps *VmAgentDeps, version, verb string, services []DockerContainerSpec) error {
+	if err := ensureEdgeViews(ctx, deps, services); err != nil {
+		return err
+	}
 	if len(services) <= 1 {
 		for _, svc := range services {
 			deps.Log(fmt.Sprintf("[vm-agent] %s %s (%s)", verb, svc.Name, version))
@@ -2643,7 +2530,7 @@ func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			}
 		}
 	}
-	if err := ensureImages(ctx, deps, imgs); err != nil {
+	if err := ensureImages(ctx, deps, imgs, ImagesToPull(bundle)); err != nil {
 		return err
 	}
 	if preflight != nil {
@@ -2938,15 +2825,14 @@ func releaseHomeWriterHold(
 }
 
 type TokenRefresher struct {
-	deps            *VmAgentDeps
-	mu              sync.Mutex
-	latestBundle    *GatewayVmRuntimeBundle
-	lastDesktopAuth bool
-	bundleVersion   int
-	lastWrittenAt   *int64
-	inFlightDone    chan struct{}
-	inFlightVal     *int64
-	inFlightErr     error
+	deps          *VmAgentDeps
+	mu            sync.Mutex
+	latestBundle  *GatewayVmRuntimeBundle
+	bundleVersion int
+	lastWrittenAt *int64
+	inFlightDone  chan struct{}
+	inFlightVal   *int64
+	inFlightErr   error
 }
 
 func CreateTokenRefresher(deps *VmAgentDeps) *TokenRefresher {
@@ -2965,19 +2851,6 @@ func (r *TokenRefresher) SetBundle(bundle *GatewayVmRuntimeBundle) {
 	}
 	if r.deps != nil {
 		r.deps.setActiveTokenBundle(bundle)
-		r.deps.setDesktopVNCAuthDesired(bundleUsesMirroredDesktopVNCAuth(r.latestBundle, r.lastDesktopAuth))
-	}
-}
-
-func (r *TokenRefresher) SetDesktopAuth(enabled bool) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.lastDesktopAuth = enabled
-	if r.deps != nil {
-		r.deps.setDesktopVNCAuthDesired(bundleUsesMirroredDesktopVNCAuth(r.latestBundle, r.lastDesktopAuth))
 	}
 }
 
@@ -2988,30 +2861,6 @@ func (r *TokenRefresher) LatestBundle() *GatewayVmRuntimeBundle {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.latestBundle
-}
-
-func (r *TokenRefresher) DesktopAuthState() (*GatewayVmRuntimeBundle, bool) {
-	if r == nil {
-		return nil, false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.latestBundle, r.lastDesktopAuth
-}
-
-func (r *TokenRefresher) desktopAuthStateWithGen() (*GatewayVmRuntimeBundle, bool, uint64) {
-	if r == nil {
-		return nil, false, 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var gen uint64
-	if r.deps != nil {
-		r.deps.vncAuthMu.Lock()
-		gen = r.deps.vncAuthGeneration
-		r.deps.vncAuthMu.Unlock()
-	}
-	return r.latestBundle, r.lastDesktopAuth, gen
 }
 
 func (r *TokenRefresher) LastWrittenAt() *int64 {
@@ -3031,7 +2880,6 @@ func (r *TokenRefresher) Refresh(ctx context.Context, bundle *GatewayVmRuntimeBu
 		r.bundleVersion++
 		if r.deps != nil {
 			r.deps.setActiveTokenBundle(bundle)
-			r.deps.setDesktopVNCAuthDesired(bundleUsesMirroredDesktopVNCAuth(r.latestBundle, r.lastDesktopAuth))
 		}
 	}
 	if r.latestBundle == nil {
@@ -3150,7 +2998,7 @@ func refreshTokensIfDue(
 
 func convergeUnboundStandby(ctx context.Context, deps *VmAgentDeps, state VmAgentState) (VmAgentState, error) {
 	if len(deps.PrefetchImages) > 0 {
-		if err := ensureImages(ctx, deps, deps.PrefetchImages); err != nil {
+		if err := ensureImages(ctx, deps, deps.PrefetchImages, deps.PrefetchImages); err != nil {
 			return state, err
 		}
 	}
@@ -3330,16 +3178,14 @@ func canApplyDuringOpenShellOutage(plan BundlePlan, running []*ContainerInspecti
 	return false
 }
 
-func bundleUsesMirroredDesktopVNCAuth(bundle *GatewayVmRuntimeBundle, desktopAuth bool) bool {
-	if !desktopAuth || bundle == nil || (bundle.Desktop != nil && *bundle.Desktop == "x11") {
-		return false
-	}
-	for _, c := range bundle.Containers {
-		if c.Name == "gateway" {
-			return true
-		}
-	}
-	return false
+// removeSplitUserCopies deletes the secrets that the versions with separate users
+// copied for their gateway and edge. Those containers read them until replaced.
+func removeSplitUserCopies(deps *VmAgentDeps) error {
+	return errors.Join(
+		deps.Fs.Remove(deps.StateRoot+"/tokens/desktop-control-edge/secret"),
+		deps.Fs.Remove(deps.StateRoot+"/edge-desktop-control/secret"),
+		deps.Fs.Remove("/run/octogee/gateway-openclaw-vnc/password"),
+	)
 }
 
 func ConvergeOnce(
@@ -3430,25 +3276,15 @@ func ConvergeOnce(
 		return state, err
 	}
 	next.HostDesktopAuth = &desktopAuth
-	if tokenRefresher != nil {
-		tokenRefresher.SetDesktopAuth(desktopAuth)
-	}
-	if deps.DesktopVNCAuthTargetDir != "" {
-		if bundleUsesMirroredDesktopVNCAuth(bundle, desktopAuth) {
-			deps.setDesktopVNCAuthDesired(true)
-			if err := SyncDesktopVNCAuth(deps); err != nil {
-				return state, err
-			}
-		} else {
-			if err := RemoveDesktopVNCAuth(deps); err != nil {
-				return state, err
-			}
-		}
+	edgeUser, err := deps.edgeUserLayout(ctx)
+	if err != nil {
+		return state, err
 	}
 	plan, err := PlanBundle(bundle, PlanContext{
 		StateRoot:   deps.StateRoot,
 		InstanceID:  identity.InstanceID,
 		DesktopAuth: desktopAuth,
+		EdgeUser:    edgeUser,
 	})
 	if err != nil {
 		return state, err
@@ -3462,13 +3298,18 @@ func ConvergeOnce(
 		return next, fetched.openShellErr
 	}
 	if decision.Kind != "steady" {
-		if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+		err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID)
+		deps.recordInitResult(bundle, err)
+		if err != nil {
 			return state, err
 		}
 	} else {
 		if err := ensureVolumes(ctx, deps, bundle, identity.InstanceID, &plan, false); err != nil {
 			return state, err
 		}
+	}
+	if err := removeSplitUserCopies(deps); err != nil {
+		return state, err
 	}
 	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
 		if err := ensureSudoPrivilegeModeIfCurrent(deps, bundle, true, sudoDecisionGen); err != nil {
@@ -3612,6 +3453,12 @@ func WatchPreemption(ctx context.Context, deps *VmAgentDeps, opts WatchPreemptio
 	}
 }
 
+func (d *VmAgentDeps) currentBundle() *GatewayVmRuntimeBundle {
+	d.tokenWriteMu.Lock()
+	defer d.tokenWriteMu.Unlock()
+	return d.activeTokenBundle
+}
+
 func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
 	agent, err := InspectContainer(ctx, deps.Engine, AgentContainer)
 	if err != nil {
@@ -3622,7 +3469,26 @@ func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
 		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s container not found", AgentContainer))
 		return
 	}
-	if err := EnsureJournalForward(ctx, deps.Engine, PlanJournalForward(deps.GatewayID, agent.Image), deps.Log); err != nil {
+	var namespace, builderSlug string
+	bundle := deps.currentBundle()
+	if bundle == nil {
+		current, err := InspectContainer(ctx, deps.Engine, JournalForwardContainer)
+		if err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
+			return
+		}
+		if current != nil && current.State != nil && current.State.Running {
+			return
+		}
+	} else {
+		if bundle.Namespace != nil {
+			namespace = strings.TrimSpace(*bundle.Namespace)
+		}
+		if slug, err := bundleUserSlug(bundle); err == nil {
+			builderSlug = strings.TrimSpace(slug)
+		}
+	}
+	if err := EnsureJournalForward(ctx, deps.Engine, PlanJournalForward(deps.GatewayID, agent.Image, namespace, builderSlug), deps.Log); err != nil {
 		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
 	}
 }
@@ -3706,14 +3572,6 @@ func watchTokenFreshness(
 		if ctx.Err() != nil {
 			return
 		}
-		if deps.DesktopVNCAuthTargetDir != "" {
-			latest, desktopAuth, gen := refresher.desktopAuthStateWithGen()
-			if latest != nil && bundleUsesMirroredDesktopVNCAuth(latest, desktopAuth) {
-				if err := syncDesktopVNCAuthIfCurrent(deps, gen); err != nil {
-					deps.Log(fmt.Sprintf("[vm-agent] desktop VNC auth mirror failed: %s", err.Error()))
-				}
-			}
-		}
 		now := deps.Now()
 		jumpMs := now - previousWallMs
 		previousWallMs = now
@@ -3744,7 +3602,7 @@ func prefetchStandbyImages(ctx context.Context, deps *VmAgentDeps, images []stri
 	if len(images) == 0 {
 		return false
 	}
-	if err := ensureImages(ctx, deps, images); err != nil {
+	if err := ensureImages(ctx, deps, images, slices.Concat(deps.PrefetchImages, images)); err != nil {
 		deps.Log(fmt.Sprintf("[vm-agent] warm standby image prefetch failed: %s", err.Error()))
 		return false
 	}
@@ -3796,8 +3654,6 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		PreemptionFlushTimeout:     deps.PreemptionFlushTimeout,
 		SudoModeFile:               deps.SudoModeFile,
 		BuilderIdentityFile:        deps.BuilderIdentityFile,
-		DesktopVNCAuthSourceDir:    deps.DesktopVNCAuthSourceDir,
-		DesktopVNCAuthTargetDir:    deps.DesktopVNCAuthTargetDir,
 		OnPreempted:                deps.OnPreempted,
 	}
 	bound.Log(fmt.Sprintf("[vm-agent] warm standby bound to gateway %s", bound.GatewayID))
@@ -3917,6 +3773,9 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		state = nextState
 		if err != nil {
 			activeDeps.Log("[vm-agent] converge failed: " + err.Error())
+		}
+		if activeDeps.currentBundle() != nil {
+			keepJournalForwarded(ctx, activeDeps)
 		}
 		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor, preemptWake)
 	}

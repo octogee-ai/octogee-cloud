@@ -134,10 +134,39 @@ spec:
               value: {{ required "global.customerHostingProjectId is required" (.Values.global).customerHostingProjectId | quote }}
             {{- $computer := (.Values.global).computer | default dict }}
             {{- if $computer.enabled }}
+            {{- $_ := required "global.computer.projectId is required" $computer.projectId }}
+            {{- $computerSA := trim ($computer.serviceAccountEmail | default "" | toString) }}
+            {{- if and (ne $computerSA "") (ne (lower $computerSA) "none") }}
             - name: GATEWAY_COMPUTER_SERVICE_ACCOUNT_EMAIL
-              value: {{ required "global.computer.serviceAccountEmail is required" $computer.serviceAccountEmail | quote }}
+              value: {{ $computerSA | quote }}
             - name: GATEWAY_COMPUTER_PROJECT_ID
-              value: {{ required "global.computer.projectId is required" $computer.projectId | quote }}
+              value: {{ $computer.projectId | quote }}
+            {{- end }}
+            {{- end }}
+            {{- $untrustedProxyCidrs := list }}
+            {{- with (trim ($computer.cidr | default "" | toString)) }}
+            {{- $untrustedProxyCidrs = append $untrustedProxyCidrs . }}
+            {{- end }}
+            {{- with .Values.untrustedProxyCidrs }}
+            {{- if kindIs "string" . }}
+            {{- range (splitList "," .) }}
+            {{- with (trim .) }}{{- $untrustedProxyCidrs = append $untrustedProxyCidrs . }}{{- end }}
+            {{- end }}
+            {{- else }}
+            {{- range . }}
+            {{- with (trim (. | toString)) }}{{- $untrustedProxyCidrs = append $untrustedProxyCidrs . }}{{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- with (index (.Values.env | default dict) "UNTRUSTED_PROXY_CIDRS") }}
+            {{- range (splitList "," (. | toString)) }}
+            {{- with (trim .) }}{{- $untrustedProxyCidrs = append $untrustedProxyCidrs . }}{{- end }}
+            {{- end }}
+            {{- end }}
+            {{- $untrustedProxyCidrs = uniq $untrustedProxyCidrs }}
+            {{- if gt (len $untrustedProxyCidrs) 0 }}
+            - name: UNTRUSTED_PROXY_CIDRS
+              value: {{ join "," $untrustedProxyCidrs | quote }}
             {{- end }}
             {{- with $productPod.env }}
             {{- toYaml . | nindent 12 }}
@@ -176,8 +205,10 @@ spec:
             {{- end }}
             {{- end }}
             {{- range $key, $value := .Values.env }}
+            {{- if ne $key "UNTRUSTED_PROXY_CIDRS" }}
             - name: {{ $key }}
               value: {{ $value | quote }}
+            {{- end }}
             {{- end }}
             {{- with (.Values.provisioningService).url }}
             - name: PROVISIONING_SERVICE_URL

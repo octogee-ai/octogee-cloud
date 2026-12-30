@@ -40,15 +40,12 @@ func newErasureFixture(t *testing.T) *erasureFixture {
 	t.Cleanup(cancel)
 	f := &erasureFixture{T: t, ctx: ctx, pool: pool, run: fmt.Sprint(time.Now().UnixNano())}
 	var err error
-	f.catalog, err = LoadCatalog("../../../../core/src/agent-store-routines.json")
+	f.catalog, err = LoadCatalog("../../catalogs/agent-store-routines.json")
 	f.check(err)
 	if path := os.Getenv("OCTOGEE_TEST_NATIVE_AGENT_DDL"); path != "" {
 		raw, err := os.ReadFile(path)
 		f.check(err)
-		var ddl struct {
-			Metadata string
-			Agents   []string
-		}
+		var ddl NativeDDL
 		f.check(json.Unmarshal(raw, &ddl))
 		for _, agent := range ddl.Agents {
 			f.agents = append(f.agents, ddl.Metadata+";"+agent)

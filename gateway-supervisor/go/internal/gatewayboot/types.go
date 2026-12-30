@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/classpolicy"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/cronquarantine"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 )
@@ -106,15 +108,13 @@ type BootPaths struct {
 	SharedMaintenanceMarker string
 	HobbyDesktopBinary      string
 	OpenClawTemplate        string
-	ApplyClassPolicy        string
-	PublishGatewayToken     string
-	QuarantineUserCronJobs  string
 	ImageExtensionsDir      string
 	RuntimeDepsNpmDir       string
 	ScriptsEntrypointsDir   string
-	NodeBinary              string
 	GitBinary               string
 	OpenClawBinary          string
+	ClaudeBinary            string
+	ClaudeConfigDir         string
 }
 
 type SpawnRunOptions struct {
@@ -184,6 +184,8 @@ type BootDeps struct {
 	Log                        func(message string)
 	Stderr                     func(message string)
 	Signals                    BootSignals
+	ApplyClassPolicy           func(ctx context.Context, env map[string]string) error
+	QuarantineUserCronJobs     func(ctx context.Context, env map[string]string) error
 	BeginWorkspaceIdentityBoot func(env map[string]string) error
 	PublishGatewayToken        func(ctx context.Context, env map[string]string, log func(string)) int
 	HealthPollInterval         time.Duration
@@ -224,35 +226,34 @@ func ExitStatusFrom(waitErr error) int {
 	return 1
 }
 
-func defaultNodeBinary() string {
-	if _, err := os.Stat("/usr/local/bin/node"); err == nil {
-		return "/usr/local/bin/node"
-	}
-	return "node"
-}
-
 func NewDefaultBootPaths(env map[string]string) BootPaths {
-	homeDir := env["HOME"]
+	homeDir := strings.TrimSpace(env["HOME"])
 	if homeDir == "" {
 		homeDir = "/home/node"
 	}
+	openclawDir := DefaultOpenClawDir
+	if homeDir != "/home/node" {
+		openclawDir = filepath.Join(homeDir, ".openclaw")
+	}
+	claudeBin := strings.TrimSpace(env["CLAUDE_BIN"])
+	if claudeBin == "" {
+		claudeBin = "claude"
+	}
 	return BootPaths{
-		OpenClawDir:             DefaultOpenClawDir,
+		OpenClawDir:             openclawDir,
 		HomeDir:                 homeDir,
 		BundledRunner:           "/octogee/gateway/bundled-entrypoint-runner.sh",
 		SharedAuxiliaryRunner:   "/octogee/gateway/shared-auxiliary-runner.sh",
 		SharedMaintenanceMarker: "/etc/octogee/shared-maintenance-startup.json",
 		HobbyDesktopBinary:      "/usr/local/bin/octogee-hobby-desktop",
 		OpenClawTemplate:        "/octogee/gateway/openclaw.template.json",
-		ApplyClassPolicy:        "/octogee/gateway/apply-gateway-class-policy.mjs",
-		PublishGatewayToken:     "/octogee/scripts/publish-gateway-token.mjs",
-		QuarantineUserCronJobs:  "/octogee/gateway/quarantine-user-cron-jobs.mjs",
 		ImageExtensionsDir:      "/octogee/extensions",
 		RuntimeDepsNpmDir:       "/opt/openclaw-runtime-deps/npm",
 		ScriptsEntrypointsDir:   DefaultScriptsEntrypointsDir,
-		NodeBinary:              defaultNodeBinary(),
 		GitBinary:               "git",
 		OpenClawBinary:          "openclaw",
+		ClaudeBinary:            claudeBin,
+		ClaudeConfigDir:         strings.TrimSpace(env["CLAUDE_CONFIG_DIR"]),
 	}
 }
 
@@ -373,13 +374,24 @@ func environMap() map[string]string {
 	return out
 }
 
-type osBootSpawn struct{}
-
-func NewDefaultBootSpawn() BootSpawn {
-	return osBootSpawn{}
+type osBootSpawn struct {
+	inProcess map[string]InProcessCommandFunc
 }
 
-func (osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (SpawnRunResult, error) {
+func NewDefaultBootSpawn() BootSpawn {
+	return osBootSpawn{inProcess: defaultInProcessCommands()}
+}
+
+func NewBootSpawnWithInProcess(commands map[string]InProcessCommandFunc) BootSpawn {
+	return osBootSpawn{inProcess: commands}
+}
+
+func (s osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (SpawnRunResult, error) {
+	if stem, subArgs, ok := ExtractBundledEntrypointStem(command, args); ok {
+		if fn, found := s.inProcess[stem]; found && fn != nil {
+			return runInProcess(fn, subArgs, options), nil
+		}
+	}
 	cmd := exec.Command(command, args...)
 	if options.Env != nil {
 		cmd.Env = envToSlice(options.Env)
@@ -453,6 +465,70 @@ func (osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (
 			ctx = context.Background()
 		}
 	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func runInProcess(fn InProcessCommandFunc, args []string, options SpawnRunOptions) SpawnRunResult {
+	ctx := options.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if options.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, options.Timeout)
+		defer cancel()
+	}
+
+	env := options.Env
+	if env == nil {
+		env = environMap()
+	}
+	var stdoutBuf lockedBuffer
+	var stdout io.Writer = os.Stdout
+	if options.CaptureStdout {
+		stdout = &stdoutBuf
+	}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- fn(ctx, args, env, stdout)
+	}()
+
+	if options.Timeout > 0 {
+		select {
+		case status := <-done:
+			return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return SpawnRunResult{Status: 124, Stdout: stdoutBuf.String(), TimedOut: true}
+			}
+			select {
+			case status := <-done:
+				return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
+			case <-time.After(100 * time.Millisecond):
+				return SpawnRunResult{Status: 1, Stdout: stdoutBuf.String()}
+			}
+		}
+	}
+
+	status := <-done
+	return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
 }
 
 type osBackgroundChild struct {
@@ -637,16 +713,33 @@ func defaultFetch(ctx context.Context, rawURL string) (bool, error) {
 func NewDefaultBootDeps() *BootDeps {
 	env := environMap()
 	return &BootDeps{
-		Env:                        env,
-		Paths:                      NewDefaultBootPaths(env),
-		FS:                         NewDefaultBootFS(),
-		Spawn:                      NewDefaultBootSpawn(),
-		Execve:                     defaultExecve,
-		Fetch:                      defaultFetch,
-		Sleep:                      DefaultSleep,
-		Log:                        func(message string) { _, _ = fmt.Fprintln(os.Stdout, FormatBootLogLine(message, time.Now())) },
-		Stderr:                     func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
-		Signals:                    NewDefaultBootSignals(),
+		Env:     env,
+		Paths:   NewDefaultBootPaths(env),
+		FS:      NewDefaultBootFS(),
+		Spawn:   NewDefaultBootSpawn(),
+		Execve:  defaultExecve,
+		Fetch:   defaultFetch,
+		Sleep:   DefaultSleep,
+		Log:     func(message string) { _, _ = fmt.Fprintln(os.Stdout, FormatBootLogLine(message, time.Now())) },
+		Stderr:  func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
+		Signals: NewDefaultBootSignals(),
+		ApplyClassPolicy: func(ctx context.Context, env map[string]string) error {
+			code := classpolicy.RunWithIO(ctx, nil, func(k string) string { return env[k] }, os.Stdout, os.Stderr)
+			if code != 0 {
+				return &BootExitError{ExitCode: code}
+			}
+			return nil
+		},
+		QuarantineUserCronJobs: func(ctx context.Context, env map[string]string) error {
+			_, err := cronquarantine.Quarantine(ctx, func(k string) string { return env[k] }, func(line string) {
+				_, _ = fmt.Fprintln(os.Stdout, line)
+			})
+			if err != nil {
+				_, _ = fmt.Fprintln(os.Stderr, err.Error())
+				return &BootExitError{ExitCode: 1}
+			}
+			return nil
+		},
 		BeginWorkspaceIdentityBoot: identity.BeginWorkspaceIdentityBoot,
 		PublishGatewayToken: func(ctx context.Context, env map[string]string, log func(string)) int {
 			return publishgatewaytoken.Publish(ctx, publishgatewaytoken.Options{

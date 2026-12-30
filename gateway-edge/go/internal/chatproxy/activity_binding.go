@@ -2,6 +2,7 @@ package chatproxy
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"regexp"
 	"strings"
@@ -279,56 +280,49 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	if !nativeID.MatchString(senderMM) {
 		return
 	}
-	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
-		_ = reg.RecordTurn(turncap.TurnRecord{
-			WorkspaceID:           w.slug,
-			AgentID:               agentID,
-			ActorUID:              w.ownerUID,
-			ActorMattermostUserID: senderMM,
-			IsOwner:               true,
-			ChannelID:             w.channel,
-			TurnID:                turnID,
-			RunID:                 runID,
-			TaintClass:            coreturncap.TaintTrustedOwner,
-		})
-		return
-	}
-	actorUID := ""
-	if w.broker != nil {
-		if uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM); err == nil && ok {
-			actorUID = uid
+	// Conventional activity has already committed its receipt. Retain its
+	// restricted external fallback on lookup failure. Native starts must
+	// instead retry the lookup before claiming their receipt.
+	rec, err := w.humanTurn(senderMM)
+	// Only transient lookup failures on verified human inputs can later
+	// reconcile with a native grant. Denials and true misses stay external.
+	var brokerErr *BrokerError
+	if err != nil && origin == "human" && (!errors.As(err, &brokerErr) || brokerErr.Status >= 500) {
+		rec.FailedLookupSessionKey = field(w.ref, "sessionKey")
+		rec.FailedLookupInputPostID = field(w.ref, "inputPostId")
+		if rec.FailedLookupInputPostID == "" {
+			rec.FailedLookupInputPostID = w.main
 		}
 	}
-	if actorUID != "" && w.ownerUID != "" && actorUID == w.ownerUID {
-		_ = reg.RecordTurn(turncap.TurnRecord{
-			WorkspaceID:           w.slug,
-			AgentID:               agentID,
-			ActorUID:              actorUID,
-			ActorMattermostUserID: senderMM,
-			IsOwner:               true,
-			ChannelID:             w.channel,
-			TurnID:                turnID,
-			RunID:                 runID,
-			TaintClass:            coreturncap.TaintTrustedOwner,
-		})
-		return
+	_ = reg.RecordTurn(rec)
+}
+
+func (w *activityWriter) humanTurn(senderMM string) (turncap.TurnRecord, error) {
+	rec := turncap.TurnRecord{
+		WorkspaceID: w.slug, AgentID: field(w.ref, "agentId"), ActorMattermostUserID: senderMM,
+		ChannelID: w.channel, TurnID: w.main, RunID: field(w.ref, "runId"),
 	}
-	taint := coreturncap.TaintCollaborator
-	if actorUID == "" {
-		actorUID = "mm:" + senderMM
-		taint = coreturncap.TaintUntrustedExternal
+	var lookupErr error
+	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
+		rec.ActorUID = w.ownerUID
+	} else if w.broker != nil {
+		uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM)
+		lookupErr = err
+		if err == nil && ok {
+			rec.ActorUID = uid
+		}
 	}
-	_ = reg.RecordTurn(turncap.TurnRecord{
-		WorkspaceID:           w.slug,
-		AgentID:               agentID,
-		ActorUID:              actorUID,
-		ActorMattermostUserID: senderMM,
-		IsOwner:               false,
-		ChannelID:             w.channel,
-		TurnID:                turnID,
-		RunID:                 runID,
-		TaintClass:            taint,
-	})
+	switch {
+	case rec.ActorUID == "":
+		rec.ActorUID = "mm:" + senderMM
+		rec.TaintClass = coreturncap.TaintUntrustedExternal
+	case rec.ActorUID == w.ownerUID:
+		rec.IsOwner = true
+		rec.TaintClass = coreturncap.TaintTrustedOwner
+	default:
+		rec.TaintClass = coreturncap.TaintCollaborator
+	}
+	return rec, lookupErr
 }
 
 func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {

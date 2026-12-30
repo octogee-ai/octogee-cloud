@@ -62,6 +62,54 @@ func TestRequestLoggerMiddleware(t *testing.T) {
 	if !strings.Contains(out.String(), "/api/g/gw1/openclaw/launch/<redacted>") {
 		t.Fatalf("expected redacted path in request log, got %s", out.String())
 	}
+
+	t.Run("routine projects flush logs 200 at DEBUG and errors at WARN or ERROR", func(t *testing.T) {
+		var infoOut, infoErr bytes.Buffer
+		infoLogger := NewLoggerWithWriters("gateway-edge", LevelInfo, &infoOut, &infoErr)
+		okHandler := RequestLoggerMiddleware(infoLogger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		okHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/projects/flush", nil))
+		if infoOut.Len() != 0 || infoErr.Len() != 0 {
+			t.Fatalf("expected 200 /internal/projects/flush to be silent at INFO, got stdout=%q stderr=%q", infoOut.String(), infoErr.String())
+		}
+
+		var dbgOut, dbgErr bytes.Buffer
+		dbgLogger := NewLoggerWithWriters("gateway-edge", LevelDebug, &dbgOut, &dbgErr)
+		dbgHandler := RequestLoggerMiddleware(dbgLogger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		dbgHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/projects/flush", nil))
+		var row map[string]any
+		if err := json.Unmarshal(dbgOut.Bytes(), &row); err != nil {
+			t.Fatalf("unmarshal debug log: %v (raw=%q)", err, dbgOut.String())
+		}
+		if row["severity"] != "DEBUG" || row["path"] != "/internal/projects/flush" {
+			t.Fatalf("expected DEBUG request log for /internal/projects/flush 200, got %+v", row)
+		}
+
+		for _, tc := range []struct {
+			code int
+			want string
+		}{
+			{http.StatusForbidden, "WARNING"},
+			{http.StatusServiceUnavailable, "ERROR"},
+		} {
+			infoOut.Reset()
+			infoErr.Reset()
+			errHandler := RequestLoggerMiddleware(infoLogger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+			}))
+			errHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/internal/projects/flush", nil))
+			var errRow map[string]any
+			if err := json.Unmarshal(infoErr.Bytes(), &errRow); err != nil {
+				t.Fatalf("status %d: unmarshal stderr log: %v (raw=%q)", tc.code, err, infoErr.String())
+			}
+			if errRow["severity"] != tc.want {
+				t.Fatalf("status %d: severity = %v, want %s", tc.code, errRow["severity"], tc.want)
+			}
+		}
+	})
 }
 
 func TestLoggerReadsGatewayAndLongTokenSettingsAtConstruction(t *testing.T) {

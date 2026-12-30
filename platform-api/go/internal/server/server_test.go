@@ -87,7 +87,9 @@ func TestServerHealthReadyzMetricsSecurityHeadersAndCORS(t *testing.T) {
 		t.Fatalf("readyz expected 503 when unhealthy, got %d", recUnready.Code)
 	}
 
-	preflight := httptest.NewRequest(http.MethodOptions, "/echo", nil)
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/features", nil)
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
+	preflight.Header.Set("Access-Control-Request-Headers", "authorization,content-type,x-firebase-appcheck")
 	preflight.Header.Set("Origin", "https://app.octogee.com")
 	recPre := httptest.NewRecorder()
 	h.ServeHTTP(recPre, preflight)
@@ -97,7 +99,17 @@ func TestServerHealthReadyzMetricsSecurityHeadersAndCORS(t *testing.T) {
 		t.Fatalf("CORS preflight failed: code=%d headers=%+v", recPre.Code, recPre.Header())
 	}
 
-	disallowed := httptest.NewRequest(http.MethodOptions, "/echo", nil)
+	allowed := map[string]bool{}
+	for _, name := range strings.Split(recPre.Header().Get("Access-Control-Allow-Headers"), ",") {
+		allowed[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	for _, name := range strings.Split(preflight.Header.Get("Access-Control-Request-Headers"), ",") {
+		if !allowed[name] {
+			t.Errorf("browser cannot fetch feature flags with header %q", name)
+		}
+	}
+
+	disallowed := preflight.Clone(preflight.Context())
 	disallowed.Header.Set("Origin", "https://evil.example.com")
 	recBadOrigin := httptest.NewRecorder()
 	h.ServeHTTP(recBadOrigin, disallowed)
@@ -294,7 +306,7 @@ func TestHealthReflectsTenantBinding(t *testing.T) {
 
 func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		n, err := io.Copy(io.Discard, r.Body)
 		if err != nil {
 			WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large")
@@ -303,27 +315,49 @@ func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing
 		WriteJSON(w, http.StatusOK, map[string]any{"read": n})
 	})
 	h := Wrap(mux, Options{Logger: servicelogger.New("api", servicelogger.WithWriter(io.Discard)), Metrics: NewMetrics()})
-	post := func(path string, size int64) int {
+	send := func(method, path string, size int64) int {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(strings.Repeat("a", int(size)))))
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(strings.Repeat("a", int(size)))))
 		return rec.Code
 	}
 	provision := "/internal/platform/workspaces/acme/projects/provision"
+	avatarUpload := "/internal/platform/mattermost/users/abcdefghijklmnopqrstuvwxyz/avatar"
+	agentIdentity := "/internal/platform/users/user-1/agent-identity"
+	agentSync := "/internal/platform/workspaces/acme/projects/p1/agent/sync"
+	projectFiles := "/internal/platform/workspaces/acme/projects/p1/files"
 	for _, tc := range []struct {
-		path string
-		size int64
-		want int
+		method, path string
+		size         int64
+		want         int
 	}{
-		{"/api/v4/files", 5 << 20, http.StatusOK},
-		{"/api/v4/files", (101 << 20) + 1, http.StatusRequestEntityTooLarge},
-		{"/api/mm/files", 5 << 20, http.StatusOK},
-		{"/api/v4/posts", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
-		{provision, 3 << 20, http.StatusOK},
-		{provision, (4 << 20) + 1, http.StatusRequestEntityTooLarge},
-		{"/internal/platform/workspaces/acme/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/api/v4/files", 5 << 20, http.StatusOK},
+		{http.MethodPost, "/api/v4/files", (101 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/api/mm/files", 5 << 20, http.StatusOK},
+		{http.MethodPost, "/api/v4/posts", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, provision, 3 << 20, http.StatusOK},
+		{http.MethodPost, provision, (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, avatarUpload, 7 << 20, http.StatusOK},
+		{http.MethodPost, avatarUpload, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, agentIdentity, 7 << 20, http.StatusOK},
+		{http.MethodPut, agentIdentity, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, agentSync, 7 << 20, http.StatusOK},
+		{http.MethodPost, agentSync, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/fleet/agent/set-coach-identity", 3 << 20, http.StatusOK},
+		{http.MethodPost, "/internal/fleet/agent/set-coach-identity", (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/agent-projects/identity", 3 << 20, http.StatusOK},
+		{http.MethodPost, "/internal/agent-projects/identity", (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, projectFiles, 1500 << 10, http.StatusOK},
+		{http.MethodPut, projectFiles, (2 << 20) + 1, http.StatusRequestEntityTooLarge},
+		// Negative controls: default 64 KiB JSON limit still applies to other routes and multi-segment paths.
+		{http.MethodPost, "/internal/platform/workspaces/acme/projects/p1/agent/handoff", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/mattermost/users/a/b/avatar", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/internal/platform/users/a/b/agent-identity", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/provision", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/internal/platform/workspaces/a/b/projects/p1/files", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 	} {
-		if got := post(tc.path, tc.size); got != tc.want {
-			t.Fatalf("POST %s with %d bytes: status %d, want %d", tc.path, tc.size, got, tc.want)
+		if got := send(tc.method, tc.path, tc.size); got != tc.want {
+			t.Fatalf("%s %s with %d bytes: status %d, want %d", tc.method, tc.path, tc.size, got, tc.want)
 		}
 	}
 }
@@ -334,4 +368,169 @@ func TestTransferPayloadBounds(t *testing.T) {
 			t.Fatalf("%s body limit %d, want %d", path, got, want)
 		}
 	}
+}
+
+func TestRequestLogSeverityForRoutinePollsAndBenign404s(t *testing.T) {
+	var nextStatus int
+	respond := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(nextStatus)
+	}
+	mux := http.NewServeMux()
+	for _, route := range []string{
+		"POST /internal/chat-artifacts/claim",
+		"POST /internal/fleet/user-snapshot",
+		"POST /internal/fleet/assigned-users",
+		"POST /internal/fleet/schedule-checkpoint",
+		"POST /internal/fleet/system-config-status",
+		"POST /internal/fleet/vm-runtime",
+		"POST /internal/fleet/uid-for-slug",
+		"POST /internal/fleet/agent-anchors/read",
+		"POST /internal/connectors/access-token",
+		"GET /api/projects/{id}",
+	} {
+		mux.HandleFunc(route, respond)
+	}
+
+	var logBuf bytes.Buffer
+	log := servicelogger.New("api",
+		servicelogger.WithWriter(&logBuf),
+		servicelogger.WithEnvLookup(func(k string) string {
+			if k == "LOG_LEVEL" {
+				return "debug"
+			}
+			return ""
+		}),
+	)
+	h := Wrap(mux, Options{Logger: log, Metrics: NewMetrics()})
+
+	for _, tc := range []struct {
+		name         string
+		method, path string
+		status       int
+		wantSeverity string
+	}{
+		// Routine internal polling endpoints (<400 -> DEBUG; claim only on 204).
+		{"chat artifacts claim 204", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusNoContent, "DEBUG"},
+		{"chat artifacts claim 200 stays INFO", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusOK, "INFO"},
+		{"chat artifacts claim 403 stays WARN", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusForbidden, "WARN"},
+		{"user snapshot 200", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusOK, "DEBUG"},
+		{"assigned users 200", http.MethodPost, "/internal/fleet/assigned-users", http.StatusOK, "DEBUG"},
+		{"schedule checkpoint 204", http.MethodPost, "/internal/fleet/schedule-checkpoint", http.StatusNoContent, "DEBUG"},
+		{"system config status 204", http.MethodPost, "/internal/fleet/system-config-status", http.StatusNoContent, "DEBUG"},
+		{"vm runtime 200", http.MethodPost, "/internal/fleet/vm-runtime", http.StatusOK, "DEBUG"},
+		{"vm runtime 204", http.MethodPost, "/internal/fleet/vm-runtime", http.StatusNoContent, "DEBUG"},
+		{"uid for slug 200", http.MethodPost, "/internal/fleet/uid-for-slug", http.StatusOK, "DEBUG"},
+		{"agent anchors read 200", http.MethodPost, "/internal/fleet/agent-anchors/read", http.StatusOK, "DEBUG"},
+		{"user snapshot 403 stays WARN", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusForbidden, "WARN"},
+		{"user snapshot 500 stays ERROR", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusInternalServerError, "ERROR"},
+		// Unconnected OAuth connector polls (POST /internal/connectors/access-token 404 -> DEBUG).
+		{"connectors access-token 404", http.MethodPost, "/internal/connectors/access-token", http.StatusNotFound, "DEBUG"},
+		{"connectors access-token 200 stays INFO", http.MethodPost, "/internal/connectors/access-token", http.StatusOK, "INFO"},
+		{"connectors access-token 401 stays WARN", http.MethodPost, "/internal/connectors/access-token", http.StatusUnauthorized, "WARN"},
+		{"connectors access-token 403 stays WARN", http.MethodPost, "/internal/connectors/access-token", http.StatusForbidden, "WARN"},
+		{"connectors access-token 500 stays ERROR", http.MethodPost, "/internal/connectors/access-token", http.StatusInternalServerError, "ERROR"},
+		// Unmatched external scanner probes (404 -> DEBUG), while matched external 404s and internal 404s stay WARN.
+		{"scanner probe .env", http.MethodGet, "/api/.env", http.StatusNotFound, "DEBUG"},
+		{"scanner probe .git/config", http.MethodGet, "/api/.git/config", http.StatusNotFound, "DEBUG"},
+		{"scanner probe appsettings.json", http.MethodGet, "/api/appsettings.json", http.StatusNotFound, "DEBUG"},
+		{"scanner probe swagger.json", http.MethodGet, "/api/swagger.json", http.StatusNotFound, "DEBUG"},
+		{"matched external domain 404 stays WARN", http.MethodGet, "/api/projects/missing", http.StatusNotFound, "WARN"},
+		{"unmatched internal 404 stays WARN", http.MethodGet, "/internal/unknown-route", http.StatusNotFound, "WARN"},
+		{"matched internal 404 stays WARN", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusNotFound, "WARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			nextStatus = tc.status
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+				t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+			}
+			if entry["severity"] != tc.wantSeverity {
+				t.Fatalf("%s %s (%d): severity = %v, want %s (entry: %s)", tc.method, tc.path, tc.status, entry["severity"], tc.wantSeverity, logBuf.String())
+			}
+		})
+	}
+
+	t.Run("unmatched connectors access-token 404 stays WARN", func(t *testing.T) {
+		logBuf.Reset()
+		emptyHandler := Wrap(http.NewServeMux(), Options{Logger: log, Metrics: NewMetrics()})
+		rec := httptest.NewRecorder()
+		emptyHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+			t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+		}
+		if entry["severity"] != "WARN" {
+			t.Fatalf("unmatched POST /internal/connectors/access-token (404): severity = %v, want WARN (entry: %s)", entry["severity"], logBuf.String())
+		}
+	})
+
+	t.Run("StripPrefix preserves WARN for matched 404s and DEBUG for unmatched external probes", func(t *testing.T) {
+		inner := http.NewServeMux()
+		inner.HandleFunc("GET /widgets/{id}", func(w http.ResponseWriter, r *http.Request) {
+			switch r.PathValue("id") {
+			case "json":
+				WriteError(w, http.StatusNotFound, "widget_not_found")
+			case "empty":
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				http.Error(w, "widget missing", http.StatusNotFound)
+			}
+		})
+		stripped := Wrap(http.StripPrefix("/api", inner), Options{Logger: log, Metrics: NewMetrics()})
+
+		for _, tc := range []struct {
+			name         string
+			method, path string
+			wantSeverity string
+		}{
+			{"matched JSON 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/json", "WARN"},
+			{"matched empty 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/empty", "WARN"},
+			{"matched text 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/text", "WARN"},
+			{"unmatched probe behind StripPrefix logs DEBUG", http.MethodGet, "/api/.env", "DEBUG"},
+			{"unmatched path outside StripPrefix logs DEBUG", http.MethodGet, "/.git/config", "DEBUG"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logBuf.Reset()
+				rec := httptest.NewRecorder()
+				stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404", rec.Code)
+				}
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+					t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+				}
+				if entry["severity"] != tc.wantSeverity {
+					t.Fatalf("%s %s (404): severity = %v, want %s (entry: %s)", tc.method, tc.path, entry["severity"], tc.wantSeverity, logBuf.String())
+				}
+			})
+		}
+
+		// A mounted /internal/connectors/ prefix whose inner mux has no matching route must still log WARN.
+		outer := http.NewServeMux()
+		outer.Handle("/internal/connectors/", http.StripPrefix("/internal/connectors", http.NewServeMux()))
+		wrappedOuter := Wrap(outer, Options{Logger: log, Metrics: NewMetrics()})
+		logBuf.Reset()
+		rec := httptest.NewRecorder()
+		wrappedOuter.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+			t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+		}
+		if entry["severity"] != "WARN" {
+			t.Fatalf("unmatched StripPrefix POST /internal/connectors/access-token (404): severity = %v, want WARN (entry: %s)", entry["severity"], logBuf.String())
+		}
+	})
 }

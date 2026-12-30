@@ -15,9 +15,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
-const addressFile = ".scripttest-address"
+const (
+	addressFile = ".scripttest-address"
+	answersFile = ".scripttest-answers"
+)
 
 // Call is one invocation of a fake command.
 type Call struct {
@@ -26,6 +30,7 @@ type Call struct {
 	Stdin string
 	Env   []string
 	Dir   string
+	Files map[string]string // what the script substituted for a file, by path
 }
 
 func (c Call) String() string { return c.Tool + " " + strings.Join(c.Args, " ") }
@@ -54,6 +59,20 @@ func (c Call) Flag(name string) string {
 	return ""
 }
 
+// Operands returns the arguments that are neither flags nor the values of the given flags.
+func (c Call) Operands(valued ...string) []string {
+	var words []string
+	for i := 0; i < len(c.Args); i++ {
+		switch {
+		case slices.Contains(valued, c.Args[i]):
+			i++
+		case !strings.HasPrefix(c.Args[i], "-"):
+			words = append(words, c.Args[i])
+		}
+	}
+	return words
+}
+
 func (c Call) Getenv(name string) string {
 	for _, entry := range slices.Backward(c.Env) {
 		if value, found := strings.CutPrefix(entry, name+"="); found {
@@ -66,6 +85,7 @@ func (c Call) Getenv(name string) string {
 type Reply struct {
 	Stdout, Stderr string
 	Exit           int
+	After          <-chan struct{} `json:"-"` // the command ends only after this closes, while others run
 }
 
 func Out(text string) Reply { return Reply{Stdout: text} }
@@ -166,6 +186,7 @@ func Path(elements ...string) string {
 }
 
 // Run executes the script with an environment that holds only PATH, HOME, TMPDIR and the given variables.
+// GORACE removes the second that every fake command would otherwise wait at exit under the race detector.
 func (s Script) Run(t testing.TB) Result {
 	t.Helper()
 	bin := t.TempDir()
@@ -176,14 +197,16 @@ func (s Script) Run(t testing.TB) Result {
 		path = Path(path)
 	}
 	command := exec.CommandContext(t.Context(), path, s.Args...)
-	if strings.HasSuffix(path, ".sh") {
-		command = exec.CommandContext(t.Context(), "bash", append([]string{path}, s.Args...)...)
+	for suffix, interpreter := range map[string]string{".sh": "bash", ".mjs": "node"} {
+		if strings.HasSuffix(path, suffix) {
+			command = exec.CommandContext(t.Context(), interpreter, append([]string{path}, s.Args...)...)
+		}
 	}
 	command.Dir = s.Dir
 	if command.Dir == "" {
 		command.Dir = Path()
 	}
-	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C"}
+	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C", "GORACE": "atexit_sleep_ms=0"}
 	for name, value := range s.Env {
 		if name == "PATH" {
 			value = bin + ":" + value
@@ -193,10 +216,19 @@ func (s Script) Run(t testing.TB) Result {
 	for name, value := range environment {
 		command.Env = append(command.Env, name+"="+value)
 	}
-	command.Stdin = strings.NewReader(s.Stdin)
+	answers := filepath.Join(bin, answersFile)
+	if err := os.WriteFile(answers, []byte(s.Stdin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := os.Open(answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	command.Stdin = stdin
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
-	err := command.Run()
+	err = command.Run()
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
 		t.Fatal(err)
@@ -234,13 +266,23 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 			go func() {
 				defer connection.Close()
 				var call Call
-				if json.NewDecoder(connection).Decode(&call) != nil {
+				// Read to the end: Linux drops the answer when a connection closes with unread input.
+				sent, err := io.ReadAll(connection)
+				if err != nil || json.Unmarshal(sent, &call) != nil {
 					return
 				}
 				mu.Lock()
-				defer mu.Unlock()
 				calls = append(calls, call)
-				_ = json.NewEncoder(connection).Encode(tools[call.Tool](call))
+				reply := tools[call.Tool](call)
+				mu.Unlock()
+				if reply.After != nil {
+					select {
+					case <-reply.After:
+					case <-time.After(20 * time.Second):
+						reply = Fail(call.Tool + " waited too long")
+					}
+				}
+				_ = json.NewEncoder(connection).Encode(reply)
 			}()
 		}
 	}()
@@ -252,6 +294,7 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 }
 
 // A fake command is a link to the test binary. It drains stdin, as a real remote command does, then asks the test for its reply.
+// It leaves the script's own stdin alone, because that holds the operator's answers to later questions.
 func init() {
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -264,13 +307,18 @@ func init() {
 	if err != nil {
 		os.Exit(126)
 	}
-	os.Exit(relay(string(address)))
+	os.Exit(relay(command, string(address)))
 }
 
-func relay(address string) int {
-	stdin, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return 125
+func relay(command, address string) int {
+	var stdin []byte
+	own, ownErr := os.Stat(filepath.Join(filepath.Dir(command), answersFile))
+	inherited, inheritedErr := os.Stdin.Stat()
+	if ownErr != nil || inheritedErr != nil || !os.SameFile(own, inherited) {
+		var err error
+		if stdin, err = io.ReadAll(os.Stdin); err != nil {
+			return 125
+		}
 	}
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
@@ -278,9 +326,18 @@ func relay(address string) int {
 	}
 	defer connection.Close()
 	directory, _ := os.Getwd()
-	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
+	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory, Files: map[string]string{}}
+	for _, arg := range call.Args {
+		if at := strings.Index(arg, "/dev/fd/"); at >= 0 {
+			content, err := os.ReadFile(arg[at:])
+			if err != nil {
+				return 125
+			}
+			call.Files[arg[at:]] = string(content)
+		}
+	}
 	var reply Reply
-	if json.NewEncoder(connection).Encode(call) != nil || json.NewDecoder(connection).Decode(&reply) != nil {
+	if json.NewEncoder(connection).Encode(call) != nil || connection.(*net.TCPConn).CloseWrite() != nil || json.NewDecoder(connection).Decode(&reply) != nil {
 		return 125
 	}
 	_, _ = io.WriteString(os.Stdout, reply.Stdout)

@@ -30,6 +30,7 @@ const (
 	LargeUploadBodyBytes       int64 = 10 * 1024 * 1024
 	HugeExportBodyBytes        int64 = 180 * 1024 * 1024
 	corsPreflightMaxAgeSeconds       = "3600"
+	stdlibNotFoundBody               = "404 page not found\n"
 )
 
 var defaultHistogramBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -215,9 +216,10 @@ type Options struct {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status   int
-	bytes    int
-	hijacked bool
+	status       int
+	bytes        int
+	hijacked     bool
+	notFoundHead []byte
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -232,9 +234,21 @@ func (s *statusRecorder) Write(p []byte) (int, error) {
 	if s.Header().Get("Content-Type") == "" {
 		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
+	if s.status == http.StatusNotFound {
+		if remaining := len(stdlibNotFoundBody) + 1 - len(s.notFoundHead); remaining > 0 {
+			take := min(len(p), remaining)
+			s.notFoundHead = append(s.notFoundHead, p[:take]...)
+		}
+	}
 	n, err := s.ResponseWriter.Write(p)
 	s.bytes += n
 	return n, err
+}
+
+func (s *statusRecorder) isStdlibNotFound() bool {
+	return s.status == http.StatusNotFound &&
+		string(s.notFoundHead) == stdlibNotFoundBody &&
+		strings.HasPrefix(s.Header().Get("Content-Type"), "text/plain")
 }
 
 func (s *statusRecorder) Flush() {
@@ -346,7 +360,7 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 				h.Set("Access-Control-Allow-Origin", origin)
 				h.Set("Access-Control-Allow-Credentials", "true")
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Firebase-AppCheck, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
 				h.Add("Vary", "Origin")
 				if r.Method == http.MethodOptions {
 					h.Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
@@ -362,6 +376,28 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 	})
 }
 
+func matchSingleSegmentPath(path, prefix, suffix string) bool {
+	rest, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return false
+	}
+	seg, ok := strings.CutSuffix(rest, suffix)
+	return ok && seg != "" && !strings.Contains(seg, "/")
+}
+
+func matchProjectPath(path, suffix string) bool {
+	rest, ok := strings.CutPrefix(path, "/internal/platform/workspaces/")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutSuffix(rest, suffix)
+	if !ok {
+		return false
+	}
+	slug, pid, ok := strings.Cut(rest, "/projects/")
+	return ok && slug != "" && pid != "" && !strings.Contains(slug, "/") && !strings.Contains(pid, "/")
+}
+
 func DefaultMaxBodyBytes(r *http.Request) int64 {
 	path := r.URL.Path
 	switch {
@@ -375,19 +411,26 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 100 * 1024 * 1024
 	case strings.HasPrefix(path, "/internal/chat-artifacts/"):
 		return 8 * 1024 * 1024
+	case matchSingleSegmentPath(path, "/internal/platform/mattermost/users/", "/avatar"),
+		matchSingleSegmentPath(path, "/internal/platform/users/", "/agent-identity"),
+		matchProjectPath(path, "/agent/sync"):
+		// Avatar and agent-identity routes accept up to 5 MiB raw images encoded as base64 (~6.67 MiB) plus metadata.
+		return 8 << 20
 	case path == "/internal/fleet/blob/workspace/upload", path == "/api/workspace/upload-blob",
 		path == "/api/v4/files", path == "/api/mm/files":
 		// Each accepts a 100 MiB file plus multipart framing.
 		return 101 << 20
 	case path == "/api/workspace/upload":
 		return LargeUploadBodyBytes
-	case path == "/api/workspace/save":
+	case path == "/api/workspace/save", matchProjectPath(path, "/files"):
 		return 2 << 20
 	case strings.HasPrefix(path, "/api/workspace/issues/") && strings.HasSuffix(path, "/attachments"):
 		return 26 << 20
 	case strings.HasPrefix(path, "/api/projects"),
-		strings.HasPrefix(path, "/internal/platform/workspaces/") && strings.HasSuffix(path, "/projects/provision"):
-		// Project creation carries up to 2 MiB of base64 starter files.
+		matchSingleSegmentPath(path, "/internal/platform/workspaces/", "/projects/provision"),
+		path == "/internal/fleet/agent/set-coach-identity",
+		path == "/internal/agent-projects/identity":
+		// Project creation and agent identity routes carry up to 2 MiB raw base64 payloads plus JSON metadata.
 		return 4 * 1024 * 1024
 	default:
 		return DefaultMaxJSONBodyBytes
@@ -482,7 +525,10 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 		_, _ = io.WriteString(w, metrics.RenderPrometheus())
 	})
 	if handler != nil {
-		mux.Handle("/", handler)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			r.Pattern = ""
+			handler.ServeHTTP(w, r)
+		})
 	}
 
 	wrapped := BodyLimitMiddleware(opts.MaxBodyBytes, mux)
@@ -521,11 +567,34 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 				if rec.status >= 500 {
 					writeLog = log.ErrorContext
 				} else if rec.status >= 400 {
-					writeLog = log.WarnContext
+					if rec.status == http.StatusNotFound && isBenignNotFoundRequest(r, rec) {
+						writeLog = log.DebugContext
+					} else {
+						writeLog = log.WarnContext
+					}
 				} else {
 					switch r.URL.Path {
-					case "/health", "/healthz", "/ready", "/readyz", "/api/health", "/metrics", "/internal/fleet/assignment-roster", "/internal/byok/agent-model-token", "/internal/openclaw/activity/agent-identity":
+					case "/health",
+						"/healthz",
+						"/ready",
+						"/readyz",
+						"/api/health",
+						"/metrics",
+						"/internal/fleet/assignment-roster",
+						"/internal/byok/agent-model-token",
+						"/internal/openclaw/activity/agent-identity",
+						"/internal/fleet/user-snapshot",
+						"/internal/fleet/assigned-users",
+						"/internal/fleet/schedule-checkpoint",
+						"/internal/fleet/system-config-status",
+						"/internal/fleet/vm-runtime",
+						"/internal/fleet/uid-for-slug",
+						"/internal/fleet/agent-anchors/read":
 						writeLog = log.DebugContext
+					case "/internal/chat-artifacts/claim":
+						if rec.status == http.StatusNoContent {
+							writeLog = log.DebugContext
+						}
 					}
 				}
 				writeLog(r.Context(), "http request", servicelogger.Fields{
@@ -541,6 +610,17 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 
 		wrapped.ServeHTTP(rec, r)
 	})
+}
+
+func isBenignNotFoundRequest(r *http.Request, rec *statusRecorder) bool {
+	if rec.isStdlibNotFound() {
+		if r.Pattern != "" {
+			return false
+		}
+		lower := strings.ToLower(r.URL.Path)
+		return lower != "/internal" && !strings.HasPrefix(lower, "/internal/")
+	}
+	return r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token"
 }
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {

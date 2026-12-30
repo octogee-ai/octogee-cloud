@@ -71,7 +71,7 @@ func isolatedProfile(ctx context.Context, tx *platformstate.Store, name string) 
 
 func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (bool, error) {
 	if !ParkedCandidate(&root, u, p.uid) || root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease ||
-		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.Allocation.EphemeralHomeGiB != nil || root.Allocation.Generation < 1 ||
+		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.Allocation.EphemeralHomeGiB != nil ||
 		ptrStringValue(root.SizingTier) != p.tier || ptrStringValue(root.SizingProfile) != p.profile || ptrStringValue(root.BuilderSlug) != p.slug {
 		return false, nil
 	}
@@ -168,13 +168,23 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 					continue
 				}
 			}
-			return refuse("user-has-isolated-gateway", "user already has isolated gateway "+root.GatewayID, root.GatewayID)
+			msg := "user already has isolated gateway " + root.GatewayID
+			if operator && u.Fences.PendingNativeSchedulerRetirement == nil {
+				empty, err := tx.Gateways.IsEmpty(ctx, root.GatewayID)
+				if err != nil {
+					return plan, err
+				}
+				if empty {
+					msg += `, which serves no one and cannot be reused by this request. If it stays that way, rebuild its VM from the home disk (the boot disk is lost): POST /api/admin/users/` + uid + `/vm/replace {"force":true,"acceptBootDataLoss":true}, then repeat this request`
+				}
+			}
+			return refuse("user-has-isolated-gateway", msg, root.GatewayID)
 		}
 		rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
 		if err != nil {
 			return plan, err
 		}
-		if rt != nil {
+		if rt != nil && !expiredRebuildLeftover(root, rt) {
 			return refuse("isolated-gateway-retiring", "isolated gateway "+root.GatewayID+" is still retiring", root.GatewayID)
 		}
 	}

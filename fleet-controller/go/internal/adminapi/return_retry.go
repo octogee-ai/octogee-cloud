@@ -102,7 +102,7 @@ func handleReturnRetry(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if root == nil || root.GatewayClass != "isolated" || root.RetirementClaim != nil || ptrStringValue(root.OwnerUID) != uid || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.Allocation.ClaimedByUID != uid || root.Allocation.LeaseID != lease["leaseId"] || int64(root.Allocation.Generation) != gen || a == nil || a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || !rearmableReturn(op, uid, from) {
+				if root == nil || root.GatewayClass != "isolated" || root.RetirementClaim != nil || ptrStringValue(root.OwnerUID) != uid || root.Allocation == nil || root.Allocation.LeaseID != lease["leaseId"] || int64(root.Allocation.Generation) != gen || a == nil || a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || !rearmableReturn(op, uid, from) {
 					return conflict("User return no longer matches its original lease")
 				}
 				if root.Allocation.EphemeralHomeGiB != nil && op.StartedAt != nil {

@@ -2,6 +2,7 @@ import { placeOnSharedGateway, waitFor } from "./kind-agent-round-trip.mjs";
 
 const PROJECT_HOME = "/api/project-home";
 const REVIEW_FILE = "kind-collaboration-check.txt";
+const WRITE_ATTEMPTS = 3;
 
 export async function userSessions(deps, name, withGit = true) {
   const { chat: chatCredentials, git: gitCredentials } = deps.fleet(["user", "issue-passwords", name, "--apply"]).response;
@@ -29,6 +30,28 @@ async function expectDenied(operation, action) {
     throw error;
   }
   throw new Error(`Unauthorized teammate could ${action}`);
+}
+
+// The gateway's autosave pushes to the same branch, and Gitea refuses a write that such a push overtakes.
+// Gitea hides the reason for a 500 from users, so only a branch that moved identifies this refusal.
+async function writeReviewFile(deps, git, repoApi, branch, content) {
+  const head = async () => (await git.get(`${repoApi}/branches/${encodeURIComponent(branch)}`)).commit.id;
+  let before = await head();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await git.post(`${repoApi}/contents/${REVIEW_FILE}`, {
+        content: Buffer.from(content).toString("base64"),
+        message: "Record collaboration smoke evidence",
+        branch,
+      });
+    } catch (error) {
+      if (attempt === WRITE_ATTEMPTS || (error.status !== 403 && error.status !== 500)) throw error;
+      const after = await head();
+      if (after === before) throw error;
+      deps.log(`Writing again because ${branch} moved from ${before} to ${after}: ${error.message}`);
+      before = after;
+    }
+  }
 }
 
 function resourcePaths(project, workspace, slug) {
@@ -88,11 +111,7 @@ export async function startProjectCollaboration(deps, options, slug, existingOwn
     message: "Team chat is available while collaborating on this project.",
   });
   const content = `Kind collaboration check for ${workspace}/${slug}\n`;
-  const created = await owner.git.post(`${repoApi}/contents/${REVIEW_FILE}`, {
-    content: Buffer.from(content).toString("base64"),
-    message: "Record collaboration smoke evidence",
-    branch: repo.default_branch,
-  });
+  const created = await writeReviewFile(deps, owner.git, repoApi, repo.default_branch, content);
   const commit = created?.commit?.sha;
   if (!/^[a-f0-9]{40}$/u.test(commit ?? "")) throw new Error("Gitea did not record a commit");
   const review = await teammate.chat.post("/api/v4/posts", {

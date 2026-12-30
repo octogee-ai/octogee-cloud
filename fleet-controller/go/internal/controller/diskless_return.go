@@ -459,14 +459,14 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 	if r.src.DesiredStatus != "paused" || r.src.UpdatedBy != r.ID || r.u.Gateway.GatewayID != r.To || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || h["migrationId"] != r.mig || h["uid"] != r.UID || h["slug"] != r.Slug || h["fromGatewayId"] != r.From || h["toGatewayId"] != r.To || h["stageAfterCutover"] != true || op.SourceRuntimeRecovery["targetSchedulerMigrationId"] != r.mig+"-declarations" {
 		return errDiskless
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, r.UID)
+	row, err := tx.Gateways.StableAssignment(ctx, r.To, r.UID, r.Slug)
 	if err != nil {
 		return err
 	}
-	if len(rows) != 1 || rows[0].GatewayID != r.To || rows[0].Slug != r.Slug || rows[0].State != "serving" || value(rows[0].UpdatedByOperationID) != r.ID || rows[0].Epoch < 1 || rows[0].SharedSurgeForwardRecovery != nil {
+	if row == nil || value(row.UpdatedByOperationID) != r.ID || row.Epoch < 1 {
 		return errDiskless
 	}
-	r.row = &rows[0]
+	r.row = row
 	if f["uid"] != r.UID || f["slug"] != r.Slug || f["gatewayId"] != r.To || f["fromGatewayId"] != r.From || f["operationId"] != r.ID || f["attemptId"] != fmt.Sprintf("%s-%d", r.ID, r.claim) || number(f["claimStartedAt"]) != r.claim || number(f["dispatchClaimStartedAt"]) != r.claim || number(f["dispatchedAt"]) != *op.CutoverCommittedAt || number(f["assignmentEpoch"]) != int64(r.row.Epoch) || !reflect.DeepEqual(f["targetRelease"], op.Output["targetRelease"]) {
 		return errDiskless
 	}

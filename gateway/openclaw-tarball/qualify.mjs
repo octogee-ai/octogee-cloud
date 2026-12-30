@@ -14,8 +14,8 @@ export const REGISTRY = "us-central1-docker.pkg.dev/octogee/octogee";
 export const BUILD_SERVICE_ACCOUNT = `projects/${PROJECT}/serviceAccounts/octogee-ci-build@${PROJECT}.iam.gserviceaccount.com`;
 export const CONSOLE = `https://console.cloud.google.com/cloud-build/builds;region=${REGION}`;
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const MANIFEST = "package.json";
 const QUALIFY = "gateway/openclaw-tarball/qualify";
+const NATIVE_TESTS = "gateway-supervisor/go/internal/runtimerestore";
 const STAGED = { root: "gateway/openclaw-tarball/openclaw-fork.tgz", mattermost: "gateway/openclaw-tarball/openclaw-mattermost-fork.tgz" };
 const TERMINAL = new Set(["SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"]);
 
@@ -70,7 +70,7 @@ export function installerBundle({ root, mattermost, published, sourceSha, versio
   };
 }
 
-export function postgresBundle({ root, published, sourceSha, previousObject, previousSha, nativeDdl }) {
+export function postgresBundle({ root, published, sourceSha, previousObject, previousSha, nativeDdl, nativeTests }) {
   requireSha(sourceSha, "--source-sha");
   requireSha(previousSha, "--previous-sha");
   if (!/^openclaw-fork-[a-f0-9]{8}\.tgz#\d+$/.test(previousObject ?? "")) throw new Error("--previous-object must be <object name>#<generation>");
@@ -79,11 +79,8 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts`,
   };
   const copies = [
-    ...[MANIFEST, "pnpm-workspace.yaml", "pnpm-lock.yaml"].map(name => ({ from: join(ROOT, name), to: name })),
-    { from: join(ROOT, "vendor/picomatch"), to: "vendor/picomatch" },
-    ...[MANIFEST, "tsconfig.json", "types", "server"].map(name => ({ from: join(ROOT, "shared", name), to: `shared/${name}` })),
-    ...[MANIFEST, "tsconfig.json", "qualify-agent-store-routines.mjs", "src"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
-    ...[MANIFEST, "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+    ...["core/go", "fleet-controller/go"].map(name => ({ from: join(ROOT, name), to: name })),
+    { from: nativeTests, to: `${NATIVE_TESTS}/native.test` },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
     ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),
@@ -110,6 +107,30 @@ export function imagesBundle({ cloudSha, sourceSha }) {
     config: `${QUALIFY}/images.cloudbuild.yaml`,
     substitutions: { _CLOUD_SHA: cloudSha, _SOURCE_SHA: sourceSha, _REGISTRY: REGISTRY },
     archive: cloudSha,
+  };
+}
+
+export function aotBundle({ sourceSha, openclawRepo = "ceckert/openclaw", applyCarry = true }) {
+  requireSha(sourceSha, "--source-sha");
+  if (typeof openclawRepo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(openclawRepo)) {
+    throw new Error("--openclaw-repo must be owner/repo");
+  }
+  const apply = typeof applyCarry === "boolean" ? String(applyCarry) : applyCarry;
+  if (apply !== "true" && apply !== "false") {
+    throw new Error("--apply-carry must be true or false");
+  }
+  const repoSlug = openclawRepo.replace("/", "--");
+  const variant = apply === "true" ? "carry" : "raw";
+  return {
+    label: "aot",
+    config: "gateway/openclaw-tarball/aot/aot.cloudbuild.yaml",
+    substitutions: {
+      _OPENCLAW_REPO: openclawRepo,
+      _SOURCE_SHA: sourceSha,
+      _APPLY_CARRY: apply,
+      _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/aot-artifacts/${repoSlug}/${variant}`,
+    },
+    copies: [{ from: join(ROOT, "gateway/openclaw-tarball/aot"), to: "gateway/openclaw-tarball/aot" }],
   };
 }
 
@@ -150,9 +171,15 @@ export function writeNativeDdl(checkout, sourceSha, directory, run) {
   const head = run("git", ["-C", checkout, "rev-parse", "HEAD"]).trim();
   const dirty = run("git", ["-C", checkout, "status", "--porcelain"]).trim();
   if (head !== sourceSha || dirty) throw new Error(`The OpenClaw checkout must be clean at --source-sha ${sourceSha}; it is ${head}${dirty ? " with uncommitted changes" : ""}`);
-  const ddl = run(process.execPath, [join(ROOT, "core/qualify-agent-store-routines.mjs"), "--emit-ddl", checkout]);
+  const ddl = run("go", ["-C", join(ROOT, "fleet-controller/go"), "run", "./cmd/qualify-store-catalog", "emit-ddl", checkout]);
   const file = join(directory, "native-ddl.json");
   writeFileSync(file, ddl);
+  return file;
+}
+
+export function buildNativeTests(directory, run) {
+  const file = join(directory, "native.test");
+  run("env", ["GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "go", "-C", join(ROOT, NATIVE_TESTS), "test", "-c", "-o", file, "."]);
   return file;
 }
 
@@ -248,7 +275,8 @@ const COMMANDS = {
     const scratch = mkdtempSync(join(tmpdir(), "openclaw-native-ddl-"));
     try {
       const nativeDdl = writeNativeDdl(resolve(opts.checkout ?? ""), opts["source-sha"], scratch, run);
-      return submit(postgresBundle({ root, published, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl }), opts);
+      const nativeTests = buildNativeTests(scratch, run);
+      return submit(postgresBundle({ root, published, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl, nativeTests }), opts);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -257,6 +285,11 @@ const COMMANDS = {
     const { sourceSha } = JSON.parse(readFileSync(join(ROOT, "gateway/openclaw-tarball/current.json"), "utf8"));
     return submit(imagesBundle({ cloudSha: cleanHead(run), sourceSha }), opts);
   },
+  aot: opts => submit(aotBundle({
+    sourceSha: opts["source-sha"],
+    ...(opts["openclaw-repo"] !== undefined ? { openclawRepo: opts["openclaw-repo"] } : {}),
+    ...(opts["apply-carry"] !== undefined ? { applyCarry: opts["apply-carry"] } : {}),
+  }), opts),
   wait: (opts, ids) => waitForBuilds(ids, run),
 };
 
@@ -267,6 +300,7 @@ async function cli([command, ...rest]) {
       "  qualify.mjs installer (--root=<openclaw tgz> --mattermost=<mattermost tgz> | --from-pin [--version=<ver>|--checkout=<dir>]) --source-sha=<sha> [--async] [--dry-run]",
       "  qualify.mjs postgres [--root=<openclaw tgz> | --from-pin] --checkout=<clean OpenClaw checkout> --source-sha=<sha> --previous-object=<name#generation> --previous-sha=<sha> [--async] [--dry-run]",
       "  qualify.mjs images [--async] [--dry-run]   (from a clean octogee-cloud checkout whose current.json names the build)",
+      "  qualify.mjs aot --source-sha=<sha> [--openclaw-repo=ceckert/openclaw] [--apply-carry=true|false] [--async] [--dry-run]",
       "  qualify.mjs wait <build id>...",
     ].join("\n"));
   }

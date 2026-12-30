@@ -450,7 +450,10 @@ func environMap() map[string]string {
 	return out
 }
 
-func Run(_ []string) int {
+func RunWithEnv(env map[string]string) int {
+	if env == nil {
+		env = environMap()
+	}
 	logger := servicelogger.New("recover-restarted-gateway-container-locks")
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -463,7 +466,7 @@ func Run(_ []string) int {
 		return 1
 	}
 	if _, err := RecoverRestartedGatewayContainerLocks(StartOptions{
-		Env:          environMap(),
+		Env:          env,
 		Hostname:     hostname,
 		PIDNamespace: pidNs,
 		Run:          RunOpenClawOS,
@@ -473,4 +476,8 @@ func Run(_ []string) int {
 		return 1
 	}
 	return 0
+}
+
+func Run(_ []string) int {
+	return RunWithEnv(environMap())
 }

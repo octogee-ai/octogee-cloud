@@ -36,7 +36,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 1: %v", err)
 	}
-	if res1.Version != 43 || len(res1.Applied) != 43 {
+	if res1.Version != 46 || len(res1.Applied) != 46 {
 		pool.Close()
 		t.Fatalf("unexpected migration 1 result: %+v", res1)
 	}
@@ -48,7 +48,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 2 (idempotent): %v", err)
 	}
-	if res2.Version != 43 || len(res2.Applied) != 0 {
+	if res2.Version != 46 || len(res2.Applied) != 0 {
 		pool.Close()
 		t.Fatalf("expected idempotent 2nd migrate, got %+v", res2)
 	}

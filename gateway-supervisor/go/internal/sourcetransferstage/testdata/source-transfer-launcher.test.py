@@ -123,6 +123,29 @@ class LauncherTest(unittest.TestCase):
                     process.kill()
                     process.wait()
 
+    def install_signal_handlers(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        self.addCleanup(signal.alarm, 0)
+        launcher.install_signal_handlers()
+
+    def test_sigterm_while_measuring_the_scratch_folder_stops_the_transfer(self):
+        interrupted = False
+        def interrupt_listing(_frame, event, function):
+            nonlocal interrupted
+            if event == 'c_call' and function is os.scandir and not interrupted:
+                interrupted = True
+                os.kill(os.getpid(), signal.SIGTERM)
+        self.install_signal_handlers()
+        with tempfile.TemporaryDirectory() as scratch, patch.object(launcher, 'child_limits'):
+            sys.setprofile(interrupt_listing)
+            try:
+                with self.assertRaises(launcher.Interrupted):
+                    launcher.run_child([sys.executable, '-c', 'import time; time.sleep(20)'], dict(os.environ), scratch, pathlib.Path(scratch, 'out'), time.monotonic() + 2)
+            finally:
+                sys.setprofile(None)
+        self.assertTrue(interrupted)
+
     def test_sigterm_during_spawn_reaps_the_started_child(self):
         popen = subprocess.Popen
         child = None
@@ -131,19 +154,15 @@ class LauncherTest(unittest.TestCase):
             child = popen(*args, **kwargs)
             os.kill(os.getpid(), signal.SIGTERM)
             return child
-        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM)}
-        launcher.install_signal_handlers()
+        self.install_signal_handlers()
         try:
             with tempfile.TemporaryDirectory() as scratch, patch.object(launcher, 'child_limits'), patch.object(launcher.subprocess, 'Popen', side_effect=spawn_and_interrupt):
-                with self.assertRaises(InterruptedError):
+                with self.assertRaises(launcher.Interrupted):
                     launcher.run_child([sys.executable, '-c', 'import time; time.sleep(20)'], dict(os.environ), scratch, pathlib.Path(scratch, 'out'), time.monotonic() + 5)
                 self.assertIsNotNone(child)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child.pid, 0)
         finally:
-            signal.alarm(0)
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
             if child is not None and child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()

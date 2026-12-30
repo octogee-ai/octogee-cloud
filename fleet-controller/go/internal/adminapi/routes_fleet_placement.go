@@ -684,6 +684,19 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation is not parked"})
 			return
 		}
+		actorUID := "unknown"
+		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
+			actorUID = actor.UID
+			to, err := replacementSharedTarget(ctx, deps, op)
+			if err != nil {
+				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+				return
+			}
+			if to != "" {
+				retargetSharedRebuild(w, r, deps, actorUID, id, to, reason, "resume-parked")
+				return
+			}
+		}
 		if err := checkParkedMoveTargetSettled(ctx, deps.Store, *op); err != nil {
 			if !RespondAuditOrRefusalError(w, err) {
 				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
@@ -691,10 +704,6 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		parkedAt, _ := parseJSONNumberInt64(op.StallPark["parkedAt"])
-		actorUID := "unknown"
-		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
-			actorUID = actor.UID
-		}
 		input := MutationInput{
 			Req:              r,
 			What:             "resume a parked operation",

@@ -20,7 +20,7 @@ Run the local checks and build from this directory.
 ```sh
 cd go
 go vet ./...
-go test -race -timeout 60s ./...
+go test -race -count=1 -timeout 60s ./...
 CGO_ENABLED=0 go build -trimpath -o ../dist/llm-broker .
 ```
 
@@ -78,7 +78,7 @@ its binding is recorded at cost without the funded budget charge.
 | `MODEL_BROKER_REQUESTS_PER_MINUTE`, `MODEL_BROKER_SPEND_WINDOW_USD`, `MODEL_BROKER_SPEND_WEEK_USD` | Default limits for owners with no explicit grant. |
 | `LLM_BROKER_GRANT_CACHE_TTL_MS` | How long a resolved owner grant is cached. |
 | `PLATFORM_VERTEX_ENABLED`, `PLATFORM_VERTEX_PROJECT_ID`, `PLATFORM_VERTEX_LOCATION`, `PLATFORM_VERTEX_MODEL_PRICES`, `VERTEX_UPSTREAM_BASE_URL` | Vertex routing, authenticated with the pod's workload identity. |
-| `PLATFORM_DB_*` | The platform state database (see `@octogee/core/platform-state`). |
+| `PLATFORM_DB_*` | The platform state database (see [`core`](../core/README.md#configuration)). |
 
 ## Rails
 

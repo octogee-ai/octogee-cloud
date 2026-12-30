@@ -19,7 +19,7 @@ import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 
 import { registerChannelRunOrigin } from "./channel-run-origin.js";
-import { ChatToolError, createChatClient, type ChatRequestContext } from "./chat-client.js";
+import { ChatToolError, createChatClient, extractSlug, type ChatRequestContext } from "./chat-client.js";
 import {
   createIdentityClient,
   IdentityToolError,
@@ -32,7 +32,12 @@ import {
   SessionContextError,
   type SessionContextReadInput,
 } from "./session-context-client.js";
-import { fetchTurnCapabilityToken } from "./turn-token.js";
+import type { RunContext } from "./native-turn.js";
+import {
+  containsNonOwnerChatMessages,
+  escalateTurnCapabilityTaint,
+  fetchTurnCapabilityToken,
+} from "./turn-token.js";
 
 // ── Plugin config ──────────────────────────────────────────────────────────
 interface PluginConfig {
@@ -61,17 +66,10 @@ interface ToolCtx {
   };
 }
 
-interface PluginHookContext {
-  runId?: unknown;
-  agentId?: unknown;
+interface PluginHookContext extends RunContext {
   channelId?: unknown;
-  chatId?: unknown;
-  channel?: unknown;
-  messageProvider?: unknown;
   accountId?: unknown;
   conversationId?: unknown;
-  senderId?: unknown;
-  sessionKey?: unknown;
 }
 
 type PluginHookResult =
@@ -308,6 +306,8 @@ function mattermostRunCandidate(event: Record<string, unknown>, ctx: PluginHookC
 }
 
 function runIdentityConflict(event: Record<string, unknown>, ctx: PluginHookContext): string | null {
+  if (typeof event.senderId === "string" && typeof ctx.senderId === "string" &&
+      event.senderId !== ctx.senderId) return "sender identity";
   if (typeof event.accountId === "string" && typeof ctx.accountId === "string" &&
       event.accountId !== ctx.accountId) return "account identity";
   if (typeof event.channelId === "string" && typeof ctx.channelId === "string" &&
@@ -376,11 +376,11 @@ async function verifiedRun(
   client: SessionContextClient,
   logger: PluginLogger,
   identity: SessionContextReadInput,
-  onVerified?: () => void,
+  registration?: { verified(): void | Promise<void>; release(): void },
 ): Promise<PluginHookResult> {
   try {
     await client.read(identity);
-    onVerified?.();
+    await registration?.verified();
     return undefined;
   } catch (error) {
     return blockedMattermostRun(
@@ -389,6 +389,8 @@ async function verifiedRun(
         error instanceof Error ? error.message : String(error)
       }`,
     );
+  } finally {
+    registration?.release();
   }
 }
 
@@ -396,7 +398,7 @@ function beforeAgentRunHandler(
   client: SessionContextClient,
   logger: PluginLogger,
   readBindings: () => unknown,
-  recordRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
+  prepareRunOrigin?: ReturnType<typeof registerChannelRunOrigin>,
 ): (event: unknown, ctx: PluginHookContext) => Promise<PluginHookResult> {
   return async (event, ctx) => {
     const runEvent = eventRecord(event);
@@ -422,11 +424,13 @@ function beforeAgentRunHandler(
       );
     }
     const direct = directSessionMetadata(ctx);
+    // Leave room for the hook to settle inside its three-second budget.
+    const deadline = performance.now() + 2_500;
     return verifiedRun(
       client,
       logger,
       { agentId: ctx.agentId, accountId: ctx.accountId, channelId: ctx.chatId, ...(direct ?? {}) },
-      () => recordRunOrigin?.({ ...ctx, senderId: ctx.senderId ?? runEvent.senderId }),
+      prepareRunOrigin?.(ctx, deadline, runEvent.senderId),
     );
   };
 }
@@ -471,8 +475,8 @@ export default definePluginEntry({
     const readBindings = () => api.runtime.config.current().bindings;
     api.on("before_dispatch", beforeDispatchHandler(sessionContextClient, api.logger, readBindings));
     api.on("before_prompt_build", beforePromptBuildHandler(sessionContextClient, api.logger));
-    const recordRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
-    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, recordRunOrigin));
+    const prepareRunOrigin = registerChannelRunOrigin(api, sessionContextClient);
+    api.on("before_agent_run", beforeAgentRunHandler(sessionContextClient, api.logger, readBindings, prepareRunOrigin));
 
     // ── octogee_chat_search ──────────────────────────────────────────────────
     // OpenClaw calls the factory `(ctx) => tool` per-invocation, so each
@@ -506,6 +510,7 @@ export default definePluginEntry({
               (msg) => new ChatToolError("auth-unavailable", msg),
             );
             const requestContext = requestContextFromCtx(ctx);
+            const runId = optionalTrimmedString(ctx.runId);
             const payload = await chatClient.search({
               agentId: ctx.agentId,
               siteUrl: config.siteUrl,
@@ -517,8 +522,15 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId,
-              runId: optionalTrimmedString(ctx.runId),
+              runId,
             });
+            await taintTurnIfNonOwnerChatRead(
+              payload.results,
+              ctx.agentId,
+              turnId,
+              runId,
+              config.edgeUrl,
+            );
             return jsonResult(payload);
           } catch (err) {
             return errorResult(err, "octogee_chat_search");
@@ -563,6 +575,7 @@ export default definePluginEntry({
               (msg) => new ChatToolError("auth-unavailable", msg),
             );
             const requestContext = requestContextFromCtx(ctx);
+            const runId = optionalTrimmedString(ctx.runId);
             const payload = await chatClient.history({
               agentId: ctx.agentId,
               siteUrl: config.siteUrl,
@@ -576,8 +589,15 @@ export default definePluginEntry({
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
               turnId,
-              runId: optionalTrimmedString(ctx.runId),
+              runId,
             });
+            await taintTurnIfNonOwnerChatRead(
+              payload.messages,
+              ctx.agentId,
+              turnId,
+              runId,
+              config.edgeUrl,
+            );
             return jsonResult(payload);
           } catch (err) {
             return errorResult(err, "octogee_chat_history");
@@ -766,6 +786,25 @@ function requireTurnIdWhenEnforced(
     throw makeError("ctx.turnId is required when TURN_CAPABILITY_ENFORCE is enabled");
   }
   return turnId;
+}
+
+async function taintTurnIfNonOwnerChatRead(
+  entries: unknown,
+  rawAgentId: unknown,
+  turnId: string | undefined,
+  runId: string | undefined,
+  edgeUrl: string | undefined,
+): Promise<void> {
+  const slug = typeof rawAgentId === "string" ? extractSlug(rawAgentId) : null;
+  if (!containsNonOwnerChatMessages(entries, slug)) return;
+  try {
+    await escalateTurnCapabilityTaint({ agentId: rawAgentId, turnId, runId }, { edgeUrl });
+  } catch (err) {
+    throw new ChatToolError(
+      "auth-unavailable",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 }
 
 /**

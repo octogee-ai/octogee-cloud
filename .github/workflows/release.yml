@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Check the tag is on main and Build main published its images
         id: build
         env:
@@ -141,7 +141,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Install pnpm
         run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - name: Install what each package builds with
@@ -182,7 +182,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Install pnpm
         run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - run: pnpm install --frozen-lockfile --filter @octogee/scripts...

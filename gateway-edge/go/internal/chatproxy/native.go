@@ -59,6 +59,18 @@ func (p *ChatProxy) handleNative(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	if r.URL.Path == NativeTurnPath {
+		if err := p.nativeTurn(ctx, b, in); err != nil {
+			var problem activityProblem
+			if !errors.As(err, &problem) {
+				problem = unavailable
+			}
+			auth.WriteJSONError(w, problem.status, problem.code)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.URL.Path == DirectActivityTargetPath {
 		if !validDirect(in) {
 			auth.WriteJSONError(w, 422, "invalid_direct_activity_target")

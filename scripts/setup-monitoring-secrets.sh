@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 source "$SCRIPT_DIR/lib/shell-env.sh"
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
 
 SELECTOR="--environment=prod"
 MODE=""
@@ -34,7 +35,7 @@ octogee_load_deployment_target "$SELECTOR"
 }
 
 for command in gcloud kubectl openssl; do
-  command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
+  type -P "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 
 SECRET_MANAGER_PROJECT="$TARGET_CLUSTER_PROJECT"
@@ -42,11 +43,13 @@ SECRET_MANAGER_NAME="GRAFANA_ADMIN_PASSWORD-${TARGET_CLUSTER_NAME}-${TARGET_REGI
 IAP_CLIENT_ID_SECRET="GRAFANA_IAP_CLIENT_ID-${TARGET_CLUSTER_NAME}-${TARGET_REGION}"
 IAP_CLIENT_SECRET_SECRET="GRAFANA_IAP_CLIENT_SECRET-${TARGET_CLUSTER_NAME}-${TARGET_REGION}"
 NAMESPACE="monitoring"
+K8S_NAMESPACE="$NAMESPACE"
+K8S_CONTEXT="$TARGET_KUBE_CONTEXT"
 K8S_SECRET="grafana-admin"
 GRAFANA_ADMIN_USER="admin"
 
 gcloud container clusters get-credentials "$TARGET_CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" >/dev/null
+  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" --dns-endpoint >/dev/null
 kubectl config use-context "$TARGET_KUBE_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$TARGET_KUBE_CONTEXT" ]] || {
   echo "Wrong kubectl context" >&2
@@ -62,13 +65,9 @@ case "$state" in
   absent)
     case "$MODE" in
       --adopt-existing-secret)
-        source_secret="$K8S_SECRET"
-        if ! kubectl get secret "$source_secret" --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" >/dev/null 2>&1; then
-          source_secret="grafana"
-        fi
-        password="$(kubectl get secret "$source_secret" --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" \
-          -o jsonpath='{.data.admin-password}' | base64 --decode)" \
-          || { echo "Cannot adopt missing $NAMESPACE/$source_secret admin-password" >&2; exit 1; }
+        password="$(kubernetes_stored_value "$K8S_SECRET" admin-password)"
+        [[ -n "$password" ]] || password="$(kubernetes_stored_value grafana admin-password)"
+        [[ -n "$password" ]] || { echo "Cannot adopt missing $NAMESPACE/grafana admin-password" >&2; exit 1; }
         ;;
       --bootstrap-secret)
         password="$(openssl rand -hex 16)"
@@ -89,10 +88,10 @@ case "$state" in
 esac
 
 [[ -n "$password" ]] || { echo "Refusing to materialize an empty Grafana password" >&2; exit 1; }
-kubectl create namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" --dry-run=client -o yaml | kubectl apply --context "$TARGET_KUBE_CONTEXT" -f - >/dev/null
 kubectl create secret generic "$K8S_SECRET" --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" \
   --from-literal=admin-user="$GRAFANA_ADMIN_USER" \
-  --from-literal=admin-password="$password" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  --from-literal=admin-password="$password" --dry-run=client -o yaml | kubectl apply --context "$TARGET_KUBE_CONTEXT" -f - >/dev/null
 
 materialized_user="$(kubectl get secret "$K8S_SECRET" --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" \
   -o jsonpath='{.data.admin-user}' | base64 --decode)" \
@@ -125,7 +124,7 @@ if $IAP; then
   fi
   [[ -n "$iap_client_id" && -n "$iap_client_secret" ]] || { echo "Refusing to materialize empty IAP credentials" >&2; exit 1; }
   kubectl create secret generic grafana-iap-oauth --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" \
-    --from-literal=client_id="$iap_client_id" --from-literal=client_secret="$iap_client_secret" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    --from-literal=client_id="$iap_client_id" --from-literal=client_secret="$iap_client_secret" --dry-run=client -o yaml | kubectl apply --context "$TARGET_KUBE_CONTEXT" -f - >/dev/null
   materialized_iap_client_id="$(kubectl get secret grafana-iap-oauth --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" -o jsonpath='{.data.client_id}' | base64 --decode)" \
     || { echo "Could not verify IAP client id" >&2; exit 1; }
   materialized_iap_client_secret="$(kubectl get secret grafana-iap-oauth --namespace "$NAMESPACE" --context "$TARGET_KUBE_CONTEXT" -o jsonpath='{.data.client_secret}' | base64 --decode)" \

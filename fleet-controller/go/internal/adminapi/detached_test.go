@@ -173,3 +173,63 @@ func TestPostgresDetachedComputerHomeCheckpoint(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresDetachedComputerOutlivesTheRetirementJournal(t *testing.T) {
+	p := newVMAdmissionPort(t)
+	ctx := t.Context()
+	p.root("shared-a", nil)
+	for name, tc := range map[string]struct {
+		journal    string
+		registered bool
+		accepted   bool
+	}{
+		"journaled":  {journal: "succeeded", accepted: true},
+		"expired":    {accepted: true},
+		"unfinished": {registered: true},
+		"failed":     {journal: "failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slug := "gone-" + name
+			uid, gateway := p.parkedOwner(slug, "stale", nil)
+			p.isolated(gateway, uid, slug, placementRow{"desiredStatus": "retired", "retirementVersion": 1,
+				"retirementClaim": placementRow{"operationId": "retire-" + slug, "version": 1, "phase": "claimed", "claimedAt": 5}})
+			if tc.journal != "" {
+				p.check(p.db.Journal.CreateOperation(ctx, placementRow{"id": "retire-" + slug, "kind": "retire-gateway", "status": tc.journal, "createdBy": "fixture", "createdAt": 5, "completedAt": 6,
+					"steps": []any{}, "gatewayId": gateway, "input": placementRow{"gatewayId": gateway, "retirementClaimVersion": 1}}))
+			}
+			if tc.registered {
+				p.computerRuntime(gateway, nil, "gce-vm")
+			}
+			if err := DetachedComputer(ctx, p.db, p.owner(uid)); (err == nil) != tc.accepted {
+				t.Fatalf("set-aside computer: %v", err)
+			}
+			want := 409
+			if tc.accepted {
+				want = 202
+			}
+			if status, out := p.call("/users/"+uid+"/vm/replace", vmPortForce); status != want || (p.owner(uid).Fences.ComputerRecovery != nil) != tc.accepted {
+				t.Fatalf("forced replacement: %d %v, fence %v", status, out, p.owner(uid).Fences.ComputerRecovery)
+			}
+		})
+	}
+}
+
+func TestPostgresForcedReplacementReportsAStoreFailure(t *testing.T) {
+	p := newVMAdmissionPort(t)
+	ctx := t.Context()
+	p.root("shared-a", nil)
+	uid, gateway := p.parkedOwner("unread", "stale", nil)
+	p.isolated(gateway, uid, "unread", placementRow{"desiredStatus": "retired", "retirementVersion": 1,
+		"retirementClaim": placementRow{"operationId": "retire-unread", "version": 1, "phase": "claimed", "claimedAt": 5}})
+	p.computerRuntime("gw-unreadable", placementRow{"instanceName": "octo-unread", "zone": "us-central1-a", "instanceId": "i-unread", "status": "SUSPENDED"}, "gce-vm")
+	for _, query := range []string{
+		`ALTER TABLE $schema.fleet_registry ALTER COLUMN heartbeat DROP NOT NULL`,
+		`UPDATE $schema.fleet_registry SET heartbeat = NULL WHERE gateway_id = 'gw-unreadable'`,
+	} {
+		_, err := p.db.Pool().Exec(ctx, platformstate.Qualify(query, p.db.Schema()))
+		p.check(err)
+	}
+	if status, out := p.call("/users/"+uid+"/vm/replace", vmPortForce); status < 500 || p.owner(uid).Fences.ComputerRecovery != nil {
+		t.Fatalf("forced replacement: %d %v", status, out)
+	}
+}

@@ -2,8 +2,11 @@ package fleetbroker
 
 import (
 	"regexp"
+	"strings"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
 
 var (
@@ -60,6 +63,17 @@ func vmImageSample(raw any) ([]any, map[string]any, bool) {
 		agent = entry
 	}
 	return out, agent, true
+}
+
+func vmInitFailure(sample map[string]any) (map[string]any, bool) {
+	version, _ := sample["bundleVersion"].(string)
+	text, _ := sample["error"].(string)
+	rendered, hasRendered := integer(sample["renderedAt"])
+	failures, hasFailures := integer(sample["failures"])
+	if version == "" || len(version) > 128 || text == "" || len(text) > 2048 || strings.ContainsFunc(text, unicode.IsControl) || !hasRendered || !hasFailures || failures < 1 {
+		return nil, false
+	}
+	return map[string]any{"bundleVersion": version, "renderedAt": rendered, "failures": failures, "error": servicelogger.RedactSecrets(text, false)}, true
 }
 
 const (
@@ -119,8 +133,18 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 				images["openShell"] = map[string]any{"available": available, "enabled": enabled, "ready": ready, "bundleVersion": version}
 			}
 		}
+		if value, exists := asObject(raw)["initFailure"]; exists {
+			failure, valid := vmInitFailure(asObject(value))
+			if !valid {
+				return nil, "invalid_init_failure"
+			}
+			rendered, _ := integer(bundle["renderedAt"])
+			if failure["bundleVersion"] == bundle["version"] && failure["renderedAt"] == rendered {
+				images["initFailure"] = failure
+			}
+		}
 		previous, hasPrevious := integer(rt.VMImages["observedAt"])
-		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["agent"], images["agent"]) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || now-previous >= vmImagesRefreshIntervalMs)) {
+		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["agent"], images["agent"]) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || !sameRecoveryValue(rt.VMImages["initFailure"], images["initFailure"]) || now-previous >= vmImagesRefreshIntervalMs)) {
 			patch["vmImages"] = images
 		}
 	}
@@ -153,11 +177,25 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if !valid || size <= 0 || !ok || free < 0 || free > size {
 			return nil, "invalid_disk_sample"
 		}
+		sample := map[string]any{"sizeBytes": size, "freeBytes": free, "instanceId": instance, "observedAt": now}
+		// The boot disk is where images are pulled. Older agents do not report it.
+		bootSize, bootFree := int64(0), int64(0)
+		if disk["bootSizeBytes"] != nil || disk["bootFreeBytes"] != nil {
+			bootSize, valid = integer(disk["bootSizeBytes"])
+			bootFree, ok = integer(disk["bootFreeBytes"])
+			if !valid || bootSize <= 0 || !ok || bootFree < 0 || bootFree > bootSize {
+				return nil, "invalid_disk_sample"
+			}
+			sample["bootSizeBytes"], sample["bootFreeBytes"] = bootSize, bootFree
+		}
 		last, _ := integer(rt.VMDisk["observedAt"])
 		oldFree, _ := integer(rt.VMDisk["freeBytes"])
 		oldSize, _ := integer(rt.VMDisk["sizeBytes"])
-		if rt.VMDisk["instanceId"] != instance || oldSize <= 0 || now-last >= 600000 || oldFree*100/oldSize != free*100/size {
-			patch["vmDisk"] = map[string]any{"sizeBytes": size, "freeBytes": free, "instanceId": instance, "observedAt": now}
+		oldBootFree, _ := integer(rt.VMDisk["bootFreeBytes"])
+		oldBootSize, _ := integer(rt.VMDisk["bootSizeBytes"])
+		if rt.VMDisk["instanceId"] != instance || oldSize <= 0 || now-last >= 600000 || oldFree*100/oldSize != free*100/size ||
+			oldBootSize != bootSize || oldBootFree>>30 != bootFree>>30 {
+			patch["vmDisk"] = sample
 		}
 	}
 	return patch, ""

@@ -116,22 +116,33 @@ verify_terraform_prerequisites() {
     || fail_prerequisites "release identity secretAccessor IAM binding is absent"
 }
 
+stop() {
+  echo "$*" >&2
+  exit 1
+}
+
 sql_user_exists() {
   local user="$1" users
-  users="$(gcloud sql users list --instance="$INSTANCE" --project="$PROJECT" --format='value(name)' 2>/dev/null)" \
-    || return 1
+  users="$(gcloud sql users list --instance="$INSTANCE" --project="$PROJECT" --format='value(name)')" \
+    || stop "Could not list the SQL users of $INSTANCE; no credential was changed for '$user'"
   grep -qx "$user" <<<"$users"
 }
 
 secret_has_enabled_latest() {
   local secret="$1" state
-  state="$(gcloud secrets versions describe latest --secret="$secret" \
-    --project="$PROJECT" --format='value(state)' 2>/dev/null || true)"
+  if ! state="$(gcloud secrets versions describe latest --secret="$secret" \
+    --project="$PROJECT" --format='value(state)' 2>&1)"; then
+    [[ "$state" == *NOT_FOUND* ]] || stop "Could not read the state of secret '$secret': $state"
+    return 1
+  fi
   [[ "$state" == "ENABLED" ]]
 }
 
 access_secret() {
-  gcloud secrets versions access latest --secret="$1" --project="$PROJECT"
+  local value
+  value="$(gcloud secrets versions access latest --secret="$1" --project="$PROJECT")" && [[ -n "$value" ]] \
+    || stop "Could not read secret '$1'"
+  printf '%s' "$value"
 }
 
 add_secret_version() {
@@ -167,9 +178,9 @@ reconcile_user_pair() {
   fi
 
   if ! $FORCE_ROTATE && ! $user_exists && $secret_exists; then
-    password="$(access_secret "$secret")"
+    password="$(access_secret "$secret")" || return 1
     log "Creating missing SQL user '$user' from retained secret material"
-    gcloud sql users create "$user" --instance="$INSTANCE" --project="$PROJECT" --password="$password"
+    gcloud sql users create "$user" --instance="$INSTANCE" --project="$PROJECT" --password="$password" || return 1
     ok "Repaired SQL user '$user'"
     printf '%s' "repaired-user"
     return 0
@@ -177,8 +188,8 @@ reconcile_user_pair() {
 
   if $user_exists && $secret_exists; then
     action="rotated"
-    old_password="$(access_secret "$secret")"
-    password="$(openssl rand -hex 16)"
+    old_password="$(access_secret "$secret")" || return 1
+    password="$(openssl rand -hex 16)" || return 1
     log "Rotating SQL user '$user'"
     if ! gcloud sql users set-password "$user" \
       --instance="$INSTANCE" --project="$PROJECT" --password="$password"; then
@@ -195,8 +206,8 @@ reconcile_user_pair() {
       return 1
     fi
   else
-    password="$(openssl rand -hex 16)"
-    candidate_name="$(add_secret_version "$secret" "$password")"
+    password="$(openssl rand -hex 16)" || return 1
+    candidate_name="$(add_secret_version "$secret" "$password")" || return 1
     candidate_version="${candidate_name##*/}"
     [[ -n "$candidate_version" && "$candidate_version" != "$candidate_name" ]] || {
       echo "Secret Manager did not return a version name for '$secret'" >&2
@@ -231,14 +242,14 @@ reconcile_user_pair() {
 reconcile_connection_name() {
   local expected="$1" current=""
   if secret_has_enabled_latest "$CONNECTION_NAME_SECRET"; then
-    current="$(access_secret "$CONNECTION_NAME_SECRET")"
+    current="$(access_secret "$CONNECTION_NAME_SECRET")" || return 1
   fi
   if [[ "$current" == "$expected" ]]; then
     ok "Cloud SQL connection-name secret verified; preserving"
     printf '%s' "preserved"
     return 0
   fi
-  add_secret_version "$CONNECTION_NAME_SECRET" "$expected" >/dev/null
+  add_secret_version "$CONNECTION_NAME_SECRET" "$expected" >/dev/null || return 1
   ok "Cloud SQL connection-name secret updated"
   printf '%s' "updated"
 }

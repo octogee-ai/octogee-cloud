@@ -2,6 +2,7 @@
 set -euo pipefail
 
 profile="${1:?image profile required: gateway or isolated}"
+desktop_profile="${BUILDER_DESKTOP_PROFILE:-workstation}"
 runtime_root="${OPENCLAW_RUNTIME_DEPS_ROOT:-/opt/openclaw-runtime-deps/npm}"
 global_root="${NPM_GLOBAL_ROOT:-$(npm root -g)}"
 aot_root="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
@@ -27,19 +28,25 @@ case "$profile" in
   *) fail "unknown image profile: $profile" ;;
 esac
 
+case "$desktop_profile" in
+  workstation|headless) ;;
+  *) fail "unknown BUILDER_DESKTOP_PROFILE: $desktop_profile" ;;
+esac
+
 test -d "$runtime_root" || fail "OpenClaw runtime dependency root is absent: $runtime_root"
 
+octogee_root="${OCTOGEE_ROOT:-/octogee}"
 node_openclaw_root="$global_root/openclaw"
-if [ -d "$aot_root/runtime/dist/extensions" ]; then
-  bundled_extensions_root="$aot_root/runtime/dist/extensions"
-  test -x "$aot_root/openclaw" || fail "OpenClaw AOT binary is not executable: $aot_root/openclaw"
-  test -f "$aot_root/manifest.json" || fail "OpenClaw AOT manifest.json is absent: $aot_root/manifest.json"
-  node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (m.mode !== "aot") process.exit(1);' "$aot_root/manifest.json" \
-    || fail "OpenClaw AOT manifest.json does not declare mode=aot"
-  test ! -e "$node_openclaw_root" || fail "Node OpenClaw root must not coexist with Bun AOT runtime: $node_openclaw_root"
-else
-  bundled_extensions_root="$node_openclaw_root/dist/extensions"
-fi
+test -d "$aot_root/runtime/dist/extensions" \
+  || fail "OpenClaw AOT bundled extensions root is absent: $aot_root/runtime/dist/extensions"
+bundled_extensions_root="$aot_root/runtime/dist/extensions"
+test -x "$aot_root/openclaw" || fail "OpenClaw AOT binary is not executable: $aot_root/openclaw"
+test -f "$aot_root/manifest.json" || fail "OpenClaw AOT manifest.json is absent: $aot_root/manifest.json"
+node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (m.mode !== "aot") process.exit(1);' "$aot_root/manifest.json" \
+  || fail "OpenClaw AOT manifest.json does not declare mode=aot"
+test ! -e "$node_openclaw_root" || fail "Node OpenClaw root must not coexist with Bun AOT runtime: $node_openclaw_root"
+test ! -e "$octogee_root/node_modules" || fail "Gateway runtime must not ship $octogee_root/node_modules"
+test ! -e "$octogee_root/core" || fail "Gateway runtime must not ship $octogee_root/core"
 
 test -f "$bundled_extensions_root/mattermost/package.json" \
   || fail "Mattermost is not bundled under $bundled_extensions_root"
@@ -71,7 +78,11 @@ if [ "$profile" = isolated ]; then
   "$tool_bin/claude" --version >/dev/null || fail "claude --version failed"
   test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
   "$tool_bin/codex" --version >/dev/null || fail "codex --version failed"
-  test -x "$chromium_bin" || fail "$chromium_bin is not executable"
+  if [ "$desktop_profile" = workstation ]; then
+    test -x "$chromium_bin" || fail "$chromium_bin is not executable"
+  else
+    test ! -x "$chromium_bin" || fail "Headless isolated image must not ship executable $chromium_bin"
+  fi
   test -x "$gh_bin" || fail "gh is not executable: ${gh_bin:-not on PATH}"
   command -v pgrep >/dev/null || fail "pgrep is required to count dbus-daemon processes"
   gh_home="$(mktemp -d)"

@@ -461,6 +461,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			}
 		}
 		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
+		origReq := r
 		if mapped.Attached {
 			bound := boundTenantForReview(mapped.Tenant, review)
 			ctx := WithBoundTenant(r.Context(), bound)
@@ -473,6 +474,9 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
+		if origReq != r && r.Pattern != "" {
+			origReq.Pattern = r.Pattern
+		}
 	})
 }
 
@@ -742,14 +746,27 @@ func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid 
 
 var gatewayPodSuffix = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 
-func podBelongsToGateway(gatewayID, podName string) bool {
-	suffix, ok := strings.CutPrefix(podName, "octogee-gateway-"+gatewayID+"-")
-	return ok && gatewayPodSuffix.MatchString(suffix)
+func podBelongsToGateway(root *platformstate.GatewayRoot, gatewayID, podName, podUID string) bool {
+	if suffix, ok := strings.CutPrefix(podName, "octogee-gateway-"+gatewayID+"-"); ok && gatewayPodSuffix.MatchString(suffix) {
+		return true
+	}
+	if root != nil && root.EphemeralWriter != nil && root.EphemeralWriter["exclusion"] == nil {
+		wPodName, _ := root.EphemeralWriter["podName"].(string)
+		wPodUID, _ := root.EphemeralWriter["podUid"].(string)
+		if wPodName != "" && wPodName == podName && podUID != "" && wPodUID != "" && wPodUID == podUID {
+			return true
+		}
+	}
+	return false
 }
 
-func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
+func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string, podUID ...string) bool {
+	uid := ""
+	if len(podUID) > 0 {
+		uid = podUID[0]
+	}
 	return root != nil && root.GatewayID == gatewayID &&
-		podBelongsToGateway(gatewayID, podName) &&
+		podBelongsToGateway(root, gatewayID, podName, uid) &&
 		root.DesiredStatus == "running" &&
 		root.RetireAfter == nil &&
 		root.RetirementClaim == nil &&
@@ -757,8 +774,8 @@ func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podN
 		root.BuilderSlug != nil && *root.BuilderSlug == slug
 }
 
-func ConfiguredCredentialBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug, uid string) bool {
-	return ConfiguredBootstrapAllowed(root, gatewayID, podName, slug) &&
+func ConfiguredCredentialBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug, uid string, podUID ...string) bool {
+	return ConfiguredBootstrapAllowed(root, gatewayID, podName, slug, podUID...) &&
 		root.OwnerUID != nil && *root.OwnerUID == uid
 }
 
@@ -812,7 +829,7 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	if err != nil {
 		return false, err
 	}
-	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug), nil
+	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug, bound.PodUID), nil
 }
 
 func TenantDenialCause(reason string) string {
@@ -848,6 +865,18 @@ func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamP
 	return NewTenantEnforcementMiddleware(policy, routes), nil
 }
 
+func isRoutineNoContentAccessPath(path string) bool {
+	switch path {
+	case "/internal/chat-artifacts/claim",
+		"/internal/fleet/schedule-checkpoint",
+		"/internal/fleet/system-config-status",
+		"/internal/fleet/vm-runtime":
+		return true
+	default:
+		return false
+	}
+}
+
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
 	sleepReader := opts.SleepState
 	if sleepReader == nil && opts.Store != nil {
@@ -864,12 +893,16 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		record := TenantAccessRecord{Method: r.Method, Path: server.RedactRequestPath(r.URL.Path), Tenant: bound, PodName: bound.PodName, Decision: "pending"}
-		if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
+		accessPath := NormalizeTenantPolicyPath(r.URL.Path)
+		if opts.OnAccess != nil && accessPath != "/internal/fleet/assignment-roster" {
 			var status func() int
 			w, status = server.TrackStatus(w)
 			defer func() {
 				record.Status = status()
 				record.ResponseCompleted = record.ResponseCompleted && r.Context().Err() == nil
+				if record.Decision == "admitted" && record.ResponseCompleted && record.Status == http.StatusNoContent && isRoutineNoContentAccessPath(accessPath) {
+					return
+				}
 				opts.OnAccess(record)
 			}()
 		}

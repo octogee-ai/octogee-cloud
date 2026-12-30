@@ -95,9 +95,15 @@ type Claims struct {
 	ChannelID             string     `json:"channelId"`
 	TurnID                string     `json:"turnId"`
 	TaintClass            TaintClass `json:"taintClass"`
+	Tainted               bool       `json:"tainted,omitempty"`
 	IssuedAt              int64      `json:"iat"`
 	ExpiresAt             int64      `json:"exp"`
 	JTI                   string     `json:"jti"`
+}
+
+// IsTainted reports whether the turn capability carries any non-owner or external taint.
+func (c *Claims) IsTainted() bool {
+	return c == nil || c.Tainted || c.TaintClass != TaintTrustedOwner
 }
 
 var (
@@ -289,6 +295,7 @@ func (s *Signer) Mint(claims Claims) (string, Claims, error) {
 	}
 	claims.Version = TokenVersion
 	claims.KeyID = s.kid
+	claims.Tainted = claims.Tainted || claims.TaintClass != TaintTrustedOwner
 	claims.IssuedAt = now.Unix()
 	claims.ExpiresAt = now.Add(s.ttl).Unix()
 	claims.JTI = hex.EncodeToString(nonce[:])
@@ -423,5 +430,6 @@ func (v *Verifier) VerifyAt(token, expectedGatewayID string, now time.Time) (*Cl
 	if expectedGatewayID != "" && claims.GatewayID != expectedGatewayID {
 		return nil, ErrGatewayMismatch
 	}
+	claims.Tainted = claims.Tainted || claims.TaintClass != TaintTrustedOwner
 	return &claims, nil
 }

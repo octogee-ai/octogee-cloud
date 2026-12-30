@@ -77,7 +77,8 @@ esbuild="${ESBUILD:-$repo_root/scripts/node_modules/.bin/esbuild}"
 stage="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-plugin.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-git -C "$repo_root" archive --format=tar "$commit" "$source_path" | tar -x -C "$stage"
+git -C "$repo_root" archive --format=tar "$commit" "$source_path" > "$stage/source.tar"
+tar -xf "$stage/source.tar" -C "$stage"
 package_dir="$stage/$source_path"
 
 identity="$(node --input-type=module -e "$check_identity" "$package_dir" "$plugin" "${EXPECTED_VERSION:-}")"

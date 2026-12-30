@@ -29,12 +29,24 @@ type ServiceAccount struct {
 
 var requiredScopes = []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}
 
+func isZeroGSAServiceAccount(email string) bool {
+	trimmed := strings.TrimSpace(email)
+	return trimmed == "" || strings.EqualFold(trimmed, "none")
+}
+
 func (v *VmDescription) HasIdentity(email string) bool {
-	if v == nil || email == "" {
+	if v == nil {
+		return false
+	}
+	if isZeroGSAServiceAccount(email) {
+		return len(v.ServiceAccounts) == 0
+	}
+	trimmed := strings.TrimSpace(email)
+	if strings.EqualFold(trimmed, "default") {
 		return false
 	}
 	for _, account := range v.ServiceAccounts {
-		if account.Email == email && slices.Contains(account.Scopes, requiredScopes[0]) && slices.Contains(account.Scopes, requiredScopes[1]) {
+		if account.Email == trimmed && slices.Contains(account.Scopes, requiredScopes[0]) && slices.Contains(account.Scopes, requiredScopes[1]) {
 			return true
 		}
 	}
@@ -63,23 +75,25 @@ type VmDescription struct {
 }
 
 type VmCreateOpts struct {
-	Name              string
-	Zone              string
-	MachineType       string
-	ProvisioningModel ProvisioningModel
-	BootImage         string
-	BootDiskSizeGiB   int
-	BootDiskType      string
-	HomeDiskSource    string
-	HomeDiskSizeGiB   int
-	Network           string
-	Subnetwork        string
-	ServiceAccount    string
-	Tags              []string
-	Labels            map[string]string
-	Metadata          map[string]string
-	GuestAgentImage   string
-	GatewayRuntimeRaw string
+	Name                  string
+	Zone                  string
+	MachineType           string
+	ProvisioningModel     ProvisioningModel
+	BootImage             string
+	BootDiskSizeGiB       int
+	BootDiskType          string
+	HomeDiskSource        string
+	HomeDiskSizeGiB       int
+	Network               string
+	Subnetwork            string
+	ServiceAccount        string
+	ServiceAccountEmail   string
+	DisableServiceAccount bool
+	Tags                  []string
+	Labels                map[string]string
+	Metadata              map[string]string
+	GuestAgentImage       string
+	GatewayRuntimeRaw     string
 }
 
 type BootImageConfig struct {
@@ -397,11 +411,20 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if len(opts.Tags) > 0 {
 		payload["tags"] = map[string]any{"items": opts.Tags}
 	}
-	if opts.ServiceAccount != "" {
-		payload["serviceAccounts"] = []map[string]any{{
-			"email":  opts.ServiceAccount,
-			"scopes": requiredScopes,
-		}}
+	if !opts.DisableServiceAccount {
+		saEmail := strings.TrimSpace(opts.ServiceAccount)
+		if saEmail == "" {
+			saEmail = strings.TrimSpace(opts.ServiceAccountEmail)
+		}
+		if strings.EqualFold(saEmail, "default") {
+			return nil, errors.New("default Compute Engine service account is forbidden")
+		}
+		if !isZeroGSAServiceAccount(saEmail) {
+			payload["serviceAccounts"] = []map[string]any{{
+				"email":  saEmail,
+				"scopes": requiredScopes,
+			}}
+		}
 	}
 	var op ComputeOperation
 	if err := c.submit(ctx, opts.Zone, opts.Name, func(ctx context.Context) error {

@@ -912,3 +912,29 @@ func serveMockReceiptPG(conn net.Conn, hasServing *bool) {
 		}
 	}
 }
+
+type unavailableMattermostLookup struct{ OpenClawRuntimeStore }
+
+func (unavailableMattermostLookup) FindUserByMattermostUserID(context.Context, string) (*platformstate.PlatformUserRecord, error) {
+	return nil, errors.New("private database diagnostic")
+}
+
+func TestActivityUserLookupDistinguishesMissingFromUnavailable(t *testing.T) {
+	ctx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a"})
+	for _, tc := range []struct {
+		store  OpenClawRuntimeStore
+		status int
+		code   string
+	}{
+		{&mockBrokerAllStore{}, http.StatusNotFound, "not_found"},
+		{unavailableMattermostLookup{}, http.StatusServiceUnavailable, "store_unavailable"},
+	} {
+		h := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{Store: tc.store})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/activity/user-by-mm", strings.NewReader(`{"gatewayId":"shared-a","mmUserId":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.status || strings.TrimSpace(rec.Body.String()) != `{"error":"`+tc.code+`"}` {
+			t.Fatalf("lookup returned %d %s", rec.Code, rec.Body.String())
+		}
+	}
+}

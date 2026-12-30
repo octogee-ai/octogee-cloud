@@ -4,7 +4,7 @@
   "description": "Pins the ClawHub CLI the Publish plugin workflow uses.",
   "license": "MIT",
   "dependencies": {
-    "clawhub": "0.25.1"
+    "clawhub": "0.28.0"
   },
   "overrides": {
     "clawhub": {
