@@ -32,11 +32,14 @@ func callback(env map[string]string, variable string, timeout time.Duration, lim
 	if !ok {
 		path = "/var/run/secrets/product-model-access/token"
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.IdleConnTimeout = 15 * time.Second
+	var transport http.RoundTripper = http.DefaultTransport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.IdleConnTimeout = 15 * time.Second
+		transport = cloned
+	}
 	client := &http.Client{
 		Transport:     transport,
-		Timeout:       timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return func(ctx context.Context, body any) ([]byte, error) {
@@ -48,10 +51,12 @@ func callback(env map[string]string, variable string, timeout time.Duration, lim
 		if err != nil {
 			return nil, err
 		}
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		authHeader := "Bearer " + strings.TrimSpace(string(token))
 		var resp *http.Response
 		for attempt := range 2 {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+			req, reqErr := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
 			if reqErr != nil {
 				return nil, reqErr
 			}
@@ -61,7 +66,7 @@ func callback(env map[string]string, variable string, timeout time.Duration, lim
 			if err == nil {
 				break
 			}
-			if attempt == 0 && ctx.Err() == nil {
+			if attempt == 0 && callCtx.Err() == nil {
 				continue
 			}
 			return nil, fmt.Errorf("product policy service unavailable: %w", err)
