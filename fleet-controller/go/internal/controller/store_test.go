@@ -93,10 +93,10 @@ func TestPostgresGatewayStoreRefreshLimits(t *testing.T) {
 		owner       string
 		prior, want int
 	}{
-		{"shared", -1, 16}, {"shared", 16, 16}, {"shared", 40, 16}, {"shared", 80, 16},
-		{"shared", 12, 12}, {"shared", 8, 8}, {"shared", 6, 6}, {"shared", 0, 0},
-		{"unclaimed", -1, 8}, {"unclaimed", 8, 8}, {"unclaimed", 16, 8}, {"unclaimed", 40, 8}, {"unclaimed", 80, 8},
-		{"unclaimed", 4, 4}, {"unclaimed", 0, 0},
+		{"shared", -1, 80}, {"shared", 16, 80}, {"shared", 40, 80}, {"shared", 100, 80},
+		{"shared", 64, 64}, {"shared", 24, 24}, {"shared", 0, 0},
+		{"unclaimed", -1, 40}, {"unclaimed", 8, 40}, {"unclaimed", 16, 40}, {"unclaimed", 80, 40},
+		{"unclaimed", 24, 24}, {"unclaimed", 0, 0},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.owner, tc.prior), func(t *testing.T) {
 			tx, err := conn.Begin(ctx)
@@ -162,7 +162,7 @@ func TestPostgresGatewayStore(t *testing.T) {
 		}
 	}
 	read()
-	if limit != 16 || owner != storeRole("shared", s.scope+":"+s.id) {
+	if limit != 80 || owner != storeRole("shared", s.scope+":"+s.id) {
 		t.Fatal("gateway role was not scoped to shared slot")
 	}
 	refresh := func(membership, database int) {
@@ -671,7 +671,7 @@ func TestGatewayStoreHardeningConnectionLimitsTimeoutsAndCreatePrivilege(t *test
 		"OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/octogee_agents?sslmode=require",
 	}
 
-	// 1. Verify connection limits (8 isolated, 16 shared) and role-scoped timeouts/temp_file_limit.
+	// 1. Verify connection limits (40 isolated, 80 shared) and role-scoped timeouts/temp_file_limit.
 	tx := newPgCatalogSimTx("octogee_agents")
 	isoStore, err := resolveStore(isoRoot, user, baseEnv)
 	if err != nil {
@@ -690,11 +690,11 @@ func TestGatewayStoreHardeningConnectionLimitsTimeoutsAndCreatePrivilege(t *test
 
 	isoLogin := tx.roles[isoStore.login()]
 	sharedLogin := tx.roles[sharedStore.login()]
-	if isoLogin == nil || isoLogin.connLimit != 8 {
-		t.Fatalf("expected isolated CONNECTION LIMIT 8, got %+v", isoLogin)
+	if isoLogin == nil || isoLogin.connLimit != 40 {
+		t.Fatalf("expected isolated CONNECTION LIMIT 40, got %+v", isoLogin)
 	}
-	if sharedLogin == nil || sharedLogin.connLimit != 16 {
-		t.Fatalf("expected shared CONNECTION LIMIT 16, got %+v", sharedLogin)
+	if sharedLogin == nil || sharedLogin.connLimit != 80 {
+		t.Fatalf("expected shared CONNECTION LIMIT 80, got %+v", sharedLogin)
 	}
 
 	wantGuardrails := map[string]string{
@@ -748,24 +748,23 @@ func TestGatewayStoreHardeningConnectionLimitsTimeoutsAndCreatePrivilege(t *test
 		}
 	}
 
-	// 2. Verify clamping of unlimited (-1) and legacy (40/80) limits while preserving holds (0) and existing positive limits <= budget (including shared connlimit=8).
+	// 2. Verify unlimited (-1), oversized and earlier default limits move to the budget while holds (0) and tighter operator limits stay.
 	for _, tc := range []struct {
 		store gatewayStore
 		prior int
 		want  int
 	}{
-		{isoStore, -1, 8},
-		{isoStore, 40, 8},
-		{isoStore, 16, 8},
-		{isoStore, 8, 8},
-		{isoStore, 4, 4},
+		{isoStore, -1, 40},
+		{isoStore, 80, 40},
+		{isoStore, 16, 40},
+		{isoStore, 8, 40},
+		{isoStore, 24, 24},
 		{isoStore, 0, 0},
-		{sharedStore, -1, 16},
-		{sharedStore, 80, 16},
-		{sharedStore, 40, 16},
-		{sharedStore, 16, 16},
-		{sharedStore, 12, 12},
-		{sharedStore, 8, 8},
+		{sharedStore, -1, 80},
+		{sharedStore, 100, 80},
+		{sharedStore, 40, 80},
+		{sharedStore, 16, 80},
+		{sharedStore, 24, 24},
 		{sharedStore, 0, 0},
 	} {
 		txClamp := newPgCatalogSimTx("octogee_agents")

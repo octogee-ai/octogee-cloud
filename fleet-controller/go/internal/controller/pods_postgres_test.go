@@ -771,8 +771,8 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			_, err := pool.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, n))
 			check(t, err)
 		}
-		defer setLimit(16)
-		for _, n := range []int{0, 6, 8} {
+		defer setLimit(80)
+		for _, n := range []int{0, 24} {
 			setLimit(n)
 			migs, states, markers, owners := snapshot(t, f)
 			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != n {
@@ -795,7 +795,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			assertUnchanged(t, f, migs, states, markers, owners)
 		})
 		err := f.d.sharedReadiness(ctx, *f.root, payload)
-		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 || readLimit(t) != 16 {
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 || readLimit(t) != 80 {
 			t.Fatalf("existing login limit %d, quiesce calls %v, err %v", readLimit(t), *f.quiesceCalls, err)
 		}
 	})
@@ -804,7 +804,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		name, change, restore string
 		duringHealth          bool
 	}{
-		{"hold on retry", "ALTER ROLE " + login + " CONNECTION LIMIT 0", "ALTER ROLE " + login + " CONNECTION LIMIT 16", true},
+		{"hold on retry", "ALTER ROLE " + login + " CONNECTION LIMIT 0", "ALTER ROLE " + login + " CONNECTION LIMIT 80", true},
 		{"cannot assume owner", "GRANT " + owner + " TO " + login + " WITH INHERIT FALSE, SET FALSE", "GRANT " + owner + " TO " + login + " WITH INHERIT TRUE, SET TRUE", false},
 		{"login disabled", "ALTER ROLE " + login + " NOLOGIN", "ALTER ROLE " + login + " LOGIN", true},
 	} {
@@ -813,7 +813,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
 			check(t, f.cache.SyncOnce(ctx))
 			migs, states, markers, owners := snapshot(t, f)
-			_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 16")
+			_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
 			check(t, err)
 			defer func() {
 				_, err := pool.Exec(ctx, tc.restore)
@@ -847,7 +847,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 
 	t.Run("membership protected during reservation", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
-		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 16")
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
 		check(t, err)
 		defer func() {
 			_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login+" WITH SET TRUE")
@@ -879,7 +879,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 
 	t.Run("guard disconnect after reservation", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
-		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 16")
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
 		check(t, err)
 		// Only this fixture's guard connection has this application name.
 		u, err := url.Parse(dsn)
