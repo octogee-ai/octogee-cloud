@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -595,7 +596,34 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("dispatched without source exclusion")
 			}
 		}
+		var sawSource, sawTarget bool
+		if mode == "native" && phase == "quiescing" {
+			// Both independent observations must start before either can return.
+			target, source := make(chan struct{}, 1), make(chan struct{}, 1)
+			machine.observeDisk = func(name string) error {
+				entered, other := target, source
+				if name == "original" {
+					entered, other = source, target
+					sawSource = true
+				} else if name == machine.state.Name {
+					sawTarget = true
+				} else {
+					return errors.New("unexpected rebuild guest")
+				}
+				entered <- struct{}{}
+				select {
+				case <-other:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("disk proof waited for its peer")
+				}
+			}
+		}
 		err := d.durableRebuildStep(ctx, *journal)
+		if machine.observeDisk != nil && (!sawSource || !sawTarget) {
+			t.Fatalf("missing pre-checkpoint disk observations: source=%t target=%t", sawSource, sawTarget)
+		}
+		machine.observeDisk = nil
 		if phase == "reserving" && !wrongTarget {
 			if !errors.Is(err, errRebuildAck) {
 				t.Fatal("missing target identity proof accepted", err)
@@ -736,6 +764,22 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		owner, e := db.Users.Get(ctx, uid)
 		check(e)
+		// Session state reads the user marker, not the gateway assignment.
+		// The composer must queue as soon as the source stops serving.
+		marker := owner.Fences.Migration
+		if phase == "reserving" {
+			if marker["state"] != "preparing" {
+				t.Fatalf("queued before reservation: %v", marker)
+			}
+		} else if marker["state"] != "moving" || marker["phase"] != "transferring" || marker["operationId"] != opID || number(marker["startedAt"]) != *journal.StartedAt {
+			t.Fatalf("composer not queued in %s: %v", phase, marker)
+		}
+		// Simulate resuming an older controller's move on either side of
+		// the source checkpoint. The next step must repair the marker.
+		if (mode == "native" && phase == "quiescing") || (mode == "late-report" && phase == "saved") {
+			legacy := map[string]any{"operationId": opID, "startedAt": marker["startedAt"], "state": "preparing"}
+			check(db.Users.SetFence(ctx, uid, "migration", legacy, marker))
+		}
 		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID) {
 			t.Fatal("source custody lost early")
 		}
@@ -746,6 +790,11 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
+	if mode == "native" {
+		recovery := d.rebuildRun(*journal)
+		check(recovery.tx(ctx, nil))
+		checkRecoveryObservationOrder(t, recovery, machine)
+	}
 	if mode == "late-report" {
 		gen, epoch := 2, 4
 		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
@@ -835,7 +884,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			t.Fatal("wake proof or lease missing")
 		}
 	}
-	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
+	if journal.Status != "succeeded" || owner.Fences.Migration != nil || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
 		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
 	}
 	if mode == "native" {
@@ -864,7 +913,50 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	api("POST", "prepare", body, 409)
 }
 
+// Once the original writer has been stopped, its exclusion must be
+// observed after target disk verification, even if that verification stalls.
+func checkRecoveryObservationOrder(t *testing.T, recovery *rebuildRun, machine *candidateMachine) {
+	t.Helper()
+	if recovery.op.SourceRuntimeRecovery == nil || machine.source.Status != "TERMINATED" {
+		t.Fatal("expected checkpointed, stopped source")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var targetStarted, sourceObserved bool
+		machine.onSourceGet = func() { sourceObserved = true }
+		machine.observeDisk = func(name string) error {
+			if name == machine.state.Name {
+				targetStarted = true
+				<-release
+			}
+			return nil
+		}
+		defer func() { machine.onSourceGet, machine.observeDisk = nil, nil }()
+		done := make(chan error, 1)
+		go func() {
+			_, err := recovery.proof(t.Context(), false)
+			done <- err
+		}()
+		synctest.Wait()
+		if !targetStarted {
+			t.Error("target verification never started")
+		}
+		if sourceObserved {
+			t.Error("source observed before target verification completed")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if !sourceObserved {
+			t.Error("source writer exclusion was never observed")
+		}
+	})
+}
+
 type candidateMachine struct {
+	onSourceGet  func()
+	observeDisk  func(string) error
 	vmID, homeID string
 	boot         time.Time
 	firstVMFixture
@@ -881,6 +973,9 @@ type candidateMachine struct {
 }
 
 func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" && m.onSourceGet != nil {
+		m.onSourceGet()
+	}
 	if name == "original" && m.getErr != nil {
 		return nil, m.getErr
 	}
@@ -939,6 +1034,11 @@ func (m *candidateMachine) Start(_ context.Context, zone, name string) error {
 	return nil
 }
 func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if m.observeDisk != nil {
+		if err := m.observeDisk(vm.Name); err != nil {
+			return compute.GuestDisks{}, err
+		}
+	}
 	if vm.Name == "original" {
 		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
 	}

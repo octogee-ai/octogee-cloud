@@ -8,10 +8,12 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
@@ -515,10 +517,60 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 	if !ok {
 		return nil, fmt.Errorf("%w (disk verifier)", errRebuildOwner)
 	}
+	observe := func(name string) (compute.GuestDisks, error) {
+		root, rt, home := r.dst, r.dr, r.targetHome
+		if name == "source" {
+			root, rt, home = r.src, r.sr, r.sourceHome
+		}
+		vm, err := operateVM(ctx, r.d.vm, *root, *rt, "observe", nil)
+		if err != nil {
+			return compute.GuestDisks{}, err
+		}
+		if name == "target" || r.op.SourceRuntimeRecovery == nil {
+			okVM := currentOwnerVM(*root, rt, vm)
+			if name == "target" {
+				okVM = !r.candidateRecoveryBlocked(rt) && currentOwnerVMIdentity(*root, rt, vm)
+			}
+			if !okVM || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
+				return compute.GuestDisks{}, errRebuildOwner
+			}
+		} else if vm.Status != "TERMINATED" && (!stopping || vm.Status != "RUNNING") {
+			return compute.GuestDisks{}, fmt.Errorf("%w (original writer exclusion)", errRebuildOwner)
+		}
+		d, err := verify.VerifiedGuestDisks(ctx, *vm, r.uid, root.GatewayID)
+		if err != nil {
+			return compute.GuestDisks{}, err
+		}
+		if d.Home["id"] != home["id"] || d.Home["source"] != home["source"] {
+			return compute.GuestDisks{}, fmt.Errorf("%w (disk attachment)", errRebuildOwner)
+		}
+		return d, nil
+	}
+	var target, source compute.GuestDisks
+	var targetErr, sourceErr error
+	// Overlap only read-only checks before the checkpoint. Once a recovery
+	// receipt exists, observe writer exclusion last, immediately before use.
+	if r.sourcePodUID == "" && r.op.SourceRuntimeRecovery == nil {
+		var wg sync.WaitGroup
+		wg.Go(func() { target, targetErr = observe("target") })
+		source, sourceErr = observe("source")
+		wg.Wait()
+	} else {
+		target, targetErr = observe("target")
+		if targetErr == nil && r.sourcePodUID == "" {
+			source, sourceErr = observe("source")
+		}
+	}
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	if sourceErr != nil {
+		return nil, sourceErr
+	}
 	disks := map[string]any{}
 	unique := map[string]bool{}
 	for _, name := range []string{"target", "source"} {
-		root, rt, home := r.dst, r.dr, r.targetHome
+		d := target
 		if name == "source" {
 			if r.sourcePodUID != "" {
 				if r.op.RestoreAttempt == nil {
@@ -528,29 +580,7 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 				}
 				continue
 			}
-			root, rt, home = r.src, r.sr, r.sourceHome
-		}
-		vm, err := operateVM(ctx, r.d.vm, *root, *rt, "observe", nil)
-		if err != nil {
-			return nil, err
-		}
-		if name == "target" || r.op.SourceRuntimeRecovery == nil {
-			okVM := currentOwnerVM(*root, rt, vm)
-			if name == "target" {
-				okVM = !r.candidateRecoveryBlocked(rt) && currentOwnerVMIdentity(*root, rt, vm)
-			}
-			if !okVM || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
-				return nil, errRebuildOwner
-			}
-		} else if vm.Status != "TERMINATED" && (!stopping || vm.Status != "RUNNING") {
-			return nil, fmt.Errorf("%w (original writer exclusion)", errRebuildOwner)
-		}
-		d, err := verify.VerifiedGuestDisks(ctx, *vm, r.uid, root.GatewayID)
-		if err != nil {
-			return nil, err
-		}
-		if d.Home["id"] != home["id"] || d.Home["source"] != home["source"] {
-			return nil, fmt.Errorf("%w (disk attachment)", errRebuildOwner)
+			d = source
 		}
 		for key, id := range map[string]string{"HomeDiskId": textField(d.Home, "id"), "BootDiskId": d.BootDiskID} {
 			if !guestID.MatchString(id) || unique[id] {
@@ -660,6 +690,16 @@ func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platfo
 	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err
+	}
+	// An older controller could quiesce the assignment without updating
+	// session state. Revalidate the claim and assignment in the repair
+	// transaction before continuing the interrupted move.
+	if !r.automatic && r.prior != nil && r.prior.State == "quiescing" && r.u.Fences.Migration["state"] == "preparing" {
+		if err := r.tx(ctx, func(tx *platformstate.Store) error {
+			return r.markMoving(ctx, tx)
+		}); err != nil {
+			return err
+		}
 	}
 	disks, err := r.proof(ctx, r.phase == "saved")
 	if err != nil {
