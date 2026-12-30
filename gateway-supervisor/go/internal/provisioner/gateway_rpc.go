@@ -74,6 +74,7 @@ var (
 )
 
 type OpenclawWireError struct {
+	replyLost  bool // frame sent but no gateway response observed
 	Code       string
 	Message    string
 	ServerCode string
@@ -630,7 +631,7 @@ func (c *wsClientConn) request(ctx context.Context, method string, params any, m
 	select {
 	case frame, ok := <-ch:
 		if !ok {
-			return nil, &OpenclawWireError{Code: "connect-failed", Message: fmt.Sprintf("socket closed before %s response", method)}
+			return nil, &OpenclawWireError{replyLost: true, Code: "connect-failed", Message: fmt.Sprintf("socket closed before %s response", method)}
 		}
 		if frame.OK != nil && *frame.OK {
 			return frame.Payload, nil
@@ -661,7 +662,7 @@ func (c *wsClientConn) request(ctx context.Context, method string, params any, m
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return nil, &OpenclawWireError{Code: "timeout", Message: fmt.Sprintf("%s response timed out", method)}
+		return nil, &OpenclawWireError{replyLost: true, Code: "timeout", Message: fmt.Sprintf("%s response timed out", method)}
 	}
 }
 
@@ -1219,7 +1220,8 @@ func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any
 	if timeout <= 0 {
 		timeout = w.callTimeout
 	}
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline := time.Now().Add(timeout)
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	var res any
@@ -1229,18 +1231,10 @@ func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any
 		if connErr != nil {
 			return nil, connErr
 		}
-		res, err = conn.request(callCtx, method, params, false)
 		if method == "secrets.reload" {
-			// A lost reply leaves the server free to finish the previous reload.
-			// The first success may have joined it. Only a subsequent request
-			// proves the caller got a fresh snapshot, including on reconnect.
-			if w.reloadUnsettled && err == nil {
-				if callCtx.Err() != nil {
-					return nil, callCtx.Err()
-				}
-				res, err = conn.request(callCtx, method, params, false)
-			}
-			w.reloadUnsettled = err != nil
+			res, err = w.requestReload(callCtx, conn, deadline)
+		} else {
+			res, err = conn.request(callCtx, method, params, false)
 		}
 		if err == nil {
 			return res, nil
@@ -1590,7 +1584,7 @@ func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadRe
 			return
 		}
 		// Keep the slot until the RPC settles under its own call timeout.
-		value, err := w.reloadSecrets(context.WithoutCancel(ctx))
+		value, err := w.reloadSecrets(ctx)
 		done <- result{value, err}
 	}()
 	select {
@@ -1598,6 +1592,31 @@ func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadRe
 		return r.value, r.err
 	case <-ctx.Done():
 		return SecretsReloadResult{}, ctx.Err()
+	}
+}
+
+// requestReload runs under secretsReloadSem. A lost response can leave the
+// server reloading. The next success may have joined that older snapshot.
+func (w *wsGatewayRPCClient) requestReload(ctx context.Context, conn *wsClientConn, deadline time.Time) (any, error) {
+	// A dispatched reload outlives its caller, but not the RPC budget.
+	wireCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		payload, err := conn.request(wireCtx, "secrets.reload", map[string]any{}, false)
+		if err != nil {
+			var wire *OpenclawWireError
+			if errors.As(err, &wire) && wire.replyLost {
+				w.reloadUnsettled = true
+			}
+			return nil, err
+		}
+		if !w.reloadUnsettled {
+			return payload, nil
+		}
+		w.reloadUnsettled = false
 	}
 }
 
