@@ -43,6 +43,27 @@ func completedDurableRebuildRollback(op platformstate.OperationRecord, gatewayID
 	return true
 }
 
+// Account deletion cancels queued moves in the same transaction as the
+// deletion claim. An unstarted candidate has no rollback receipt. Only the
+// matching deletion may retire it, with all disk and assignment fences intact.
+func cancelledBeforeRebuild(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any) bool {
+	lc := owner.AccountLifecycle
+	if lc == nil || lc.DeletionID == "" || (lc.Status != "deletion_scheduled" && lc.Status != "erasing") || value(op.CancelledByDeletionID) != lc.DeletionID {
+		return false
+	}
+	in := op.Input
+	return op.Kind == "migrate-user" && op.Status == "failed" && op.CompletedAt != nil && op.RolledBack == nil &&
+		value(op.InputUID) == owner.UID && in["uid"] == owner.UID && cand["uid"] == owner.UID &&
+		in["source"] == "operator-durable-rebuild" && in["durableRebuild"] == true &&
+		value(op.GatewayID) == id && in["toGatewayId"] == id &&
+		textField(cand, "instanceId") != "" && in["targetInstanceId"] == cand["instanceId"] &&
+		textField(cand, "sourceGatewayId") != "" && cand["sourceGatewayId"] != id && in["fromGatewayId"] == cand["sourceGatewayId"] &&
+		number(cand["sourceAssignmentEpoch"]) > 0 && number(in["expectedSourceEpoch"]) == number(cand["sourceAssignmentEpoch"]) &&
+		op.LastProgressAt == nil && op.SchedulerHandoffReleased == nil && op.SchedulerHandoffReleasedAt == nil &&
+		op.SourceRecoveryRequestedAt == nil && op.SourceRecoverySupersededBy == nil && len(op.NativeReturnSourceRecoveryReceipts) == 0 &&
+		hasNoMoveExecution(op)
+}
+
 func candidateOwnsOwnerHome(owner *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, cand map[string]any) bool {
 	if owner == nil {
 		return false
@@ -112,26 +133,29 @@ func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, roo
 	if err != nil {
 		return false, err
 	}
-	matchedRollback := false
+	finished := func(op platformstate.OperationRecord) bool {
+		return completedDurableRebuildRollback(op, root.GatewayID, cand) || cancelledBeforeRebuild(op, owner, root.GatewayID, cand)
+	}
+	matched := false
 	for _, op := range ops {
 		if op.Input["toGatewayId"] != root.GatewayID && op.Input["fromGatewayId"] != root.GatewayID && value(op.GatewayID) != root.GatewayID {
 			continue
 		}
-		if !completedDurableRebuildRollback(op, root.GatewayID, cand) {
+		if !finished(op) {
 			return false, nil
 		}
-		matchedRollback = true
+		matched = true
 	}
 	byGateway, err := tx.Journal.ListOperationsByGateway(ctx, root.GatewayID, 0)
 	if err != nil {
 		return false, err
 	}
 	for _, op := range byGateway {
-		if op.Kind == "migrate-user" && !completedDurableRebuildRollback(op, root.GatewayID, cand) {
+		if op.Kind == "migrate-user" && !finished(op) {
 			return false, nil
 		}
 	}
-	return matchedRollback, nil
+	return matched, nil
 }
 
 func rebuildCandidateExpiredOrSuperseded(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, cand map[string]any, now int64) (bool, error) {

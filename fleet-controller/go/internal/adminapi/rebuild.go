@@ -143,8 +143,17 @@ func (o rebuildOwner) sourceIdentity(ctx context.Context, tx *platformstate.Stor
 		if root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || ptrStringValue(root.OwnerUID) != u.UID || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM["status"] != "RUNNING" || asString(rt.VM["instanceId"]) == "" || h.HomeArchive != nil || h.HomeStorage != nil || len(h.HomeErasure) > 0 {
 			return nil, fail
 		}
-		if len(l) != 0 && l["status"] != "parked" && l["status"] != "failed" && (!leaseOwned(u, root, &a, root.Allocation.LeaseID, root.Allocation.Generation) || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil) {
-			return nil, fail
+		// The worker checks both allocations, even for a parked or failed
+		// lease. Reject a stale lease before preparing or confirming a VM.
+		if len(l) > 0 {
+			gen, valid := parseJSONNumberInt64(l["generation"])
+			alloc := root.Allocation
+			if !valid || l["leaseId"] != alloc.LeaseID || gen != int64(alloc.Generation) || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil {
+				return nil, fail
+			}
+			if l["status"] != "parked" && l["status"] != "failed" && !leaseOwned(u, root, &a, alloc.LeaseID, alloc.Generation) {
+				return nil, fail
+			}
 		}
 		if marker := h.HomeMigration; marker != nil {
 			prepared, _ := marker["preparedFor"].(map[string]any)

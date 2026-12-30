@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -545,6 +546,71 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	check(err)
 	if op9.Status != "succeeded" || len(vm9.deletedVMs) != 1 {
 		t.Fatalf("failed candidate cleanup incomplete: status=%s err=%s vms=%v", op9.Status, value(op9.Error), vm9.deletedVMs)
+	}
+	// Settle both earlier moves so the real deletion transaction is admitted.
+	for _, moveID := range []string{"builder-return-unrelated-7", "mig-targets-cand-8"} {
+		check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "failed", "completedAt": nowMs - 2}, nil))
+	}
+	// Deletion can cancel a queued operation before the first worker claim.
+	// Its empty VM has no rollback receipt because the source never yielded.
+	root, rt, vm, disk := seedCandidate("expcand-m-cancel10", "5369097349434514291", "octogee-computer-test-rebuild-exp10", "530293816876931955", "paused", nowMs-60000, 66, "preparing")
+	d.vm = vm
+	const id = "rebuild-deleting-10"
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": id, "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "op", "inputUid": uid, "gatewayId": root.GatewayID, "createdAt": nowMs - 1, "steps": []any{},
+		"input": map[string]any{"uid": uid, "userSlug": slug, "source": "operator-durable-rebuild", "fromGatewayId": srcID, "toGatewayId": root.GatewayID, "expectedSourceEpoch": 66, "durableRebuild": true, "targetInstanceId": "5369097349434514291"},
+	}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "op", Now: nowMs, EraseNow: true})
+	check(err)
+	cancelled, err := db.Journal.GetOperation(ctx, id)
+	check(err)
+	if cancelled == nil || value(cancelled.CancelledByDeletionID) != plan.DeletionID || cancelled.Status != "failed" {
+		t.Fatal("expected queued rebuild cancelled by erasure")
+	}
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	cand := nestedMap(rt.VMHome, "durableRebuildCandidate")
+	canRetire := func() (bool, error) { return retirableRebuildCandidate(ctx, db, root, rt, owner, cand, uid) }
+	ok, err := canRetire()
+	check(err)
+	if !ok {
+		t.Fatal("deletion could not retire the unused candidate")
+	}
+	owner.AccountLifecycle.DeletionID = "other"
+	ok, err = canRetire()
+	check(err)
+	if ok {
+		t.Fatal("different deletion authorized retirement")
+	}
+	owner.AccountLifecycle.DeletionID = plan.DeletionID
+	for name, change := range map[string]func(*platformstate.OperationRecord){
+		"claimed":         func(o *platformstate.OperationRecord) { o.FirstStartedAt = &nowMs },
+		"changed target":  func(o *platformstate.OperationRecord) { o.Input["targetInstanceId"] = "other" },
+		"changed source":  func(o *platformstate.OperationRecord) { o.Input["fromGatewayId"] = "other" },
+		"later epoch":     func(o *platformstate.OperationRecord) { o.Input["expectedSourceEpoch"] = 67 },
+		"different owner": func(o *platformstate.OperationRecord) { o.Input["uid"] = "other" },
+		"restoring":       func(o *platformstate.OperationRecord) { o.RestoreAttempt = map[string]any{"phase": "dispatched"} },
+		"scheduler claim": func(o *platformstate.OperationRecord) { o.SchedulerHandoff = map[string]any{"migrationId": id} },
+		"cutover":         func(o *platformstate.OperationRecord) { o.CutoverCommittedAt = &nowMs },
+		"no cancellation": func(o *platformstate.OperationRecord) { o.CancelledByDeletionID = nil },
+	} {
+		changed := *cancelled
+		changed.Input = maps.Clone(cancelled.Input)
+		change(&changed)
+		if cancelledBeforeRebuild(changed, owner, root.GatewayID, cand) {
+			t.Errorf("%s allowed retirement", name)
+		}
+	}
+	nowMs += (31 * time.Minute).Milliseconds()
+	check(d.observeVM(ctx, *root, rt))
+	cleanup, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(root.GatewayID))
+	check(err)
+	if cleanup == nil {
+		t.Fatal("missing candidate retirement")
+	}
+	check(d.advanceOperation(ctx, *cleanup))
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
+		t.Fatal("expected only the candidate VM and its disk to be removed")
 	}
 }
 
