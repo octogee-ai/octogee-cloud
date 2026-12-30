@@ -128,6 +128,12 @@ func TestReadOnlyWALFallbackPreservesConcurrentWriterSidecars(t *testing.T) {
 			shimPath := filepath.Join(binDir, "sqlite3")
 			shim := "#!/bin/sh\n" +
 				"case \"$*\" in\n" +
+				"  *mode=ro*)\n" +
+				"    if [ ! -e \"" + dbPath + "-shm\" ]; then\n" +
+				"      echo 'Error: unable to open database file' >&2\n" +
+				"      exit 1\n" +
+				"    fi\n" +
+				"    ;;\n" +
 				"  *mode=rw*)\n" +
 				"    touch \"" + marker + "\"\n" +
 				"    while [ ! -f \"" + ack + "\" ]; do sleep 0.01; done\n" +
@@ -185,6 +191,9 @@ func TestReadOnlyWALFallbackPreservesConcurrentWriterSidecars(t *testing.T) {
 			}
 
 			<-holderDone
+			if releaseHolder == nil {
+				t.Fatal("expected mode=rw WAL recovery fallback to be entered")
+			}
 			for _, ext := range []string{"-shm", "-wal"} {
 				if _, err := os.Stat(dbPath + ext); err != nil {
 					t.Fatalf("live concurrent sidecar %s was unlinked: %v", dbPath+ext, err)
