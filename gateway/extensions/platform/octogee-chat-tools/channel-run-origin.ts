@@ -1,5 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { SessionContextError, type SessionContextClient } from "./session-context-client.js";
+import { createNativeTurnRelay, type RunContext } from "./native-turn.js";
 
 const METHOD = "octogee.activity.channelRunOrigin";
 const CHANNEL_SESSION = /^agent:[^:]+:mattermost:(?:channel|group):([a-z0-9]{26})$/u;
@@ -23,26 +24,39 @@ function parseRunInput(params: Record<string, unknown>) {
 export function registerChannelRunOrigin(
   api: Pick<OpenClawPluginApi, "registrationMode" | "registerService" | "registerGatewayMethod"> & {
     runtime: Pick<OpenClawPluginApi["runtime"], "events">;
+    logger?: { error?: (message: string) => void };
   },
   sessionContext: Pick<SessionContextClient, "readRunControl">,
 ) {
   if (api.registrationMode && api.registrationMode !== "full" && api.registrationMode !== "setup-runtime") return;
   const origins = new Map<string, Map<string, string>>();
+  function forgetOrigin(runId: string, sessionKey: string) {
+    const session = origins.get(sessionKey);
+    session?.delete(runId);
+    if (session?.size === 0) origins.delete(sessionKey);
+  }
+  const turns = createNativeTurnRelay(forgetOrigin, api.logger);
+  let stopped = false;
 
   let unsubscribe: (() => void) | undefined;
   api.registerService({
     id: "octogee-channel-run-origin",
     start() {
+      stopped = false;
       unsubscribe = api.runtime.events.onAgentEvent(({ runId, sessionKey, stream, data }) => {
-        if (stream !== "lifecycle" || !sessionKey || typeof data.phase !== "string" || !TERMINAL.has(data.phase)) return;
-        const session = origins.get(sessionKey);
-        session?.delete(runId);
-        if (session?.size === 0) origins.delete(sessionKey);
+        if (stream !== "lifecycle" || typeof data.phase !== "string" || !TERMINAL.has(data.phase)) {
+          turns.touch(runId, sessionKey);
+          return;
+        }
+        void turns.finish(runId, sessionKey);
+        if (sessionKey) forgetOrigin(runId, sessionKey);
       });
     },
     stop() {
+      stopped = true;
       unsubscribe?.();
       origins.clear();
+      return turns.stop();
     },
   });
 
@@ -87,11 +101,18 @@ export function registerChannelRunOrigin(
     }
   }, { scope: "operator.admin" });
 
-  return ({ runId, sessionKey, senderId }: { runId?: unknown; sessionKey?: unknown; senderId?: unknown }) => {
-    if (typeof runId !== "string" || !runId || typeof sessionKey !== "string" || !CHANNEL_SESSION.test(sessionKey)
-      || typeof senderId !== "string" || !MATTERMOST_USER.test(senderId)) return;
-    const session = origins.get(sessionKey) ?? new Map<string, string>();
-    if (!origins.has(sessionKey)) origins.set(sessionKey, session);
-    if (!session.has(runId)) session.set(runId, senderId);
+  return (ctx: RunContext, hook?: { deadline: number; eventSenderId?: unknown }) => {
+    if (stopped) return;
+    const { runId, sessionKey } = ctx;
+    // Event-only senders can identify the original run for channel control,
+    // but cannot supply missing identity to a native turn.
+    const senderId = ctx.senderId ?? hook?.eventSenderId;
+    if (validRunId(runId) && typeof sessionKey === "string" && CHANNEL_SESSION.test(sessionKey)
+      && typeof senderId === "string" && MATTERMOST_USER.test(senderId)) {
+      const session = origins.get(sessionKey) ?? new Map<string, string>();
+      if (!origins.has(sessionKey)) origins.set(sessionKey, session);
+      if (!session.has(runId)) session.set(runId, senderId);
+    }
+    if (hook) return turns.start(ctx, hook.deadline);
   };
 }

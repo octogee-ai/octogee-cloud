@@ -32,6 +32,7 @@ import {
   SessionContextError,
   type SessionContextReadInput,
 } from "./session-context-client.js";
+import type { RunContext } from "./native-turn.js";
 import { fetchTurnCapabilityToken } from "./turn-token.js";
 
 // ── Plugin config ──────────────────────────────────────────────────────────
@@ -61,17 +62,10 @@ interface ToolCtx {
   };
 }
 
-interface PluginHookContext {
-  runId?: unknown;
-  agentId?: unknown;
+interface PluginHookContext extends RunContext {
   channelId?: unknown;
-  chatId?: unknown;
-  channel?: unknown;
-  messageProvider?: unknown;
   accountId?: unknown;
   conversationId?: unknown;
-  senderId?: unknown;
-  sessionKey?: unknown;
 }
 
 type PluginHookResult =
@@ -308,6 +302,8 @@ function mattermostRunCandidate(event: Record<string, unknown>, ctx: PluginHookC
 }
 
 function runIdentityConflict(event: Record<string, unknown>, ctx: PluginHookContext): string | null {
+  if (typeof event.senderId === "string" && typeof ctx.senderId === "string" &&
+      event.senderId !== ctx.senderId) return "sender identity";
   if (typeof event.accountId === "string" && typeof ctx.accountId === "string" &&
       event.accountId !== ctx.accountId) return "account identity";
   if (typeof event.channelId === "string" && typeof ctx.channelId === "string" &&
@@ -376,11 +372,11 @@ async function verifiedRun(
   client: SessionContextClient,
   logger: PluginLogger,
   identity: SessionContextReadInput,
-  onVerified?: () => void,
+  onVerified?: () => void | Promise<void>,
 ): Promise<PluginHookResult> {
   try {
     await client.read(identity);
-    onVerified?.();
+    await onVerified?.();
     return undefined;
   } catch (error) {
     return blockedMattermostRun(
@@ -422,11 +418,13 @@ function beforeAgentRunHandler(
       );
     }
     const direct = directSessionMetadata(ctx);
+    // Leave room for the hook to settle inside its three-second budget.
+    const deadline = performance.now() + 2_500;
     return verifiedRun(
       client,
       logger,
       { agentId: ctx.agentId, accountId: ctx.accountId, channelId: ctx.chatId, ...(direct ?? {}) },
-      () => recordRunOrigin?.({ ...ctx, senderId: ctx.senderId ?? runEvent.senderId }),
+      () => recordRunOrigin?.(ctx, { deadline, eventSenderId: runEvent.senderId }),
     );
   };
 }

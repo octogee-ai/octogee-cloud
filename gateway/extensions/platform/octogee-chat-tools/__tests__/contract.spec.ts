@@ -26,7 +26,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 const sessionContext = vi.hoisted(() => ({
   authorizeDispatch: vi.fn(),
@@ -108,6 +108,130 @@ const ownerToolContext = {
     to: "channel:bbbbbbbbbbbbbbbbbbbbbbbbbb",
   },
 };
+
+describe("verified Mattermost run relay", () => {
+  const channel = "c".repeat(26);
+  const senderId = "s".repeat(26);
+  const root = "r".repeat(26);
+  const reply = "i".repeat(26);
+  const agentId = "octogee-alice-coach";
+  const sessionKey = `agent:${agentId}:mattermost:channel:${channel}`;
+  const ctx = {
+    agentId, sessionKey, senderId, chatId: channel, channel: "mattermost", accountId: "alice-coach",
+    messageProvider: "mattermost", trigger: "user", runId: "first",
+    channelContext: { chat: { id: channel, inputPostId: root, rootPostId: root } },
+  };
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  async function setup() {
+    vi.stubEnv("GATEWAY_EDGE_INTERNAL_URL", "http://127.0.0.1:3001");
+    vi.stubEnv("OCTOGEE_POD_RELAY_TOKEN", "relay-token");
+    const fetch = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    sessionContext.read.mockReset().mockResolvedValue({ authorized: true });
+    const { default: plugin } = await import("../index.js");
+    const { api, hooks } = buildFakeApi();
+    plugin.register(api);
+    const service = api.registerService.mock.calls[0][0];
+    await service.start();
+    const emit = api.runtime.events.onAgentEvent.mock.calls[0][0];
+    const start = hooks.find(h => h.name === "before_agent_run")!.handler;
+    return { start, emit, service, fetch };
+  }
+
+  it("awaits registration and closes overlapping runs in one thread independently", async () => {
+    const { start, emit, service, fetch } = await setup();
+    let complete!: (response: Response) => void;
+    fetch.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const settled = vi.fn();
+    const pending = start({ prompt: "must not reach edge" }, ctx).then(settled);
+    const second = { ...ctx, runId: "second", channelContext: { chat: { ...ctx.channelContext.chat, inputPostId: reply } } };
+    await start({}, second);
+    await start({}, second);
+    expect(settled).not.toHaveBeenCalled();
+    complete(new Response(null, { status: 204 }));
+    await pending;
+    emit({ sessionKey, runId: "second", stream: "lifecycle", data: { phase: "end" } });
+    await service.stop();
+    const expected = { schemaVersion: 1, agentId, senderId, sessionKey, mainChannelId: channel, mainRootPostId: root };
+    expect(fetch.mock.calls.map(([url, request]) => {
+      expect(url).toBe("http://127.0.0.1:3001/internal/openclaw/activity/v1/native-turn");
+      expect(request).toMatchObject({ method: "POST", redirect: "error", headers: { authorization: "Bearer relay-token" } });
+      return JSON.parse(String(request?.body));
+    })).toEqual([
+      { ...expected, runId: "first", inputPostId: root, phase: "started" },
+      { ...expected, runId: "second", inputPostId: reply, phase: "started" },
+      { ...expected, runId: "second", inputPostId: reply, phase: "finished" },
+      { ...expected, runId: "first", inputPostId: root, phase: "finished" },
+    ]);
+  });
+
+  it("requires trusted matching metadata and successful authorization", async () => {
+    const { start, service, fetch } = await setup();
+    for (const fields of [
+      { trigger: "cron" }, { runId: undefined }, { senderId: undefined }, { agentId: "other" },
+      { channelContext: undefined }, { channel: "slack" }, { sessionKey: sessionKey + ":thread:" + reply },
+      { chatId: senderId }, { channelContext: { chat: { id: channel, rootPostId: root } } },
+    ]) {
+      await start({ channelContext: ctx.channelContext, prompt: "rootPostId=" + root }, { ...ctx, ...fields });
+    }
+    await expect(start({ senderId: "z".repeat(26) }, ctx)).resolves.toMatchObject({ outcome: "block" });
+    await start({ senderId }, { ...ctx, senderId: undefined });
+    sessionContext.read.mockRejectedValueOnce(new Error("denied"));
+    await expect(start({}, ctx)).resolves.toMatchObject({ outcome: "block" });
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("waits for the in-flight terminal acknowledgement before stopping", async () => {
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    vi.useFakeTimers();
+    const finish = Promise.withResolvers<Response>();
+    fetch.mockReturnValueOnce(finish.promise);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    const settled = vi.fn();
+    const stopped = service.stop().then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    finish.resolve(new Response(null, { status: 204 }));
+    await stopped;
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires an idle run after a missing terminal event without closing an active peer", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await start({}, { ...ctx, runId: "second" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    emit({ sessionKey, runId: "second", stream: "tool", data: { phase: "start" } });
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    const phases = () => fetch.mock.calls.map(([, req]) => {
+      const { phase, runId } = JSON.parse(String(req?.body));
+      return [phase, runId];
+    });
+    expect(phases()).toEqual([["started", "first"], ["started", "second"], ["finished", "first"]]);
+    await service.stop();
+    expect(phases().at(-1)).toEqual(["finished", "second"]);
+  });
+
+  it("keeps direct sender and channel distinct and closes the run even after a lost acknowledgement", async () => {
+    const { start, emit, service, fetch } = await setup();
+    fetch.mockRejectedValueOnce(new Error("lost response"));
+    const direct = `agent:${agentId}:mattermost:direct:${senderId}`;
+    await expect(start({}, { ...ctx, sessionKey: direct })).resolves.toBeUndefined();
+    emit({ sessionKey: direct, runId: "first", stream: "lifecycle", data: { phase: "abort" } });
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)))).toEqual(
+      ["started", "finished"].map(phase => expect.objectContaining({ phase, sessionKey: direct, mainChannelId: channel, senderId })),
+    );
+  });
+});
 
 describe("plugin contract", () => {
   it("registers the chat tools and agent identity tool", async () => {

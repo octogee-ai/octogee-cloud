@@ -279,56 +279,32 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	if !nativeID.MatchString(senderMM) {
 		return
 	}
-	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
-		_ = reg.RecordTurn(turncap.TurnRecord{
-			WorkspaceID:           w.slug,
-			AgentID:               agentID,
-			ActorUID:              w.ownerUID,
-			ActorMattermostUserID: senderMM,
-			IsOwner:               true,
-			ChannelID:             w.channel,
-			TurnID:                turnID,
-			RunID:                 runID,
-			TaintClass:            coreturncap.TaintTrustedOwner,
-		})
-		return
+	_ = reg.RecordTurn(w.humanTurn(senderMM))
+}
+
+func (w *activityWriter) humanTurn(senderMM string) turncap.TurnRecord {
+	rec := turncap.TurnRecord{
+		WorkspaceID: w.slug, AgentID: field(w.ref, "agentId"), ActorMattermostUserID: senderMM,
+		ChannelID: w.channel, TurnID: w.main, RunID: field(w.ref, "runId"),
 	}
-	actorUID := ""
-	if w.broker != nil {
+	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
+		rec.ActorUID = w.ownerUID
+	} else if w.broker != nil {
 		if uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM); err == nil && ok {
-			actorUID = uid
+			rec.ActorUID = uid
 		}
 	}
-	if actorUID != "" && w.ownerUID != "" && actorUID == w.ownerUID {
-		_ = reg.RecordTurn(turncap.TurnRecord{
-			WorkspaceID:           w.slug,
-			AgentID:               agentID,
-			ActorUID:              actorUID,
-			ActorMattermostUserID: senderMM,
-			IsOwner:               true,
-			ChannelID:             w.channel,
-			TurnID:                turnID,
-			RunID:                 runID,
-			TaintClass:            coreturncap.TaintTrustedOwner,
-		})
-		return
+	switch {
+	case rec.ActorUID == "":
+		rec.ActorUID = "mm:" + senderMM
+		rec.TaintClass = coreturncap.TaintUntrustedExternal
+	case rec.ActorUID == w.ownerUID:
+		rec.IsOwner = true
+		rec.TaintClass = coreturncap.TaintTrustedOwner
+	default:
+		rec.TaintClass = coreturncap.TaintCollaborator
 	}
-	taint := coreturncap.TaintCollaborator
-	if actorUID == "" {
-		actorUID = "mm:" + senderMM
-		taint = coreturncap.TaintUntrustedExternal
-	}
-	_ = reg.RecordTurn(turncap.TurnRecord{
-		WorkspaceID:           w.slug,
-		AgentID:               agentID,
-		ActorUID:              actorUID,
-		ActorMattermostUserID: senderMM,
-		IsOwner:               false,
-		ChannelID:             w.channel,
-		TurnID:                turnID,
-		RunID:                 runID,
-		TaintClass:            taint,
-	})
+	return rec
 }
 
 func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
