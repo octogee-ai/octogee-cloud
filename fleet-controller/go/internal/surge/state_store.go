@@ -22,6 +22,10 @@ type PodStateStore struct {
 	Schema  string `json:"schema"`
 }
 
+func (s PodStateStore) Valid() bool {
+	return stateStoreIDRe.MatchString(s.StoreID) && stateStoreSchemaRe.MatchString(s.Schema)
+}
+
 func (c *SurgeRuntimeClient) ReadPodStateStore(ctx context.Context, pod SurgePod) (PodStateStore, error) {
 	if net.ParseIP(pod.PodIP) == nil || pod.UID == "" || !pod.Ready || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
 		return PodStateStore{}, errors.New("pod is not a ready gateway")
@@ -43,11 +47,19 @@ func (c *SurgeRuntimeClient) ReadPodStateStore(ctx context.Context, pod SurgePod
 		Status     string         `json:"status"`
 		StateStore *PodStateStore `json:"stateStore"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&health); err != nil {
+	const limit = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return PodStateStore{}, err
+	}
+	if len(body) > limit {
+		return PodStateStore{}, errors.New("oversized pod health response")
+	}
+	if err := json.Unmarshal(body, &health); err != nil {
 		return PodStateStore{}, err
 	}
 	if health.PodUID != pod.UID || health.Status != "ready" || health.StateStore == nil ||
-		!stateStoreIDRe.MatchString(health.StateStore.StoreID) || !stateStoreSchemaRe.MatchString(health.StateStore.Schema) {
+		!health.StateStore.Valid() {
 		return PodStateStore{}, errors.New("pod does not report its state store")
 	}
 	return *health.StateStore, nil

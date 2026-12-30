@@ -93,13 +93,18 @@ func (c *sharedStateCleanup) tick(ctx context.Context) error {
 		return err
 	}
 	var failures []error
+	blocked := make(map[string]bool)
 	// A committed drop outlives the gateway and its current routing.
 	for _, audit := range unfinished {
 		if err := c.settleAudit(ctx, audit); err != nil {
+			blocked[textField(nestedMap(audit, "target"), "gatewayId")] = true
 			failures = append(failures, fmt.Errorf("settle drop %s: %w", textField(audit, "id"), err))
 		}
 	}
 	for _, root := range roots {
+		if blocked[root.GatewayID] {
+			continue
+		}
 		if err := c.gateway(ctx, root); err != nil {
 			failures = append(failures, fmt.Errorf("%s state store cleanup: %w", root.GatewayID, err))
 		}
@@ -295,6 +300,7 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 		return nil
 	}
 	var schemas []sharedStateSchema
+	var serving sharedStateSchema
 	unreadable := 0
 	for _, ns := range owned {
 		s, err := readStateIdentity(ctx, conn, ns)
@@ -307,6 +313,9 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 			return err
 		}
 		if s != nil {
+			if s.Name == live.Schema && s.StoreID == live.StoreID {
+				serving = *s
+			}
 			schemas = append(schemas, *s)
 		}
 	}
@@ -326,7 +335,7 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	c.lastAttempt.Store(root.GatewayID, orphan.OID)
-	return c.drop(ctx, tx, root, owner, *orphan, pod, live)
+	return c.drop(ctx, tx, root, owner, *orphan, pod, serving)
 }
 
 func ownedStateNamespaces(ctx context.Context, q stateQuerier, owner string) ([]sharedStateSchema, error) {
@@ -364,6 +373,9 @@ func readStateIdentity(ctx context.Context, q stateQuerier, ns sharedStateSchema
 	}
 	if stores != 1 || primaries != 1 || store != "state" || role != "global" || agent != nil {
 		return nil, nil
+	}
+	if !(surge.PodStateStore{Schema: ns.Name, StoreID: ns.StoreID}).Valid() {
+		return nil, errStateIdentityUnreadable
 	}
 	return &ns, nil
 }
@@ -407,31 +419,23 @@ func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, s
 	return pick, others, nil
 }
 
-func (c *sharedStateCleanup) claim(ctx context.Context, tx pgx.Tx, owner string, target sharedStateSchema) (string, error) {
-	claimed := "octogee_cleanup_" + target.OID
-	if _, err := tx.Exec(ctx, "ALTER SCHEMA "+pgx.Identifier{target.Name}.Sanitize()+" RENAME TO "+pgx.Identifier{claimed}.Sanitize()); err != nil {
-		return "", err
+// Read both identities under write-conflicting locks until commit.
+func fenceStateStore(ctx context.Context, tx pgx.Tx, owner string, ns sharedStateSchema) error {
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+pgx.Identifier{ns.Name, "openclaw_schema_meta"}.Sanitize()+", "+pgx.Identifier{ns.Name, "schema_meta"}.Sanitize()+" IN SHARE MODE NOWAIT"); err != nil {
+		return err
 	}
 	var name, currentOwner string
-	if err := tx.QueryRow(ctx, "SELECT n.nspname::text, r.rolname::text FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.oid = $1::text::oid", target.OID).Scan(&name, &currentOwner); err != nil {
-		return "", err
+	if err := tx.QueryRow(ctx, "SELECT n.nspname::text, r.rolname::text FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.oid = $1::text::oid", ns.OID).Scan(&name, &currentOwner); err != nil {
+		return err
 	}
-	if name != claimed || currentOwner != owner {
-		return "", errors.New("state store identity changed before cleanup")
-	}
-	// The rename protects the schema name. Fence writers before reading
-	// metadata and counting pending work in fresh statement snapshots.
-	if _, err := tx.Exec(ctx, "LOCK TABLE "+pgx.Identifier{claimed, "openclaw_schema_meta"}.Sanitize()+", "+pgx.Identifier{claimed, "schema_meta"}.Sanitize()+" IN SHARE MODE NOWAIT"); err != nil {
-		return "", err
-	}
-	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: target.OID, Name: claimed})
+	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: ns.OID, Name: ns.Name})
 	if err != nil {
-		return "", err
+		return err
 	}
-	if current == nil || current.StoreID != target.StoreID || current.CreatedAt != target.CreatedAt {
-		return "", errors.New("state store identity changed before cleanup")
+	if name != ns.Name || currentOwner != owner || current == nil || *current != ns {
+		return errors.New("state store identity changed before cleanup")
 	}
-	return claimed, nil
+	return nil
 }
 
 func (c *sharedStateCleanup) assertOrphan(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, target sharedStateSchema) error {
@@ -453,12 +457,18 @@ func (c *sharedStateCleanup) assertOrphan(ctx context.Context, tx *platformstate
 	return err
 }
 
-func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platformstate.GatewayRoot, owner string, target sharedStateSchema, pod surge.SurgePod, live surge.PodStateStore) error {
+func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platformstate.GatewayRoot, owner string, target sharedStateSchema, pod surge.SurgePod, serving sharedStateSchema) error {
 	if err := lockGatewayStores(ctx, tx, root.GatewayID); err != nil {
 		return err
 	}
-	claimed, err := c.claim(ctx, tx, owner, target)
-	if err != nil {
+	live := surge.PodStateStore{Schema: serving.Name, StoreID: serving.StoreID}
+	claimed := "octogee_cleanup_" + target.OID
+	if _, err := tx.Exec(ctx, "ALTER SCHEMA "+pgx.Identifier{target.Name}.Sanitize()+" RENAME TO "+pgx.Identifier{claimed}.Sanitize()); err != nil {
+		return err
+	}
+	candidate := target
+	candidate.Name = claimed
+	if err := fenceStateStore(ctx, tx, owner, candidate); err != nil {
 		return err
 	}
 	lost := map[string]any{}
@@ -502,7 +512,7 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		return err
 	}
 	committing, committed := false, false
-	err = c.store.HoldSharedGateway(ctx, root.GatewayID, func(held *platformstate.Store) error {
+	err := c.store.HoldSharedGateway(ctx, root.GatewayID, func(held *platformstate.Store) error {
 		if err := c.assertOrphan(ctx, held, root, target); err != nil {
 			return err
 		}
@@ -511,6 +521,9 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		defer cancel()
 		if !c.confirm(probe, root.GatewayID, pod, live) {
 			return errors.New("gateway observation changed before cleanup commit")
+		}
+		if err := fenceStateStore(probe, tx, owner, serving); err != nil {
+			return err
 		}
 		committing = true
 		err := tx.Commit(ctx)

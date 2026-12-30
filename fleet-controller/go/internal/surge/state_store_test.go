@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +15,10 @@ func TestReadPodStateStore(t *testing.T) {
 		body string
 		ok   bool
 	}{
+		"trailing data":  {http.StatusOK, valid + "!", false},
+		"two objects":    {http.StatusOK, valid + valid, false},
+		"maximum":        {http.StatusOK, valid + strings.Repeat(" ", (64<<10)-len(valid)), true},
+		"oversized":      {http.StatusOK, valid + strings.Repeat(" ", (64<<10)-len(valid)+1), false},
 		"reported":       {http.StatusOK, valid, true},
 		"other pod":      {http.StatusOK, `{"status":"ready","podUid":"pod-2","stateStore":{"storeId":"11111111-2222-3333-4444-555555555555","schema":"octogee_state_0123"}}`, false},
 		"not ready":      {http.StatusOK, `{"status":"starting","podUid":"pod-1","stateStore":{"storeId":"11111111-2222-3333-4444-555555555555","schema":"octogee_state_0123"}}`, false},

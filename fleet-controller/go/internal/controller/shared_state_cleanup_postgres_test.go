@@ -396,7 +396,7 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	})
 	t.Run("only the orphan goes", func(t *testing.T) {
 		reset()
-		waited := make(chan error, 3)
+		var waited []error
 		tracer.before = once("COMMIT", func() {
 			for _, q := range []string{
 				"UPDATE " + tables + "gateways SET updated_at = updated_at + 1 " + byID,
@@ -407,16 +407,9 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 					_, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '50ms'; "+q)
 					return err
 				})
-				waited <- err
+				waited = append(waited, err)
 			}
 		})
-		defer func() {
-			for range 3 {
-				if err := <-waited; platformstate.SQLState(err) != "55P03" {
-					t.Errorf("a writer passed the fence: %v", err)
-				}
-			}
-		}()
 		confirming = func() {
 			err := pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
 				_, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '50ms'; ALTER SCHEMA "+orphanA+" RENAME TO state_cleanup_moved_"+suffix+"; ALTER SCHEMA "+liveA+" RENAME TO "+orphanA)
@@ -432,6 +425,14 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		defer cancel()
 		tracer.after = once("COMMIT", cancel)
 		check(c.gateway(interrupted, *root))
+		if len(waited) != 3 {
+			t.Fatalf("commit hook saw %d writers", len(waited))
+		}
+		for _, err := range waited {
+			if platformstate.SQLState(err) != "55P03" {
+				t.Errorf("a writer passed the fence: %v", err)
+			}
+		}
 		reset()
 		expect("cleanup", orphanA)
 		check(tick())
@@ -564,12 +565,45 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 			check(err)
 		})
 	}
+	t.Run("live identity changes after discovery", func(t *testing.T) {
+		reset()
+		c.setCleanPod(gatewayC, "")
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		ns, _ := makeStore(gatewayC, "changed", "state", old-50, false)
+		defer admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+ns+" CASCADE")
+		query := "UPDATE " + liveC + ".openclaw_schema_meta SET store_id=$1"
+		tracer.after = once("SELECT PG_ADVISORY_XACT_LOCK", func() {
+			_, err := admin.Exec(ctx, query, anchoredStoreA)
+			check(err)
+		})
+		if err := c.gateway(ctx, *root); err == nil || !present()[ns] {
+			t.Errorf("cleanup accepted a stale live identity: %v", err)
+		}
+		_, err = admin.Exec(ctx, query, liveStoreC)
+		check(err)
+	})
+	t.Run("empty identity", func(t *testing.T) {
+		reset()
+		c.setCleanPod(gatewayC, "")
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		ns, _ := makeStore(gatewayC, "empty", "state", old-50, false)
+		defer admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+ns+" CASCADE")
+		_, err = admin.Exec(ctx, "UPDATE "+ns+".openclaw_schema_meta SET store_id=''")
+		check(err)
+		check(c.gateway(ctx, *root))
+		if !present()[ns] {
+			t.Error("schema without an identity was removed")
+		}
+	})
 	t.Run("surge after audit creation", func(t *testing.T) {
 		reset()
 		c.setCleanPod(gatewayC, "")
 		root, err := db.Gateways.GetRoot(ctx, gatewayC)
 		check(err)
 		ns, _ := makeStore(gatewayC, "surge", "state", old-30, false)
+		defer admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+ns+" CASCADE")
 		before := audits()
 		list := c.pods
 		defer func() { c.pods = list }()
@@ -581,6 +615,40 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		}
 		if err := c.gateway(ctx, *root); err == nil || !present()[ns] || settled("in-progress") != 0 {
 			t.Errorf("cleanup committed or left an open audit during a surge: %v", err)
+		}
+	})
+	t.Run("unsettled drop blocks retry", func(t *testing.T) {
+		reset()
+		delete(pods, gatewayB)
+		ns, _ := makeStore(gatewayC, "retry", "state", old-70, false)
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		c.setCleanPod(gatewayC, "")
+		tx, err := pool.Begin(ctx)
+		check(err)
+		_, err = tx.Exec(ctx, "LOCK TABLE "+tables+"agent_stores IN ROW EXCLUSIVE MODE")
+		check(err)
+		if err := c.gateway(ctx, *root); err == nil {
+			t.Error("expected platform contention")
+		}
+		check(tx.Rollback(ctx))
+		tag, err := pool.Exec(ctx, "UPDATE "+tables+"operation_audits SET status='in-progress',completed_at=NULL,outcome=NULL WHERE mutation->>'schema'=$1", ns)
+		check(err)
+		if tag.RowsAffected() != 1 {
+			t.Fatal("missing interrupted audit")
+		}
+		before := audits()
+		connect := c.connect
+		c.connect = func(context.Context, string) (*pgx.Conn, error) {
+			c.connect = connect
+			return nil, errors.New("temporary outage")
+		}
+		if err := c.tick(ctx); err == nil || !present()[ns] || audits() != before {
+			t.Errorf("unsettled attempt was retried: %v", err)
+		}
+		check(c.tick(ctx))
+		if present()[ns] || settled("in-progress") != 0 {
+			t.Error("settled attempt did not retry")
 		}
 	})
 	if ddl.State != "" {
