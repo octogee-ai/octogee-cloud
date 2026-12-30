@@ -71,20 +71,33 @@ func (h home) missing(names ...string) {
 	}
 }
 
-var buildSupervisorOnce = sync.OnceValues(func() (string, error) {
-	dir, err := os.MkdirTemp("", "octogee-supervisor-test-")
-	if err != nil {
-		return "", err
+var (
+	supervisorBuildDir  string
+	buildSupervisorOnce = sync.OnceValues(func() (string, error) {
+		dir, err := os.MkdirTemp("", "octogee-supervisor-test-")
+		if err != nil {
+			return "", err
+		}
+		bin := filepath.Join(dir, "octogee-supervisor")
+		cmd := exec.Command("go", "build", "-o", bin, ".")
+		cmd.Dir = scripttest.Path("gateway-supervisor", "go")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			_ = os.RemoveAll(dir)
+			return "", &buildError{msg: string(out), err: err}
+		}
+		supervisorBuildDir = dir
+		return bin, nil
+	})
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if supervisorBuildDir != "" {
+		_ = os.RemoveAll(supervisorBuildDir)
 	}
-	bin := filepath.Join(dir, "octogee-supervisor")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
-	cmd.Dir = scripttest.Path("gateway-supervisor", "go")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", &buildError{msg: string(out), err: err}
-	}
-	return bin, nil
-})
+	os.Exit(code)
+}
 
 type buildError struct {
 	msg string

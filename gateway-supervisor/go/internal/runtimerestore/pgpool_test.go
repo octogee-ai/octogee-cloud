@@ -1,6 +1,7 @@
 package runtimerestore
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -179,10 +181,90 @@ func TestReadSQLiteAnchorNativeMatchesCreatedAnchorsWithoutNode(t *testing.T) {
 	if _, handledInvalid, err := readSQLiteAnchorNative(invalidPath); !handledInvalid || err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
 		t.Fatalf("expected invalid anchor error natively: handled=%v err=%v", handledInvalid, err)
 	}
-	if err := os.WriteFile(invalidPath+"-wal", []byte("force-fallback"), 0o600); err != nil {
+	if err := os.WriteFile(anchorPath+"-wal", []byte("wal-frame"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Remove(invalidPath + "-wal")
+	if _, handledWAL, err := readSQLiteAnchorNative(anchorPath); handledWAL || err != nil {
+		t.Fatalf("expected non-empty WAL sidecar to defer to sqlite3 fallback: handled=%v err=%v", handledWAL, err)
+	}
+	_ = os.Remove(anchorPath + "-wal")
+
+	holdUncheckpointedWAL := func(dbPath, insertValues string) func() {
+		execTestSQLite(t, dbPath, "PRAGMA journal_mode = WAL; CREATE TABLE openclaw_engine_anchor (store_id TEXT, engine TEXT, schema TEXT);")
+		holder := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath)
+		stdin, err := holder.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := holder.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Start(); err != nil {
+			t.Fatal(err)
+		}
+		script := "PRAGMA wal_autocheckpoint = 0;\n" +
+			"INSERT INTO openclaw_engine_anchor VALUES (" + insertValues + ");\n" +
+			"BEGIN;\n" +
+			"SELECT count(*) FROM openclaw_engine_anchor;\n" +
+			"SELECT 'WAL_HELD';\n"
+		if _, err := io.WriteString(stdin, script); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(stdout)
+		ready := make(chan bool, 1)
+		go func() {
+			for scanner.Scan() {
+				if strings.Contains(scanner.Text(), "WAL_HELD") {
+					ready <- true
+					return
+				}
+			}
+			ready <- false
+		}()
+		select {
+		case ok := <-ready:
+			if !ok {
+				t.Fatal("WAL holder exited early")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for WAL holder")
+		}
+		info, err := os.Stat(dbPath + "-wal")
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty uncheckpointed -wal for %s: info=%v err=%v", dbPath, info, err)
+		}
+		if _, handled, err := readSQLiteAnchorNative(dbPath); handled || err != nil {
+			t.Fatalf("expected live non-empty -wal to defer native reader: handled=%v err=%v", handled, err)
+		}
+		return func() {
+			_, _ = io.WriteString(stdin, "COMMIT;\n.quit\n")
+			_ = stdin.Close()
+			_ = holder.Wait()
+		}
+	}
+
+	liveValidPath := filepath.Join(dir, "live-valid-wal.sqlite")
+	releaseValid := holdUncheckpointedWAL(liveValidPath, fmt.Sprintf("'%s', 'postgres', '%s'", want.StoreID, want.Schema))
+	defer releaseValid()
+	gotLiveValid, err := ops.ReadPostgresAgentAnchor(context.Background(), liveValidPath)
+	if err != nil || gotLiveValid == nil || *gotLiveValid != want {
+		t.Fatalf("expected valid uncheckpointed WAL anchor via fallback, got=%+v err=%v", gotLiveValid, err)
+	}
+
+	liveInvalidPath := filepath.Join(dir, "live-invalid-wal.sqlite")
+	releaseInvalid := holdUncheckpointedWAL(liveInvalidPath, "'not-a-uuid', 'postgres', 'octogee_x'")
+	defer releaseInvalid()
+	if _, err := ops.ReadPostgresAgentAnchor(context.Background(), liveInvalidPath); err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
+		t.Fatalf("expected invalid uncheckpointed WAL anchor error, got %v", err)
+	}
+
+	liveBlobPath := filepath.Join(dir, "live-blob-wal.sqlite")
+	releaseBlob := holdUncheckpointedWAL(liveBlobPath, fmt.Sprintf("CAST('%s' AS BLOB), 'postgres', '%s'", want.StoreID, want.Schema))
+	defer releaseBlob()
+	if _, err := ops.ReadPostgresAgentAnchor(context.Background(), liveBlobPath); err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
+		t.Fatalf("expected BLOB store_id in fallback anchor reader to fail, got %v", err)
+	}
 }
 
 func writePGMsg(w io.Writer, msgType byte, body []byte) error {

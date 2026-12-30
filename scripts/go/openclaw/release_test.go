@@ -393,19 +393,20 @@ func TestStagesOnlyTheReleaseThePinNames(t *testing.T) {
 		change  func(object, map[string]string)
 		reason  string
 	}{
-		"replaced asset":       {"bun-aot", func(_ object, served map[string]string) { served["openclaw"] = "tampered" }, "but the pin requires"},
-		"missing asset":        {"bun-aot", func(_ object, served map[string]string) { delete(served, "aot") }, "returned 404"},
-		"short digest":         {"bun-aot", func(pin object, _ map[string]string) { pin["openclawSha256"] = "abc" }, "no full sha256"},
-		"name of another":      {"bun-aot", func(pin object, _ map[string]string) { pin["openclawObject"] = "openclaw-00000000.tgz" }, "does not match its object name"},
-		"no repository":        {"bun-aot", func(pin object, _ map[string]string) { delete(pin, "releaseRepository") }, "no release repository"},
-		"no native object":     {"bun-aot", func(pin object, _ map[string]string) { delete(pin, "aotSha256") }, "no full sha256"},
-		"retired node runtime": {"node", unchanged, "Unsupported OpenClaw runtime mode"},
-		"unknown runtime":      {"deno", unchanged, "Unsupported OpenClaw runtime mode"},
+		"replaced asset":        {"bun-aot", func(_ object, served map[string]string) { served["openclaw"] = "tampered" }, "but the pin requires"},
+		"replaced native asset": {"bun-aot", func(_ object, served map[string]string) { served["aot"] = "tampered" }, "but the pin requires"},
+		"missing asset":         {"bun-aot", func(_ object, served map[string]string) { delete(served, "aot") }, "returned 404"},
+		"short digest":          {"bun-aot", func(pin object, _ map[string]string) { pin["openclawSha256"] = "abc" }, "no full sha256"},
+		"name of another":       {"bun-aot", func(pin object, _ map[string]string) { pin["openclawObject"] = "openclaw-00000000.tgz" }, "does not match its object name"},
+		"no repository":         {"bun-aot", func(pin object, _ map[string]string) { delete(pin, "releaseRepository") }, "no release repository"},
+		"no native object":      {"bun-aot", func(pin object, _ map[string]string) { delete(pin, "aotSha256") }, "no full sha256"},
+		"retired node runtime":  {"node", unchanged, "Unsupported OpenClaw runtime mode"},
+		"unknown runtime":       {"deno", unchanged, "Unsupported OpenClaw runtime mode"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, out := stage(test.runtime, test.change)
 			result.Refused(t, test.reason)
-			if name == "replaced asset" && exists(filepath.Join(out, files["openclaw"])) {
+			if exists(filepath.Join(out, files["aot"])) || name == "replaced asset" && exists(filepath.Join(out, files["openclaw"])) {
 				t.Error("an unproven archive was staged")
 			}
 		})

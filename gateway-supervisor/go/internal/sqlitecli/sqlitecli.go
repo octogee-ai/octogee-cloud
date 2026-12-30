@@ -31,7 +31,33 @@ type Options struct {
 }
 
 func TextLiteral(s string) string {
-	return fmt.Sprintf("CAST(X'%x' AS TEXT)", []byte(s))
+	if !strings.ContainsAny(s, "\x00\r\n") {
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		var ctrl string
+		switch s[i] {
+		case 0:
+			ctrl = "char(0)"
+		case '\n':
+			ctrl = "char(10)"
+		case '\r':
+			ctrl = "char(13)"
+		default:
+			continue
+		}
+		if i > start {
+			parts = append(parts, "'"+strings.ReplaceAll(s[start:i], "'", "''")+"'")
+		}
+		parts = append(parts, ctrl)
+		start = i + 1
+	}
+	if start < len(s) {
+		parts = append(parts, "'"+strings.ReplaceAll(s[start:], "'", "''")+"'")
+	}
+	return "(" + strings.Join(parts, " || ") + ")"
 }
 
 func QuoteIdentifier(ident string) string {
@@ -97,36 +123,26 @@ func fileURI(absPath, mode string) string {
 	}).String()
 }
 
-func isWALHeaderWithoutShm(absPath string) (noShm bool, noWal bool) {
+func isWALHeaderWithoutShm(absPath string) bool {
 	if _, err := os.Stat(absPath + "-shm"); err == nil {
-		return false, false
+		return false
 	}
-	_, walErr := os.Stat(absPath + "-wal")
 	f, err := os.Open(absPath)
 	if err != nil {
-		return false, false
+		return false
 	}
 	defer func() { _ = f.Close() }()
 	var hdr [20]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return false, false
+		return false
 	}
 	if !bytes.Equal(hdr[:16], sqliteMagicHeader) {
-		return false, false
+		return false
 	}
 	if hdr[18] != 2 && hdr[19] != 2 {
-		return false, false
+		return false
 	}
-	return true, errors.Is(walErr, os.ErrNotExist)
-}
-
-func cleanupTransientReadOnlySidecars(absPath string, cleanWal bool) {
-	_ = os.Remove(absPath + "-shm")
-	if cleanWal {
-		if info, err := os.Stat(absPath + "-wal"); err == nil && info.Size() == 0 {
-			_ = os.Remove(absPath + "-wal")
-		}
-	}
+	return true
 }
 
 func busyTimeout(opts Options) int {
@@ -144,6 +160,9 @@ func runRaw(ctx context.Context, bin string, env []string, args []string, stdin 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = err.Error()
@@ -198,8 +217,7 @@ func runWithMode(ctx context.Context, dbPath string, jsonMode bool, sqlBody stri
 		if err == nil {
 			return out, nil
 		}
-		if noShm, noWal := isWALHeaderWithoutShm(absPath); noShm {
-			defer cleanupTransientReadOnlySidecars(absPath, noWal)
+		if isWALHeaderWithoutShm(absPath) {
 			return runRaw(ctx, bin, env, buildArgs("rw"), buildInput(true))
 		}
 		return nil, err
@@ -273,8 +291,7 @@ func Backup(ctx context.Context, sourcePath, targetPath string, busyTimeoutMs in
 	argsRO := []string{"-bail", "-batch", "-init", "/dev/null", "--", fileURI(absSource, "ro")}
 	if _, err := runRaw(ctx, bin, env, argsRO, stdin); err == nil {
 		return nil
-	} else if noShm, noWal := isWALHeaderWithoutShm(absSource); noShm {
-		defer cleanupTransientReadOnlySidecars(absSource, noWal)
+	} else if isWALHeaderWithoutShm(absSource) {
 		argsRW := []string{"-bail", "-batch", "-init", "/dev/null", "--", fileURI(absSource, "rw")}
 		_, rwErr := runRaw(ctx, bin, env, argsRW, stdin)
 		return rwErr

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -170,7 +171,7 @@ func openClawProxyOrigin(lookup func(string) string) (string, error) {
 		return "", errors.New(errMsg)
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" {
 		return "", errors.New(errMsg)
 	}
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") ||
@@ -180,7 +181,50 @@ func openClawProxyOrigin(lookup func(string) string) (string, error) {
 		parsed.Fragment != "" {
 		return "", errors.New(errMsg)
 	}
-	return parsed.Scheme + "://" + parsed.Host, nil
+	var hostPart, portPart string
+	if strings.HasPrefix(parsed.Host, "[") {
+		end := strings.IndexByte(parsed.Host, ']')
+		if end <= 1 || strings.Contains(parsed.Host[:end], "%") {
+			return "", errors.New(errMsg)
+		}
+		hostPart = strings.ToLower(parsed.Host[:end+1])
+		rest := parsed.Host[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", errors.New(errMsg)
+			}
+			portPart = rest[1:]
+		}
+	} else {
+		if strings.Count(parsed.Host, ":") > 1 {
+			return "", errors.New(errMsg)
+		}
+		h, p, hasColon := strings.Cut(parsed.Host, ":")
+		if h == "" {
+			return "", errors.New(errMsg)
+		}
+		hostPart = strings.ToLower(h)
+		if hasColon {
+			portPart = p
+		}
+	}
+	if portPart != "" {
+		for i := 0; i < len(portPart); i++ {
+			if portPart[i] < '0' || portPart[i] > '9' {
+				return "", errors.New(errMsg)
+			}
+		}
+		portNum, err := strconv.Atoi(portPart)
+		if err != nil || portNum < 0 || portNum > 65535 {
+			return "", errors.New(errMsg)
+		}
+		isDefault := (parsed.Scheme == "http" && portNum == 80) ||
+			(parsed.Scheme == "https" && portNum == 443)
+		if !isDefault {
+			hostPart += ":" + strconv.Itoa(portNum)
+		}
+	}
+	return parsed.Scheme + "://" + hostPart, nil
 }
 
 func openClawIdentityScopes(ownerUID string) map[string]any {

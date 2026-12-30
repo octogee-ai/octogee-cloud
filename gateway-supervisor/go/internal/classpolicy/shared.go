@@ -34,10 +34,9 @@ const (
 )
 
 var (
-	userAgentLaneRe = regexp.MustCompile(`^octogee-[a-z0-9]+(?:-[a-z0-9]+)*-coach$`)
-	safeAgentIDRe   = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
-	mattermostIDRe  = regexp.MustCompile(`^[a-z0-9]{26}$`)
-	digitsOnlyRe    = regexp.MustCompile(`^\d+$`)
+	safeAgentIDRe  = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+	mattermostIDRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
+	digitsOnlyRe   = regexp.MustCompile(`^\d+$`)
 
 	userApprovedPlugins = []string{
 		"mattermost",
@@ -920,8 +919,12 @@ func scrubAgentOauthProfiles(ctx context.Context, agentDir, agentID string, look
 
 	profiles := canonicalAgentAuthProfiles(agentID, lookup)
 	if sysconfig.JSONEqual(store["profiles"], profiles) {
-		_ = os.Chmod(agentDir, 0o700)
-		_ = os.Chmod(dbPath, 0o600)
+		if err := os.Chmod(agentDir, 0o700); err != nil {
+			return false, err
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	store["profiles"] = profiles
@@ -1152,12 +1155,17 @@ func mutateSQLiteSessionStore(ctx context.Context, dbPath string, lookup func(st
 	return true, nil
 }
 
-func removeFileIfPresent(target string) bool {
-	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
-		return false
+func removeFileIfPresent(target string) (bool, error) {
+	if _, err := os.Lstat(target); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
-	_ = os.RemoveAll(target)
-	return true
+	if err := os.RemoveAll(target); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func scrubUserOauthDisk(
@@ -1173,8 +1181,15 @@ func scrubUserOauthDisk(
 		homeDir = "/home/node"
 	}
 	nativeCred := filepath.Join(homeDir, ".claude", ".credentials.json")
-	nativeRemoved := removeFileIfPresent(nativeCred)
-	if removeFileIfPresent(nativeCred + ".tmp") {
+	nativeRemoved, err := removeFileIfPresent(nativeCred)
+	if err != nil {
+		return err
+	}
+	tmpRemoved, err := removeFileIfPresent(nativeCred + ".tmp")
+	if err != nil {
+		return err
+	}
+	if tmpRemoved {
 		nativeRemoved = true
 	}
 
@@ -1192,11 +1207,18 @@ func scrubUserOauthDisk(
 		authJSON := filepath.Join(agentDir, "codex-home", "auth.json")
 		authRemoved := false
 		for _, candidate := range []string{authJSON, authJSON + ".tmp", authJSON + ".promote.tmp"} {
-			if removeFileIfPresent(candidate) {
+			removed, err := removeFileIfPresent(candidate)
+			if err != nil {
+				return err
+			}
+			if removed {
 				authRemoved = true
 			}
 		}
-		stagingRemoved := removeFileIfPresent(filepath.Join(agentDir, "codex-home.staging"))
+		stagingRemoved, err := removeFileIfPresent(filepath.Join(agentDir, "codex-home.staging"))
+		if err != nil {
+			return err
+		}
 
 		profilesScrubbed, err := scrubAgentOauthProfiles(ctx, agentDir, agentID, lookup)
 		if err != nil {
@@ -1380,15 +1402,12 @@ func projectMattermostAccounts(config map[string]any, platformOwned bool) {
 	}
 }
 
-func userAgentLane(agentID any) string {
+func userAgentLane(agentID any) identity.AgentKind {
 	s, ok := agentID.(string)
-	if !ok || !userAgentLaneRe.MatchString(s) {
-		return "unknown"
+	if !ok {
+		return identity.AgentKindUnknown
 	}
-	if strings.Contains(s, "-proj-") {
-		return "project"
-	}
-	return "coach"
+	return identity.ParseAgentID(s).Kind
 }
 
 func projectUserAgentTools(entry map[string]any, agentID any) {
@@ -1399,11 +1418,11 @@ func projectUserAgentTools(entry map[string]any, agentID any) {
 
 	lane := userAgentLane(agentID)
 	switch lane {
-	case "coach":
+	case identity.AgentKindCoach:
 		delete(tools, "profile")
 		tools["allow"] = toAnySlice(sharedCoachAllowedToolsList())
 		tools["deny"] = addTools(removeTools(tools["deny"], sysconfig.UserStructuredAvailableTools()), sysconfig.UserCodeDeniedTools())
-	case "project":
+	case identity.AgentKindProject:
 		delete(tools, "profile")
 		tools["allow"] = toAnySlice(sysconfig.ProjectAgentAllowedTools())
 		tools["deny"] = toAnySlice(sysconfig.ProjectAgentDeniedTools())
@@ -1413,7 +1432,7 @@ func projectUserAgentTools(entry map[string]any, agentID any) {
 		tools["deny"] = addTools(tools["deny"], sysconfig.UserCodeDeniedTools())
 	}
 	delete(tools, "alsoAllow")
-	if idStr, ok := agentID.(string); ok && strings.Contains(idStr, "-proj-") {
+	if lane == identity.AgentKindProject {
 		tools["toolsBySender"] = map[string]any{
 			"*": map[string]any{"deny": toAnySlice(sysconfig.ProductivityToolNames())},
 		}

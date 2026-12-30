@@ -19,7 +19,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-const webhookDestinationReason = "webhook-destination"
+const (
+	webhookDestinationReason     = "webhook-destination"
+	systemDreamingDeclarationKey = "memory-core:memory-dreaming-promotion"
+)
 
 var (
 	userAgentIDRe       = regexp.MustCompile(`^octogee-[a-z0-9-]+(?:-proj-[a-z0-9-]+)?-coach$`)
@@ -121,13 +124,15 @@ type Result struct {
 }
 
 type cronDBRow struct {
-	StoreKey     string  `json:"store_key"`
-	JobID        string  `json:"job_id"`
-	OwnerAgentID *string `json:"owner_agent_id"`
-	AgentID      *string `json:"agent_id"`
-	PayloadKind  string  `json:"payload_kind"`
-	JobJSON      string  `json:"job_json"`
-	UpdatedAt    any     `json:"updated_at"`
+	StoreKey       string  `json:"store_key"`
+	JobID          string  `json:"job_id"`
+	DeclarationKey *string `json:"declaration_key"`
+	OwnerAgentID   *string `json:"owner_agent_id"`
+	AgentID        *string `json:"agent_id"`
+	PayloadKind    string  `json:"payload_kind"`
+	JobJSON        string  `json:"job_json"`
+	UpdatedAt      any     `json:"updated_at"`
+	UpdatedAtSQL   string  `json:"updated_at_sql"`
 }
 
 type quarantinedRow struct {
@@ -309,6 +314,67 @@ func jsonNumberIsOne(v any) bool {
 	default:
 		return false
 	}
+}
+
+func isSupportedSystemDeclaration(row cronDBRow) bool {
+	if row.DeclarationKey == nil || *row.DeclarationKey != systemDreamingDeclarationKey ||
+		row.AgentID != nil || row.OwnerAgentID != nil {
+		return false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(row.JobJSON), &parsed); err != nil {
+		return false
+	}
+	job := objectValue(parsed)
+	if job == nil {
+		return false
+	}
+	jobIDVal, hasID := job["id"].(string)
+	if !hasID || jobIDVal != row.JobID {
+		return false
+	}
+	if decl, _ := job["declarationKey"].(string); decl != systemDreamingDeclarationKey {
+		return false
+	}
+	if recordValue(job, "agentId") != nil {
+		return false
+	}
+	owner := objectValue(job["owner"])
+	if recordValue(owner, "agentId") != nil {
+		return false
+	}
+	payload := objectValue(job["payload"])
+	payloadKindVal, hasPK := recordValue(payload, "kind").(string)
+	if !hasPK || payloadKindVal != row.PayloadKind || hostExecPayloads[row.PayloadKind] {
+		return false
+	}
+	schedule := objectValue(job["schedule"])
+	if sk, ok := recordValue(schedule, "kind").(string); ok && hostExecSchedules[sk] {
+		return false
+	}
+	trigger := objectValue(job["trigger"])
+	if recordValue(trigger, "script") != nil {
+		return false
+	}
+	if allowUnsafe := recordValue(payload, "allowUnsafeExternalContent"); allowUnsafe != nil {
+		if b, ok := allowUnsafe.(bool); !ok || b {
+			return false
+		}
+	}
+	delivery := objectValue(job["delivery"])
+	failureDelivery := objectValue(recordValue(delivery, "failureDestination"))
+	failureAlert := objectValue(job["failureAlert"])
+	hasCompletion := false
+	if delivery != nil {
+		_, hasCompletion = delivery["completionDestination"]
+	}
+	if recordValue(delivery, "mode") == "webhook" ||
+		recordValue(failureDelivery, "mode") == "webhook" ||
+		recordValue(failureAlert, "mode") == "webhook" ||
+		hasCompletion {
+		return false
+	}
+	return true
 }
 
 func evaluateRow(row cronDBRow, bindings map[string]string, allowedTools map[string]bool) (string, any, any) {
@@ -614,10 +680,16 @@ func Quarantine(ctx context.Context, lookup func(string) string, logFn func(stri
 	bindings := configuredAgentAccounts(config)
 	allowedTools := buildSafeScheduledToolsSet()
 
+	selectCols := append([]string(nil), requiredCronColumns...)
+	if slices.Contains(cols, "declaration_key") {
+		selectCols = append(selectCols, "declaration_key")
+	}
+	selectCols = append(selectCols, "quote(updated_at) AS updated_at_sql")
+
 	rows, err := sqlitecli.QueryJSON[cronDBRow](
 		ctx,
 		databasePath,
-		"SELECT "+strings.Join(requiredCronColumns, ", ")+" FROM cron_jobs",
+		"SELECT "+strings.Join(selectCols, ", ")+" FROM cron_jobs",
 		qOpts,
 	)
 	if err != nil {
@@ -626,6 +698,9 @@ func Quarantine(ctx context.Context, lookup func(string) string, logFn func(stri
 
 	var quarantined []quarantinedRow
 	for _, row := range rows {
+		if isSupportedSystemDeclaration(row) {
+			continue
+		}
 		reason, schedKind, trigScript := evaluateRow(row, bindings, allowedTools)
 		if reason != "" {
 			quarantined = append(quarantined, quarantinedRow{
@@ -655,17 +730,23 @@ func Quarantine(ctx context.Context, lookup func(string) string, logFn func(stri
 	for _, row := range quarantined {
 		sk := sqlitecli.TextLiteral(row.StoreKey)
 		jid := sqlitecli.TextLiteral(row.JobID)
+		jjson := sqlitecli.TextLiteral(row.JobJSON)
+		uat := row.UpdatedAtSQL
+		if uat == "" {
+			uat = "NULL"
+		}
+		matchCond := "store_key = " + sk + " AND job_id = " + jid + " AND job_json = " + jjson + " AND updated_at IS " + uat
 		if hasScratch {
 			tx.WriteString("DELETE FROM cron_job_scratch WHERE store_key = ")
 			tx.WriteString(sk)
 			tx.WriteString(" AND job_id = ")
 			tx.WriteString(jid)
-			tx.WriteString(";\n")
+			tx.WriteString(" AND EXISTS (SELECT 1 FROM cron_jobs WHERE ")
+			tx.WriteString(matchCond)
+			tx.WriteString(");\n")
 		}
-		tx.WriteString("DELETE FROM cron_jobs WHERE store_key = ")
-		tx.WriteString(sk)
-		tx.WriteString(" AND job_id = ")
-		tx.WriteString(jid)
+		tx.WriteString("DELETE FROM cron_jobs WHERE ")
+		tx.WriteString(matchCond)
 		tx.WriteString(";\n")
 	}
 	tx.WriteString("COMMIT;")

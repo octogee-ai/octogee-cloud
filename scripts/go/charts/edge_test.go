@@ -154,9 +154,9 @@ func TestBalloonWarmsTheRuntimeItsImageHas(t *testing.T) {
 		ok       bool
 		output   string
 	}{
-		"compiled": {[]string{"/opt/openclaw-aot"}, true, "warmed"},
-		"node":     {[]string{"/usr/local/lib/node_modules/openclaw"}, false, "unexpected Node OpenClaw runtime root"},
-		"both":     {[]string{"/opt/openclaw-aot", "/usr/local/lib/node_modules/openclaw"}, false, "unexpected Node OpenClaw runtime root"},
+		"compiled": {[]string{"/opt/openclaw-aot"}, true, "warmed 12 roots"},
+		"node":     {[]string{"/usr/local/lib/node_modules/openclaw"}, false, "is missing from the image"},
+		"both":     {[]string{"/opt/openclaw-aot", "/usr/local/lib/node_modules/openclaw"}, true, "warmed 12 roots"},
 		"none":     {nil, false, "is missing from the image"},
 	} {
 		root := t.TempDir()

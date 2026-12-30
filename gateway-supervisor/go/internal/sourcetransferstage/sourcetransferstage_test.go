@@ -393,3 +393,55 @@ INSERT INTO openclaw_engine_anchor VALUES ('11111111-1111-4111-8111-111111111111
 		t.Fatalf("expected postgres anchor refusal without node, got %v", err)
 	}
 }
+
+type markerExpiredContext struct {
+	context.Context
+	marker string
+}
+
+func (c markerExpiredContext) Done() <-chan struct{} { return nil }
+
+func (c markerExpiredContext) Err() error {
+	if _, err := os.Stat(c.marker); err == nil {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func TestCodexSnapshotExportHonorsContextCancellationDuringHashing(t *testing.T) {
+	dir := canonicalTempDir(t)
+	source := filepath.Join(dir, "goals_1.sqlite")
+	cmd := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", source,
+		"CREATE TABLE data (blob BLOB); INSERT INTO data VALUES (randomblob(262144));",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed codex sqlite: %v %s", err, out)
+	}
+
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "quick-check-done")
+	shimPath := filepath.Join(binDir, "sqlite3")
+	shim := "#!/bin/sh\n" +
+		"sql=$(cat)\n" +
+		"printf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n" +
+		"status=$?\n" +
+		"case \"$sql\" in\n" +
+		"  *\"quick_check\"*)\n" +
+		"    touch \"" + marker + "\"\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exit $status\n"
+	if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	ctx := markerExpiredContext{Context: context.Background(), marker: marker}
+	_, err := defaultExportCodexSnapshot(ctx, source, "", codexMaxBytes)
+	if err == nil || !strings.Contains(err.Error(), "optional database time budget exhausted") {
+		t.Fatalf("expected exhausted time budget error after cancellation, got %v", err)
+	}
+}

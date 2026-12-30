@@ -271,3 +271,106 @@ func TestSchedulesMayUseTheToolsTheirAgentHas(t *testing.T) {
 		t.Errorf("%d of %d tools are refused: %s", inserted-left, inserted, h.read(quarantineFile))
 	}
 }
+
+func TestQuarantinePreservesSystemDeclarationsAndGuardsConcurrentRewrites(t *testing.T) {
+	t.Parallel()
+	t.Run("system declarations in full cron schema", func(t *testing.T) {
+		t.Parallel()
+		h := newHome(t, "shared", cronConfig)
+		dreamingJSON := `{"id":"dreaming","declarationKey":"memory-core:memory-dreaming-promotion","schedule":{"kind":"cron","expr":"0 3 * * *"},"sessionTarget":"isolated","payload":{"kind":"agentTurn","message":"__openclaw_memory_core_short_term_promotion_dream__","lightContext":true},"delivery":{"mode":"none"}}`
+		spoofedOtherKeyJSON := `{"id":"spoof-other","declarationKey":"other:system-job","schedule":{"kind":"cron","expr":"0 3 * * *"},"sessionTarget":"isolated","payload":{"kind":"agentTurn","message":"hi"},"delivery":{"mode":"none"}}`
+		spoofedExecJSON := `{"id":"spoof-exec","declarationKey":"memory-core:memory-dreaming-promotion","schedule":{"kind":"cron","expr":"0 3 * * *"},"sessionTarget":"isolated","payload":{"kind":"command","argv":["sh"]},"delivery":{"mode":"none"}}`
+		keptUser := safeJob(t, "kept-user")
+		unsafeUser := safeJob(t, "unsafe-user")
+		maps.Copy(unsafeUser, decode[object](t, `{"payload":{"kind":"command","argv":["true"]}}`))
+
+		h.sql("state/openclaw.sqlite",
+			`CREATE TABLE cron_jobs (
+				store_key TEXT NOT NULL,
+				job_id TEXT NOT NULL,
+				declaration_key TEXT,
+				owner_agent_id TEXT,
+				agent_id TEXT,
+				payload_kind TEXT NOT NULL,
+				job_json TEXT NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (store_key, job_id)
+			)`,
+			"CREATE TABLE cron_job_scratch (store_key TEXT NOT NULL, job_id TEXT NOT NULL, content TEXT, PRIMARY KEY (store_key, job_id))",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'dreaming', 'memory-core:memory-dreaming-promotion', NULL, NULL, 'agentTurn', "+quote(dreamingJSON)+", 10)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'dreaming', 'dreaming-scratch')",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'kept-user', NULL, "+quote(coach)+", "+quote(coach)+", 'systemEvent', "+quote(encode(t, keptUser))+", 11)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'kept-user', 'kept-scratch')",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'unsafe-user', NULL, "+quote(coach)+", "+quote(coach)+", 'command', "+quote(encode(t, unsafeUser))+", 12)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'unsafe-user', 'unsafe-scratch')",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'spoof-other', 'other:system-job', NULL, NULL, 'agentTurn', "+quote(spoofedOtherKeyJSON)+", 13)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'spoof-other', 'spoof-other-scratch')",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'spoof-exec', 'memory-core:memory-dreaming-promotion', NULL, NULL, 'command', "+quote(spoofedExecJSON)+", 14)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'spoof-exec', 'spoof-exec-scratch')",
+		)
+
+		h.run("quarantine-user-cron-jobs").Succeeded(t)
+		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
+			var left []string
+			for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id FROM "+table+" ORDER BY job_id") {
+				left = append(left, row["job_id"].(string))
+			}
+			if !slices.Equal(left, []string{"dreaming", "kept-user"}) {
+				t.Fatalf("%s holds %v, want [dreaming kept-user]", table, left)
+			}
+		}
+	})
+
+	t.Run("row rewritten between evaluation and delete survives", func(t *testing.T) {
+		t.Parallel()
+		h := newHome(t, "shared", cronConfig)
+		repairedOld := safeJob(t, "repaired")
+		maps.Copy(repairedOld, decode[object](t, `{"payload":{"kind":"command","argv":["true"]}}`))
+		repairedNew := safeJob(t, "repaired")
+		stale := safeJob(t, "stale")
+		maps.Copy(stale, decode[object](t, `{"payload":{"kind":"command","argv":["true"]}}`))
+
+		h.sql("state/openclaw.sqlite",
+			`CREATE TABLE cron_jobs (store_key TEXT NOT NULL, job_id TEXT NOT NULL, owner_agent_id TEXT, agent_id TEXT, payload_kind TEXT NOT NULL, job_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (store_key, job_id))`,
+			"CREATE TABLE cron_job_scratch (store_key TEXT NOT NULL, job_id TEXT NOT NULL, content TEXT, PRIMARY KEY (store_key, job_id))",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'repaired', "+quote(coach)+", "+quote(coach)+", 'command', "+quote(encode(t, repairedOld))+", 1)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'repaired', 'repaired-scratch')",
+			"INSERT INTO cron_jobs VALUES ('jobs', 'stale', "+quote(coach)+", "+quote(coach)+", 'command', "+quote(encode(t, stale))+", 1)",
+			"INSERT INTO cron_job_scratch VALUES ('jobs', 'stale', 'stale-scratch')",
+		)
+
+		binDir := t.TempDir()
+		updateSQLPath := filepath.Join(binDir, "rewrite.sql")
+		updateSQL := "UPDATE cron_jobs SET payload_kind = 'systemEvent', job_json = " + quote(encode(t, repairedNew)) + ", updated_at = 2 WHERE store_key = 'jobs' AND job_id = 'repaired';\n"
+		if err := os.WriteFile(updateSQLPath, []byte(updateSQL), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		shimPath := filepath.Join(binDir, "sqlite3")
+		shim := "#!/bin/sh\n" +
+			"sql=$(cat)\n" +
+			"case \"$sql\" in\n" +
+			"  *\"DELETE FROM cron_jobs\"*)\n" +
+			"    /usr/bin/sqlite3 \"" + h.path("state/openclaw.sqlite") + "\" < \"" + updateSQLPath + "\"\n" +
+			"    ;;\n" +
+			"esac\n" +
+			"printf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n"
+		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h.run("quarantine-user-cron-jobs", "PATH="+binDir+":/usr/bin:/bin").Succeeded(t)
+		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
+			var left []string
+			for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id FROM "+table+" ORDER BY job_id") {
+				left = append(left, row["job_id"].(string))
+			}
+			if !slices.Equal(left, []string{"repaired"}) {
+				t.Fatalf("%s holds %v, want [repaired]", table, left)
+			}
+		}
+		rows := h.sql("state/openclaw.sqlite", "SELECT job_json, updated_at FROM cron_jobs WHERE job_id = 'repaired'")
+		if len(rows) != 1 || rows[0]["job_json"] != encode(t, repairedNew) {
+			t.Fatalf("rewritten job_json was not preserved: %+v", rows)
+		}
+	})
+}

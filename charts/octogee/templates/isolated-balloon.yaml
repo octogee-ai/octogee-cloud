@@ -72,10 +72,6 @@ spec:
                   exit 1
                 fi
               done
-              if [ -e /usr/local/lib/node_modules/openclaw ]; then
-                echo "isolated-balloon: unexpected Node OpenClaw runtime root /usr/local/lib/node_modules/openclaw" >&2
-                exit 1
-              fi
               if [ ! -e /opt/openclaw-aot ]; then
                 echo "isolated-balloon: OpenClaw AOT runtime root /opt/openclaw-aot is missing from the image" >&2
                 exit 1

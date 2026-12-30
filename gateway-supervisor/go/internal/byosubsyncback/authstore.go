@@ -25,6 +25,7 @@ const (
 	sqliteBusyTimeoutMs     = 30000
 	sqliteBusyRetryAttempts = 3
 	sqliteBusyRetryBackoff  = 50 * time.Millisecond
+	sqliteNowMsExpr         = "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"
 )
 
 var dbSidecarSuffixes = []string{"", "-shm", "-wal"}
@@ -137,18 +138,24 @@ func (r NodeStoreReader) sharedSQLiteDbPath(ctx context.Context, agentDir string
 	return "", nil
 }
 
-func (r NodeStoreReader) readSQLiteCell(ctx context.Context, dbPath, querySQL string) *string {
+func (r NodeStoreReader) readSQLiteCell(ctx context.Context, dbPath, querySQL string) (*string, error) {
 	if !fileExists(dbPath) {
-		return nil
+		return nil, nil
 	}
 	type cellRow struct {
 		V *string `json:"v"`
 	}
 	rows, err := sqlitecli.QueryJSON[cellRow](ctx, dbPath, querySQL, r.sqliteOptions(true))
-	if err != nil || len(rows) == 0 {
-		return nil
+	if err != nil {
+		if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "no such table:") {
+			return nil, nil
+		}
+		return nil, err
 	}
-	return cellText(rows[0].V)
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return cellText(rows[0].V), nil
 }
 
 func (r NodeStoreReader) execSQLiteWithRetry(ctx context.Context, dbPath, stmtSQL, label string) error {
@@ -343,7 +350,7 @@ func (r NodeStoreReader) readStringField(ctx context.Context, state bool, agentD
 					ctx,
 					sharedPath,
 					"SELECT value_json AS v FROM config_machine_state WHERE state_key = "+sqlitecli.TextLiteral(key),
-				), nil
+				)
 			}
 		}
 		dbPath := filepath.Join(agentDir, agentStoreFilename)
@@ -352,13 +359,13 @@ func (r NodeStoreReader) readStringField(ctx context.Context, state bool, agentD
 				ctx,
 				dbPath,
 				"SELECT state_json AS v FROM auth_profile_state WHERE state_key = "+sqlitecli.TextLiteral(primaryRowKey),
-			), nil
+			)
 		}
 		return r.readSQLiteCell(
 			ctx,
 			dbPath,
 			"SELECT store_json AS v FROM auth_profile_store WHERE store_key = "+sqlitecli.TextLiteral(primaryRowKey),
-		), nil
+		)
 	}
 
 	key := primaryRowKey
@@ -420,7 +427,6 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 		return err
 	}
 	if owner.kind == "sqlite" {
-		now := time.Now().UnixMilli()
 		if !owner.agentOnly {
 			sharedPath, err := r.sharedSQLiteDbPath(ctx, agentDir)
 			if err != nil {
@@ -428,10 +434,10 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 			}
 			if sharedPath != "" {
 				stmt := fmt.Sprintf(
-					"INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (%s, %s, %d) ON CONFLICT(state_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+					"INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (%s, %s, %s) ON CONFLICT(state_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
 					sqlitecli.TextLiteral(sharedStoreStateKey),
 					sqlitecli.TextLiteral(encoded),
-					now,
+					sqliteNowMsExpr,
 				)
 				return r.execSQLiteWithRetry(ctx, sharedPath, stmt, "writeAuthProfileStore shared BEGIN IMMEDIATE")
 			}
@@ -444,10 +450,10 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 			return err
 		}
 		stmt := fmt.Sprintf(
-			"INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES (%s, %s, %d) ON CONFLICT(store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at",
+			"INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES (%s, %s, %s) ON CONFLICT(store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at",
 			sqlitecli.TextLiteral(primaryRowKey),
 			sqlitecli.TextLiteral(encoded),
-			now,
+			sqliteNowMsExpr,
 		)
 		if err := r.execSQLiteWithRetry(ctx, dbPath, stmt, "writeAuthProfileStore BEGIN IMMEDIATE"); err != nil {
 			return err

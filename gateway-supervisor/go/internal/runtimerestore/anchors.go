@@ -93,15 +93,25 @@ func (n NodeAnchorOps) ReadPostgresAgentAnchor(ctx context.Context, file string)
 		return nil, nil
 	}
 	type anchorRow struct {
-		StoreID *string `json:"store_id"`
-		Engine  *string `json:"engine"`
-		Schema  *string `json:"schema"`
+		StoreID     *string `json:"store_id"`
+		Engine      *string `json:"engine"`
+		Schema      *string `json:"schema"`
+		StoreIDType string  `json:"store_id_type"`
+		EngineType  string  `json:"engine_type"`
+		SchemaType  string  `json:"schema_type"`
 	}
-	rows, err := sqlitecli.QueryJSON[anchorRow](ctx, file, "SELECT store_id, engine, schema FROM openclaw_engine_anchor", opts)
+	rows, err := sqlitecli.QueryJSON[anchorRow](
+		ctx,
+		file,
+		"SELECT store_id, engine, schema, typeof(store_id) AS store_id_type, typeof(engine) AS engine_type, typeof(schema) AS schema_type FROM openclaw_engine_anchor",
+		opts,
+	)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) != 1 || rows[0].Engine == nil || *rows[0].Engine != "postgres" ||
+	if len(rows) != 1 ||
+		rows[0].StoreIDType != "text" || rows[0].EngineType != "text" || rows[0].SchemaType != "text" ||
+		rows[0].Engine == nil || *rows[0].Engine != "postgres" ||
 		rows[0].StoreID == nil || !storeIDShapeRe.MatchString(*rows[0].StoreID) ||
 		rows[0].Schema == nil || !schemaShapeRe.MatchString(*rows[0].Schema) {
 		return nil, fmt.Errorf("Invalid PostgreSQL agent anchor: %s", file)

@@ -774,14 +774,33 @@ func defaultExportCodexSnapshot(ctx context.Context, source, target string, maxB
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
+	}
 	f, err := os.Open(verifyFile)
 	if err != nil {
-		return codexArtifact{}, err
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
 	}
 	defer func() { _ = f.Close() }()
 	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		return codexArtifact{}, err
+	buf := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return codexArtifact{}, mapCodexSQLiteError(ctx, err)
+		}
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			_, _ = hasher.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return codexArtifact{}, mapCodexSQLiteError(ctx, readErr)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
 	}
 	return codexArtifact{
 		SHA256: hex.EncodeToString(hasher.Sum(nil)),
