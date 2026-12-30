@@ -773,6 +773,12 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		} else if marker["state"] != "moving" || marker["phase"] != "transferring" || marker["operationId"] != opID || number(marker["startedAt"]) != *journal.StartedAt {
 			t.Fatalf("composer not queued in %s: %v", phase, marker)
 		}
+		// Simulate resuming an older controller's move on either side of
+		// the source checkpoint. The next step must repair the marker.
+		if (mode == "native" && phase == "quiescing") || (mode == "late-report" && phase == "saved") {
+			legacy := map[string]any{"operationId": opID, "startedAt": marker["startedAt"], "state": "preparing"}
+			check(db.Users.SetFence(ctx, uid, "migration", legacy, marker))
+		}
 		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID) {
 			t.Fatal("source custody lost early")
 		}

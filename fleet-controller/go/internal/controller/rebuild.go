@@ -691,6 +691,16 @@ func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platfo
 	if err := r.tx(ctx, nil); err != nil {
 		return err
 	}
+	// An older controller could quiesce the assignment without updating
+	// session state. Revalidate the claim and assignment in the repair
+	// transaction before continuing the interrupted move.
+	if !r.automatic && r.prior != nil && r.prior.State == "quiescing" && r.u.Fences.Migration["state"] == "preparing" {
+		if err := r.tx(ctx, func(tx *platformstate.Store) error {
+			return r.markMoving(ctx, tx)
+		}); err != nil {
+			return err
+		}
+	}
 	disks, err := r.proof(ctx, r.phase == "saved")
 	if err != nil {
 		return err
