@@ -345,7 +345,7 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 	if err := p.check(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(p.m.OpenClawDir, "openclaw.json")
+	path := p.m.activeConfigPath()
 	if p.kind == "sharedEligibility" {
 		raw, err := os.ReadFile(path)
 		if err != nil {

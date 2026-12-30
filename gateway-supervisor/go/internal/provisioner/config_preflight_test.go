@@ -30,7 +30,7 @@ func TestPreflightSignedScope(t *testing.T) {
 	}
 }
 func TestPreflightCandidateAuthority(t *testing.T) {
-	for _, tc := range []string{"ready", "wrong instance", "drifted build", "changed owner", "changed config", "store sidecar", "unheld"} {
+	for _, tc := range []string{"ready", "stale root", "absent configured file", "wrong instance", "drifted build", "changed owner", "changed config", "store sidecar", "unheld"} {
 		t.Run(tc, func(t *testing.T) {
 			dir := t.TempDir()
 			pod := "octogee-gateway-gw-test-vm-123"
@@ -43,10 +43,24 @@ func TestPreflightCandidateAuthority(t *testing.T) {
 			if _, err := m.ProcessGate.Ensure(pod, tc == "unheld"); err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(dir, "openclaw.json")
+			path := filepath.Join(dir, "system_config", "openclaw.json")
+			m.Lifecycle.OpenClawConfig = path
+			if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
 			raw := `{"agents":{"entries":{"octogee-unmatched-route":{}}},"cron":{"enabled":false}}`
 			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 				t.Fatal(err)
+			}
+			switch tc {
+			case "stale root":
+				if err := os.WriteFile(filepath.Join(dir, "openclaw.json"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "absent configured file":
+				if err := os.Rename(path, filepath.Join(dir, "openclaw.json")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			rev, sha := strings.Repeat("f", 40), strings.Repeat("b", 40)
 			instance := "123"
@@ -99,7 +113,7 @@ func TestPreflightCandidateAuthority(t *testing.T) {
 				return []sysconfig.ConfigProjectionOmission{}, nil
 			}
 			got, err := p.run(t.Context())
-			if tc != "ready" {
+			if tc != "ready" && tc != "stale root" {
 				if err == nil {
 					t.Fatalf("accepted %v", got)
 				}
