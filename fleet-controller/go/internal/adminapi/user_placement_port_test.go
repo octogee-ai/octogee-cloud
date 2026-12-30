@@ -132,6 +132,13 @@ func TestPostgresOperatorMigrationQueuesOneMoveToAReadyGateway(t *testing.T) {
 	if ops := p.operations("uid-dana", "migrate-user"); len(ops) != 1 {
 		t.Fatalf("second migration queued %d moves", len(ops))
 	}
+
+	// Earlier operations only stored the owner in input.uid.
+	p.user("uid-legacy", "legacy", "shared-from", placementRow{"openclaw": placementRow{"status": "complete"}})
+	p.operation("legacy-move", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "input": placementRow{"uid": "uid-legacy", "fromGatewayId": "shared-from", "toGatewayId": "shared-to"}})
+	if status, body := p.call("POST", "/users/uid-legacy/migrate", `{"to":"shared-to"}`); status != 409 || body["operationId"] != "legacy-move" {
+		t.Fatalf("second legacy migration: %d %v", status, body)
+	}
 }
 
 func TestPostgresUnassignClearsOnlyASettledAssignment(t *testing.T) {

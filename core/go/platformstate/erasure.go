@@ -133,7 +133,7 @@ func (tx *Store) ClaimDeletion(ctx context.Context, u *PlatformUserRecord, q Del
 	if !tx.Transactional() || u.UID != q.UID {
 		return ErrDeletionConflict
 	}
-	ops, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"running", "pending"})
+	ops, err := tx.Journal.ListActiveOperationsForUID(ctx, u.UID)
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func (s *Store) SuspendPlatformAccess(ctx context.Context, uid, deletionID strin
 	if u == nil || u.Gateway != nil || u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.AccountLifecycle.DeletionID != deletionID || u.Fences.RestoreFence != nil {
 		return ErrDeletionConflict
 	}
-	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
+	ops, err := s.Journal.ListActiveOperationsForUID(ctx, uid)
 	if err != nil {
 		return err
 	}
@@ -268,7 +268,8 @@ func (s *Store) cancelQueuedMigrations(ctx context.Context, ops []OperationRecor
 		if op.Kind != "migrate-user" {
 			continue
 		}
-		if op.MigrationBlocksDeletion() {
+		raw, _ := op.Input["uid"].(string)
+		if op.MigrationBlocksDeletion() || (op.InputUID != nil && raw != "" && *op.InputUID != raw) {
 			return &DeletionConflictError{WorkspaceBusy: true, Details: map[string]any{"operationId": op.ID}}
 		}
 		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {

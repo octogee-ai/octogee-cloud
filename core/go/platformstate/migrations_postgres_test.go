@@ -489,6 +489,9 @@ func TestPostgresTransferLeaseAndReceipt(t *testing.T) {
         'shared-a', 'shared-b', 'succeeded', 1, 'copy', 10, 20, 10, 20 FROM generate_series(1, 2000) i`)
 	const update = "UPDATE $schema.migration_transfer_tasks SET "
 	const one = " WHERE migration_id = 'move-1'"
+	// Transfer status and paired pod identity are enforced even before migration 45.
+	db.refuses("23514", update+"status = 'pending'"+one)
+	db.refuses("23514", update+"lease_pod_uid = 'stale'"+one)
 	db.exec(update + "completed_at = 9" + one)
 	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
 		t.Fatalf("upgrade accepted a receipt predating its claim: %v", err)

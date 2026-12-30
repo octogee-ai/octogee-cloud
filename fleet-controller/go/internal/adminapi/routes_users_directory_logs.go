@@ -412,12 +412,14 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				if migrationOwnerChanged(user, owner) || fromGw == "" || slug == "" || owner.OpenClaw.Status != "complete" {
 					return leaseConflict("migration owner changed")
 				}
-				ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+				ops, err := tx.Journal.ListActiveOperationsForUID(ctx, uid)
 				if err != nil {
 					return err
 				}
-				if len(ops) > 0 {
-					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "a migration for this user is already pending or running", "operationId": ops[0].ID, "uid": uid}}
+				for _, op := range ops {
+					if op.Kind == "migrate-user" {
+						return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "a migration for this user is already pending or running", "operationId": op.ID, "uid": uid}}
+					}
 				}
 				if err := (placementRequest{uid: uid, slug: slug}).eligible(owner); err != nil {
 					return err
@@ -587,11 +589,12 @@ func (c placementChange) apply(ctx context.Context, tx *platformstate.Store, _ i
 	if u == nil {
 		return nil, &HTTPRefusalError{Status: 404, Body: map[string]any{"error": errUserNotFound, "uid": c.uid}}
 	}
-	op, err := tx.Journal.ActiveOperationForUID(ctx, c.uid)
+	ops, err := tx.Journal.ListActiveOperationsForUID(ctx, c.uid)
 	if err != nil {
 		return nil, err
 	}
-	if op != nil {
+	if len(ops) != 0 {
+		op := ops[0]
 		code := "operation-in-flight"
 		if op.Kind == "migrate-user" {
 			code = "migration-in-flight"

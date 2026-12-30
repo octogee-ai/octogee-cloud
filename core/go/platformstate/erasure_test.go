@@ -55,6 +55,8 @@ func TestPostgresErasureOfHeldAssignments(t *testing.T) {
 		allow                        bool
 	}{
 		{"shared", "operator", "shared-a", "serving", true},
+		{"legacy", "operator", "shared-a", "serving", true},
+		{"conflict", "operator", "shared-a", "serving", false},
 		{"isolated", "operator", "isolated-a", "serving", true},
 		{"other", "operator", "isolated-a", "serving", false},
 		{"unheld", "cowboy", "shared-a", "serving", false},
@@ -76,6 +78,16 @@ func TestPostgresErasureOfHeldAssignments(t *testing.T) {
 				a.State = "migrating"
 				must(t, db.Gateways.CreateAssignment(ctx, a))
 			}
+			if tc.uid == "legacy" || tc.uid == "conflict" {
+				op := map[string]any{
+					"id": tc.uid + "-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 5,
+					"input": map[string]any{"uid": tc.uid, "fromGatewayId": tc.gateway, "toGatewayId": "shared-b"}, "steps": []any{},
+				}
+				if tc.uid == "conflict" {
+					op["inputUid"] = "other"
+				}
+				must(t, db.Journal.CreateOperation(ctx, op))
+			}
 			before := readUser(t, db, tc.uid)
 			prior, readErr := db.Gateways.ListAssignmentsForUID(ctx, tc.uid)
 			must(t, readErr)
@@ -89,6 +101,13 @@ func TestPostgresErasureOfHeldAssignments(t *testing.T) {
 				return
 			}
 			must(t, err)
+			if tc.uid == "legacy" {
+				op, err := db.Journal.GetOperation(ctx, "legacy-move")
+				must(t, err)
+				if op.InputUID != nil || op.Status != "failed" || op.CancelledByDeletionID == nil || *op.CancelledByDeletionID != plan.DeletionID {
+					t.Fatalf("held assignment removed without cancelling legacy move: %s", op.Status)
+				}
+			}
 			job, err := db.Jobs.GetDeletion(ctx, plan.DeletionID)
 			must(t, err)
 			if len(rows) != 0 || job == nil || job.CurrentGatewayID == nil || *job.CurrentGatewayID != tc.gateway {
