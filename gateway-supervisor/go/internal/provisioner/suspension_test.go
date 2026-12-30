@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
@@ -16,6 +17,8 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 		"evicted", "assigned", "rebound", "broker-down", "isolated", "wrong-pod", "wrong-owner", "wrong-retirement", "same-move", "mixed-intent",
 		"missing-receipt", "no-epoch", "old-pod", "uid-in-flight", "bad-channel", "bad-agents", "wrong-gateway", "in-flight", "runtime-mount", "customer", "git", "activating",
 		"incoming.json", "pre.json", "publishing", "cancelled.json", verifiedExportFile, "receiving", "exporting", "agent", "account", "binding", "disk-config",
+		"fence-snapshot", "fence-closed", "fence-other-gateway", "fence-other-move", "fence-other-claim", "fence-bad-claim", "fence-other-agent",
+		"fence-orphan-pause", "fence-releasing", "fence-malformed", "fence-duplicate", "fence-incomplete", "fence-symlink", "fence-extra-file", "fence-assigned",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +28,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 						w.WriteHeader(503)
 						return
 					}
-					if mode == "assigned" {
+					if mode == "assigned" || mode == "fence-assigned" {
 						_, _ = w.Write([]byte(`{"assignments":[{"uid":"u1","state":"serving","epoch":3}]}`))
 						return
 					}
@@ -138,7 +141,49 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "evicted" {
+			var fencePath, fenceData string
+			if strings.HasPrefix(mode, "fence-") {
+				fencePath = filepath.Join(filepath.Dir(file), "schedule-fence.json")
+				const claim = `{"Gateway":"shared-a","Migration":"mig-out","Claim":"mig-out:scheduler:1:claim:1798636989123",`
+				fenceData = claim + `"Enabled":{"job":"octogee-alice-coach"},"Paused":{"job":1798636989694},"Releasing":null}`
+				switch mode {
+				case "fence-snapshot":
+					want = 200
+				case "fence-closed":
+					fenceData = claim + `"Enabled":{},"Paused":null,"Releasing":{}}`
+					want = 200
+				case "fence-other-gateway":
+					fenceData = strings.Replace(fenceData, "shared-a", "shared-b", 1)
+				case "fence-other-move":
+					fenceData = strings.ReplaceAll(fenceData, "mig-out", "mig-in")
+				case "fence-other-claim":
+					fenceData = strings.Replace(fenceData, "mig-out:", "mig-in:", 1)
+				case "fence-bad-claim":
+					fenceData = strings.Replace(fenceData, ":claim:1798636989123", ":claim:0", 1)
+				case "fence-other-agent":
+					fenceData = strings.Replace(fenceData, "alice", "bob", 1)
+				case "fence-orphan-pause":
+					fenceData = strings.Replace(fenceData, "job", "other", 1)
+				case "fence-releasing":
+					fenceData = strings.Replace(fenceData, "null", `{"job":1798636989694}`, 1)
+				case "fence-malformed":
+					fenceData = claim
+				case "fence-duplicate":
+					fenceData = strings.Replace(fenceData, `"Gateway"`, `"Gateway":"shared-b","Gateway"`, 1)
+				case "fence-incomplete":
+					fenceData = claim + `"Enabled":{}}`
+				case "fence-extra-file":
+					put(filepath.Join(publicationRoot, "alice", "incoming.json"), "{}")
+				}
+				if mode == "fence-symlink" {
+					if err := os.Symlink(put("elsewhere", fenceData), fencePath); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(fencePath, []byte(fenceData), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if want == 200 {
 				// A completed return is still mounted. Only ordinary reconciliation may evict it.
 				if err := WriteMountedMarker(l.CustomersDir, "alice"); err != nil {
 					t.Fatal(err)
@@ -160,6 +205,11 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 				var after retirement
 				if err := readReceipt(file, &after); err != nil || !reflect.DeepEqual(out, after) {
 					t.Fatal("retirement changed", err)
+				}
+			}
+			if fencePath != "" {
+				if data, err := os.ReadFile(fencePath); err != nil || string(data) != fenceData {
+					t.Fatal("schedule fence changed", err)
 				}
 			}
 			for _, p := range []string{agent, keyFile} {
