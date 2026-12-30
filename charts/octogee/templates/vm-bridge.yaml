@@ -219,6 +219,29 @@ spec:
               app: llm-broker
       ports:
         - { protocol: TCP, port: {{ $llmPort }} }
+{{- $computerSA := trim ($computer.serviceAccountEmail | default "" | toString) -}}
+{{- $hasComputerSA := and (ne $computerSA "") (ne (lower $computerSA) "none") -}}
+{{- $tokenReviewRbac := $computer.tokenReviewRbac | default dict -}}
+{{- $tokenReviewEnabled := $hasComputerSA -}}
+{{- if and (hasKey $vmBridge "enableComputerTokenReviewRbac") (not (kindIs "invalid" $vmBridge.enableComputerTokenReviewRbac)) -}}
+{{- if not (kindIs "bool" $vmBridge.enableComputerTokenReviewRbac) -}}
+{{- fail "vmBridge.enableComputerTokenReviewRbac must be true or false" -}}
+{{- end -}}
+{{- $tokenReviewEnabled = $vmBridge.enableComputerTokenReviewRbac -}}
+{{- end -}}
+{{- if and (hasKey $tokenReviewRbac "enabled") (not (kindIs "invalid" $tokenReviewRbac.enabled)) -}}
+{{- if not (kindIs "bool" $tokenReviewRbac.enabled) -}}
+{{- fail "global.computer.tokenReviewRbac.enabled must be true or false" -}}
+{{- end -}}
+{{- if and (hasKey $vmBridge "enableComputerTokenReviewRbac") (not (kindIs "invalid" $vmBridge.enableComputerTokenReviewRbac)) (ne $vmBridge.enableComputerTokenReviewRbac $tokenReviewRbac.enabled) -}}
+{{- fail "vmBridge.enableComputerTokenReviewRbac and global.computer.tokenReviewRbac.enabled must match when both are set" -}}
+{{- end -}}
+{{- $tokenReviewEnabled = $tokenReviewRbac.enabled -}}
+{{- end -}}
+{{- if $tokenReviewEnabled }}
+{{- if not $hasComputerSA }}
+{{- fail "global.computer.serviceAccountEmail is required when computer TokenReview RBAC is enabled" }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -243,5 +266,6 @@ roleRef:
   name: octogee-computer-tokenreviewer-{{ $ns }}
 subjects:
   - kind: User
-    name: {{ required "global.computer.serviceAccountEmail is required" $computer.serviceAccountEmail }}
+    name: {{ $computerSA }}
+{{- end }}
 {{- end }}

@@ -51,6 +51,7 @@ provisioningService:
   url: ""
 
 placeholderEmailDomain: ""
+untrustedProxyCidrs: []
 productApiServiceAccount: ""
 internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""

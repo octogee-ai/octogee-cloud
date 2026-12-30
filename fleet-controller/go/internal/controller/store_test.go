@@ -354,19 +354,32 @@ func TestCloudAgentStoreTLS(t *testing.T) {
 }
 
 type simRole struct {
-	canLogin  bool
-	connLimit int
-	parents   []string
-	adopted   bool
-	dbPrivs   map[string]bool
-	config    map[string]string
+	canLogin   bool
+	isSuper    bool
+	createRole bool
+	createDB   bool
+	bypassRLS  bool
+	connLimit  int
+	parents    []string
+	adopted    bool
+	dbPrivs    map[string]bool
+	config     map[string]string
+}
+
+type simSchema struct {
+	owner        string
+	foreignGrant bool
 }
 
 type simRow struct {
 	vals []any
+	err  error
 }
 
 func (r simRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
 	for i := range dest {
 		switch d := dest[i].(type) {
 		case *bool:
@@ -406,19 +419,71 @@ func (r *simStringRows) Conn() *pgx.Conn        { return nil }
 
 type pgCatalogSimTx struct {
 	pgx.Tx
-	db                  string
-	admin               string
-	canSetTempFileLimit bool
-	roles               map[string]*simRole
+	db                         string
+	admin                      string
+	currentUser                string
+	canSetTempFileLimit        bool
+	roles                      map[string]*simRole
+	schemas                    map[string]*simSchema
+	injectForeignGrantOnCreate bool
+	commits                    int
+	rollbacks                  int
+}
+
+type pgCatalogSimSavepoint struct {
+	*pgCatalogSimTx
+	parent *pgCatalogSimTx
+	done   bool
+}
+
+func cloneSimSchemaMap(src map[string]*simSchema) map[string]*simSchema {
+	out := make(map[string]*simSchema, len(src))
+	for k, v := range src {
+		cp := *v
+		out[k] = &cp
+	}
+	return out
 }
 
 func newPgCatalogSimTx(db string) *pgCatalogSimTx {
-	return &pgCatalogSimTx{
+	tx := &pgCatalogSimTx{
 		db:                  db,
 		admin:               "octogee_admin",
+		currentUser:         "octogee_admin",
 		canSetTempFileLimit: true,
 		roles:               map[string]*simRole{},
+		schemas:             map[string]*simSchema{},
 	}
+	adminRole := tx.ensureRole("octogee_admin")
+	adminRole.canLogin = true
+	adminRole.dbPrivs["CONNECT"] = true
+	adminRole.dbPrivs["CREATE"] = true
+	return tx
+}
+
+func (tx *pgCatalogSimTx) Begin(_ context.Context) (pgx.Tx, error) {
+	working := *tx
+	working.schemas = cloneSimSchemaMap(tx.schemas)
+	return &pgCatalogSimSavepoint{pgCatalogSimTx: &working, parent: tx}, nil
+}
+
+func (sp *pgCatalogSimSavepoint) Commit(_ context.Context) error {
+	if sp.done {
+		return pgx.ErrTxClosed
+	}
+	sp.done = true
+	sp.parent.schemas = cloneSimSchemaMap(sp.schemas)
+	sp.parent.commits++
+	return nil
+}
+
+func (sp *pgCatalogSimSavepoint) Rollback(_ context.Context) error {
+	if sp.done {
+		return pgx.ErrTxClosed
+	}
+	sp.done = true
+	sp.parent.rollbacks++
+	return nil
 }
 
 func unquoteIdent(s string) string {
@@ -452,19 +517,36 @@ func (tx *pgCatalogSimTx) Query(_ context.Context, q string, args ...any) (pgx.R
 
 func (tx *pgCatalogSimTx) QueryRow(_ context.Context, q string, args ...any) pgx.Row {
 	switch {
+	case strings.Contains(q, "FROM pg_catalog.pg_roles") && strings.Contains(q, "pg_has_role"):
+		roleName := args[0].(string)
+		r := tx.roles[roleName]
+		ok := r != nil &&
+			roleName != tx.currentUser &&
+			!r.isSuper &&
+			!r.createRole &&
+			!r.createDB &&
+			!(strings.Contains(q, "NOT r.rolbypassrls") && r.bypassRLS) &&
+			!r.canLogin &&
+			r.adopted
+		return simRow{vals: []any{ok}}
+	case strings.Contains(q, "FROM pg_catalog.pg_namespace"):
+		schemaName := args[0].(string)
+		s := tx.schemas[schemaName]
+		if s == nil {
+			return simRow{err: pgx.ErrNoRows}
+		}
+		return simRow{vals: []any{s.owner, !s.foreignGrant}}
 	case strings.Contains(q, "FROM pg_namespace"):
 		return simRow{vals: []any{false}}
 	case strings.Contains(q, "SELECT current_database(),current_user"):
-		return simRow{vals: []any{tx.db, tx.admin}}
+		return simRow{vals: []any{tx.db, tx.currentUser}}
 	case strings.Contains(q, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)"):
 		_, ok := tx.roles[args[0].(string)]
 		return simRow{vals: []any{ok}}
-	case strings.Contains(q, "count(DISTINCT a.privilege_type) = 2"):
-		r := tx.ensureRole(args[0].(string))
-		return simRow{vals: []any{r.adopted, r.dbPrivs["CONNECT"] && r.dbPrivs["CREATE"]}}
 	case strings.Contains(q, "privilege_type = 'CONNECT'") && strings.Contains(q, "privilege_type = 'CREATE'"):
 		r := tx.ensureRole(args[0].(string))
-		return simRow{vals: []any{r.adopted, r.dbPrivs["CONNECT"], r.dbPrivs["CREATE"]}}
+		l := tx.ensureRole(args[1].(string))
+		return simRow{vals: []any{r.adopted, r.dbPrivs["CONNECT"], r.dbPrivs["CREATE"], l.dbPrivs["CREATE"]}}
 	case strings.Contains(q, "has_parameter_privilege"):
 		return simRow{vals: []any{tx.canSetTempFileLimit}}
 	case strings.Contains(q, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1"):
@@ -481,11 +563,34 @@ func (tx *pgCatalogSimTx) Exec(_ context.Context, stmt string, _ ...any) (pgconn
 	switch {
 	case strings.HasPrefix(stmt, "SET LOCAL "), strings.HasPrefix(stmt, "SELECT pg_advisory_xact_lock"):
 		return pgconn.CommandTag{}, nil
+	case strings.HasPrefix(stmt, "CREATE SCHEMA "):
+		actor := tx.roles[tx.currentUser]
+		if actor == nil || (!actor.dbPrivs["CREATE"] && !actor.isSuper) {
+			return pgconn.CommandTag{}, fmt.Errorf("permission denied for database %s", tx.db)
+		}
+		rest := strings.TrimPrefix(stmt, "CREATE SCHEMA ")
+		rest = strings.TrimPrefix(rest, "IF NOT EXISTS ")
+		schemaPart, ownerPart, hasAuth := strings.Cut(rest, " AUTHORIZATION ")
+		schemaName := unquoteIdent(schemaPart)
+		ownerName := tx.currentUser
+		if hasAuth {
+			ownerName = unquoteIdent(ownerPart)
+		}
+		if tx.schemas[schemaName] == nil {
+			tx.schemas[schemaName] = &simSchema{
+				owner:        ownerName,
+				foreignGrant: tx.injectForeignGrantOnCreate,
+			}
+		}
 	case strings.HasPrefix(stmt, "CREATE ROLE "):
 		rest := strings.TrimPrefix(stmt, "CREATE ROLE ")
 		fields := strings.Fields(rest)
 		r := tx.ensureRole(unquoteIdent(fields[0]))
 		r.canLogin = slices.Contains(fields, "LOGIN")
+		r.isSuper = slices.Contains(fields, "SUPERUSER")
+		r.createRole = slices.Contains(fields, "CREATEROLE")
+		r.createDB = slices.Contains(fields, "CREATEDB")
+		r.bypassRLS = slices.Contains(fields, "BYPASSRLS")
 		for i := 0; i+2 < len(fields); i++ {
 			if fields[i] == "CONNECTION" && fields[i+1] == "LIMIT" {
 				n, _ := strconv.Atoi(fields[i+2])
@@ -763,5 +868,218 @@ func TestPostgresGatewayStoreNonSuperuserCreateRoleAdmin(t *testing.T) {
 				t.Fatalf("role %s unexpectedly configured temp_file_limit without parameter privilege: %v", roleName, rolconfig)
 			}
 		}
+	}
+}
+
+func TestEnsureAuthorizedSchemaAndSharedWithholdCreate(t *testing.T) {
+	uidA, slugA := "alice", "alice-builder"
+	uidB, slugB := "bob", "bob-builder"
+	isoRootA := platformstate.GatewayRoot{GatewayID: "gw-iso-a", GatewayClass: "isolated", OwnerUID: &uidA, BuilderSlug: &slugA}
+	isoRootB := platformstate.GatewayRoot{GatewayID: "gw-iso-b", GatewayClass: "isolated", OwnerUID: &uidB, BuilderSlug: &slugB}
+	sharedRoot := platformstate.GatewayRoot{GatewayID: "gw-shared-1", GatewayClass: "shared"}
+	userA := &platformstate.PlatformUserRecord{UID: uidA, Slug: &slugA}
+	userB := &platformstate.PlatformUserRecord{UID: uidB, Slug: &slugB}
+
+	withholdEnv := map[string]string{
+		"OPENCLAW_AGENT_STORE_ADMIN_DSN":      "postgresql://admin/octogee_agents",
+		"OPENCLAW_AGENT_STORE_CLIENT_DSN":     "postgresql://client/octogee_agents?sslmode=require",
+		"OCTOGEE_WITHHOLD_AGENT_STORE_CREATE": "true",
+	}
+
+	tx := newPgCatalogSimTx("octogee_agents")
+	isoStoreA, err := resolveStore(isoRootA, userA, withholdEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isoStoreB, err := resolveStore(isoRootB, userB, withholdEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedStore, err := resolveStore(sharedRoot, nil, withholdEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed legacy CREATE ON DATABASE on shared owner AND shared login to prove reconcile revokes both.
+	sharedOwner := sharedStore.binding().Owner
+	tx.ensureRole(sharedOwner).dbPrivs["CREATE"] = true
+	tx.ensureRole(sharedStore.login()).dbPrivs["CREATE"] = true
+
+	for _, s := range []gatewayStore{isoStoreA, isoStoreB, sharedStore} {
+		if err := s.issue(t.Context(), tx, "tok-"+s.id, func() error { return nil }); err != nil {
+			t.Fatalf("issue %s: %v", s.id, err)
+		}
+	}
+
+	// Both isolated and shared owner roles (plus login roles) must have CREATE ON DATABASE withheld.
+	for label, roleName := range map[string]string{
+		"isolated owner A": isoStoreA.binding().Owner,
+		"isolated owner B": isoStoreB.binding().Owner,
+		"shared owner":     sharedOwner,
+		"shared login":     sharedStore.login(),
+	} {
+		if tx.roles[roleName].dbPrivs["CREATE"] {
+			t.Fatalf("%s (%s) still holds CREATE ON DATABASE under OCTOGEE_WITHHOLD_AGENT_STORE_CREATE=true", label, roleName)
+		}
+	}
+	if !tx.roles[sharedOwner].dbPrivs["CONNECT"] {
+		t.Fatal("shared owner must retain CONNECT ON DATABASE")
+	}
+
+	// Untrusted tenant owner cannot run CREATE SCHEMA directly when CREATE ON DATABASE is revoked.
+	ownerA := isoStoreA.binding().Owner
+	ownerB := isoStoreB.binding().Owner
+	tenantTx := *tx
+	tenantTx.currentUser = ownerA
+	if _, err := tenantTx.Exec(t.Context(), `CREATE SCHEMA "octogee_agent_0123456789abcdef"`); err == nil {
+		t.Fatal("expected tenant without CREATE ON DATABASE to fail direct CREATE SCHEMA")
+	}
+
+	// Admin-owned EnsureAuthorizedSchema pre-creates schemas with AUTHORIZATION <ownerRole> and is idempotent.
+	for _, tc := range []struct {
+		schema string
+		owner  string
+	}{
+		{"octogee_agent_0123456789abcdef", ownerA},
+		{"octogee_state_0123456789abcdef", ownerA},
+		{"octogee_agent_shared0123456789", sharedOwner},
+	} {
+		if err := EnsureAuthorizedSchema(t.Context(), tx, tc.schema, tc.owner); err != nil {
+			t.Fatalf("EnsureAuthorizedSchema(%q, %q) failed: %v", tc.schema, tc.owner, err)
+		}
+		if got := tx.schemas[tc.schema]; got == nil || got.owner != tc.owner {
+			t.Fatalf("schema %q owner = %+v, want %q", tc.schema, got, tc.owner)
+		}
+		if err := EnsureAuthorizedSchema(t.Context(), tx, tc.schema, tc.owner); err != nil {
+			t.Fatalf("idempotent EnsureAuthorizedSchema(%q, %q) failed: %v", tc.schema, tc.owner, err)
+		}
+	}
+
+	// Cross-tenant collision MUST fail closed.
+	if err := EnsureAuthorizedSchema(t.Context(), tx, "octogee_agent_0123456789abcdef", ownerB); err == nil {
+		t.Fatal("EnsureAuthorizedSchema allowed cross-tenant takeover of an existing schema")
+	}
+
+	// Existing schema with unexpected foreign ACL grants MUST fail closed.
+	tx.schemas["octogee_agent_leaked_acl"] = &simSchema{owner: ownerA, foreignGrant: true}
+	if err := EnsureAuthorizedSchema(t.Context(), tx, "octogee_agent_leaked_acl", ownerA); err == nil {
+		t.Fatal("EnsureAuthorizedSchema allowed existing schema with non-owner ACL grants")
+	}
+
+	// Post-create unexpected default/event-trigger ACL grant rolls back atomically with zero committed schema.
+	priorRollbacks := tx.rollbacks
+	tx.injectForeignGrantOnCreate = true
+	if err := EnsureAuthorizedSchema(t.Context(), tx, "octogee_agent_uncommitted_acl", ownerA); err == nil {
+		t.Fatal("expected EnsureAuthorizedSchema to reject post-create foreign ACL grant")
+	}
+	tx.injectForeignGrantOnCreate = false
+	if tx.rollbacks != priorRollbacks+1 {
+		t.Fatalf("expected rollback count %d, got %d", priorRollbacks+1, tx.rollbacks)
+	}
+	if _, exists := tx.schemas["octogee_agent_uncommitted_acl"]; exists {
+		t.Fatal("schema remained committed after failed post-create ACL check")
+	}
+
+	// Strict identifier and role eligibility checks (including BYPASSRLS).
+	for _, badSchema := range []string{
+		"",
+		"public",
+		"information_schema",
+		"pg_catalog",
+		"pg_temp_3",
+		"UpperCase",
+		"octogee-agent",
+		`octogee_agent_1"; DROP SCHEMA public; --`,
+		strings.Repeat("x", 64),
+	} {
+		if err := EnsureAuthorizedSchema(t.Context(), tx, badSchema, ownerA); err == nil {
+			t.Fatalf("expected invalid schema %q to be rejected", badSchema)
+		}
+	}
+	tx.ensureRole("octogee_super").isSuper = true
+	tx.ensureRole("octogee_super").adopted = true
+	tx.ensureRole("octogee_bypassrls").bypassRLS = true
+	tx.ensureRole("octogee_bypassrls").adopted = true
+	tx.ensureRole("octogee_unadopted").adopted = false
+	for _, badOwner := range []string{
+		"",
+		"public",
+		"postgres",
+		"pg_monitor",
+		"octogee_admin",
+		isoStoreA.login(),
+		"octogee_super",
+		"octogee_bypassrls",
+		"octogee_unadopted",
+		"nonexistent_role",
+		`octogee_builder_1"; DROP ROLE postgres; --`,
+	} {
+		if err := EnsureAuthorizedSchema(t.Context(), tx, "octogee_agent_clean1234567890", badOwner); err == nil {
+			t.Fatalf("expected invalid/ineligible owner %q to be rejected", badOwner)
+		}
+	}
+
+	// Verify OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE=true tightens shared gateways independently.
+	sharedOnlyEnv := map[string]string{
+		"OPENCLAW_AGENT_STORE_ADMIN_DSN":             "postgresql://admin/octogee_agents",
+		"OPENCLAW_AGENT_STORE_CLIENT_DSN":            "postgresql://client/octogee_agents?sslmode=require",
+		"OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE": "true",
+	}
+	sSharedTight, err := resolveStore(sharedRoot, nil, sharedOnlyEnv)
+	if err != nil || !sSharedTight.withholdCreate {
+		t.Fatalf("expected shared withholdCreate=true, err=%v", err)
+	}
+	sIsoDefault, err := resolveStore(isoRootA, userA, sharedOnlyEnv)
+	if err != nil || sIsoDefault.withholdCreate {
+		t.Fatalf("expected isolated withholdCreate=false under shared-only flag, err=%v", err)
+	}
+}
+
+func TestPostgresEnsureAuthorizedSchemaWithholdCreate(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	ctx := t.Context()
+	conn, err := connectAgentStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("test database unavailable: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	s := gatewayStore{
+		id:             fmt.Sprintf("withhold-%d", time.Now().UnixNano()),
+		scope:          conn.Config().Database,
+		owner:          "shared",
+		withholdCreate: true,
+	}
+	if err := s.issue(ctx, tx, "fixture-withhold", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	owner := s.binding().Owner
+	var hasConnect, hasCreate bool
+	if err := tx.QueryRow(ctx, "SELECT has_database_privilege($1, current_database(), 'CONNECT'), has_database_privilege($1, current_database(), 'CREATE')", owner).Scan(&hasConnect, &hasCreate); err != nil {
+		t.Fatal(err)
+	}
+	if !hasConnect || hasCreate {
+		t.Fatalf("expected CONNECT=true and CREATE=false on %s, got connect=%v create=%v", owner, hasConnect, hasCreate)
+	}
+
+	schemaName := fmt.Sprintf("octogee_agent_%016x", time.Now().UnixNano())
+	if err := EnsureAuthorizedSchema(ctx, tx, schemaName, owner); err != nil {
+		t.Fatalf("EnsureAuthorizedSchema: %v", err)
+	}
+	if err := EnsureAuthorizedSchema(ctx, tx, schemaName, owner); err != nil {
+		t.Fatalf("idempotent EnsureAuthorizedSchema: %v", err)
+	}
+	var gotOwner string
+	if err := tx.QueryRow(ctx, "SELECT r.rolname::text FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", schemaName).Scan(&gotOwner); err != nil || gotOwner != owner {
+		t.Fatalf("nspowner = %q, %v; want %q", gotOwner, err, owner)
 	}
 }
