@@ -1558,20 +1558,37 @@ func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agen
 }
 
 func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadResult, error) {
-	if err := ctx.Err(); err != nil {
-		return SecretsReloadResult{}, err
+	// OpenClaw joins overlapping reloads onto the first snapshot. A caller
+	// that just wrote profiles needs a fresh snapshot even if the previous
+	// caller stopped waiting before the gateway replied.
+	select {
+	case w.secretsReloadSem <- struct{}{}:
+	case <-ctx.Done():
+		return SecretsReloadResult{}, ctx.Err()
 	}
-	// OpenClaw coalesces overlapping secrets.reload RPCs onto the already-in-flight
-	// reload. Serialize reloads here so a caller that just wrote broker profiles or
-	// secrets waits for any earlier reload to finish and then runs a fresh snapshot.
-	if w.secretsReloadSem != nil {
-		select {
-		case w.secretsReloadSem <- struct{}{}:
-			defer func() { <-w.secretsReloadSem }()
-		case <-ctx.Done():
-			return SecretsReloadResult{}, ctx.Err()
+	type result struct {
+		value SecretsReloadResult
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-w.secretsReloadSem }()
+		if ctx.Err() != nil {
+			return
 		}
+		// Keep the slot until the RPC settles under its own call timeout.
+		value, err := w.reloadSecrets(context.WithoutCancel(ctx))
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		return SecretsReloadResult{}, ctx.Err()
 	}
+}
+
+func (w *wsGatewayRPCClient) reloadSecrets(ctx context.Context) (SecretsReloadResult, error) {
 	payload, err := w.call(ctx, "secrets.reload", map[string]any{}, 0)
 	if err != nil {
 		return SecretsReloadResult{}, err

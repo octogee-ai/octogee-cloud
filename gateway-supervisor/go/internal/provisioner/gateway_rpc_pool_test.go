@@ -559,6 +559,11 @@ func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
 }
 
 func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
+	t.Run("success", func(t *testing.T) { checkQueuedReloads(t, false) })
+	t.Run("cancel-active", func(t *testing.T) { checkQueuedReloads(t, true) })
+}
+
+func checkQueuedReloads(t *testing.T, cancelActive bool) {
 	id, err := GenerateDeviceIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -595,7 +600,9 @@ func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
 			synctest.Wait()
 			return done
 		}
-		first := reload(t.Context())
+		active, stop := context.WithCancel(t.Context())
+		defer stop()
+		first := reload(active)
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("first reload made %d calls, want 1", got)
 		}
@@ -619,9 +626,26 @@ func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
 			t.Fatal("queued reload did not unblock on cancellation")
 		}
 
+		if cancelActive {
+			stop()
+			synctest.Wait()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("active cancellation let %d reloads reach the gateway before its first reply", got)
+			}
+			select {
+			case err := <-first:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("active reload returned %v, want context.Canceled", err)
+				}
+			default:
+				t.Fatal("active caller did not unblock on cancellation")
+			}
+		}
 		release()
-		if err := <-first; err != nil {
-			t.Fatal(err)
+		if !cancelActive {
+			if err := <-first; err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := <-second; err != nil {
 			t.Fatal(err)
