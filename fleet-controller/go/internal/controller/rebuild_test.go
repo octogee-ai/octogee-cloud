@@ -595,6 +595,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("dispatched without source exclusion")
 			}
 		}
+		var sawSource, sawTarget bool
 		if mode == "native" && phase == "quiescing" {
 			// Both independent observations must start before either can return.
 			target, source := make(chan struct{}, 1), make(chan struct{}, 1)
@@ -602,6 +603,11 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				entered, other := target, source
 				if name == "original" {
 					entered, other = source, target
+					sawSource = true
+				} else if name == machine.state.Name {
+					sawTarget = true
+				} else {
+					return errors.New("unexpected rebuild guest")
 				}
 				entered <- struct{}{}
 				select {
@@ -613,6 +619,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			}
 		}
 		err := d.durableRebuildStep(ctx, *journal)
+		if machine.observeDisk != nil && (!sawSource || !sawTarget) {
+			t.Fatalf("missing pre-checkpoint disk observations: source=%t target=%t", sawSource, sawTarget)
+		}
 		machine.observeDisk = nil
 		if phase == "reserving" && !wrongTarget {
 			if !errors.Is(err, errRebuildAck) {
