@@ -559,112 +559,75 @@ func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
 }
 
 func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
-	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
+	id, err := GenerateDeviceIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	var active atomic.Int32
-	var maxActive atomic.Int32
-	var totalCalls atomic.Int32
-	firstEntered := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	secondEntered := make(chan struct{})
-	var firstOnce sync.Once
-	var secondOnce sync.Once
-
-	rpc := NewGatewayRPCClient(GatewayRPCOptions{
-		URL:      "ws://pipe.local:18789",
-		Token:    "tok-reload-serial",
-		Identity: &id,
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			c, s := net.Pipe()
-			go serveConcurrentMockGatewayWS(s, func(method string, _ map[string]any) (bool, any, string, bool) {
-				if method != "secrets.reload" {
-					return true, map[string]any{"ok": true}, "", false
-				}
-				callNum := totalCalls.Add(1)
-				cur := active.Add(1)
-				for {
-					prev := maxActive.Load()
-					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
-						break
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		blocked := make(chan struct{})
+		release := sync.OnceFunc(func() { close(blocked) })
+		rpc := NewGatewayRPCClient(GatewayRPCOptions{
+			URL: "ws://pipe.local:18789", Token: "fixture", Identity: &id,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				c, s := net.Pipe()
+				go serveConcurrentMockGatewayWS(s, func(method string, _ map[string]any) (bool, any, string, bool) {
+					if method != "secrets.reload" {
+						return false, nil, "unexpected " + method, false
 					}
-				}
-				if callNum == 1 {
-					firstOnce.Do(func() { close(firstEntered) })
-					select {
-					case <-releaseFirst:
-					case <-time.After(2 * time.Second):
+					if calls.Add(1) == 1 {
+						<-blocked
 					}
-				} else if callNum == 2 {
-					secondOnce.Do(func() { close(secondEntered) })
-				}
-				active.Add(-1)
-				return true, map[string]any{"ok": true, "warningCount": float64(0)}, "", false
-			})
-			return c, nil
-		},
-	})
-	defer func() { _ = rpc.Close() }()
+					return true, map[string]any{"ok": true, "warningCount": 0}, "", false
+				})
+				return c, nil
+			},
+		})
+		defer rpc.Close()
+		defer release()
 
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := rpc.SecretsReload(t.Context())
-		firstDone <- err
-	}()
-
-	select {
-	case <-firstEntered:
-	case err := <-firstDone:
-		t.Fatalf("first secrets.reload finished unexpectedly: %v", err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first secrets.reload")
-	}
-
-	// A caller whose context cancels while queued must unblock without waiting for reload #1.
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancelDone := make(chan error, 1)
-	go func() {
-		_, err := rpc.SecretsReload(canceledCtx)
-		cancelDone <- err
-	}()
-	cancel()
-	select {
-	case err := <-cancelDone:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled for queued reload, got %v", err)
+		reload := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := rpc.SecretsReload(ctx)
+				done <- err
+			}()
+			synctest.Wait()
+			return done
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("canceled queued secrets.reload did not unblock promptly")
-	}
+		first := reload(t.Context())
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("first reload made %d calls, want 1", got)
+		}
 
-	// A second live caller (e.g. BrokerProfileSweeper after writing profiles) must wait for
-	// reload #1 to finish and then issue a fresh secrets.reload on the wire.
-	secondDone := make(chan error, 1)
-	go func() {
-		_, err := rpc.SecretsReload(t.Context())
-		secondDone <- err
-	}()
+		// Each caller has run until blocked before we cancel or release anything.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		queued := reload(ctx)
+		second := reload(t.Context())
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("overlapping reloads reached the gateway: %d", got)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-queued:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("queued reload returned %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("queued reload did not unblock on cancellation")
+		}
 
-	select {
-	case <-secondEntered:
-		t.Fatal("second secrets.reload overlapped with first on the wire")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	close(releaseFirst)
-
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first secrets.reload failed: %v", err)
-	}
-	if err := <-secondDone; err != nil {
-		t.Fatalf("second secrets.reload failed: %v", err)
-	}
-	if got := maxActive.Load(); got != 1 {
-		t.Fatalf("expected max 1 in-flight secrets.reload on wire, got %d", got)
-	}
-	if got := totalCalls.Load(); got != 2 {
-		t.Fatalf("expected 2 sequential secrets.reload calls, got %d", got)
-	}
+		release()
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("got %d reload calls, want 2", got)
+		}
+	})
 }
