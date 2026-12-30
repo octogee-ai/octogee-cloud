@@ -45,8 +45,8 @@ func liveRelease(r platformstate.GatewayRoot) bool {
 }
 
 func isolatedOwner(r platformstate.GatewayRoot, uid, slug string) bool {
-	a := r.Allocation
-	return r.GatewayClass == "isolated" && a != nil && a.ClaimedByUID == uid && a.LeaseID != "" &&
+	// gateway_allocation_owner binds the claimant and nonempty lease to this owner.
+	return r.GatewayClass == "isolated" && r.Allocation != nil &&
 		r.OwnerUID != nil && *r.OwnerUID == uid && r.BuilderSlug != nil && *r.BuilderSlug == slug
 }
 
@@ -61,9 +61,11 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	if r.GatewayID == "" || !sharedGateway(r) || !liveRelease(r) || r.DesiredStatus != "running" && r.DesiredStatus != "draining" {
 		return nil, errors.New("shared source unavailable")
 	}
-	if !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || a.User.UID != row.UID || !assignedUser(&a.User, row.Slug) || a.Projects == nil {
+	if !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || a.User.UID != row.UID || !assignedUser(&a.User, row.Slug) || a.Projects == nil ||
+		row.State != "serving" || a.User.Fences.Migration != nil {
 		return nil, errors.New("source recovery assignment is unavailable")
 	}
+	a.Stores = slices.DeleteFunc(slices.Clone(a.Stores), gatewayLocalStore)
 	anchors, err := a.assignmentAnchors()
 	if len(slices.CompactFunc(anchors, func(x, y SourceAnchor) bool { return x.AgentID == y.AgentID })) != len(anchors) {
 		return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
@@ -77,39 +79,28 @@ func gatewayLocalStore(row platformstate.AgentStoreRecord) bool {
 	return row.Kind == "gateway-state" || row.Kind == "auxiliary" || row.Kind == "agent" && row.AgentID == "octogee-unmatched-route"
 }
 
-// The ordinary isolated reporter stamps the allocation generation. A
-// quiescing Shared receiver can additionally record the same source epoch
-// when acknowledging the exact store before cutover.
-func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, projects []platformstate.WorkspaceProject, row platformstate.AgentStoreRecord) bool {
-	if row.GatewayID == nil || row.Kind != "agent" || root.GatewayID != a.GatewayID || user.UID != a.UID {
+// Placement already bound the owner, assignment and allocation. A Shared
+// repair can only enter with a Shared root. Check the individual report here.
+func (a *SourceAuthority) currentStore(row platformstate.AgentStoreRecord, archived map[string]bool) bool {
+	if row.GatewayID == nil || row.Kind != "agent" {
 		return false
 	}
-	alloc := root.Allocation
-	if root.GatewayClass == "shared" && alloc == nil {
-		return *row.GatewayID == a.GatewayID && row.AssignmentEpoch != nil && *row.AssignmentEpoch == a.Epoch
+	assignment, alloc := a.Assignment, a.Root.Allocation
+	epoch := row.AssignmentEpoch
+	if alloc == nil {
+		return *row.GatewayID == assignment.GatewayID && epoch != nil && *epoch == assignment.Epoch
 	}
-	if !isolatedOwner(root, a.UID, a.Slug) || alloc.Kind != "disposable-builder" || alloc.Generation < 1 {
-		return false
+	// The isolated reporter stamps generation. A quiescing Shared receiver
+	// can additionally acknowledge the same assignment epoch.
+	if *row.GatewayID == assignment.GatewayID {
+		return row.Generation != nil && *row.Generation == alloc.Generation && (epoch == nil || *epoch == assignment.Epoch)
 	}
-	if *row.GatewayID == a.GatewayID {
-		return row.Generation != nil && *row.Generation == alloc.Generation && (row.AssignmentEpoch == nil || *row.AssignmentEpoch == a.Epoch)
-	}
-	// An archived project may have slept through a prior Shared-to-Builder
-	// activation. Require the immediately preceding assignment pinned by that
-	// same lease, plus the broker's owner/configuration and archive checks.
-	lease := user.ActivationLease
-	if row.AssignmentEpoch == nil || *row.AssignmentEpoch < 0 || *row.AssignmentEpoch != a.Epoch-1 || !strings.HasPrefix(*row.GatewayID, "shared-") ||
-		lease["sourceGatewayId"] != *row.GatewayID || lease["sourceAssignmentEpoch"] != float64(*row.AssignmentEpoch) ||
-		lease["targetGatewayId"] != a.GatewayID || lease["generation"] != float64(alloc.Generation) || lease["leaseId"] != alloc.LeaseID || lease["status"] != "returning" {
-		return false
-	}
-	for _, project := range projects {
-		if project.OwnerUID == a.UID && project.WorkspaceSlug == a.Slug && project.Agent != nil &&
-			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && ArchivedProject(project) {
-			return true
-		}
-	}
-	return false
+	// A dormant archive may still be pinned to the previous Shared assignment.
+	// validMoveOwner bound the returning lease to this allocation.
+	lease := a.User.ActivationLease
+	return archived[row.AgentID] && lease["status"] == "returning" &&
+		epoch != nil && *epoch == assignment.Epoch-1 && strings.HasPrefix(*row.GatewayID, "shared-") &&
+		lease["sourceGatewayId"] == *row.GatewayID && lease["sourceAssignmentEpoch"] == float64(*epoch)
 }
 
 func ArchivedProject(p platformstate.WorkspaceProject) bool {
@@ -120,24 +111,28 @@ func ArchivedProject(p platformstate.WorkspaceProject) bool {
 // key (uid, store_key) already makes the decoded agent IDs unique.
 func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
 	r, row, u := a.Root, a.Assignment, a.User
-	if row.GatewayID != r.GatewayID || row.State != "serving" || u.Gateway.GatewayID != r.GatewayID || u.Fences.Migration != nil {
+	if row.GatewayID != r.GatewayID || u.Gateway.GatewayID != r.GatewayID {
 		return nil, errors.New("source recovery assignment is unavailable")
 	}
 	seenSchema, seenStore := map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
 	base := "octogee-" + row.Slug
 	required := map[string]bool{base + "-coach": true}
+	archived := map[string]bool{}
 	for _, p := range a.Projects {
-		if p.Agent != nil && !ArchivedProject(p) {
-			required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
+		if p.Agent == nil {
+			continue
+		}
+		agent := base + "-proj-" + p.ProjectSlug + "-coach"
+		if !ArchivedProject(p) {
+			required[agent] = true
+		} else if p.OwnerUID == row.UID && p.WorkspaceSlug == row.Slug {
+			archived[agent] = true
 		}
 	}
 	for _, s := range a.Stores {
-		if gatewayLocalStore(s) {
-			continue
-		}
 		owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
-		if !owned || !sourceStoreCurrent(r, u, row, a.Projects, s) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
+		if !owned || !a.currentStore(s, archived) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
 			return nil, errors.New("source recovery PostgreSQL anchor custody changed")
 		}
 		if seenSchema[s.Schema] || seenStore[s.StoreID] {

@@ -4,46 +4,43 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"reflect"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-type CutoverState struct {
-	retirement       *retirementPlan
-	Source, Target   platformstate.GatewayRoot
-	User             platformstate.PlatformUserRecord
-	Op               platformstate.OperationRecord
-	SourceAssignment platformstate.GatewayAssignment
-	TargetAssignment *platformstate.GatewayAssignment
-	Stores           []platformstate.AgentStoreRecord
-	Projects         []platformstate.WorkspaceProject
-	Transfer         platformstate.ScheduleTransfer
-
-	confirmedFailedDrain bool
-}
-
-func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
-	if in.Diskless && in.ReturnLease != "" && !verifiedDisklessCutover(s.Op) {
-		return platformstate.GatewayAssignment{}, nil, errDisklessWriter
-	}
-	return planHandoff(in, s, now)
-}
-
-// CheckStoreHandoff checks ownership before the dry run and again during final
-// import. Target verification depends on that import and is required only by
-// PlanSharedCutover. This check never returns an assignment to commit.
-func CheckStoreHandoff(in HandoffRequest, s CutoverState, now int64) error {
-	if in.Diskless && in.ReturnLease != "" {
-		if len(s.Op.Steps) == 0 {
-			return errors.New("missing diskless return step")
-		}
-		step := currentStep(s.Op)
-		if step["status"] != "running" || (step["name"] != removeStep && step["name"] != finalStep) {
-			return errors.New("unexpected diskless return step for store handoff")
+// ReadStoreHandoff replays the same ownership proof as execution and recovery.
+// Compare the entire request, including the ordered store roster, to the
+// transfer we are about to act on. Only rollback can abandon a target release.
+func ReadStoreHandoff(ctx context.Context, tx *platformstate.Store, in HandoffRequest, now int64, rollback bool) (MoveState, error) {
+	s, err := readHandoff(ctx, tx, in, now, rollback)
+	if err == nil && !rollback && in.Diskless && in.ReturnLease != "" {
+		step := currentStep(s.Operation)
+		if step["status"] != "running" || step["name"] != removeStep && step["name"] != finalStep {
+			return MoveState{}, errDisklessWriter
 		}
 	}
-	_, _, err := planHandoff(in, s, now)
-	return err
+	return s, err
+}
+
+func readHandoff(ctx context.Context, tx *platformstate.Store, in HandoffRequest, now int64, rollback bool) (MoveState, error) {
+	op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+	if err != nil {
+		return MoveState{}, err
+	}
+	s, err := readPlacement(ctx, tx, op, placementRead{handoff: true, targetLost: rollback})
+	if err != nil {
+		return MoveState{}, err
+	}
+	if rollback {
+		in.ToRelease = s.Request.ToRelease
+	}
+	if !reflect.DeepEqual(in, s.Request) || in.ClaimStartedAt > now || s.Assignment.State != "quiescing" ||
+		s.Transfer == nil || RollingBack(*op) != rollback || !rollback && s.Transfer.RestoredTo != "" {
+		return MoveState{}, errMoveScope
+	}
+	return s, nil
 }
 
 func (in HandoffRequest) matchesClaim(op *platformstate.OperationRecord) bool {
@@ -53,101 +50,16 @@ func (in HandoffRequest) matchesClaim(op *platformstate.OperationRecord) bool {
 		op.Input["fromGatewayId"] == in.From && op.Input["toGatewayId"] == in.To
 }
 
-func handoffGateway(r platformstate.GatewayRoot, in HandoffRequest, shard *string, requireLive bool) bool {
-	return (sharedGateway(r) || isolatedOwner(r, in.UID, in.Slug) && (!diskless(r) || claimedWriter(r))) &&
-		sameShard(r.AgentStoreShardID, shard) && (!requireLive || liveRelease(r) && r.RuntimeRestartFence == nil)
-}
-
-func quiescedBy(a platformstate.GatewayAssignment, id string) bool {
-	return a.State == "quiescing" && a.UpdatedByOperationID != nil && *a.UpdatedByOperationID == id
-}
-
-func (s *CutoverState) checkCustody(in HandoffRequest, now int64, rollback bool) error {
-	a, u, op := s.SourceAssignment, s.User, s.Op
-	if in.MigrationID == "" || in.ClaimStartedAt > now || !in.matchesClaim(&op) ||
-		rollback && !RollingBack(op) || !rollback && len(in.Anchors) == 0 {
-		return errors.New("migration claim changed")
+// PlanSharedCutover projects the validated handoff onto the destination.
+func PlanSharedCutover(s MoveState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
+	in, op := s.Request, s.Operation
+	if in.Diskless && in.ReturnLease != "" && !verifiedDisklessCutover(op) {
+		return platformstate.GatewayAssignment{}, nil, errDisklessWriter
 	}
-	// A replaced rollback target need only retain its identity and shard.
-	target := s.Target
-	if !handoffGateway(s.Source, in, u.AgentStoreShardID, true) || !handoffGateway(target, in, u.AgentStoreShardID, !rollback) {
-		return errors.New("shared release or shard changed")
-	}
-	if !rollback && !in.validWriter(s.Source, target, op, &u) {
-		return errDisklessWriter
-	}
-	if s.Source.DesiredStatus != "running" && s.Source.DesiredStatus != "draining" || s.Source.DesiredRelease != in.FromRelease ||
-		!rollback && (target.DesiredStatus != "running" || target.DesiredRelease != in.ToRelease) {
-		if rollback {
-			return errors.New("gateway unavailable for rollback")
-		}
-		return errors.New("gateway unavailable for cutover")
-	}
-	if !quiescedBy(a, in.OperationID) || a.Slug != in.Slug || a.Epoch != in.Epoch || s.TargetAssignment != nil {
-		return errors.New("assignment custody changed")
-	}
-	failedSourceAllowed := s.Source.DesiredStatus == "draining" || op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil
-	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
-		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && failedSourceAllowed && u.ActivationLease["status"] == "failed"
-	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From ||
-		u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !ownerOK {
-		return errors.New("user migration ownership changed")
-	}
-	return nil
-}
-
-// CheckRollbackStoreHandoff validates ownership during rollback:unmount-target
-// after an uncommitted final transfer may have transferred PostgreSQL schema
-// ownership to the target, and returns the source-owned anchors to revert.
-func CheckRollbackStoreHandoff(in HandoffRequest, s CutoverState, now int64) ([]SourceAnchor, error) {
-	if err := s.checkCustody(in, now, true); err != nil {
-		return nil, err
-	}
-	a, u := s.SourceAssignment, s.User
-	var anchors []SourceAnchor
-	for _, v := range s.Stores {
-		if gatewayLocalStore(v) {
-			continue
-		}
-		if !sourceStoreCurrent(s.Source, u, a, s.Projects, v) {
-			return nil, errors.New("PostgreSQL anchor custody changed")
-		}
-		anchors = append(anchors, SourceAnchor{UID: in.UID, Slug: in.Slug, Epoch: a.Epoch, AgentID: v.AgentID, StoreID: v.StoreID, Schema: v.Schema})
-	}
-	if len(anchors) == 0 {
-		return nil, errors.New("PostgreSQL anchor missing")
-	}
-	return anchors, nil
-}
-
-func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
-	var empty platformstate.GatewayAssignment
-	a, u, op := s.SourceAssignment, s.User, s.Op
-	if err := s.checkCustody(in, now, false); err != nil {
-		return empty, nil, err
-	}
-	tr := s.Transfer
-	if _, err := in.checkJobs(&tr, false); err != nil {
-		return empty, nil, err
-	}
-	if !in.matchesSchedule(&tr, op) || tr.RestoredTo != "" || tr.SnapshotAt < 1 || snapshotRollback(op) {
-		return empty, nil, errors.New("durable scheduler snapshot required")
-	}
-	anchors := map[string]SourceAnchor{}
-	for _, ref := range in.Anchors {
-		anchors[ref.AgentID] = ref
-	}
-	epoch := a.Epoch + 1
-	var stores []platformstate.AgentStoreRecord
-	for _, v := range s.Stores {
-		if gatewayLocalStore(v) {
-			continue
-		}
-		ref, ok := anchors[v.AgentID]
-		if !ok || ref.StoreID != v.StoreID || ref.Schema != v.Schema || !sourceStoreCurrent(s.Source, u, a, s.Projects, v) {
-			return empty, nil, errors.New("PostgreSQL anchor custody changed")
-		}
-		delete(anchors, v.AgentID)
+	epoch := in.Epoch + 1
+	stores := slices.Clone(s.stores)
+	for i := range stores {
+		v := &stores[i]
 		v.GatewayID = &in.To
 		v.AssignmentEpoch = &epoch
 		v.Generation = nil
@@ -156,10 +68,6 @@ func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.Ga
 			v.AssignmentEpoch = nil
 		}
 		v.Revision = ""
-		stores = append(stores, v)
-	}
-	if len(anchors) > 0 {
-		return empty, nil, errors.New("PostgreSQL anchor missing")
 	}
 	next := platformstate.GatewayAssignment{UID: in.UID, Slug: in.Slug, GatewayID: in.To, Source: "migrate-user", Epoch: epoch, State: "serving", CreatedAt: now, UpdatedAt: now}
 	// Retained guests need the committed placement receipt after a Shared
@@ -173,71 +81,6 @@ func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.Ga
 func (in HandoffRequest) readGateways(ctx context.Context, tx *platformstate.Store) (platformstate.GatewayRoot, platformstate.GatewayRoot, error) {
 	roots, err := tx.Gateways.GetRoots(ctx, []string{in.From, in.To})
 	return roots[in.From], roots[in.To], err
-}
-
-func moveProjects(ctx context.Context, tx *platformstate.Store, slug string, source platformstate.GatewayRoot) ([]platformstate.WorkspaceProject, error) {
-	if source.Allocation == nil {
-		return nil, nil
-	}
-	return tx.Workspaces.ListProjects(ctx, slug)
-}
-
-func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CutoverState, error) {
-	op, err := tx.Journal.GetOperation(ctx, in.OperationID)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	user, err := tx.Users.Get(ctx, in.UID)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	source, target, err := in.readGateways(ctx, tx)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, in.UID)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	byGateway := make(map[string]*platformstate.GatewayAssignment, len(rows))
-	for i := range rows {
-		byGateway[rows[i].GatewayID] = &rows[i]
-	}
-	prior, dst := byGateway[in.From], byGateway[in.To]
-	stores, err := tx.AgentStores.List(ctx, in.UID)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	if op == nil || user == nil || source.GatewayID == "" || target.GatewayID == "" || prior == nil || transfer == nil {
-		return CutoverState{}, errors.New("incomplete cutover state")
-	}
-	if RollingBack(*op) {
-		target = *recordedWriter(&target)
-	}
-	if in.Diskless {
-		for _, r := range []platformstate.GatewayRoot{source, target} {
-			if err := CheckDisklessWriter(ctx, tx, r); err != nil {
-				return CutoverState{}, err
-			}
-		}
-	}
-	projects, err := moveProjects(ctx, tx, in.Slug, source)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	proof, err := checkedRetirement(ctx, tx, *user, *op, in)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	failedDrain, err := ConfirmedFailedDrain(ctx, tx, source, target, *user, *prior, *op)
-	if err != nil {
-		return CutoverState{}, err
-	}
-	return CutoverState{confirmedFailedDrain: failedDrain, retirement: proof, Source: source, Target: target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
 // matchesTransfer checks the persisted receipt, since a normalized task key
@@ -318,18 +161,18 @@ func checkReplayBoundary(ctx context.Context, tx *platformstate.Store, in Handof
 // CommitSharedCutover requires the operation revision observed before the final handoff.
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64, revision string) error {
 	return db.Transaction(ctx, platformstate.TransactionOptions{Label: "fleet-state.commitCutoverAtomic"}, func(tx *platformstate.Store) error {
-		state, err := ReadSharedCutover(ctx, tx, in)
+		state, err := readHandoff(ctx, tx, in, now, false)
 		if err != nil {
 			return err
 		}
-		user, prior, op := state.User, state.SourceAssignment, state.Op
+		user, prior, op := state.User, state.Assignment, state.Operation
 		if revision != op.Revision {
 			return errors.New("migration checkpoint changed")
 		}
 		if err := in.verifyTransfers(ctx, tx, op, true); err != nil {
 			return err
 		}
-		next, rebound, err := PlanSharedCutover(in, state, now)
+		next, rebound, err := PlanSharedCutover(state, now)
 		if err != nil {
 			return err
 		}
@@ -337,18 +180,8 @@ func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if err != nil {
 			return err
 		}
-		if in.ReturnLease != "" || in.BuilderLease != "" {
-			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
-				return err
-			}
-		}
-		if in.ReturnLease != "" {
-			// The replay check read the same source in this serializable transaction.
-			if in.ReturnInstance == "" {
-				if !currentPodSource(boundary.runtime, in, op) {
-					return errors.New("isolated pod return identity changed")
-				}
-			} else if err := requestCheckpoint(ctx, tx, in, now, boundary.runtime); err != nil {
+		if in.ReturnInstance != "" {
+			if err := requestCheckpoint(ctx, tx, in, now, boundary.runtime); err != nil {
 				return err
 			}
 		}

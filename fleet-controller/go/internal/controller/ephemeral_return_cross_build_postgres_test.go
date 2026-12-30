@@ -472,7 +472,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				surge:     surgeClient,
 				now:       func() time.Time { return now },
 				env:       map[string]string{"POD_NAME": "glm-controller-0", "POD_UID": "ctrl-uid"},
-				storeHandoff: func(_ context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+				storeHandoff: func(_ context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 					if err := checkClaim(ctx); err != nil {
 						return nil, err
 					}

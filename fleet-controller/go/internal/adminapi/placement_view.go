@@ -51,8 +51,7 @@ func gatewaySleepView(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 		a := root.Allocation
 		generation, _ := parseJSONNumberInt64(intent["generation"])
 		if !ok || epoch <= 0 || !rt.HasWakeOwner() || !rt.IdleAssignmentCurrent || root.OwnerUID == nil || root.BuilderSlug == nil ||
-			intent["uid"] != *root.OwnerUID || intent["slug"] != *root.BuilderSlug || a == nil || a.Kind != "disposable-builder" ||
-			a.ClaimedByUID != *root.OwnerUID || a.LeaseID == "" || intent["leaseId"] != a.LeaseID || generation <= 0 || generation != int64(a.Generation) ||
+			intent["uid"] != *root.OwnerUID || intent["slug"] != *root.BuilderSlug || a == nil || intent["leaseId"] != a.LeaseID || generation != int64(a.Generation) ||
 			asString(intent["instanceId"]) == "" || intent["instanceId"] != rt.VM["instanceId"] {
 			return nil
 		}
@@ -521,7 +520,7 @@ func (s *placementSnapshot) activationTarget(u platformstate.PlatformUserRecord,
 		return "", nil
 	}
 	g := gateways[target]
-	if g == nil || g.class() != "isolated" || ptrStringValue(g.root.OwnerUID) != u.UID || g.root.OwnerUID == nil || g.root.Allocation == nil || g.root.Allocation.Kind != "disposable-builder" || g.desiredStatus() != "running" || ptrStringValue(assigned) != target {
+	if g == nil || g.class() != "isolated" || ptrStringValue(g.root.OwnerUID) != u.UID || g.root.Allocation == nil || g.desiredStatus() != "running" || ptrStringValue(assigned) != target {
 		return "", nil
 	}
 	if granted, err := s.sizing(u.UID); err != nil || !granted {

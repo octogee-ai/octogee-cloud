@@ -42,6 +42,11 @@ func TestGatewayStoreIdentity(t *testing.T) {
 		t.Fatal("incorrect client endpoint")
 	}
 	other := defaultCell
+	u.Slug = &other
+	if _, err := resolveStore(root, u, env); err == nil {
+		t.Fatal("accepted a changed builder slug")
+	}
+	u.Slug = &slug
 	root.AgentStoreShardID = &other
 	if _, err := resolveStore(root, u, env); err == nil {
 		t.Fatal("accepted an owner across cells")

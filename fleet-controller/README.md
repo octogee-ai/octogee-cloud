@@ -124,6 +124,31 @@ Only the VM cleanup policy allows a forced stop. Current receipts and the
 exact journal revision still gate each effect. [Durable rebuild and recovery](go/internal/controller/worker.go)
 use separate flows.
 
+### Ownership contract
+
+[One placement read](go/internal/migration/move_state.go) serves execution,
+recovery, store transfer and cutover. A live move needs exactly one assignment
+for the UID. The source owns it through quiescence. Rollback reverses store
+grants and leaves the epoch unchanged. Commit moves the assignment, selected
+gateway, store bindings and journal receipt together. Workers recheck the
+claim, revision and ordered store roster before acting on an earlier read.
+
+An allocation identifies the owner of reserved capacity. The selected
+assignment identifies the current placement. An owner can use Shared while an
+isolated gateway is parked or retired. Gateway-local stores stay behind
+during a move.
+Transferable agents on Shared use the assignment epoch. Isolated agents use
+the allocation generation. A returning archive can reference the previous
+Shared epoch when the returning lease records that source.
+
+Apply [migration 46](../core/go/platformstate/migrations.go) before starting
+this controller. An allocated gateway's claimant must equal its nonempty
+owner and its lease ID must be nonempty. A user's selected gateway must
+reference an assignment for that UID at commit. A durable rebuild can stage
+a second assignment, so the controller counts every assignment before
+matching the gateway and slug. Conflicting historical rows block the upgrade.
+Resolve them from the original operation records before retrying.
+
 ## What it serves
 
 All routes are served by [`go/internal/adminapi/server.go`](go/internal/adminapi/server.go).

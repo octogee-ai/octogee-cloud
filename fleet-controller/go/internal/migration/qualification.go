@@ -85,11 +85,11 @@ func (q *qualificationRepair) CommitRepair(_ context.Context, in SharedRepair, p
 
 // Qualify the actual Shared move graph without provisioning a database or
 // gateway. Only the durable results of external effects are synthetic.
-func qualifySharedMove(ctx context.Context, in HandoffRequest, state CutoverState, source, target SharedBuild) error {
+func qualifySharedMove(ctx context.Context, in HandoffRequest, state MoveState, source, target SharedBuild) error {
 	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA || source.LaunchFingerprint != target.LaunchFingerprint || source.RuntimeFingerprint != target.RuntimeFingerprint {
 		return errQualificationBuild
 	}
-	m := moveSession{MoveState: MoveState{Request: in, Operation: state.Op, Assignment: state.SourceAssignment}}
+	m := moveSession{MoveState: state}
 	m.Operation.Status = "pending"
 	history := []string{"synthetic agent session", "synthetic prior turn"}
 	var imported []string
@@ -108,11 +108,9 @@ func qualifySharedMove(ctx context.Context, in HandoffRequest, state CutoverStat
 		case drainStep:
 			m.Assignment.State = "quiescing"
 			m.Assignment.UpdatedByOperationID = &in.OperationID
-			state.SourceAssignment = m.Assignment
-			state.User.Fences.Migration = map[string]any{"state": "moving", "operationId": in.OperationID}
+			m.User.Fences.Migration = map[string]any{"state": "moving", "operationId": in.OperationID}
 		case stopStep:
-			state.Transfer = platformstate.ScheduleTransfer{UID: in.UID, MigrationID: in.MigrationID, SourceGatewayID: in.From, TargetGatewayID: in.To, Slug: in.Slug, Records: []any{map[string]any{"sourceJobId": "job", "agentId": in.Anchors[0].AgentID, "job": map[string]any{"name": "schedule"}}}, Skipped: []any{}, SnapshotAt: 30}
-			m.Transfer = &state.Transfer
+			m.Transfer = &platformstate.ScheduleTransfer{UID: in.UID, MigrationID: in.MigrationID, SourceGatewayID: in.From, TargetGatewayID: in.To, Slug: in.Slug, Records: []any{map[string]any{"sourceJobId": "job", "agentId": in.Anchors[0].AgentID, "job": map[string]any{"name": "schedule"}}}, Skipped: []any{}, SnapshotAt: 30}
 		case removeStep:
 			ids, err := in.checkJobs(m.Transfer, false)
 			if err != nil || !slices.Equal(ids, []string{"job"}) {
@@ -121,7 +119,7 @@ func qualifySharedMove(ctx context.Context, in HandoffRequest, state CutoverStat
 		case finalStep:
 			if m.Operation.CutoverCommittedAt == nil {
 				at := int64(40)
-				next, stores, err := PlanSharedCutover(in, state, at)
+				next, stores, err := PlanSharedCutover(m.MoveState, at)
 				if err != nil {
 					return err
 				}
@@ -194,7 +192,7 @@ func QualifyLegacySharedRecovery(ctx context.Context) error {
 	start := int64(20)
 	req := HandoffRequest{UID: uid, Slug: slug, OperationID: "move", MigrationID: "mig-move", From: source, To: target, Epoch: epoch, Anchors: anchors, ClaimStartedAt: start, FromRelease: 2, ToRelease: 1}
 	op := platformstate.OperationRecord{ID: req.OperationID, Kind: "migrate-user", Status: "running", StartedAt: &start, Input: map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": source, "toGatewayId": target}}
-	state := CutoverState{Source: root, Target: dest, SourceAssignment: a, User: user, Op: op, Stores: []platformstate.AgentStoreRecord{store}}
+	state := MoveState{Request: req, Source: root, Target: dest, Assignment: a, User: user, Operation: op, stores: []platformstate.AgentStoreRecord{store}}
 	src := SharedBuild{GatewayID: source, PodUID: in.PodUID, ContainerID: "src", Image: image, ObservedImage: surge.ImmutableImage(image), OpenClawSourceSHA: build, RuntimeFingerprint: strings.Repeat("1", 64), LaunchFingerprint: strings.Repeat("2", 64)}
 	dst := src
 	dst.GatewayID, dst.PodUID, dst.ContainerID = target, "replacement", "dst"

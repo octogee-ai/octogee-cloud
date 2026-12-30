@@ -138,7 +138,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, refuse("gateway is not the owner's parked computer")
 	case root.LiveRelease == nil || root.BuilderSlug == nil || value(owner.Slug) != *root.BuilderSlug:
 		return s, refuse("gateway release or slug does not match the owner")
-	case root.Allocation.Generation < 1 || int64(root.Allocation.Generation) != number(op.Input["generation"]):
+	case int64(root.Allocation.Generation) != number(op.Input["generation"]):
 		return s, refuse("allocation generation changed")
 	case root.Allocation.EphemeralHomeGiB != nil:
 		return s, refuse("allocation has an ephemeral home")
@@ -259,7 +259,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, refuse("computer home ownership changed")
 	case rt.VMStopOnPark != nil:
 		return s, refuse("computer is marked to stop on park")
-	case rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug:
+	case !rt.VMOwnedBy(uid, *root.BuilderSlug):
 		return s, refuse("computer owner changed")
 	case rt.Release != *root.LiveRelease:
 		return s, refuse("computer release differs from the live release")

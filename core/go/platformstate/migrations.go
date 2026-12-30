@@ -2061,4 +2061,26 @@ ALTER TABLE migration_transfer_tasks ADD CONSTRAINT gateway_transfer_lease CHECK
 );
 `,
 	},
+	{
+		Version: 46,
+		Name:    "gateway-ownership",
+		SQL: `
+-- Keep the legacy claim field for rolling upgrades. The gateway owns the lease.
+ALTER TABLE gateways ADD CONSTRAINT gateway_allocation_owner CHECK (
+  allocation_lease_id IS NULL OR (
+    allocation_lease_id <> '' AND owner_uid IS NOT NULL AND owner_uid <> ''
+    AND allocation_claimed_by_uid = owner_uid
+  )
+);
+
+-- A rebuild may stage a second assignment. Only the selected assignment
+-- must survive commit, regardless of the order of writes during cutover.
+ALTER TABLE users ADD CONSTRAINT users_assignment_fk
+  FOREIGN KEY (gateway_id, uid) REFERENCES gateway_assignments (gateway_id, uid)
+  DEFERRABLE INITIALLY DEFERRED;
+DROP TRIGGER users_mirror_assigned ON users;
+DROP TRIGGER gateway_assignments_mirror_assigned ON gateway_assignments;
+DROP FUNCTION user_mirror_assigned();
+`,
+	},
 }

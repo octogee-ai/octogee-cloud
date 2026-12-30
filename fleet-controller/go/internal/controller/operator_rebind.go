@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -13,72 +14,88 @@ import (
 // that created this new target can replace the usual demand for an empty
 // operation queue. Check it again before each provider write and publication.
 func operatorRebindMove(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (string, int, error) {
-	if u == nil || !u.Admitted || u.Gateway == nil || u.OpenClaw.ManagedBy != "operator" ||
-		u.UID != value(root.OwnerUID) || value(u.Slug) != value(root.BuilderSlug) ||
-		root.Allocation == nil || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
-		root.DesiredStatus != "running" || u.Home.HomeArchive != nil || len(u.Home.HomeErasure) != 0 ||
-		u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" ||
-		u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() ||
+	if !eligibleLeaseOwner(root, u) || !u.Admitted || u.Gateway == nil || u.OpenClaw.ManagedBy != "operator" ||
+		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" ||
+		u.Home.HomeArchive != nil || len(u.Home.HomeErasure) != 0 || u.Fences.Migration != nil ||
 		!migration.ActivationLeaseSettled(u.ActivationLease) {
 		return "", 0, errComputerChanged
 	}
+	proof, err := verifyBootTransfer(ctx, tx, root, u, true)
+	if err != nil {
+		return "", 0, err
+	}
+	return proof.move.ID, proof.assignment.Epoch, nil
+}
+
+type bootTransfer struct {
+	sourceRevision string
+	assignment     platformstate.GatewayAssignment
+	move           platformstate.OperationRecord
+}
+
+// Both rebind and interrupted first boot require one serving source, an
+// unassigned target and no concurrent work except the original operator move.
+// Return the exact rows checked so restart can fence them across disk reads.
+func verifyBootTransfer(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, operated bool) (*bootTransfer, error) {
 	id, source := root.GatewayID, u.Gateway.GatewayID
 	shared, err := tx.Gateways.GetRoot(ctx, source)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	if shared == nil || shared.GatewayClass != "shared" || shared.RetirementClaim != nil || shared.RuntimeRestartFence != nil ||
 		shared.DesiredStatus != "running" && shared.DesiredStatus != "draining" ||
 		shared.LiveRelease == nil || *shared.LiveRelease != shared.DesiredRelease {
-		return "", 0, errComputerChanged
+		return nil, fmt.Errorf("shared source changed: %w", errComputerChanged)
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
+	row, err := tx.Gateways.StableAssignment(ctx, source, u.UID, value(u.Slug))
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	if len(rows) != 1 || rows[0].GatewayID != source || rows[0].Slug != value(u.Slug) ||
-		rows[0].State != "serving" || rows[0].SharedSurgeForwardRecovery != nil {
-		return "", 0, errComputerChanged
+	if row == nil || !operated && !provisioningLeaseMatches(root, u, *row) {
+		return nil, fmt.Errorf("source assignment or activation changed: %w", errComputerChanged)
 	}
 	empty, err := tx.Gateways.IsEmpty(ctx, id)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	if !empty {
-		return "", 0, errComputerChanged
+		return nil, fmt.Errorf("target already has an assignment: %w", errComputerChanged)
 	}
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	move := soleOperatorRebindMove(root, source, ops)
-	if move == "" {
-		return "", 0, errComputerChanged
-	}
-	busy, err := tx.MigrationTasks.InFlight(ctx, &id, &rows[0].Slug)
+	move, err := firstBootOperation(root, source, ops, operated)
 	if err != nil {
-		return "", 0, err
+		return nil, err
+	}
+	busy, err := tx.MigrationTasks.InFlight(ctx, &id, &row.Slug)
+	if err != nil {
+		return nil, err
 	}
 	if busy {
-		return "", 0, errComputerChanged
+		return nil, fmt.Errorf("transfer active: %w", errComputerChanged)
 	}
-	return move, rows[0].Epoch, nil
+	return &bootTransfer{shared.Revision, *row, move}, nil
 }
 
-func soleOperatorRebindMove(root platformstate.GatewayRoot, source string, ops []platformstate.OperationRecord) string {
+func firstBootOperation(root platformstate.GatewayRoot, source string, ops []platformstate.OperationRecord, operated bool) (platformstate.OperationRecord, error) {
 	uid := value(root.OwnerUID)
-	var move string
+	var move platformstate.OperationRecord
 	for _, op := range ops {
 		keys := resources(op)
 		if value(op.InputUID) != uid && !slices.Contains(keys, "u:"+uid) && !slices.Contains(keys, "g:"+root.GatewayID) {
 			continue
 		}
-		if move != "" || !originalMoveTarget(&root, op) || op.Input["fromGatewayId"] != source {
-			return ""
+		if !operated || move.ID != "" || !originalMoveTarget(&root, op) || op.Input["fromGatewayId"] != source {
+			return platformstate.OperationRecord{}, fmt.Errorf("conflicting operation: %w", errComputerChanged)
 		}
-		move = op.ID
+		move = op
 	}
-	return move
+	if operated && move.ID == "" {
+		return move, fmt.Errorf("missing operator move: %w", errComputerChanged)
+	}
+	return move, nil
 }
 
 func preparedOperatorRebind(homeMigration map[string]any, move, source string, epoch int) bool {

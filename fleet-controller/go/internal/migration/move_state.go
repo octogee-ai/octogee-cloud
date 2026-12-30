@@ -14,7 +14,8 @@ import (
 )
 
 type MoveState struct {
-	jobIDs []string // validated against this snapshot and its authorized agents
+	stores []platformstate.AgentStoreRecord // same snapshot as Request.Anchors, for cutover only
+	jobIDs []string                         // validated against this snapshot and its authorized agents
 	// Native transitions consume the registry revision read in their write transaction.
 	sourceRuntime *platformstate.FleetRegistryRecord
 	retirement    *retirementPlan
@@ -79,7 +80,27 @@ var errMoveScope = errors.New("migration scope changed")
 // ReadMoveState completes a move read using the journal row just fetched
 // in this transaction. Callers holding a previous revision must use ReadMove.
 func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, targetLost bool) (MoveState, error) {
+	return readPlacement(ctx, tx, op, placementRead{targetLost: targetLost})
+}
+
+// A handoff consumes a previously admitted move. Rollback only needs
+// identity and shard on the abandoned target, never a live release.
+type placementRead struct {
+	targetLost, handoff bool
+}
+
+func handoffGateway(r platformstate.GatewayRoot, in HandoffRequest, shard *string, requireLive bool) bool {
+	return (sharedGateway(r) || isolatedOwner(r, in.UID, in.Slug) && (!diskless(r) || claimedWriter(r))) &&
+		sameShard(r.AgentStoreShardID, shard) && (!requireLive || liveRelease(r) && r.RuntimeRestartFence == nil)
+}
+
+func quiescedBy(a platformstate.GatewayAssignment, id string) bool {
+	return a.State == "quiescing" && a.UpdatedByOperationID != nil && *a.UpdatedByOperationID == id
+}
+
+func readPlacement(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, read placementRead) (MoveState, error) {
 	var state MoveState
+	rollback := read.handoff && read.targetLost
 	if op == nil || op.Kind != "migrate-user" || op.Status != "pending" && op.Status != "running" || separateRecovery(op) {
 		return state, errMoveScope
 	}
@@ -115,24 +136,18 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 		return state, errMoveScope
 	}
 	state.Assignment = rows[0]
-	if state.QueuedRetry {
-		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !sharedHandoffScope(*op) || !queuedBeforeTransport(*op, *user, rows[0]) {
-			return state, errMoveScope
-		}
-		user.Fences.Migration = nil
-	}
 	state.Source, state.Target, err = req.readGateways(ctx, tx)
 	if err != nil {
 		return state, err
 	}
-	if targetLost && op.Status == "running" && op.CutoverCommittedAt == nil {
+	if read.targetLost && op.Status == "running" && op.CutoverCommittedAt == nil {
 		recorded := recordedWriter(&state.Target)
 		state.TargetExcluded, state.Target = recorded != &state.Target, *recorded
 	}
 	// Missing roots have no class and fail handoffGateway. Only the isolated
 	// side can have an allocation and require a runtime record.
 	src, dst := state.Source, state.Target
-	if !handoffGateway(src, req, user.AgentStoreShardID, true) || !handoffGateway(dst, req, user.AgentStoreShardID, true) || src.Allocation != nil && dst.Allocation != nil {
+	if !handoffGateway(src, req, user.AgentStoreShardID, true) || !handoffGateway(dst, req, user.AgentStoreShardID, !rollback) || src.Allocation != nil && dst.Allocation != nil {
 		return state, errMoveScope
 	}
 	req.FromRelease, req.ToRelease = src.DesiredRelease, dst.DesiredRelease
@@ -164,7 +179,7 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 			return state, errMoveScope
 		}
 		req.ReturnInstance, _ = rt.VM["instanceId"].(string)
-		if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug ||
+		if !rt.VMOwnedBy(req.UID, req.Slug) ||
 			req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
 			return state, errMoveScope
 		}
@@ -173,29 +188,43 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 		return state, errDisklessWriter
 	}
 	parked := req.ReturnInstance != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
-	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
+	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || !rollback && state.Target.DesiredStatus != "running" {
 		return state, errMoveScope
 	}
-	owner := src
-	a := rows[0]
+	// Shared capacity is admission policy. Isolated moves still need an
+	// exclusive destination at cutover. Reclaiming stores takes no slot.
+	if op.CutoverCommittedAt == nil && (!read.handoff || !rollback && root.Allocation != nil) {
+		if err := checkTargetCapacity(ctx, tx, req, *op); err != nil {
+			return state, err
+		}
+	}
+
+	// Ownership follows the move graph: serving source -> quiescing source
+	// -> serving target. Only commit changes the owner and advances the epoch.
+	// Keep the persisted assignment and fence intact for every consumer.
+	a, fence, owner := state.Assignment, user.Fences.Migration, src
 	req.Epoch = a.Epoch
-	if op.CutoverCommittedAt != nil {
-		if a.State != "serving" || a.Source != "migrate-user" || a.Epoch < 1 || user.Fences.Migration != nil {
+	switch {
+	case op.CutoverCommittedAt != nil:
+		if a.State != "serving" || a.Source != "migrate-user" || a.Epoch < 1 || fence != nil {
 			return state, errMoveScope
 		}
 		req.Epoch--
 		owner = dst
-	} else if err := checkTargetCapacity(ctx, tx, req, *op); err != nil {
-		return state, err
-	} else if op.Status == "running" {
-		phase := user.Fences.Migration["state"]
-		preparing := a.State == "serving" && phase == "preparing"
-		moving := quiescedBy(a, op.ID) && phase == "moving"
-		if user.Fences.Migration["operationId"] != op.ID || !(preparing || moving) {
+	case op.Status == "running":
+		preparing := a.State == "serving" && fence["state"] == "preparing"
+		moving := quiescedBy(a, op.ID) && fence["state"] == "moving"
+		if fence["operationId"] != op.ID || !(preparing || moving) {
 			return state, errMoveScope
 		}
-		user.Fences.Migration = nil
-		a.State = "serving"
+	case state.QueuedRetry:
+		if a.State != "serving" || !sharedHandoffScope(*op) || !queuedBeforeTransport(*op, *user, a) {
+			return state, errMoveScope
+		}
+	default:
+		if a.State != "serving" || fence != nil {
+			return state, errMoveScope
+		}
 	}
 	state.retirement, err = checkedRetirement(ctx, tx, *user, *op, req)
 	if err != nil {
@@ -242,13 +271,20 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 	}
 	// Only returns require the complete project roster. Archived store
 	// exceptions require a returning lease, impossible on an activation.
-	projects, err := moveProjects(ctx, tx, req.Slug, src)
-	if err != nil {
-		return state, err
+	var projects []platformstate.WorkspaceProject
+	if src.Allocation != nil {
+		projects, err = tx.Workspaces.ListProjects(ctx, req.Slug)
+		if err != nil {
+			return state, err
+		}
 	}
 	stores, err := tx.AgentStores.List(ctx, req.UID)
 	if err != nil {
 		return state, err
+	}
+	stores = slices.DeleteFunc(stores, gatewayLocalStore)
+	if read.handoff {
+		state.stores = stores
 	}
 	auth := SourceAuthority{Root: owner, Assignment: a, User: *user, Projects: projects, Stores: stores}
 	anchors, err := auth.assignmentAnchors()

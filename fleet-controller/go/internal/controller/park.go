@@ -62,7 +62,7 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			unadmittedUpgrade := live != nil && !releaseMatches && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && live.Release == *root.LiveRelease && live.Lifecycle == "serving"
 			if current == nil || current.Revision != root.Revision || current.DesiredStatus != "paused" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil ||
 				live == nil || (!releaseMatches && !unadmittedUpgrade) || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
-				live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 ||
+				!live.VMOwnedBy(uid, value(root.BuilderSlug)) || number(live.VMInstance["replicas"]) != 1 ||
 				live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["parkRequestedAt"] != nil ||
 				live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMStopOnPark != nil {
 				return invalid
@@ -101,7 +101,7 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			if err != nil {
 				return err
 			}
-			if len(rows) != 1 || rows[0].GatewayID != user.Gateway.GatewayID || rows[0].GatewayID == id || rows[0].State != "serving" {
+			if len(rows) != 1 || rows[0].GatewayID != user.Gateway.GatewayID || rows[0].State != "serving" {
 				return invalid
 			}
 			ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
@@ -191,7 +191,7 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" && !stopped {
 		return invalid
 	}
-	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
+	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || !rt.VMOwnedBy(uid, value(root.BuilderSlug)) {
 		return invalid
 	}
 	cancel := root.DesiredStatus == "running" && (intent == nil || stopped || intent["wakeRequestedAt"] != nil && vm.Status == "RUNNING")
@@ -219,7 +219,7 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name || live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.ParkCheckpointBlocked(live) || live.VMStopOnPark != nil || checkVMStorage(root, user) != nil {
+			if current == nil || current.Revision != root.Revision || live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name || !live.VMOwnedBy(uid, value(root.BuilderSlug)) || number(live.VMInstance["replicas"]) != 1 || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.ParkCheckpointBlocked(live) || live.VMStopOnPark != nil || checkVMStorage(root, user) != nil {
 				return invalid
 			}
 			// A migration may already be waiting on this wake. Pending

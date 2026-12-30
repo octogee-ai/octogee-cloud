@@ -784,6 +784,21 @@ func (r *GatewaysRepo) ListAssignmentsForUID(ctx context.Context, uid string) ([
 	return decodeAssignmentRows(rows), nil
 }
 
+// StableAssignment returns the user's sole serving assignment at this gateway.
+// A nil result means no authority, including a staged rebuild or surge recovery.
+// Count all rows for the UID before matching the requested gateway and slug.
+func (r *GatewaysRepo) StableAssignment(ctx context.Context, gatewayID, uid, slug string) (*GatewayAssignment, error) {
+	rows, err := r.ListAssignmentsForUID(ctx, uid)
+	if err != nil || len(rows) != 1 {
+		return nil, err
+	}
+	a := &rows[0]
+	if a.GatewayID != gatewayID || a.Slug != slug || a.State != "serving" || a.SharedSurgeForwardRecovery != nil {
+		return nil, nil
+	}
+	return a, nil
+}
+
 func (r *GatewaysRepo) ListAllAssignments(ctx context.Context) ([]GatewayAssignment, error) {
 	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listAll", "SELECT * FROM $schema.gateway_assignments ORDER BY gateway_id, uid")
 	if err != nil {

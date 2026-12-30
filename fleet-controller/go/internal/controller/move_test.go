@@ -1013,16 +1013,27 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			}}
 			checkHandoff := func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 				check(verify(ctx))
-				_, _, err := probe.resolveHandoff(ctx, in)
+				_, _, err := probe.resolveHandoff(ctx, in, storeTransfer)
 				check(err)
-				state, err := migration.ReadSharedCutover(ctx, db, in)
+				state, err := migration.ReadStoreHandoff(ctx, db, in, probe.now().UnixMilli(), false)
 				check(err)
-				if _, _, err = migration.PlanSharedCutover(in, state, probe.now().UnixMilli()); err == nil {
+				if _, _, err = migration.PlanSharedCutover(state, probe.now().UnixMilli()); err == nil {
 					t.Fatal("unverified Starter return allowed to cut over")
 				}
-				state.Source.EphemeralWriter["podUid"] = "replaced"
-				if migration.CheckStoreHandoff(in, state, probe.now().UnixMilli()) == nil {
-					t.Fatal("store handoff accepted a replacement writer")
+				abort := errors.New("rollback replaced writer")
+				err = db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
+					writer := maps.Clone(state.Source.EphemeralWriter)
+					writer["podUid"] = "replaced"
+					if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"ephemeralWriter": writer}, nil); err != nil {
+						return err
+					}
+					if _, err := migration.ReadStoreHandoff(ctx, tx, in, probe.now().UnixMilli(), false); err == nil {
+						t.Fatal("store handoff accepted a replacement writer")
+					}
+					return abort
+				})
+				if !errors.Is(err, abort) {
+					t.Fatal(err)
 				}
 				return nil
 			}

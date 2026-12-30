@@ -504,9 +504,9 @@ func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) 
 		Slug: "orphanmirror", Persona: map[string]any{"name": "Orphan"},
 		CreatedAt: 1000, ProvisioningStartedAt: 1000,
 	}))
-	// Drop the mirror trigger in this isolated throwaway schema to simulate a corrupted/stale
+	// Drop the mirror constraint in this isolated throwaway schema to simulate a corrupted/stale
 	// users.gateway_id mirror with zero gateway_assignments rows.
-	_, err = pool.Exec(ctx, "DROP TRIGGER users_mirror_assigned ON "+schema+".users")
+	_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".users DROP CONSTRAINT users_assignment_fk")
 	must(err)
 	must(db.Users.SetGatewayMirror(ctx, "u-orphan-mirror", map[string]any{"gatewayId": "shared-gw", "gatewayAssignedAt": 1000}, nil))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "orphanmirror", "id": "ws-orphan", "ownerUid": "u-orphan-mirror", "ownerActive": true}))

@@ -57,7 +57,9 @@ func testExpiredRebuildLogin(t *testing.T, db *platformstate.Store) {
 		check(db.FleetRegistry.Create(ctx, row{"gatewayId": id, "runtime": "gce-vm", "release": 1, "lifecycle": "failed", "createdAt": 100, "retiredAt": at + 1, "vm": vm, "vmHome": row{"durableRebuildCandidate": marker}, "heartbeat": row{"status": "unknown"}, "helm": row{}, "lastError": row{}}))
 		check(db.Journal.CreateOperation(ctx, row{"id": retire, "kind": "retire-gateway", "gatewayId": id, "origin": "automatic", "status": "succeeded", "createdBy": "durable-rebuild-preparation-expiry", "createdAt": at, "completedAt": at + 2, "steps": []any{}, "input": row{"uid": uid, "gatewayId": id, "expiredDurableRebuildPreparation": true, "retirementClaimVersion": 1}}))
 	}
-	got, err := retiredBuilderLogins(ctx, db, current, slug)
+	bound, err := db.Gateways.GetRoot(ctx, current.id)
+	check(err)
+	got, err := retiredBuilderLogins(ctx, db, current, bound)
 	check(err)
 	if !slices.Equal(got, []string{storeRole("gateway", current.scope+":expiry-ok")}) {
 		t.Fatalf("expected only the unused and expired candidate, got %v", got)

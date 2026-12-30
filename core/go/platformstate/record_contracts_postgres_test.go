@@ -266,6 +266,27 @@ func testGatewayLookups(t *testing.T, db *Store) {
 			t.Errorf("mira on %s is %+v, want %q", gateway, found, uid)
 		}
 	}
+	stable := func(gateway, slug string, want bool) {
+		t.Helper()
+		a, err := db.Gateways.StableAssignment(ctx, gateway, "look-1", slug)
+		must(t, err)
+		if (a != nil) != want || a != nil && a.Epoch != 3 {
+			t.Errorf("stable assignment for %s/%s = %+v, want present %t", gateway, slug, a, want)
+		}
+	}
+	stable("look-a", "mira", true)
+	stable("look-b", "mira", false)
+	stable("look-a", "other", false)
+	must(t, assign("look-c", "look-1", "other"))
+	stable("look-a", "mira", false)
+	must(t, db.Gateways.DeleteAssignment(ctx, "look-c", "look-1", nil))
+	for _, patch := range []map[string]any{
+		{"state": "quiescing"},
+		{"state": "serving", "sharedSurgeForwardRecovery": map[string]any{"phase": "source-flushed"}},
+	} {
+		must(t, db.Gateways.PatchAssignment(ctx, "look-a", "look-1", patch, nil))
+		stable("look-a", "mira", false)
+	}
 	older := 2
 	wantFence(t, db.Gateways.PatchAssignment(ctx, "look-a", "look-1", map[string]any{"state": "draining"}, &GatewayAssignmentFence{Epoch: &older}), "epoch")
 	wantFence(t, db.Gateways.DeleteAssignment(ctx, "look-a", "look-1", &GatewayAssignmentFence{States: []string{"draining"}}), "status")

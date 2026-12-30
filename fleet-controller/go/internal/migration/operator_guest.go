@@ -39,7 +39,7 @@ func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.
 	g := &operatorGuest{instance: retirementText(p, "instanceId"), name: retirementText(rt.VM, "instanceName"), zone: retirementText(rt.VM, "zone"),
 		boot: retirementText(p, "bootDiskId"), image: retirementText(p, "bootImageId"), disk: retirementText(p, "homeDiskId"), source: retirementText(p, "homeDiskSource")}
 	if rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != 1 || in.ToRelease != 1 ||
-		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || rt.VMInstance["gatewayId"] != in.To ||
+		!rt.VMOwnedBy(in.UID, in.Slug) || rt.VMInstance["gatewayId"] != in.To ||
 		rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance || rt.VMStopOnPark != nil || rt.RetiredAt != nil ||
 		rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil ||
@@ -102,7 +102,7 @@ func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platfo
 	}
 	g := &operatorGuest{prior: retirementText(i, "operatorReturn"), instance: retirementText(i, "instanceId"), boot: retirementText(o, "bootDiskId"), image: retirementText(o, "bootImageId"), disk: retirementText(o, "homeDiskId"), source: retirementText(u.Home.HomeDisk, "source")}
 	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != in.ToRelease || rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance ||
-		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || !instanceNumber.MatchString(g.instance) ||
+		!rt.VMOwnedBy(in.UID, in.Slug) || !instanceNumber.MatchString(g.instance) ||
 		g.prior == "" || o["instanceId"] != g.instance || o["previousInstanceId"] != g.instance || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || g.source == "" || u.Home.HomeDisk["id"] != g.disk {
 		return nil, errOperatorGuest

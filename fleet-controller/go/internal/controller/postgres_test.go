@@ -260,6 +260,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	anchors := []migration.SourceAnchor{{UID: uid, Slug: slug, Epoch: epoch, AgentID: store.AgentID, StoreID: store.StoreID, Schema: store.Schema}}
 	moveID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 	check(err)
+	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"schedulerHandoff": map[string]any{"migrationId": "mig-" + moveID, "scheduleTransfer": true}, "output": map[string]any{"sharedMoveVersion": "1"}}, nil))
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
 	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": moveID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	move := migration.HandoffRequest{UID: uid, Slug: slug, OperationID: moveID, MigrationID: "mig-" + moveID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
@@ -273,14 +274,14 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	worker := migration.TransferWorker{DB: db, Pod: platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"}, Now: d.now, Check: func(context.Context, migration.HandoffRequest) error { return nil }, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) ([]migration.SourceAnchor, error) {
 		check(checkClaim(ctx))
 		d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn}
-		bound, _, err := d.resolveHandoff(ctx, in)
+		bound, _, err := d.resolveHandoff(ctx, in, storeTransfer)
 		check(err)
 		if bound.Source.Gateway != from || bound.Target.Gateway != to || len(bound.Anchors) != 1 {
 			t.Fatal("store binding mismatch")
 		}
 		stale := in
 		stale.Epoch++
-		if _, _, err := d.resolveHandoff(ctx, stale); err == nil {
+		if _, _, err := d.resolveHandoff(ctx, stale, storeTransfer); err == nil {
 			t.Fatal("stale handoff allowed")
 		}
 		prepared++

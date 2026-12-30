@@ -21,9 +21,9 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, operatorReturn string) (bool, error) {
 	if root == nil || rt == nil || owner == nil || owner.Gateway == nil || owner.UID == "" || ptrStringValue(owner.Slug) == "" ||
 		root.GatewayID != rt.GatewayID || root.GatewayClass != "isolated" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil || root.Allocation.ClaimedByUID != owner.UID ||
+		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil ||
 		ptrStringValue(root.OwnerUID) != owner.UID || ptrStringValue(root.BuilderSlug) != *owner.Slug ||
-		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug ||
+		!rt.VMOwnedBy(owner.UID, *owner.Slug) ||
 		rt.VMStopOnPark != nil || !CurrentBuilderHome(root, rt, owner) ||
 		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
 		return false, nil
@@ -161,22 +161,18 @@ func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platf
 // assignment must name a completed relocation from the return destination, or
 // end an unbroken chain of drains with one recorded move for every epoch.
 func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, operatorPrewarm bool) (bool, error) {
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
-	if err != nil || len(rows) != 1 {
+	row, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, u.UID, ptrStringValue(u.Slug))
+	if err != nil || row == nil || row.Source != "migrate-user" || row.UpdatedByOperationID == nil {
 		return false, err
 	}
-	a := rows[0]
-	if a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || a.GatewayID != u.Gateway.GatewayID || a.Source != "migrate-user" || a.UpdatedByOperationID == nil || a.SharedSurgeForwardRecovery != nil {
-		return false, nil
-	}
-	move, err := tx.Journal.GetOperation(ctx, *a.UpdatedByOperationID)
+	move, err := tx.Journal.GetOperation(ctx, *row.UpdatedByOperationID)
 	if err != nil || move == nil {
 		return false, err
 	}
 	if !operatorPrewarm && move.Input["fromGatewayId"] == prior.Input["toGatewayId"] {
-		return relocatedAfter(prior, move, a), nil
+		return relocatedAfter(prior, move, *row), nil
 	}
-	return drainedAfterReturn(prior, ops, a), nil
+	return drainedAfterReturn(prior, ops, *row), nil
 }
 
 func relocatedAfter(prior, move *platformstate.OperationRecord, a platformstate.GatewayAssignment) bool {

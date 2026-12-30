@@ -253,9 +253,9 @@ func TestPostgresPreCutoverRolledBackActivation(t *testing.T) {
 		f.check(f.db.Users.SetFence(ctx, uid, "migration", placementRow{"operationId": opID, "state": "moving"}, "absent"))
 		f.check(f.db.Gateways.PatchAssignment(ctx, from, uid, placementRow{"state": "quiescing", "updatedByOperationId": opID}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 		f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: f.now + int64(4+i*10), Records: []any{}, Skipped: []any{}}))
-		cutover, err := migration.ReadSharedCutover(ctx, f.db, in)
+		cutover, err := migration.ReadStoreHandoff(ctx, f.db, in, f.now+int64(5+i*10), false)
 		f.check(err)
-		if _, _, err := migration.PlanSharedCutover(in, cutover, f.now+int64(5+i*10)); err != nil {
+		if _, _, err := migration.PlanSharedCutover(cutover, f.now+int64(5+i*10)); err != nil {
 			t.Fatalf("PlanSharedCutover rejected operator move with srcStatus=%s: %v", srcStatus, err)
 		}
 		// Reset user and assignment state before the next source status iteration.

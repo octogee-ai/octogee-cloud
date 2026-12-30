@@ -16,7 +16,7 @@ var errResumeChanged = errors.New("isolated pod resume authority changed")
 // no inbound migration will reserve and release this pod's process gate.
 func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, opts helm.UpsertInstanceOpts) error {
 	id, slug := root.GatewayID, value(root.BuilderSlug)
-	if slug == "" || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.EphemeralWriter != nil {
+	if slug == "" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.EphemeralWriter != nil {
 		return nil
 	}
 	pod, err := d.readMovePod(ctx, id, true)
@@ -66,7 +66,7 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 		return nil
 	}
 	switch {
-	case h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1:
+	case h.HeldGeneration != root.Allocation.Generation:
 		return fmt.Errorf("%w: claimed process generation", errResumeChanged)
 	case !reportedVersionMatchesTag(h.Version, tag):
 		return fmt.Errorf("%w: process version", errResumeChanged)

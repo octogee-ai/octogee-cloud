@@ -649,11 +649,11 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
 		},
 	}
-	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 		if err := checkClaim(ctx); err != nil {
 			return nil, err
 		}
-		h, _, err := d.resolveHandoff(ctx, in)
+		h, _, err := d.resolveHandoff(ctx, in, mode)
 		if err != nil {
 			return nil, err
 		}

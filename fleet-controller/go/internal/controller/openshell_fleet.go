@@ -172,13 +172,9 @@ func (d *deploymentReconciler) reconcileFleetOwner(ctx context.Context, o fleetO
 }
 
 func readFleetAssignment(ctx context.Context, tx *platformstate.Store, o fleetOwner, id string, now time.Time, intents []fleetIntent) error {
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, o.UID)
-	if err != nil || len(rows) != 1 {
+	row, err := tx.Gateways.StableAssignment(ctx, id, o.UID, o.Slug)
+	if err != nil || row == nil {
 		return err
-	}
-	row := rows[0]
-	if row.Slug != o.Slug || row.GatewayID != id || row.State != "serving" || row.Epoch < 0 || row.SharedSurgeForwardRecovery != nil {
-		return nil
 	}
 	root, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil || root == nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {

@@ -252,7 +252,7 @@ func ReadSchedulerRetirement(ctx context.Context, tx *platformstate.Store, u pla
 	if err != nil {
 		return nil, err
 	}
-	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != u.UID || u.Slug == nil || rt.VMInstance["builderSlug"] != *u.Slug || retirementTime(rt.VMInstance, "replicas") != 1 || rt.VMStopOnPark != nil {
+	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || u.Slug == nil || !rt.VMOwnedBy(u.UID, *u.Slug) || retirementTime(rt.VMInstance, "replicas") != 1 || rt.VMStopOnPark != nil {
 		return nil, errRetirement
 	}
 	return readRetirementHistory(ctx, tx, u, rt.VM, target, now)

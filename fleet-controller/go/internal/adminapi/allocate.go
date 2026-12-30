@@ -138,7 +138,7 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		if err != nil {
 			return nil, err
 		}
-		if existing != nil && existing.GatewayClass == "isolated" && existing.DesiredStatus == "running" && existing.RetirementClaim == nil && ptrStringValue(existing.OwnerUID) == q.uid && ptrStringValue(existing.BuilderSlug) == slug && existing.Allocation != nil && existing.Allocation.ClaimedByUID == q.uid && existing.Allocation.Generation == q.generation && existing.Allocation.LeaseID == q.lease && release != nil && release.PayloadHash == helm.CanonicalFingerprint(release.Payload) && u.Gateway.GatewayID == q.source && key == q.key && tier == q.tier {
+		if existing != nil && existing.GatewayClass == "isolated" && existing.DesiredStatus == "running" && existing.RetirementClaim == nil && ptrStringValue(existing.OwnerUID) == q.uid && ptrStringValue(existing.BuilderSlug) == slug && existing.Allocation != nil && existing.Allocation.Generation == q.generation && existing.Allocation.LeaseID == q.lease && release != nil && release.PayloadHash == helm.CanonicalFingerprint(release.Payload) && u.Gateway.GatewayID == q.source && key == q.key && tier == q.tier {
 			return result(outcome, id), nil
 		}
 		return conflict("allocation changed before replay")
@@ -418,7 +418,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		u.Home.HomeArchive["leaseId"] == a.LeaseID && rollbackNumber(u.Home.HomeArchive["generation"]) == int64(a.Generation) &&
 		parked.LiveRelease != nil && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease
 	releaseOK := parked.LiveRelease != nil && (*parked.LiveRelease == parked.DesiredRelease || (archived || restoredUpgrade) && *parked.LiveRelease < parked.DesiredRelease && parked.DesiredRelease == parked.LatestRelease)
-	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || !releaseOK {
+	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || !releaseOK {
 		return nil, nil, nil, leaseConflict("parked allocation changed")
 	}
 	f := u.Fences
@@ -501,7 +501,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return parked, supersededPrewarms, upgrade, nil
 	}
 	if restoredUpgrade {
-		if shared == nil || live == nil || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != *parked.LiveRelease || rt.Lifecycle != "serving" || rt.VM == nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || rt.VM["instanceId"] != u.Home.HomeArchive["restoredInstanceId"] {
+		if shared == nil || live == nil || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != *parked.LiveRelease || rt.Lifecycle != "serving" || rt.VM == nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || !rt.VMOwnedBy(q.uid, ptrStringValue(u.Slug)) || rt.VM["instanceId"] != u.Home.HomeArchive["restoredInstanceId"] {
 			return nil, nil, nil, leaseConflict("parked allocation changed")
 		}
 		op, err := tx.Journal.GetOperation(ctx, asString(u.Home.HomeArchive["operationId"]))
@@ -533,7 +533,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		return parked, supersededPrewarms, upgrade, nil
 	}
-	if live == nil || shared == nil || !CurrentBuilderHome(parked, rt, u) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
+	if live == nil || shared == nil || !CurrentBuilderHome(parked, rt, u) || rt.VMStopOnPark != nil || !rt.VMOwnedBy(q.uid, ptrStringValue(u.Slug)) {
 		return nil, nil, nil, leaseConflict("parked guest has not verified its installed release")
 	}
 	if vmhealth.BootRecoveryBlocked(rt) || !GuestInstalled(*parked, rt, live.Payload, now) {

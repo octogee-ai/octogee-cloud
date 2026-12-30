@@ -78,7 +78,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return nil, refuse
 	}
 	a := root.Allocation
-	if a == nil || a.Generation < 1 || a.ClaimedByUID != uid || a.LeaseID == "" || a.EphemeralHomeGiB != nil {
+	if a == nil || a.EphemeralHomeGiB != nil {
 		return nil, refuse
 	}
 	user, err := tx.Users.Get(ctx, uid)
@@ -121,7 +121,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 	}
 	if h.Computer != nil {
-		if reusing || upgradingArchived || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
+		if reusing || upgradingArchived || !user.Admitted || !retained || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
 			return nil, refuse
 		}
 		if err := detachedDemand(ctx, tx, root, user); err != nil {
@@ -148,7 +148,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 func firstSource(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord) error {
 	refuse := errors.New("first boot source assignment or activation changed")
 	id, uid, a := root.GatewayID, value(root.OwnerUID), root.Allocation
-	if user == nil || user.Gateway == nil || a == nil || a.ClaimedByUID != uid || user.UID != uid || user.Gateway.GatewayID == id || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+	if user == nil || user.Gateway == nil || a == nil || user.UID != uid || user.Gateway.GatewayID == id || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return refuse
 	}
 	source := user.Gateway.GatewayID
@@ -180,11 +180,16 @@ func firstSource(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 		return refuse
 	}
-	l := user.ActivationLease
-	if l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) || l["targetGatewayId"] != id || l["status"] != "provisioning" || l["sourceGatewayId"] != source || l["sourceAssignmentEpoch"] == nil || number(l["sourceAssignmentEpoch"]) != int64(assigned.Epoch) {
+	if !provisioningLeaseMatches(root, user, *assigned) {
 		return refuse
 	}
 	return nil
+}
+
+func provisioningLeaseMatches(root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord, source platformstate.GatewayAssignment) bool {
+	l := user.ActivationLease
+	return allocationMatchesLease(root, l) && l["status"] == "provisioning" && l["sourceGatewayId"] == source.GatewayID &&
+		l["sourceAssignmentEpoch"] != nil && number(l["sourceAssignmentEpoch"]) == int64(source.Epoch)
 }
 
 var imageProject = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
@@ -851,7 +856,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		initialBoot := root.LiveRelease == nil && root.DesiredRelease == 1 && rt != nil && (rt.Release == 0 || rt.VMHome["durableRebuildCandidate"] != nil) && rt.Lifecycle == "provisioning"
 		archivedUpgrade := root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt != nil && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["durableRebuildCandidate"] == nil
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || !rt.VMOwnedBy(value(root.OwnerUID), value(root.BuilderSlug)) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))

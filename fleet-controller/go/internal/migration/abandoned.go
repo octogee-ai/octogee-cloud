@@ -64,20 +64,16 @@ func acknowledgeHeld(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil || u == nil || u.Gateway == nil || u.Gateway.GatewayID != h["fromGatewayId"] || u.Slug == nil || *u.Slug != slug || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return err
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
-	if err != nil || len(rows) != 1 {
+	a, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, uid, slug)
+	if err != nil || a == nil {
 		return err
-	}
-	a := rows[0]
-	if a.State != "serving" || a.GatewayID != u.Gateway.GatewayID || a.Slug != slug || a.SharedSurgeForwardRecovery != nil {
-		return nil
 	}
 	transfer, err := tx.ScheduleTransfers.Get(ctx, uid, "mig-"+op.ID)
 	if err != nil {
 		return err
 	}
 	if op.Status == "pending" {
-		if transfer != nil || !unclaimedMove(&op) || u.OpenClaw.Status != "complete" && u.OpenClaw.Status != "provisioning" || !queuedBeforeTransport(op, *u, a) {
+		if transfer != nil || !unclaimedMove(&op) || u.OpenClaw.Status != "complete" && u.OpenClaw.Status != "provisioning" || !queuedBeforeTransport(op, *u, *a) {
 			return nil
 		}
 	} else {

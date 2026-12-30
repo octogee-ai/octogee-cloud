@@ -440,7 +440,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 						return leaseConflict("migration release or store cell changed")
 					}
 					if r.GatewayClass == "isolated" {
-						if ptrStringValue(r.OwnerUID) != uid || r.Allocation == nil || r.Allocation.ClaimedByUID != uid || ptrStringValue(r.BuilderSlug) != slug {
+						if ptrStringValue(r.OwnerUID) != uid || r.Allocation == nil || ptrStringValue(r.BuilderSlug) != slug {
 							return &HTTPRefusalError{Status: 400, Body: map[string]any{"code": "migration-target-not-own-isolated-gateway", "gatewayId": r.GatewayID, "error": "manual migration target must be a shared gateway or the user's own isolated gateway"}}
 						}
 						if r.Allocation.EphemeralHomeGiB != nil {
@@ -462,11 +462,11 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 						return err
 					}
 				}
-				rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+				row, err := tx.Gateways.StableAssignment(ctx, fromGw, uid, slug)
 				if err != nil {
 					return err
 				}
-				if len(rows) != 1 || rows[0].GatewayID != fromGw || rows[0].State != "serving" || rows[0].Slug != slug || rows[0].SharedSurgeForwardRecovery != nil {
+				if row == nil {
 					return leaseConflict("migration source assignment changed")
 				}
 				ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
@@ -477,7 +477,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 					return leaseConflict("customer already has an active migration")
 				}
 				if owner.Fences.PendingNativeSchedulerRetirement != nil && target.GatewayClass == "isolated" {
-					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, rows[0].Epoch, actorUID, deps.Now().UnixMilli(), dry)
+					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, row.Epoch, actorUID, deps.Now().UnixMilli(), dry)
 					return err
 				}
 				if dry {

@@ -17,7 +17,7 @@ func CurrentBuilderHome(root *platformstate.GatewayRoot, rt *platformstate.Fleet
 		return true
 	}
 	if owner == nil || !ParkedCandidate(root, owner, owner.UID) || root.GatewayID != rt.GatewayID || ptrStringValue(rt.Runtime) != "gce-vm" || root.Allocation.EphemeralHomeGiB != nil ||
-		ptrStringValue(owner.Slug) == "" || ptrStringValue(root.BuilderSlug) != *owner.Slug || rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug {
+		ptrStringValue(owner.Slug) == "" || ptrStringValue(root.BuilderSlug) != *owner.Slug || !rt.VMOwnedBy(owner.UID, *owner.Slug) {
 		return false
 	}
 	c := rebuildMap(rt.VMHome["durableRebuildCandidate"])

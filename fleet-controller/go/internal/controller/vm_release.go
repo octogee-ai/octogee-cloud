@@ -188,28 +188,16 @@ func currentOwnerVM(root platformstate.GatewayRoot, rt *platformstate.FleetRegis
 	return rt != nil && !vmhealth.BootRecoveryBlocked(rt) && currentOwnerVMIdentity(root, rt, vm)
 }
 func currentOwnerVMIdentity(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
-	return root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
-		rt != nil && rt.GatewayID == root.GatewayID && value(rt.Runtime) == "gce-vm" && rt.VMStopOnPark == nil && rt.VM["status"] == "RUNNING" &&
-		vm != nil && vm.Status == "RUNNING" && vm.ID != "" && rt.VM["instanceId"] == vm.ID && rt.VM["instanceName"] == vm.Name && rt.VM["zone"] == vm.Zone && rt.VM["internalIp"] == vm.InternalIP && vm.Metadata["gateway-id"] == root.GatewayID && vm.Metadata["octogee-owner-uid"] == *root.OwnerUID &&
-		rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1
+	return allocatedVM(root, rt, vm) && root.GatewayClass == "isolated" && value(rt.Runtime) == "gce-vm" && rt.VMStopOnPark == nil &&
+		rt.VM["status"] == "RUNNING" && vm.Status == "RUNNING" && vm.ID != "" && rt.VM["internalIp"] == vm.InternalIP &&
+		vm.Metadata["gateway-id"] == root.GatewayID && vm.Metadata["octogee-owner-uid"] == *root.OwnerUID
 }
 func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (string, bool, error) {
-	a := root.Allocation
-	if a == nil || a.Kind != "disposable-builder" || a.LeaseID == "" || a.Generation < 1 ||
-		u == nil || u.UID == "" || value(root.OwnerUID) != u.UID || a.ClaimedByUID != u.UID ||
-		value(root.BuilderSlug) == "" || value(root.BuilderSlug) != value(u.Slug) ||
-		(u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active") {
+	if !eligibleLeaseOwner(root, u) || value(root.BuilderSlug) == "" || u.Fences.Migration == nil ||
+		u.ActivationLease["status"] != "activating" || !allocationMatchesLease(root, u.ActivationLease) {
 		return "", false, nil
 	}
-	f := u.Fences
-	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration == nil {
-		return "", false, nil
-	}
-	l := u.ActivationLease
-	if l["status"] != "activating" || l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) || l["targetGatewayId"] != root.GatewayID {
-		return "", false, nil
-	}
-	opID := textField(f.Migration, "operationId")
+	opID := textField(u.Fences.Migration, "operationId")
 	if opID == "" {
 		return "", false, nil
 	}

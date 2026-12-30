@@ -43,7 +43,7 @@ func rolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platf
 	if rt == nil || !ParkedCandidate(root, owner, owner.UID) || !CurrentBuilderHome(root, rt, owner) ||
 		owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
 		root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Release != root.DesiredRelease ||
-		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != ptrStringValue(owner.Slug) || rollbackNumber(rt.VMInstance["replicas"]) != 0 ||
+		!rt.VMOwnedBy(owner.UID, ptrStringValue(owner.Slug)) || rollbackNumber(rt.VMInstance["replicas"]) != 0 ||
 		rt.VMStopOnPark != nil ||
 		rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 		return nil, nil

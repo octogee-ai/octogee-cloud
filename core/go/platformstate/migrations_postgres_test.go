@@ -512,3 +512,30 @@ func TestPostgresTransferLeaseAndReceipt(t *testing.T) {
 	db.exec(update + "status = 'failed', lease_owner = NULL, completed_at = 10, error = 'lost reply'" + one)
 	db.want("SELECT count(*)::text FROM $schema.migration_transfer_tasks WHERE status = 'succeeded'", "1999")
 }
+
+func TestPostgresPlacementOwnership(t *testing.T) {
+	db := newMigrationDB(t)
+	// The version 3 triggers only checked new writes. An earlier selection
+	// can still be dangling even on a version 45 database.
+	db.through(2)
+	db.exec("INSERT INTO $schema.users(uid,gateway_id) VALUES ('alice','shared-old')")
+	db.through(45)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23503" {
+		t.Fatalf("upgrade with a missing assignment: %v", err)
+	}
+	db.want("SELECT gateway_id FROM $schema.users WHERE uid='alice'", "shared-old")
+	db.exec("UPDATE $schema.users SET gateway_id=NULL WHERE uid='alice'")
+	db.exec(gatewayRow, "iso", "isolated", "isolated")
+	const set = "UPDATE $schema.gateways SET "
+	db.exec(set + "owner_uid='alice', allocation_generation=1, allocation_lease_id='lease', allocation_claimed_by_uid='bob'")
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade with two owners: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "45")
+	db.exec(set + "allocation_claimed_by_uid=owner_uid")
+	db.through(0)
+	for _, change := range []string{"owner_uid=NULL", "allocation_claimed_by_uid=''", "owner_uid='bob'", "allocation_claimed_by_uid='bob'", "owner_uid='', allocation_claimed_by_uid=''", "allocation_lease_id=''"} {
+		db.refuses("23514", set+change)
+	}
+	db.exec(set + "allocation_claimed_by_uid=NULL, allocation_generation=NULL, allocation_lease_id=NULL")
+}

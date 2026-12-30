@@ -228,8 +228,7 @@ func (q isolatedRepair) rollback(ctx context.Context, tx *platformstate.Store, u
 		return false, nil
 	}
 	if root.GatewayClass != "isolated" || ptrStringValue(root.BuilderSlug) != slug || root.DesiredStatus != "running" ||
-		root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || root.RuntimeRestartFence != nil || root.RetirementClaim != nil ||
-		!q.matchAllocation(root) {
+		root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 		return false, nil
 	}
 	src, err := tx.Gateways.GetRoot(ctx, source)

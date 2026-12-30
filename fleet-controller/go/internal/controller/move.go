@@ -637,7 +637,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if err != nil {
 					return err
 				}
-				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || rt.VMInstance["ownerUid"] != s.Request.UID || rt.VMInstance["builderSlug"] != s.Request.Slug {
+				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || !rt.VMOwnedBy(s.Request.UID, s.Request.Slug) {
 					return errors.New("committed guest changed")
 				}
 				if s.Source.DesiredStatus == "paused" && !vmhealth.ReturnParkMatches(rt, &s.Operation, &s.User) {
@@ -1055,7 +1055,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	held := migrationID != "" && heldGuest(root, rt, rel, bundle, now, migrationID)
 	recoveryBlocked := vmhealth.BootRecoveryBlocked(rt) && !(held && vmhealth.UnavailableBootSample(rt, now))
 	ip, instance := textField(rt.VM, "internalIp"), textField(rt.VM, "instanceId")
-	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || recoveryBlocked || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, now) && !held {
+	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || recoveryBlocked || rt.VMStopOnPark != nil || !rt.VMOwnedBy(value(root.OwnerUID), value(root.BuilderSlug)) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, now) && !held {
 		return empty, invalid
 	}
 	if provider {
@@ -1099,7 +1099,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || !adminapi.CurrentBuilderHome(&s.Source, rt, &s.User) || !d.promotedInstance(rt, vm) {
+	if !rt.VMOwnedBy(in.UID, in.Slug) || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || !adminapi.CurrentBuilderHome(&s.Source, rt, &s.User) || !d.promotedInstance(rt, vm) {
 		return refuse
 	}
 	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") || vm.Status != "TERMINATED" && vmhealth.ReturnCheckpointMissed(rt, &s.Operation) {
