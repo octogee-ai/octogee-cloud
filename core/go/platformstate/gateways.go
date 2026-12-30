@@ -832,7 +832,8 @@ var ErrUnsettledPlacement = errors.New("no single settled assignment for this us
 
 // SettledGateway resolves the selected placement or the retained assignment
 // of an operator hold. Read the user and the entire roster in one transaction.
-// The selection FK binds a non-null selection to the sole row, if present.
+// Call before changing placement. The deferred selection FK binds the
+// committed selection to the sole row only at transaction boundaries.
 func (r *GatewaysRepo) SettledGateway(ctx context.Context, u *PlatformUserRecord) (*GatewayRoot, error) {
 	rows, err := r.ListAssignmentsForUID(ctx, u.UID)
 	if err != nil || len(rows) == 0 {

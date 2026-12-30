@@ -535,6 +535,8 @@ func TestPostgresPlacementOwnership(t *testing.T) {
 		t.Fatalf("upgrade with two owners: %v", err)
 	}
 	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "45")
+	// Migration 1 already pairs lease and claimant nullability.
+	db.refuses("23514", set+"allocation_claimed_by_uid=NULL")
 	db.exec(set + "allocation_claimed_by_uid=owner_uid")
 	db.through(0)
 	for _, change := range []string{"owner_uid=NULL", "allocation_claimed_by_uid=''", "owner_uid='bob'", "allocation_claimed_by_uid='bob'", "owner_uid='', allocation_claimed_by_uid=''", "allocation_lease_id=''"} {
