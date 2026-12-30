@@ -127,3 +127,29 @@ func TestScheduleSkipEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestIsolatedFallbackIdentity(t *testing.T) {
+	valid := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", StoreID: "11111111-2222-3333-4444-555555555555", Schema: "agent_router"}
+	if !ValidFallbackStore(valid) {
+		t.Fatal("valid fallback refused")
+	}
+	// PostgreSQL only preserves Family on auxiliary stores. Exercise
+	// malformed records here before persistence normalizes the fields.
+	for name, change := range map[string]func(*platformstate.AgentStoreRecord){
+		"family":         func(row *platformstate.AgentStoreRecord) { row.Family = "workboard" },
+		"kind":           func(row *platformstate.AgentStoreRecord) { row.Kind = "gateway-state" },
+		"similar-name":   func(row *platformstate.AgentStoreRecord) { row.AgentID += "-other" },
+		"invalid-id":     func(row *platformstate.AgentStoreRecord) { row.StoreID = "invalid" },
+		"invalid-schema": func(row *platformstate.AgentStoreRecord) { row.Schema = "invalid-name" },
+		"postgres":       func(row *platformstate.AgentStoreRecord) { row.Schema = "pg_catalog" },
+		"public":         func(row *platformstate.AgentStoreRecord) { row.Schema = "public" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := valid
+			change(&row)
+			if ValidFallbackStore(row) {
+				t.Fatal("malformed agent admitted as a gateway fallback")
+			}
+		})
+	}
+}
