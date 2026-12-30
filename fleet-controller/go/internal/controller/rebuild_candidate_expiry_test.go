@@ -471,6 +471,61 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 		t.Fatalf("rolled-back candidate cleanup incomplete: status=%s err=%s vms=%v disks=%v", op5.Status, value(op5.Error), vm5.deletedVMs, vm5.erasedDisks)
 	}
 
+	// A refused isolated workspace checkpoint leaves a running candidate
+	// unreserved, never restored. Only a fully resumed source releases it.
+	declined, live, guest, unused := seedCandidate("expcand-m-declined", "5369097349434514292", "octogee-computer-test-rebuild-declined", "530293816876931956", "running", 1_000_000, 66, "preparing")
+	d.vm = guest
+	declineID := "rebuild-" + strings.Repeat("e", 64)
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": declineID, "kind": "migrate-user", "status": "failed", "origin": "automatic", "createdBy": "rollout",
+		"inputUid": uid, "gatewayId": declined.GatewayID, "createdAt": 1_100_000, "startedAt": 1_101_000, "completedAt": 1_104_000, "rolledBack": true,
+		"input": map[string]any{
+			"uid": uid, "userSlug": slug, "source": "operator-durable-rebuild", "durableRebuild": true, "environmentBuilderRollout": true,
+			"fromGatewayId": srcID, "toGatewayId": declined.GatewayID, "expectedSourceEpoch": 66,
+			"sourceInstanceId": "5369097349434514250", "targetInstanceId": guest.state.ID,
+		},
+		"steps": []any{
+			map[string]any{"name": "reserve-target", "status": "done", "startedAt": 1_101_000, "completedAt": 1_102_000},
+			map[string]any{"name": "quiesce-source", "status": "failed", "startedAt": 1_102_000, "completedAt": 1_103_000},
+			map[string]any{"name": "resume-source", "status": "done", "startedAt": 1_103_000, "completedAt": 1_104_000},
+		},
+		"output": map[string]any{"rebuildVersion": "1", "phase": "failed", "durableRebuildFlushDeclineCompleted": true},
+	}))
+	receipt, err := db.Journal.GetOperation(ctx, declineID)
+	check(err)
+	resumed, err := db.Users.Get(ctx, uid)
+	check(err)
+	marker := nestedMap(live.VMHome, "durableRebuildCandidate")
+	for reason, alter := range map[string]func(*platformstate.OperationRecord){
+		"no release receipt": func(op *platformstate.OperationRecord) { delete(op.Output, "durableRebuildFlushDeclineCompleted") },
+		"partial resume":     func(op *platformstate.OperationRecord) { op.Steps = op.Steps[:2] },
+		"resume failed":      func(op *platformstate.OperationRecord) { op.Steps[2].(map[string]any)["status"] = "failed" },
+		"shared source":      func(op *platformstate.OperationRecord) { op.Input["sourcePodUid"] = "pod" },
+		"target replaced":    func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "123" },
+		"source saved":       func(op *platformstate.OperationRecord) { op.SourceRuntimeRecovery = map[string]any{"savedAt": nowMs} },
+		"restore started":    func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} },
+		"committed":          func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &nowMs },
+	} {
+		changed := *receipt
+		changed.Input, changed.Output, changed.Steps = maps.Clone(receipt.Input), maps.Clone(receipt.Output), cloneOperationSteps(receipt.Steps)
+		alter(&changed)
+		if completedRebuildFlushDecline(changed, resumed, declined.GatewayID, marker, live) {
+			t.Fatalf("unsafe candidate retirement after flush refusal: %s", reason)
+		}
+	}
+	check(d.observeVM(ctx, *declined, live))
+	retire, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(declined.GatewayID))
+	check(err)
+	if retire == nil || retire.Status != "pending" {
+		t.Fatal("expired candidate still held after source resumed")
+	}
+	check(d.advanceOperation(ctx, *retire))
+	retire, err = db.Journal.GetOperation(ctx, retire.ID)
+	check(err)
+	if retire.Status != "succeeded" || len(guest.deletedVMs) != 1 || len(guest.erasedDisks) != 1 || guest.erasedDisks[0] != unused["source"] {
+		t.Fatalf("declined candidate cleanup: status=%s error=%s", retire.Status, value(retire.Error))
+	}
+
 	// 6. Manual operator retirement of a paused preparing candidate with BootRecoveryBlocked succeeds and deletes VM + candidate disk.
 	nowMs = 3_000_000
 	root6, _, vm6, disk6 := seedCandidate("expcand-m-manual6", "5369097349434514287", "octogee-computer-test-rebuild-exp6", "530293816876931951", "paused", nowMs-60_000, 66, "preparing")

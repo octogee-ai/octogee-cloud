@@ -27,7 +27,7 @@ import (
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
 	t.Run("paused-candidate", func(t *testing.T) { testPausedRebuildCandidate(t, d) })
-	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate"} {
+	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate", "flush-refused"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
@@ -143,6 +143,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
+	if mode == "flush-refused" {
+		uid, slug, id, srcID, vmID, home = "u-flush", "flush", "gw-flush", "767658", "71711", "71712"
+	}
 	if mode == "late-report" {
 		uid, slug, id, srcID, vmID, home = "u-late", "zlate", "gw-late", "767657", "71611", "71612"
 	}
@@ -391,6 +394,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	defer func() { d.surge = prev }()
 	unmounted, stillMounted := false, shared
 	stale := true
+	flushCalls, resumed := 0, false
 	activated, reserved, wrongTarget := false, false, true
 	d.surge = &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 		if strings.HasPrefix(req.URL.Path, "/fleet-state/") && shared {
@@ -413,6 +417,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if req.Header.Get("X-Fleet-Controller-Signature") == "" || b["slug"] != slug || b["migrationId"] != mig && b["migrationId"] != mig+"-declarations" {
 			t.Fatal("bad request", b)
 		}
+		status := http.StatusOK
 		response := map[string]any{"slug": slug, "migrationId": mig}
 		switch action {
 		case "resume-fresh-target":
@@ -460,6 +465,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("held job was staged")
 			}
 		case "flush":
+			if mode == "flush-refused" {
+				flushCalls++
+				status, response["ok"] = http.StatusInternalServerError, false
+				if flushCalls == 1 {
+					response["migrationId"] = "other-claim"
+				}
+				break
+			}
 			cp := workspace(rev)
 			cp["observedAt"] = at.UnixMilli()
 			check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": cp}, nil))
@@ -470,6 +483,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				}
 				delete(response, "workspaceCheckpoint")
 			}
+		case "unreserve-surge-openclaw":
+			if b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID || machine.schedulerResumes != 0 {
+				t.Fatal("target release must precede source resume")
+			}
+			reserved = false
+			report["openclawProcess"] = map[string]any{"state": "held"}
+			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"] = b["targetPodUid"], "unreserve", "normal", "held", "held"
 		case "hold-surge-openclaw":
 			if b["reserveTarget"] != true || b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID {
 				t.Fatal(b)
@@ -526,7 +547,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			report["openclawProcess"], report["configStatus"] = map[string]any{"state": "serving", "migrationId": mig}, map[string]any{"runtimeReady": true}
 			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report, "openclawHealthyBuild": build}, nil))
 		case "resume":
-			response["resumed"] = true
+			if mode == "flush-refused" && (reserved || machine.schedulerResumes == 0 || !strings.HasSuffix(req.URL.Path, "/"+id)) {
+				t.Fatal("source ingress resumed before target release and scheduler")
+			}
+			resumed, response["resumed"] = true, true
 		case "verify":
 			response["ready"] = true
 			if !activated {
@@ -540,7 +564,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		data, e := json.Marshal(response)
 		check(e)
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
 	for _, phase := range []string{"reserving", "reserving", "quiescing", "saved", "holding", "holding"} {
 		if selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli()); len(selected) != 1 {
@@ -575,6 +599,41 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
+		if mode == "flush-refused" && phase == "quiescing" {
+			for attempt := 1; attempt <= 4; attempt++ {
+				at = at.Add(time.Second)
+				err = d.runOperation(ctx, *journal)
+				if attempt < 4 && err == nil {
+					t.Fatal("missing retry for an ambiguous response or transient refusal")
+				}
+				if attempt == 4 {
+					check(err)
+				}
+				journal, err = db.Journal.GetOperation(ctx, opID)
+				check(err)
+				if attempt < 4 && (!reserved || resumed || journal.Status != "running") {
+					t.Fatal("released the source before three confirmed refusals")
+				}
+			}
+			if journal.Status != "failed" || !strings.Contains(value(journal.Error), "source flush failed") || journal.CutoverCommittedAt != nil || journal.RestoreAttempt != nil || activated || !resumed || flushCalls != 4 {
+				t.Fatalf("failed to resume original Builder after flush refusal: %+v", journal)
+			}
+			owner, err := db.Users.Get(ctx, uid)
+			check(err)
+			source, err := db.Gateways.GetAssignment(ctx, id, uid)
+			check(err)
+			if owner.Fences.Migration != nil || owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID || source.State != "serving" || source.Epoch != 3 || machine.source.Status != "RUNNING" {
+				t.Fatal("source was not restored with its original home and assignment")
+			}
+			rt, err = db.FleetRegistry.Get(ctx, candidate)
+			check(err)
+			eligible, err := retirableRebuildCandidate(ctx, db, root, rt, owner, nestedMap(rt.VMHome, "durableRebuildCandidate"), uid)
+			check(err)
+			if !eligible {
+				t.Fatal("unused destination cannot be retired")
+			}
+			return
+		}
 		if rollback && phase == "holding" {
 			testRebuildRollback(t, d, handler, machine, journal, checks, &at, recreate)
 			return

@@ -281,7 +281,11 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 			fields["steps"] = steps
 		}
 	}
-	out := map[string]any{"rebuildVersion": "1", "phase": phase}
+	out, _ := fields["output"].(map[string]any)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out["rebuildVersion"], out["phase"] = "1", phase
 	if r.automatic {
 		delete(out, "rebuildVersion")
 		out["sharedRebuildVersion"] = "1"

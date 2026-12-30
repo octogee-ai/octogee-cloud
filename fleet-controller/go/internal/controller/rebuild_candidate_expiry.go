@@ -43,6 +43,48 @@ func completedDurableRebuildRollback(op platformstate.OperationRecord, gatewayID
 	return true
 }
 
+func matchesFailedRebuild(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any) bool {
+	in := op.Input
+	return op.Kind == "migrate-user" && op.Status == "failed" && op.CompletedAt != nil &&
+		value(op.InputUID) == owner.UID && in["uid"] == owner.UID && cand["uid"] == owner.UID &&
+		in["source"] == "operator-durable-rebuild" && in["durableRebuild"] == true &&
+		value(op.GatewayID) == id && in["toGatewayId"] == id &&
+		textField(cand, "instanceId") != "" && in["targetInstanceId"] == cand["instanceId"] &&
+		textField(cand, "sourceGatewayId") != "" && cand["sourceGatewayId"] != id && in["fromGatewayId"] == cand["sourceGatewayId"] &&
+		number(cand["sourceAssignmentEpoch"]) > 0 && number(in["expectedSourceEpoch"]) == number(cand["sourceAssignmentEpoch"])
+}
+
+// After a rejected flush the target was only reserved. The terminal receipt
+// is written with the source's serving assignment, after unreserve and resume.
+func completedRebuildFlushDecline(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any, rt *platformstate.FleetRegistryRecord) bool {
+	in, out := op.Input, op.Output
+	source := textField(in, "sourceInstanceId")
+	if !matchesFailedRebuild(op, owner, id, cand) || op.RolledBack == nil || !*op.RolledBack ||
+		out["rebuildVersion"] != "1" || out["phase"] != "failed" || out["durableRebuildFlushDeclineCompleted"] != true || out["durableRebuildRollbackCompleted"] != nil ||
+		in["sourcePodUid"] != nil || in["wakeLease"] != nil || !guestID.MatchString(source) || source == cand["instanceId"] ||
+		!guestID.MatchString(textField(cand, "instanceId")) || rt.VM["instanceId"] != cand["instanceId"] || in["userSlug"] != value(owner.Slug) ||
+		op.CutoverCommittedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.RestoreRuntimeRecovery != nil ||
+		op.SourceTransferExecution != nil || op.UserMigrationV2 != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffLost != nil ||
+		op.SchedulerHandoffReleased != nil || op.SchedulerHandoffReleasedAt != nil || op.SourceRecoveryRequestedAt != nil ||
+		op.SourceRecoverySupersededBy != nil || len(op.NativeReturnSourceRecoveryReceipts) != 0 || op.StallPark != nil ||
+		op.CancellationRequestedAt != nil || op.CancelledByDeletionID != nil || op.SupersededBy != nil || op.RetryRequestedAt != nil {
+		return false
+	}
+	expected := [...]struct{ name, status string }{{"reserve-target", "done"}, {"quiesce-source", "failed"}, {"resume-source", "done"}}
+	if len(op.Steps) != len(expected) || op.StartedAt == nil || *op.StartedAt <= 0 {
+		return false
+	}
+	at := *op.StartedAt
+	for i, want := range expected {
+		step, _ := op.Steps[i].(map[string]any)
+		if step["name"] != want.name || step["status"] != want.status || number(step["startedAt"]) != at || number(step["completedAt"]) < at {
+			return false
+		}
+		at = number(step["completedAt"])
+	}
+	return at == *op.CompletedAt
+}
+
 // Account deletion cancels queued moves in the same transaction as the
 // deletion claim. An unstarted candidate has no rollback receipt. Only the
 // matching deletion may retire it, with all disk and assignment fences intact.
@@ -51,14 +93,7 @@ func cancelledBeforeRebuild(op platformstate.OperationRecord, owner *platformsta
 	if lc == nil || lc.DeletionID == "" || (lc.Status != "deletion_scheduled" && lc.Status != "erasing") || value(op.CancelledByDeletionID) != lc.DeletionID {
 		return false
 	}
-	in := op.Input
-	return op.Kind == "migrate-user" && op.Status == "failed" && op.CompletedAt != nil && op.RolledBack == nil &&
-		value(op.InputUID) == owner.UID && in["uid"] == owner.UID && cand["uid"] == owner.UID &&
-		in["source"] == "operator-durable-rebuild" && in["durableRebuild"] == true &&
-		value(op.GatewayID) == id && in["toGatewayId"] == id &&
-		textField(cand, "instanceId") != "" && in["targetInstanceId"] == cand["instanceId"] &&
-		textField(cand, "sourceGatewayId") != "" && cand["sourceGatewayId"] != id && in["fromGatewayId"] == cand["sourceGatewayId"] &&
-		number(cand["sourceAssignmentEpoch"]) > 0 && number(in["expectedSourceEpoch"]) == number(cand["sourceAssignmentEpoch"]) &&
+	return matchesFailedRebuild(op, owner, id, cand) && op.RolledBack == nil &&
 		op.LastProgressAt == nil && op.SchedulerHandoffReleased == nil && op.SchedulerHandoffReleasedAt == nil &&
 		op.SourceRecoveryRequestedAt == nil && op.SourceRecoverySupersededBy == nil && len(op.NativeReturnSourceRecoveryReceipts) == 0 &&
 		hasNoMoveExecution(op)
@@ -134,6 +169,9 @@ func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, roo
 		return false, err
 	}
 	finished := func(op platformstate.OperationRecord) bool {
+		if op.Output["durableRebuildFlushDeclineCompleted"] != nil {
+			return completedRebuildFlushDecline(op, owner, root.GatewayID, cand, rt)
+		}
 		return completedDurableRebuildRollback(op, root.GatewayID, cand) || cancelledBeforeRebuild(op, owner, root.GatewayID, cand)
 	}
 	matched := false
