@@ -52,125 +52,124 @@ function relayEndpoint() {
 }
 
 type Turn = NonNullable<ReturnType<typeof nativeTurn>>;
+type Logger = { error?: (message: string) => void };
 
-// Match Edge's default idle window. Refresh on run activity so long-running
-// work stays eligible, but a lost terminal event cannot leak a slot forever.
+// Match Edge's default idle window. Only acknowledged contacts move the
+// five-minute renewal window. Failed touches use a shorter backoff.
 const IDLE_MS = 15 * 60_000;
 const TOUCH_INTERVAL_MS = IDLE_MS / 3;
-// Mirrors OpenClaw's AGENT_RUN_TERMINAL_RETRY_GRACE_MS.
-const ERROR_GRACE_MS = 15_000;
+const TOUCH_RETRY_MS = 5_000;
 
-interface ActiveRun {
-  turn: Turn;
-  idle: NodeJS.Timeout;
-  lastContact: number;
-  renewal?: NodeJS.Timeout;
-  retryGrace?: NodeJS.Timeout;
-  started: Promise<void>;
-  finished?: Promise<void>;
+async function send(turn: Turn, phase: "started" | "finished" | "touch", timeoutMs: number, logger?: Logger) {
+  try {
+    const { token, origin } = relayEndpoint();
+    const response = await fetch(`${origin.origin}/internal/openclaw/activity/v1/native-turn`, {
+      method: "POST", redirect: "error", keepalive: false,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ ...turn, phase }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (response.status !== 204) throw new Error("edge rejected native turn");
+    return true;
+  } catch {
+    // An unavailable capability must not disable unrelated chat. Edge
+    // refuses protected tools unless it independently verified the post.
+    logger?.error?.(`[chat-tools] native turn relay failed (${phase})`);
+    return false;
+  }
 }
 
-export function createNativeTurnRelay(
-  forgetOrigin: (runId: string, sessionKey: string) => void,
-  logger?: { error?: (message: string) => void },
-) {
-  const active = new Map<string, ActiveRun>();
+function sameTurn(a: Turn, b: Turn | undefined) {
+  return b?.sessionKey === a.sessionKey && b.runId === a.runId && b.senderId === a.senderId &&
+    b.mainChannelId === a.mainChannelId && b.mainRootPostId === a.mainRootPostId && b.inputPostId === a.inputPostId;
+}
 
-  async function send(turn: Turn, phase: "started" | "finished" | "touch", timeoutMs: number) {
-    try {
-      const { token, origin } = relayEndpoint();
-      const response = await fetch(`${origin.origin}/internal/openclaw/activity/v1/native-turn`, {
-        method: "POST", redirect: "error", keepalive: false,
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ ...turn, phase }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (response.status !== 204) throw new Error("edge rejected native turn");
-      return true;
-    } catch {
-      // An unavailable capability must not disable unrelated chat. Edge
-      // refuses protected tools unless it independently verified the post.
-      logger?.error?.(`[chat-tools] native turn relay failed (${phase})`);
-      return false;
-    }
-  }
+// One verified run owns one immutable attestation. Its capability can expire
+// during a long silent tool call without ending channel control for the run.
+export function createNativeTurn(ctx: RunContext, logger?: Logger) {
+  const attestation = nativeTurn(ctx);
+  return attestation && relay(attestation, logger);
+}
 
-  async function revoke(turn: Turn) {
-    // Keep the same attestation for a lost revocation or acknowledgement.
+function relay(turn: Turn, logger?: Logger) {
+  let startRequest: Promise<void> | undefined;
+  let attempted = false;
+  let finished: Promise<void> | undefined;
+  let acknowledged: number | undefined;
+  let renewal: NodeJS.Timeout | undefined;
+  let renewing = false;
+  let retryAfter = 0;
+  let paused = false;
+  const idle = setTimeout(() => { void finish(); }, IDLE_MS).unref();
+
+  async function revoke() {
+    // A start acknowledgement may be lost after Edge recorded the grant.
+    if (!attempted) return;
+    await startRequest;
     for (const delay of [0, 100, 400]) {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      if (await send(turn, "finished", 2_500)) return;
+      if (await send(turn, "finished", 2_500, logger)) return;
     }
   }
 
-  function finish(runId: string, sessionKey?: string) {
-    const run = active.get(runId);
-    if (!run || (sessionKey && sessionKey !== run.turn.sessionKey)) return;
-    if (run.finished) return run.finished;
-    clearTimeout(run.idle);
-    clearTimeout(run.retryGrace);
-    clearTimeout(run.renewal);
-    forgetOrigin(runId, run.turn.sessionKey);
-    // The response may have been lost after Edge accepted the start.
-    run.finished = run.started.then(() => revoke(run.turn))
-      .finally(() => active.delete(runId));
-    return run.finished;
+  function pause() {
+    paused = true;
+    clearTimeout(renewal);
+    renewal = undefined;
   }
 
-  function renew(run: ActiveRun) {
-    run.renewal = undefined;
-    if (run.finished || run.retryGrace) return;
-    run.lastContact = performance.now();
-    void send(run.turn, "touch", 2_500);
+  function finish() {
+    clearTimeout(idle);
+    pause();
+    finished ??= revoke();
+    return finished;
   }
 
-  // Coalesce activity, including a trailing event before the next interval.
-  // No heartbeat is sent for an idle run, and a touch can never create a grant.
-  function touch(runId: string, sessionKey?: string, restart = false) {
-    const run = active.get(runId);
-    if (!run || run.finished || (sessionKey && sessionKey !== run.turn.sessionKey)) return;
-    if (restart) {
-      clearTimeout(run.retryGrace);
-      run.retryGrace = undefined;
-    }
-    if (run.retryGrace) return;
-    run.idle.refresh();
-    const elapsed = performance.now() - run.lastContact;
-    if (run.renewal || elapsed < 1_000) return;
-    if (elapsed >= TOUCH_INTERVAL_MS) renew(run);
-    else run.renewal = setTimeout(() => renew(run), TOUCH_INTERVAL_MS - elapsed).unref();
-  }
-
-  return {
-    start(ctx: RunContext, deadline: number) {
-      const turn = nativeTurn(ctx);
-      if (!turn) return;
-      const existing = active.get(turn.runId);
-      if (existing) {
-        if (existing.turn.inputPostId === turn.inputPostId && existing.turn.senderId === turn.senderId &&
-            existing.turn.mainChannelId === turn.mainChannelId && existing.turn.mainRootPostId === turn.mainRootPostId) {
-          touch(turn.runId, turn.sessionKey, true);
-        }
-        return existing.started;
+  async function renew(retry = false) {
+    renewal = undefined;
+    if (paused || renewing || acknowledged === undefined) return;
+    renewing = true;
+    if (await send(turn, "touch", 2_500, logger)) {
+      acknowledged = performance.now();
+      retryAfter = 0;
+    } else {
+      retryAfter = performance.now() + TOUCH_RETRY_MS;
+      // A single retry covers brief outages even if the tool goes quiet.
+      // Further attempts need new progress, and cannot revive an expired grant.
+      if (!retry && !paused && retryAfter < acknowledged + IDLE_MS) {
+        renewal = setTimeout(() => { void renew(true); }, TOUCH_RETRY_MS).unref();
       }
-      const remaining = Math.floor(deadline - performance.now());
-      if (remaining <= 0 || active.size >= 1024) return;
-      const started = send(turn, "started", remaining).then(() => undefined);
-      const idle = setTimeout(() => { void finish(turn.runId); }, IDLE_MS);
-      idle.unref();
-      active.set(turn.runId, { turn, started, idle, lastContact: performance.now() });
-      return started;
-    },
-    touch,
-    deferError(runId: string, sessionKey?: string) {
-      const run = active.get(runId);
-      if (!run || run.finished || (sessionKey && sessionKey !== run.turn.sessionKey)) return false;
-      run.retryGrace ??= setTimeout(() => { void finish(runId); }, ERROR_GRACE_MS).unref();
-      return true;
-    },
-    finish,
-    async stop() {
-      await Promise.all([...active.keys()].map(id => finish(id)));
-    },
-  };
+    }
+    renewing = false;
+  }
+
+  // Schedule only on activity. A burst during backoff queues one retry.
+  function touch() {
+    if (finished) return;
+    paused = false;
+    idle.refresh();
+    if (renewing || renewal || acknowledged === undefined) return;
+    const now = performance.now();
+    if (now - acknowledged < 1_000) return;
+    const due = Math.max(acknowledged + TOUCH_INTERVAL_MS, retryAfter);
+    if (due <= now) void renew();
+    else renewal = setTimeout(() => { void renew(); }, due - now).unref();
+  }
+
+  function start(deadline: number) {
+    if (finished) return;
+    if (acknowledged !== undefined) return touch();
+    if (startRequest) return startRequest;
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return;
+    idle.refresh();
+    attempted = true;
+    startRequest = send(turn, "started", remaining, logger).then(ok => {
+      if (ok) acknowledged = performance.now();
+      startRequest = undefined;
+    });
+    return startRequest;
+  }
+
+  return { start, touch, pause, finish, matches: (input: RunContext) => sameTurn(turn, nativeTurn(input)) };
 }

@@ -1,6 +1,6 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { SessionContextError, type SessionContextClient } from "./session-context-client.js";
-import { createNativeTurnRelay, type RunContext } from "./native-turn.js";
+import { createNativeTurn, type RunContext } from "./native-turn.js";
 
 const METHOD = "octogee.activity.channelRunOrigin";
 const CHANNEL_SESSION = /^agent:[^:]+:mattermost:(?:channel|group):([a-z0-9]{26})$/u;
@@ -32,6 +32,139 @@ function parseRunInput(params: Record<string, unknown>) {
   return channelId ? { sessionKey, channelId, runId, senderId, mode } : null;
 }
 
+// OpenClaw can reuse a run across attempts, including a model failover.
+// Mirrors its AGENT_RUN_TERMINAL_RETRY_GRACE_MS.
+const ERROR_GRACE_MS = 15_000;
+// No SDK liveness query is available. Keep starter control through silent
+// tools, but release abandoned records after a day without any run activity.
+const ORIGIN_IDLE_MS = 24 * 60 * 60_000;
+const MAX_RUNS = 1024;
+const RECENT_TERMINALS = 4 * MAX_RUNS;
+
+interface ChannelRun {
+  sessionKey: string;
+  starter: string;
+  idle: NodeJS.Timeout;
+  turn?: ReturnType<typeof createNativeTurn>;
+  grace?: NodeJS.Timeout;
+}
+
+function sameRun(run: ChannelRun, ctx: RunContext, starter: string) {
+  return run.sessionKey === ctx.sessionKey && run.starter === starter && (!run.turn || run.turn.matches(ctx));
+}
+
+function resume(run: ChannelRun) {
+  clearTimeout(run.grace);
+  run.grace = undefined;
+}
+
+function trackRuns(logger?: { error?: (message: string) => void }) {
+  const live = new Map<string, ChannelRun>();
+  const closing = new Map<string, Promise<void>>();
+  const closed = new Set<string>();
+  const pending = new Set<Pick<RunContext, "runId" | "sessionKey">>();
+
+  function cancelPending(runId: string, sessionKey?: string) {
+    const before = pending.size;
+    for (const check of pending) {
+      if (check.runId === runId && (!sessionKey || sessionKey === check.sessionKey)) pending.delete(check);
+    }
+    return pending.size !== before;
+  }
+
+  function finish(runId: string, sessionKey?: string) {
+    const run = live.get(runId);
+    if (run && sessionKey && run.sessionKey !== sessionKey) return;
+    const cancelled = cancelPending(runId, sessionKey);
+    if (!run && !cancelled) return;
+    // Block late hooks before removing the starter, including while Edge is
+    // still acknowledging revocation. Edge retains its own one-time receipt.
+    closed.add(runId);
+    if (closed.size > RECENT_TERMINALS) closed.delete(closed.keys().next().value!);
+    if (!run) return;
+    live.delete(runId);
+    clearTimeout(run.idle);
+    clearTimeout(run.grace);
+    const done = run.turn?.finish();
+    if (done) closing.set(runId, done.finally(() => closing.delete(runId)));
+  }
+
+  function event(runId: string, sessionKey: string | undefined, stream: string, data: Record<string, unknown>) {
+    const run = live.get(runId);
+    if (run && sessionKey && run.sessionKey !== sessionKey) return;
+    const phase = stream === "lifecycle" ? data.phase : undefined;
+    if (typeof phase === "string" && TERMINAL.has(phase)) {
+      if (!transientError(data)) return finish(runId, sessionKey);
+      cancelPending(runId, sessionKey);
+      if (!run) return;
+      run.turn?.pause();
+      run.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
+      return;
+    }
+    if (!run) return;
+    run.idle.refresh();
+    if (phase === "start") resume(run);
+    if (!run.grace) run.turn?.touch();
+  }
+
+  function verified(ctx: RunContext, deadline: number, eventSenderId?: unknown) {
+    const { runId, sessionKey } = ctx;
+    const starter = ctx.senderId ?? eventSenderId;
+    if (!validRunId(runId) || typeof sessionKey !== "string" || typeof starter !== "string" ||
+        !MATTERMOST_USER.test(starter) || closed.has(runId) || closing.has(runId)) return;
+    let run = live.get(runId);
+    if (run) {
+      if (!sameRun(run, ctx, starter)) return;
+      run.idle.refresh();
+      resume(run);
+    } else {
+      if (live.size + closing.size >= MAX_RUNS) return;
+      // Event-only senders can identify the original run for channel control,
+      // but cannot supply missing identity to a native turn.
+      const turn = createNativeTurn(ctx, logger);
+      if (!turn && !CHANNEL_SESSION.test(sessionKey)) return;
+      const idle = setTimeout(() => finish(runId, sessionKey), ORIGIN_IDLE_MS).unref();
+      run = { sessionKey, starter, idle, turn };
+      live.set(runId, run);
+    }
+    return run.turn?.start(deadline);
+  }
+
+  function origin(sessionKey: string, runId?: string) {
+    if (runId) {
+      const run = live.get(runId);
+      return run?.sessionKey === sessionKey ? { runId, starterMmUserId: run.starter } : undefined;
+    }
+    let only;
+    for (const [id, run] of live) {
+      if (run.sessionKey !== sessionKey) continue;
+      if (only) return;
+      only = { runId: id, starterMmUserId: run.starter };
+    }
+    return only;
+  }
+
+  return {
+    origin,
+    event,
+    prepare(ctx: RunContext, deadline: number, eventSenderId?: unknown) {
+      const check = { runId: ctx.runId, sessionKey: ctx.sessionKey };
+      if (pending.size < MAX_RUNS && validRunId(ctx.runId) && !closed.has(ctx.runId)) pending.add(check);
+      return {
+        verified() {
+          if (pending.delete(check)) return verified(ctx, deadline, eventSenderId);
+        },
+        release() { pending.delete(check); },
+      };
+    },
+    async stop() {
+      pending.clear();
+      for (const runId of live.keys()) finish(runId);
+      await Promise.all(closing.values());
+    },
+  };
+}
+
 export function registerChannelRunOrigin(
   api: Pick<OpenClawPluginApi, "registrationMode" | "registerService" | "registerGatewayMethod"> & {
     runtime: Pick<OpenClawPluginApi["runtime"], "events">;
@@ -40,44 +173,21 @@ export function registerChannelRunOrigin(
   sessionContext: Pick<SessionContextClient, "readRunControl">,
 ) {
   if (api.registrationMode && api.registrationMode !== "full" && api.registrationMode !== "setup-runtime") return;
-  const origins = new Map<string, Map<string, string>>();
-  function forgetOrigin(runId: string, sessionKey: string) {
-    const session = origins.get(sessionKey);
-    session?.delete(runId);
-    if (session?.size === 0) origins.delete(sessionKey);
-  }
-  const turns = createNativeTurnRelay(forgetOrigin, api.logger);
+  const runs = trackRuns(api.logger);
   let stopped = false;
-  // An abort may arrive while the broker is still verifying this very hook.
-  const pending = new Set<Pick<RunContext, "runId" | "sessionKey">>();
-  function cancelPending(runId: string, sessionKey?: string) {
-    for (const check of pending) {
-      if (check.runId === runId && (!sessionKey || sessionKey === check.sessionKey)) pending.delete(check);
-    }
-  }
-
   let unsubscribe: (() => void) | undefined;
   api.registerService({
     id: "octogee-channel-run-origin",
     start() {
       stopped = false;
       unsubscribe = api.runtime.events.onAgentEvent(({ runId, sessionKey, stream, data }) => {
-        if (stream !== "lifecycle" || typeof data.phase !== "string" || !TERMINAL.has(data.phase)) {
-          turns.touch(runId, sessionKey, stream === "lifecycle" && data.phase === "start");
-          return;
-        }
-        cancelPending(runId, sessionKey);
-        if (transientError(data) && turns.deferError(runId, sessionKey)) return;
-        void turns.finish(runId, sessionKey);
-        if (sessionKey) forgetOrigin(runId, sessionKey);
+        runs.event(runId, sessionKey, stream, data);
       });
     },
     stop() {
       stopped = true;
       unsubscribe?.();
-      pending.clear();
-      origins.clear();
-      return turns.stop();
+      return runs.stop();
     },
   });
 
@@ -88,11 +198,7 @@ export function registerChannelRunOrigin(
       respond(false, undefined, { code: "INVALID_REQUEST", message: "A valid channel session and run are required" });
       return;
     }
-    const runs = origins.get(sessionKey);
-    const onlyRunId = runs?.size === 1 ? runs.keys().next().value : undefined;
-    const selected = runId ?? onlyRunId;
-    const starterMmUserId = selected ? runs?.get(selected) : undefined;
-    respond(true, starterMmUserId ? { runId: selected, starterMmUserId } : { starterMmUserId: null });
+    respond(true, runs.origin(sessionKey, runId) ?? { starterMmUserId: null });
   }, { scope: "operator.admin" });
 
   api.registerGatewayMethod("octogee.activity.authorizeChannelRunInput", async ({ client, params, respond }) => {
@@ -109,7 +215,7 @@ export function registerChannelRunOrigin(
     try {
       const scope = await sessionContext.readRunControl({ senderId, channelId });
       const allowed = scope.sessionKey === sessionKey &&
-        (scope.isOwner || origins.get(sessionKey)?.get(runId) === senderId);
+        (scope.isOwner || runs.origin(sessionKey, runId)?.starterMmUserId === senderId);
       respond(true, allowed
         ? { allowed: true, allowCollaborativeSteering: mode === "steer" && scope.isOwner }
         : { allowed: false });
@@ -122,30 +228,6 @@ export function registerChannelRunOrigin(
     }
   }, { scope: "operator.admin" });
 
-  function record(ctx: RunContext, eventSenderId?: unknown) {
-    if (stopped) return;
-    const { runId, sessionKey } = ctx;
-    // Event-only senders can identify the original run for channel control,
-    // but cannot supply missing identity to a native turn.
-    const senderId = ctx.senderId ?? eventSenderId;
-    if (validRunId(runId) && typeof sessionKey === "string" && CHANNEL_SESSION.test(sessionKey)
-      && typeof senderId === "string" && MATTERMOST_USER.test(senderId)) {
-      const session = origins.get(sessionKey) ?? new Map<string, string>();
-      if (!origins.has(sessionKey)) origins.set(sessionKey, session);
-      if (!session.has(runId)) session.set(runId, senderId);
-    }
-  }
-
-  return (ctx: RunContext, deadline: number, eventSenderId?: unknown) => {
-    const check = { runId: ctx.runId, sessionKey: ctx.sessionKey };
-    if (!stopped) pending.add(check);
-    return {
-      verified() {
-        if (!pending.delete(check)) return;
-        record(ctx, eventSenderId);
-        return turns.start(ctx, deadline);
-      },
-      release() { pending.delete(check); },
-    };
-  };
+  return (ctx: RunContext, deadline: number, eventSenderId?: unknown) =>
+    stopped ? undefined : runs.prepare(ctx, deadline, eventSenderId);
 }

@@ -30,6 +30,7 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 
 const sessionContext = vi.hoisted(() => ({
   authorizeDispatch: vi.fn(),
+  readRunControl: vi.fn(),
   read: vi.fn(),
 }));
 
@@ -49,6 +50,7 @@ vi.mock("../session-context-client.js", async (importOriginal) => {
     ...original,
     createSessionContextClient: () => ({
       authorizeDispatch: sessionContext.authorizeDispatch,
+      readRunControl: sessionContext.readRunControl,
       read: sessionContext.read,
     }),
   };
@@ -140,7 +142,23 @@ describe("verified Mattermost run relay", () => {
     await service.start();
     const emit = api.runtime.events.onAgentEvent.mock.calls[0][0];
     const start = hooks.find(h => h.name === "before_agent_run")!.handler;
-    return { start, emit, service, fetch };
+    sessionContext.readRunControl.mockReset().mockResolvedValue({ sessionKey, isOwner: false });
+    const [[, lookup], [, control]] = api.registerGatewayMethod.mock.calls;
+    const starter = () => {
+      const respond = vi.fn();
+      lookup({ params: { sessionKey, runId: ctx.runId }, respond });
+      return respond.mock.calls[0][1].starterMmUserId;
+    };
+    const authorize = async (mode: "queue" | "steer") => {
+      const respond = vi.fn();
+      await control({
+        client: { internal: { pluginRuntimeOwnerId: "mattermost" } },
+        params: { sessionKey, runId: ctx.runId, senderId, mode },
+        respond,
+      });
+      return respond.mock.calls[0][1].allowed;
+    };
+    return { start, emit, service, fetch, starter, authorize };
   }
 
   it("awaits registration and closes overlapping runs in one thread independently", async () => {
@@ -246,6 +264,139 @@ describe("verified Mattermost run relay", () => {
     const [initial, ...finishes] = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
     expect(finishes).toHaveLength(recovered ? 2 : 3);
     for (const finish of finishes) expect(finish).toEqual({ ...initial, phase: "finished" });
+  });
+
+  it("ignores a different session's terminal event during verification", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    emit({ sessionKey: "wrong", runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    read.resolve({ authorized: true });
+    await pending;
+    expect(starter()).toBe(senderId);
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry an interrupted start after terminal while verification is pending", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    fetch.mockRejectedValueOnce(new Error("disconnected"));
+    await start({}, ctx);
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    read.resolve({ authorized: true });
+    await pending;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase)).toEqual(["started", "finished"]);
+  });
+
+  it("keeps a closed origin absent during and after delayed revocation", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    await start({}, ctx);
+    expect(starter()).toBe(senderId);
+    const finish = Promise.withResolvers<Response>();
+    fetch.mockReturnValueOnce(finish.promise);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const late = start({}, ctx);
+    finish.resolve(new Response(null, { status: 204 }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    read.resolve({ authorized: true });
+    await late;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains starter control across native idle expiry until the channel run ends", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter, authorize } = await setup();
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(starter()).toBe(senderId);
+    expect(await authorize("queue")).toBe(true);
+    expect(await authorize("steer")).toBe(true);
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "end" } });
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    expect(starter()).toBeNull();
+    expect(await authorize("steer")).toBe(false);
+    await service.stop();
+  });
+
+  it("reclaims a lost terminal after a full day without run activity", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const hour = 60 * 60_000;
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(23 * hour);
+    expect(starter()).toBe(senderId);
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(2 * hour);
+    expect(starter()).toBe(senderId);
+    await vi.advanceTimersByTimeAsync(22 * hour);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed renewal on later progress before the original grant expires", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    progress();
+    await vi.advanceTimersByTimeAsync(1);
+    for (let i = 0; i < 20; i++) progress();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    progress();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch"]);
+    await service.stop();
+  });
+
+  it("makes a single bounded renewal retry during a silent gap", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockRejectedValueOnce(new Error("disconnected")).mockRejectedValueOnce(new Error("still offline"));
+    emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "start" } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch"]);
+    await service.stop();
+  });
+
+  it("retries only the identical failed start once on concurrent verified re-entry", async () => {
+    const { start, emit, service, fetch } = await setup();
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    await start({}, { ...ctx, channelContext: { chat: { ...ctx.channelContext.chat, inputPostId: reply } } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await Promise.all([start({}, ctx), start({}, ctx)]);
+    await start({}, ctx);
+    const requests = fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)));
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual({ ...requests[0], phase: "started" });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("waits for the in-flight terminal acknowledgement before stopping", async () => {
