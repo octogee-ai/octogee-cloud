@@ -141,8 +141,10 @@ Transferable agents on Shared use the assignment epoch. Isolated agents use
 the allocation generation. A returning archive can reference the previous
 Shared epoch when the returning lease records that source.
 
-Apply [migration 46](../core/go/platformstate/migrations.go) before starting
-this controller. An allocated gateway's claimant must equal its nonempty
+Apply [migrations 45 and 46](../core/go/platformstate/migrations.go) in order
+before starting this controller. Migration 45 requires completed gateway
+transfers to have released their leases. A failed transfer must retain its
+error. An allocated gateway's claimant must equal its nonempty
 owner and its lease ID must be nonempty. A user's selected gateway must
 reference an assignment for that UID at commit. A durable rebuild can stage
 a second assignment, so the controller counts every assignment before

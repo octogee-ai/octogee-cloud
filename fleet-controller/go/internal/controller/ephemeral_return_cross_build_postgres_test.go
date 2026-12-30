@@ -136,16 +136,17 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_000)
 
 	cases := []struct {
-		name           string
-		ephemeral      bool
-		targetSHAChar  string
-		targetTag      string
-		targetGWChar   string
-		targetBldChar  string
-		targetEdgeChar string
-		wantSuccess    bool
-		wantErr        error
-		wantErrSubstr  string
+		name            string
+		ephemeral       bool
+		targetSHAChar   string
+		observedSHAChar string
+		targetTag       string
+		targetGWChar    string
+		targetBldChar   string
+		targetEdgeChar  string
+		wantSuccess     bool
+		wantErr         error
+		wantErrSubstr   string
 	}{
 		{
 			name:           "ephemeral-home returns to rolled-ahead shared image with same openclaw sha",
@@ -166,6 +167,17 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			targetBldChar:  "4",
 			targetEdgeChar: "6",
 			wantSuccess:    true,
+		},
+		{
+			name:            "matching desired releases cannot hide a different observed target build",
+			ephemeral:       true,
+			targetSHAChar:   "a",
+			observedSHAChar: "b",
+			targetTag:       "8cb2452-oc2026.12.25",
+			targetGWChar:    "1",
+			targetBldChar:   "3",
+			targetEdgeChar:  "5",
+			wantErrSubstr:   "installed shared release not verified",
 		},
 		{
 			name:           "persistent cluster builder still rejected when openclaw sha differs",
@@ -257,7 +269,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			}))
 			check(db.FleetRegistry.Create(ctx, map[string]any{
 				"gatewayId": to, "runtime": "cluster", "release": 1, "createdAt": 1, "lifecycle": "serving",
-				"openclawHealthyBuild": strings.Repeat(tc.targetSHAChar, 40),
+				"openclawHealthyBuild": strings.Repeat(valueOr(tc.observedSHAChar, tc.targetSHAChar), 40),
 				"helm":                 map[string]any{}, "lastError": map[string]any{},
 				"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": nowMs, "mountedCustomers": []any{}},
 				"kubernetes": map[string]any{
@@ -290,7 +302,8 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				UID: uid, Slug: slug, From: from, To: to, ID: opID, Source: "builder-activation-lease",
 			}
 			_, admitErr := move.Enqueue(ctx, db, nowMs, false)
-			if tc.wantSuccess {
+			// Admission checks desired releases. Execution must verify the observed pair.
+			if tc.ephemeral {
 				check(admitErr)
 			} else {
 				if admitErr == nil {
@@ -485,7 +498,7 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			runErr := d.sharedMove(ctx, *op)
 			if !tc.wantSuccess {
 				if runErr == nil {
-					t.Fatal("expected controller sharedMove to reject persistent cross-build return")
+					t.Fatal("expected controller sharedMove to reject incompatible builds")
 				}
 				if tc.wantErr != nil && !errors.Is(runErr, tc.wantErr) {
 					t.Fatalf("expected error %v, got %v", tc.wantErr, runErr)
