@@ -127,20 +127,18 @@ func TestClientServerSideApply(t *testing.T) {
 	}
 	client := NewClient("octogee", tr)
 
-	rendered := `
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: octogee-gateway-gw-1
-spec:
-  replicas: 1
-`
-	applied, err := client.ApplyManifestsServerSide(context.Background(), rendered, DefaultHelmFieldManager)
+	path, err := ResourcePath("apps/v1", "Deployment", "octogee", "octogee-gateway-gw-1")
 	if err != nil {
-		t.Fatalf("ApplyManifestsServerSide failed: %v", err)
+		t.Fatal(err)
 	}
-	if applied != 1 {
-		t.Fatalf("expected 1 manifest applied, got %d", applied)
+	manifest := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "octogee-gateway-gw-1"},
+		"spec":       map[string]any{"replicas": 1},
+	}
+	if err := client.ServerSideApply(context.Background(), path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
+		t.Fatalf("ServerSideApply failed: %v", err)
 	}
 	if len(seenMethods) != 1 || seenMethods[0] != http.MethodPatch {
 		t.Fatalf("unexpected methods: %v paths=%v", seenMethods, seenPaths)

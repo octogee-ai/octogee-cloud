@@ -507,33 +507,6 @@ func (c *Client) DeleteWithOptions(ctx context.Context, path string, query map[s
 	return true, nil
 }
 
-func (c *Client) ApplyManifestsServerSide(ctx context.Context, renderedYAML string, fieldManager string) (int, error) {
-	manifests := ParseRenderedManifests(renderedYAML)
-	if len(manifests) == 0 {
-		return 0, errors.New("no Kubernetes manifests rendered to apply")
-	}
-	applied := 0
-	for _, m := range manifests {
-		apiVersion, _ := m["apiVersion"].(string)
-		kind, _ := m["kind"].(string)
-		meta, _ := m["metadata"].(map[string]any)
-		name, _ := meta["name"].(string)
-		ns, _ := meta["namespace"].(string)
-		if ns == "" {
-			ns = c.Namespace
-		}
-		path, err := ResourcePath(apiVersion, kind, ns, name)
-		if err != nil {
-			return applied, err
-		}
-		if err := c.ServerSideApply(ctx, path, m, fieldManager, true, nil); err != nil {
-			return applied, err
-		}
-		applied++
-	}
-	return applied, nil
-}
-
 func DecodeHelmReleaseSecret(encodedRelease string) (*DecodedHelmRelease, error) {
 	if encodedRelease == "" {
 		return nil, errors.New("empty helm release payload")
