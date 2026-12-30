@@ -371,3 +371,48 @@ func TestSharedBootLeavesPostgresPointersAlone(t *testing.T) {
 		t.Error("the pointer file changed")
 	}
 }
+
+func TestSharedBootFailsClosedWhenCredentialRemovalOrPermissionTighteningFails(t *testing.T) {
+	t.Parallel()
+	t.Run("unremovable credential file", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0500 directory unlink restrictions")
+		}
+		h := newHome(t, "shared", oneCoach)
+		codexDir := h.path("agents/" + coach + "/agent/codex-home")
+		h.write("agents/"+coach+"/agent/codex-home/auth.json", "secret")
+		if err := os.Chmod(codexDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(codexDir, 0o700) })
+		if res := h.run("apply-gateway-class-policy"); res.Exit == 0 {
+			t.Fatalf("expected boot failure when auth.json cannot be removed, got success: %s", res.Output())
+		}
+	})
+
+	t.Run("unchanged auth profile store chmod failure", func(t *testing.T) {
+		t.Parallel()
+		h := newHome(t, "shared", oneCoach)
+		h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+		h.boot()
+		binDir := t.TempDir()
+		shimPath := filepath.Join(binDir, "sqlite3")
+		shim := "#!/bin/sh\n" +
+			"sql=$(cat)\n" +
+			"printf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n" +
+			"status=$?\n" +
+			"case \"$sql\" in\n" +
+			"  *\"SELECT store_json AS value FROM auth_profile_store\"*)\n" +
+			"    rm -f \"" + h.path(coachStore) + "\"\n" +
+			"    ;;\n" +
+			"esac\n" +
+			"exit $status\n"
+		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if res := h.run("apply-gateway-class-policy", "PATH="+binDir+":/usr/bin:/bin"); res.Exit == 0 {
+			t.Fatalf("expected chmod failure on unchanged auth profile store to fail boot, got: %s", res.Output())
+		}
+	})
+}

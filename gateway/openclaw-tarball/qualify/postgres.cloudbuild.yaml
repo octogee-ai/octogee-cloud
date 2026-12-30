@@ -39,7 +39,7 @@ steps:
   args: ['-C', 'fleet-controller/go', 'run', './cmd/qualify-store-catalog', '-write', '-ddl=/workspace/native-ddl.json', '-source-sha=${_SOURCE_SHA}']
   waitFor: ['postgres-16-pgvector']
 - id: pin-roll
-  name: node:24.24.0-bookworm
+  name: node:26.15.1-bookworm
   entrypoint: bash
   env: ['SOURCE_SHA=${_SOURCE_SHA}', 'PREVIOUS_SHA=${_PREVIOUS_SHA}', 'DSN=postgresql://gateway_user:gateway_pass@pg-qual:5432/octogee_qual']
   args: ['gateway/openclaw-tarball/qualify/qualify-postgres.sh']

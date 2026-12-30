@@ -23,9 +23,6 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 	h := newTestHarness(given)
 	h.fs.dirs["/octogee/extensions"] = true
 	h.fs.dirs["/opt/openclaw-runtime-deps/npm"] = true
-	for _, script := range []string{"apply-gateway-class-policy.mjs", "quarantine-user-cron-jobs.mjs"} {
-		h.fs.files["/octogee/gateway/"+script] = ""
-	}
 	h.fs.files["/home/node/.openclaw/openclaw.json"] = "{}"
 	var trace []string
 	record := func(event string) {
@@ -34,6 +31,22 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 		trace = append(trace, event)
 	}
 	attempts := map[string]int{}
+	h.deps.ApplyClassPolicy = func(context.Context, map[string]string) error {
+		attempts[policy]++
+		record(policy)
+		if res := run(policy, attempts[policy]); res.Status != 0 {
+			return &BootExitError{ExitCode: res.Status}
+		}
+		return nil
+	}
+	h.deps.QuarantineUserCronJobs = func(context.Context, map[string]string) error {
+		attempts[quarantine]++
+		record(quarantine)
+		if res := run(quarantine, attempts[quarantine]); res.Status != 0 {
+			return &BootExitError{ExitCode: res.Status}
+		}
+		return nil
+	}
 	h.spawn.runFn = func(_ string, args []string, _ SpawnRunOptions) (SpawnRunResult, error) {
 		step := strings.Join(args, " ")
 		attempts[step]++
@@ -71,8 +84,8 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 }
 
 const (
-	policy     = "/octogee/gateway/apply-gateway-class-policy.mjs"
-	quarantine = "/octogee/gateway/quarantine-user-cron-jobs.mjs"
+	policy     = "apply-gateway-class-policy"
+	quarantine = "quarantine-user-cron-jobs"
 	defers     = " --defer-builder-store-migration"
 )
 

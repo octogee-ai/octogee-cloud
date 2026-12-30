@@ -7,7 +7,9 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/agentruntimedirs"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/byosubsyncback"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/classpolicy"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/configureduserbootstrap"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/cronquarantine"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
@@ -77,6 +79,8 @@ var subcommands = map[string]runnerFn{
 	"migrate-user-stores":                       surgeopenclaw.RunMigrateUserStoresCommand,
 	"runner-metrics-exporter":                   exporter.Run,
 	"supervise-runner":                          supervise.Run,
+	"apply-gateway-class-policy":                classpolicy.Run,
+	"quarantine-user-cron-jobs":                 cronquarantine.Run,
 }
 
 func init() {

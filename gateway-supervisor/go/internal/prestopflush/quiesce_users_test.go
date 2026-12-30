@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -115,6 +116,33 @@ func TestNodeSessionReaderUsesAnchorOpsForPostgresAnchor(t *testing.T) {
 		t.Fatalf("unexpected postgres query count=%d sql=%q", ops.gotQuery, ops.gotSQL)
 	}
 	if len(sessions) != 2 || sessions[0].Status != "running" || sessions[0].SessionID != "s-1" || sessions[1].Status != "idle" {
+		t.Fatalf("unexpected sessions: %+v", sessions)
+	}
+}
+
+func TestNodeSessionReaderReadsLocalSQLiteWithoutNode(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin")
+	stateDir := t.TempDir()
+	agentID := "octogee-alice-coach"
+	storePath := filepath.Join(stateDir, "agents", agentID, "agent", "openclaw-agent.sqlite")
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", storePath,
+		`PRAGMA journal_mode = WAL;
+CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, current_session_id TEXT, status TEXT);
+INSERT INTO session_nodes VALUES ('agent:octogee-alice-coach:main', 'sess-1', 'running');
+INSERT INTO session_nodes VALUES ('agent:octogee-alice-coach:sub', 'sess-2', 'idle');`,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("init sqlite: %v %s", err, out)
+	}
+	reader := NodeSessionReader{}
+	sessions, err := reader.ReadAgentSessions(context.Background(), stateDir, agentID)
+	if err != nil {
+		t.Fatalf("ReadAgentSessions failed: %v", err)
+	}
+	if len(sessions) != 2 || sessions[0].Key != "agent:octogee-alice-coach:main" || sessions[0].SessionID != "sess-1" || sessions[0].Status != "running" || sessions[1].Status != "idle" {
 		t.Fatalf("unexpected sessions: %+v", sessions)
 	}
 }

@@ -1,7 +1,6 @@
 ARG OPENCLAW_BASE_IMAGE=octogee-gateway-base
 ARG RUNTIME_BASE_IMAGE=${OPENCLAW_BASE_IMAGE}
 ARG GATEWAY_SYSTEM_IMAGE=${OPENCLAW_BASE_IMAGE}
-ARG OPENCLAW_RUNTIME_MODE=node
 
 FROM ${OPENCLAW_BASE_IMAGE} AS openclaw-base
 
@@ -31,25 +30,6 @@ RUN pnpm install --frozen-lockfile \
     --filter @octogee/scripts... \
     --filter "./gateway/extensions/platform/*" \
     --filter "./gateway/bundled-extensions/*"
-
-FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-production-dependencies
-
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-USER root
-WORKDIR /octogee
-
-COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
-COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
-COPY --chown=node:node shared/package.json /octogee/shared/
-
-RUN --mount=type=bind,from=gateway-dependencies,source=/octogee,target=/tmp/dependencies,readonly \
-    pnpm install --frozen-lockfile --prod \
-    --filter @octogee/shared... \
-    && pnpm store prune \
-    && mkdir -p /octogee/scripts/node_modules/@octogee \
-    && ln -s /octogee/shared /octogee/scripts/node_modules/@octogee/shared \
-    && cp -RL /tmp/dependencies/gateway/bundled-extensions/octogee-identity-tools/node_modules/ws /octogee/scripts/node_modules/ws
 
 FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
@@ -92,10 +72,10 @@ RUN pnpm --filter @octogee/shared build
 WORKDIR /octogee/scripts
 
 COPY --chown=node:node gateway-supervisor/libexec/ /octogee/scripts/libexec/
-COPY --chown=node:node gateway-supervisor/ops/verify-native-modules.mjs /octogee/scripts/ops/
 RUN mkdir -p /octogee/scripts/entrypoints /octogee/scripts/ops \
     && for cmd in \
       agent-anchor-restore \
+      apply-gateway-class-policy \
       byosub-syncback-runner \
       claim-ephemeral-writer \
       clean-user-project-placeholders \
@@ -118,6 +98,7 @@ RUN mkdir -p /octogee/scripts/entrypoints /octogee/scripts/ops \
       prepare-project-storage \
       prestop-flush \
       provisioner \
+      quarantine-user-cron-jobs \
       recover-restarted-gateway-container-locks \
       runner-metrics-exporter \
       shared-maintenance-startup \
@@ -166,19 +147,17 @@ RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/bundled-extensions/octogee-iden
 
 RUN --mount=type=bind,from=openclaw-base,source=/,target=/tmp/openclaw-base-root,readonly \
     set -euo pipefail; \
-    if [ -d /tmp/openclaw-base-root/opt/openclaw-aot/runtime ]; then \
-      OPENCLAW_ROOT=/tmp/openclaw-base-root/opt/openclaw-aot/runtime; \
-    elif [ -d /tmp/openclaw-base-root/usr/local/lib/node_modules/openclaw ]; then \
-      OPENCLAW_ROOT=/tmp/openclaw-base-root/usr/local/lib/node_modules/openclaw; \
-    else \
-      echo "FATAL: OpenClaw runtime root not found in openclaw-base" >&2; exit 1; \
+    OPENCLAW_ROOT=/tmp/openclaw-base-root/opt/openclaw-aot/runtime; \
+    if [ ! -d "$OPENCLAW_ROOT" ]; then \
+      echo "FATAL: OpenClaw AOT runtime root not found in openclaw-base" >&2; exit 1; \
     fi; \
     node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions "$OPENCLAW_ROOT"; \
     node /octogee/gateway/verify-extension-bundles.mjs /octogee/bundled-extensions "$OPENCLAW_ROOT"
 
 FROM gateway-build AS gateway-payload
 
-RUN rm -rf /octogee/node_modules \
+RUN cp -RL /octogee/gateway/bundled-extensions/octogee-identity-tools/node_modules/ws /tmp/scripts-ws \
+    && rm -rf /octogee/node_modules \
     /octogee/scripts/node_modules \
     /octogee/shared/node_modules \
     /octogee/shared/types \
@@ -187,6 +166,10 @@ RUN rm -rf /octogee/node_modules \
     /octogee/shared/.tsbuildinfo \
     /octogee/gateway/extensions \
     /octogee/gateway/bundled-extensions \
+    && mkdir -p /octogee/scripts/node_modules/@octogee \
+    && ln -s /octogee/shared /octogee/scripts/node_modules/@octogee/shared \
+    && mv /tmp/scripts-ws /octogee/scripts/node_modules/ws \
+    && chown -R node:node /octogee/scripts/node_modules \
     && printf '{"name":"@octogee/scripts-runtime","private":true,"type":"module","nativeModules":[]}\n' \
       > /octogee/scripts/package.json \
     && chown node:node /octogee/scripts/package.json
@@ -209,31 +192,16 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
 
-COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/node_modules /octogee/node_modules
-COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules /octogee/scripts/node_modules
-COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules /octogee/shared/node_modules
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
 COPY --from=gateway-payload --chown=node:node /octogee/extensions /octogee/extensions
-ARG OPENCLAW_RUNTIME_MODE=node
 COPY --from=vm-gateway-agent-builder /out/octogee-vm-gateway-agent /usr/local/bin/octogee-vm-gateway-agent
 RUN --mount=type=bind,from=gateway-payload,source=/octogee/bundled-extensions/octogee-identity-tools,target=/tmp/octogee-identity-tools,readonly \
     set -euo pipefail; \
-    case "$OPENCLAW_RUNTIME_MODE" in \
-      node|bun-aot) ;; \
-      *) echo "OPENCLAW_RUNTIME_MODE must be node or bun-aot" >&2; exit 2 ;; \
-    esac; \
-    if [ "$OPENCLAW_RUNTIME_MODE" = "bun-aot" ]; then \
-      if [ ! -d /opt/openclaw-aot/runtime/dist/extensions ] || [ -e /usr/local/lib/node_modules/openclaw ]; then \
-        echo "FATAL: OPENCLAW_RUNTIME_MODE=bun-aot requires /opt/openclaw-aot/runtime/dist/extensions without Node openclaw" >&2; exit 1; \
-      fi; \
-      BUNDLED_EXT_ROOT=/opt/openclaw-aot/runtime/dist/extensions; \
-    else \
-      if [ ! -d /usr/local/lib/node_modules/openclaw/dist/extensions ] || [ -e /opt/openclaw-aot ]; then \
-        echo "FATAL: OPENCLAW_RUNTIME_MODE=node requires /usr/local/lib/node_modules/openclaw/dist/extensions without /opt/openclaw-aot" >&2; exit 1; \
-      fi; \
-      BUNDLED_EXT_ROOT=/usr/local/lib/node_modules/openclaw/dist/extensions; \
+    if [ ! -d /opt/openclaw-aot/runtime/dist/extensions ] || [ -e /usr/local/lib/node_modules/openclaw ]; then \
+      echo "FATAL: gateway runtime requires /opt/openclaw-aot/runtime/dist/extensions without Node openclaw" >&2; exit 1; \
     fi; \
+    BUNDLED_EXT_ROOT=/opt/openclaw-aot/runtime/dist/extensions; \
     rm -rf "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
     cp -a /tmp/octogee-identity-tools "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
     chown -R root:root "$BUNDLED_EXT_ROOT/octogee-identity-tools"; \
@@ -248,7 +216,6 @@ RUN chmod 755 /usr/local/bin/octogee-supervisor /octogee/scripts/node_modules/.b
     && chown root:root /octogee/scripts \
     && chmod 755 /octogee/scripts /octogee/scripts/node_modules/.bin \
     && chmod 0555 /octogee/scripts/secret-resolver.mjs
-RUN node /octogee/scripts/ops/verify-native-modules.mjs
 RUN /usr/local/bin/octogee-supervisor write-image-agent-schema-descriptor
 
 # Workspace templates are runtime data and bypass the build stage.
@@ -266,12 +233,7 @@ COPY gateway/install-cua-skills.mjs /tmp/install-cua-skills.mjs
 RUN set -euo pipefail; \
     case "$IMAGE_PROFILE" in \
       isolated) \
-        if [ -d /opt/openclaw-aot/runtime ]; then \
-          OPENCLAW_RUNTIME_ROOT=/opt/openclaw-aot/runtime; \
-        else \
-          OPENCLAW_RUNTIME_ROOT="$(npm root -g)/openclaw"; \
-        fi; \
-        node /tmp/install-cua-skills.mjs "$OPENCLAW_RUNTIME_ROOT" /tmp/cua-skills /opt/octogee/skills/computer \
+        node /tmp/install-cua-skills.mjs /opt/openclaw-aot/runtime /tmp/cua-skills /opt/octogee/skills/computer \
         ;; \
       gateway) ;; \
       *) echo "IMAGE_PROFILE must be gateway or isolated" >&2; exit 2 ;; \
@@ -281,9 +243,6 @@ RUN set -euo pipefail; \
 # ── Entrypoint + config templates ──────────────────────────────────────────
 COPY --chown=node:node gateway/openclaw.template.json /octogee/gateway/openclaw.template.json
 COPY --chown=node:node gateway/openclaw.isolated.template.json /octogee/gateway/openclaw.isolated.template.json
-COPY --chown=node:node gateway/workflow-tools.mjs /octogee/gateway/workflow-tools.mjs
-COPY --chown=node:node gateway/apply-gateway-class-policy.mjs /octogee/gateway/apply-gateway-class-policy.mjs
-COPY --chown=node:node gateway/quarantine-user-cron-jobs.mjs /octogee/gateway/quarantine-user-cron-jobs.mjs
 COPY --chmod=755 gateway/shared-auxiliary-runner.sh /octogee/gateway/shared-auxiliary-runner.sh
 COPY --chmod=755 gateway/bundled-entrypoint-runner.sh /octogee/gateway/bundled-entrypoint-runner.sh
 COPY gateway/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -352,6 +311,10 @@ RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-
 
 # ── Runtime image gate ──────────────────────────────────────────────────────
 RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
+    && test ! -e /octogee/node_modules \
+    && test ! -e /octogee/shared/node_modules \
+    && /usr/local/bin/octogee-supervisor --supports apply-gateway-class-policy \
+    && /usr/local/bin/octogee-supervisor --supports quarantine-user-cron-jobs \
     && test -x /octogee/scripts/node_modules/.bin/tsx \
     && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts
 

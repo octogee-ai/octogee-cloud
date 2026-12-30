@@ -1,225 +1,34 @@
 package byosubsyncback
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 )
 
-const nodeSqliteAuthScript = `
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+const (
+	primaryRowKey           = "primary"
+	sharedStoreStateKey     = "authProfiles.store"
+	sharedStateStateKey     = "authProfiles.state"
+	sharedStoreOwnershipKey = "auth.sharedStore"
+	agentDirMode            = 0o700
+	dbFileMode              = 0o600
+	sqliteBusyTimeoutMs     = 30000
+	sqliteBusyRetryAttempts = 3
+	sqliteBusyRetryBackoff  = 50 * time.Millisecond
+	sqliteNowMsExpr         = "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"
+)
 
-const AUTH_DB_FILE = 'openclaw-agent.sqlite';
-const PRIMARY_ROW_KEY = 'primary';
-const SHARED_MAIN_AGENT_ID = 'main';
-const SHARED_STORE_STATE_KEY = 'authProfiles.store';
-const SHARED_STATE_STATE_KEY = 'authProfiles.state';
-const SHARED_STORE_OWNERSHIP_KEY = 'auth.sharedStore';
-const AGENT_DIR_MODE = 0o700;
-const DB_FILE_MODE = 0o600;
-const DB_SIDECAR_SUFFIXES = ['', '-shm', '-wal'];
-const BUSY_TIMEOUT_MS = 30000;
-const BUSY_RETRY_ATTEMPTS = 3;
-const BUSY_RETRY_BACKOFF_MS = 50;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSync(ms) {
-  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
-}
-
-function parseJsonCell(raw) {
-  if (typeof raw !== 'string' || raw.length === 0) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-function cellText(raw) {
-  return typeof raw === 'string' && raw.length > 0 ? raw : null;
-}
-
-function openHardenedDatabase(dbPath, readOnly = false) {
-  const db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = ' + BUSY_TIMEOUT_MS + ';');
-  return db;
-}
-
-function resolveAuthDbPath(agentDir) {
-  return path.join(agentDir, AUTH_DB_FILE);
-}
-
-function ensureAuthDbPermissions(agentDir) {
-  fs.mkdirSync(agentDir, { recursive: true, mode: AGENT_DIR_MODE });
-  fs.chmodSync(agentDir, AGENT_DIR_MODE);
-  const dbPath = resolveAuthDbPath(agentDir);
-  for (const suffix of DB_SIDECAR_SUFFIXES) {
-    const candidate = dbPath + suffix;
-    if (fs.existsSync(candidate)) {
-      fs.chmodSync(candidate, DB_FILE_MODE);
-    }
-  }
-}
-
-function sharedStateDbPath(agentDir) {
-  const resolved = path.resolve(agentDir);
-  const agentIdDir = path.dirname(resolved);
-  const agentsDir = path.dirname(agentIdDir);
-  if (path.basename(resolved) !== 'agent' || path.basename(agentIdDir) !== SHARED_MAIN_AGENT_ID || path.basename(agentsDir) !== 'agents') {
-    return null;
-  }
-  const dbPath = path.join(path.dirname(agentsDir), 'state', sharedStateFilename);
-  if (!fs.existsSync(dbPath)) return null;
-  const db = openHardenedDatabase(dbPath, true);
-  try {
-    const row = db.prepare('SELECT value_json AS v FROM config_machine_state WHERE state_key = ?').get(SHARED_STORE_OWNERSHIP_KEY);
-    const ownership = parseJsonCell(row?.v);
-    return ownership?.location === 'state-db' ? dbPath : null;
-  } finally {
-    db.close();
-  }
-}
-
-function readSharedCell(dbPath, stateKey) {
-  let db;
-  try {
-    db = openHardenedDatabase(dbPath, true);
-  } catch {
-    return null;
-  }
-  try {
-    const row = db.prepare('SELECT value_json AS v FROM config_machine_state WHERE state_key = ?').get(stateKey);
-    return cellText(row?.v);
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
-}
-
-function readJsonRow(agentDir, table, column, keyColumn) {
-  const dbPath = resolveAuthDbPath(agentDir);
-  if (!fs.existsSync(dbPath)) return null;
-  let db;
-  try {
-    db = openHardenedDatabase(dbPath, true);
-  } catch {
-    return null;
-  }
-  try {
-    const row = db.prepare('SELECT ' + column + ' AS v FROM ' + table + ' WHERE ' + keyColumn + ' = ?').get(PRIMARY_ROW_KEY);
-    return cellText(row?.v);
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
-}
-
-function withWriteRetry(dbPath, op, label) {
-  let lastErr;
-  for (let attempt = 0; attempt < BUSY_RETRY_ATTEMPTS; attempt++) {
-    const db = openHardenedDatabase(dbPath);
-    try {
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        op(db);
-        db.exec('COMMIT');
-        return;
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {}
-        throw err;
-      }
-    } catch (err) {
-      lastErr = err;
-      const code = err?.code;
-      if (code !== 'SQLITE_BUSY' && code !== 'ERR_SQLITE_BUSY') throw err;
-      sleepSync(BUSY_RETRY_BACKOFF_MS * (attempt + 1));
-    } finally {
-      db.close();
-    }
-  }
-  throw new Error('auth-profile-sqlite: ' + label + ' held busy after ' + BUSY_RETRY_ATTEMPTS + ' attempts — ' + (lastErr?.message ?? 'unknown'));
-}
-
-const sharedStateFilename = 'openclaw.sqlite';
-const op = process.argv[1];
-const arg = process.argv[2];
-
-if (op === 'sharedUsable') {
-  const mainDir = path.join(arg, 'agents', SHARED_MAIN_AGENT_ID, 'agent');
-  const usable = sharedStateDbPath(mainDir) !== null || fs.existsSync(resolveAuthDbPath(mainDir));
-  process.stdout.write(JSON.stringify({ usable }));
-} else if (op === 'readStore' || op === 'readAgentStore') {
-  const shared = op === 'readStore' ? sharedStateDbPath(arg) : null;
-  const val = shared ? readSharedCell(shared, SHARED_STORE_STATE_KEY) : readJsonRow(arg, 'auth_profile_store', 'store_json', 'store_key');
-  process.stdout.write(JSON.stringify({ data: val }));
-} else if (op === 'readState' || op === 'readAgentState') {
-  const shared = op === 'readState' ? sharedStateDbPath(arg) : null;
-  const val = shared ? readSharedCell(shared, SHARED_STATE_STATE_KEY) : readJsonRow(arg, 'auth_profile_state', 'state_json', 'state_key');
-  process.stdout.write(JSON.stringify({ data: val }));
-} else if (op === 'writeStore' || op === 'writeAgentStore') {
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const payload = Buffer.concat(chunks).toString('utf8');
-  const shared = op === 'writeStore' ? sharedStateDbPath(arg) : null;
-  if (shared) {
-    withWriteRetry(shared, (db) => {
-      db.prepare('INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(state_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms')
-        .run(SHARED_STORE_STATE_KEY, payload, Date.now());
-    }, 'writeAuthProfileStore shared BEGIN IMMEDIATE');
-  } else {
-    const dbPath = resolveAuthDbPath(arg);
-    if (!fs.existsSync(dbPath)) {
-      const err = new Error('auth-profile-sqlite: ' + dbPath + ' does not exist yet — openclaw creates the agent database at gateway startup; retry after it is up');
-      err.name = 'AgentDatabaseNotInitializedError';
-      throw err;
-    }
-    ensureAuthDbPermissions(arg);
-    withWriteRetry(dbPath, (db) => {
-      db.prepare('INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at')
-        .run(PRIMARY_ROW_KEY, payload, Date.now());
-    }, 'writeAuthProfileStore BEGIN IMMEDIATE');
-    ensureAuthDbPermissions(arg);
-  }
-  process.stdout.write('{}');
-} else if (op === 'deleteStore' || op === 'deleteAgentStore') {
-  const shared = op === 'deleteStore' ? sharedStateDbPath(arg) : null;
-  if (shared) {
-    withWriteRetry(shared, (db) => {
-      db.prepare('DELETE FROM config_machine_state WHERE state_key = ?').run(SHARED_STORE_STATE_KEY);
-    }, 'deleteAuthProfileStore shared BEGIN IMMEDIATE');
-  } else {
-    const dbPath = resolveAuthDbPath(arg);
-    if (fs.existsSync(dbPath)) {
-      withWriteRetry(dbPath, (db) => {
-        db.prepare('DELETE FROM auth_profile_store WHERE store_key = ?').run(PRIMARY_ROW_KEY);
-      }, 'deleteAuthProfileStore BEGIN IMMEDIATE');
-      ensureAuthDbPermissions(arg);
-    }
-  }
-  process.stdout.write('{}');
-} else if (op === 'isSharedState') {
-  process.stdout.write(JSON.stringify({ shared: sharedStateDbPath(arg) !== null }));
-} else {
-  throw new Error('unsupported sqlite auth op: ' + op);
-}
-`
+var dbSidecarSuffixes = []string{"", "-shm", "-wal"}
 
 type StoreReader interface {
 	SharedAuthStoreUsable(ctx context.Context, openclawDir string) (bool, error)
@@ -263,48 +72,115 @@ func (r NodeStoreReader) anchorOps() runtimerestore.AnchorOps {
 	return runtimerestore.NodeAnchorOps{LookupEnv: r.lookupEnv()}
 }
 
-func (r NodeStoreReader) runSQLiteScript(ctx context.Context, op, arg string, stdin []byte) ([]byte, error) {
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
+func (r NodeStoreReader) sqliteOptions(readOnly bool) sqlitecli.Options {
+	timeout := sqliteBusyTimeoutMs
+	return sqlitecli.Options{
+		ReadOnly:      readOnly,
+		BusyTimeoutMs: &timeout,
+		LookupEnv:     r.lookupEnv(),
 	}
-	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", nodeSqliteAuthScript, op, arg)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
+}
+
+func ensureAuthDbPermissions(agentDir string) error {
+	if err := os.MkdirAll(agentDir, agentDirMode); err != nil {
+		return err
 	}
-	lookup := r.lookupEnv()
-	envMap := map[string]string{
-		"PATH":               lookup("PATH"),
-		"OPENCLAW_DIR":       lookup("OPENCLAW_DIR"),
-		"OPENCLAW_STATE_DIR": lookup("OPENCLAW_STATE_DIR"),
+	if err := os.Chmod(agentDir, agentDirMode); err != nil {
+		return err
 	}
-	var envList []string
-	for _, entry := range os.Environ() {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && envMap[k] == "" {
-			envList = append(envList, entry)
+	dbPath := filepath.Join(agentDir, agentStoreFilename)
+	for _, suffix := range dbSidecarSuffixes {
+		candidate := dbPath + suffix
+		if fileExists(candidate) {
+			if err := os.Chmod(candidate, dbFileMode); err != nil {
+				return err
+			}
 		}
 	}
-	for k, v := range envMap {
-		if v != "" {
-			envList = append(envList, k+"="+v)
+	return nil
+}
+
+func cellText(raw *string) *string {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+	v := *raw
+	return &v
+}
+
+func (r NodeStoreReader) sharedSQLiteDbPath(ctx context.Context, agentDir string) (string, error) {
+	dbPath := sharedStateDbCandidatePath(agentDir)
+	if dbPath == "" {
+		return "", nil
+	}
+	type cellRow struct {
+		V *string `json:"v"`
+	}
+	rows, err := sqlitecli.QueryJSON[cellRow](
+		ctx,
+		dbPath,
+		"SELECT value_json AS v FROM config_machine_state WHERE state_key = "+sqlitecli.TextLiteral(sharedStoreOwnershipKey),
+		r.sqliteOptions(true),
+	)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 || rows[0].V == nil || *rows[0].V == "" {
+		return "", nil
+	}
+	var ownership map[string]any
+	if err := json.Unmarshal([]byte(*rows[0].V), &ownership); err != nil || ownership == nil {
+		return "", nil
+	}
+	if loc, _ := ownership["location"].(string); loc == "state-db" {
+		return dbPath, nil
+	}
+	return "", nil
+}
+
+func (r NodeStoreReader) readSQLiteCell(ctx context.Context, dbPath, querySQL string) (*string, error) {
+	if !fileExists(dbPath) {
+		return nil, nil
+	}
+	type cellRow struct {
+		V *string `json:"v"`
+	}
+	rows, err := sqlitecli.QueryJSON[cellRow](ctx, dbPath, querySQL, r.sqliteOptions(true))
+	if err != nil {
+		if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "no such table:") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return cellText(rows[0].V), nil
+}
+
+func (r NodeStoreReader) execSQLiteWithRetry(ctx context.Context, dbPath, stmtSQL, label string) error {
+	txSQL := "BEGIN IMMEDIATE;\n" + stmtSQL + ";\nCOMMIT;"
+	var lastErr error
+	for attempt := 0; attempt < sqliteBusyRetryAttempts; attempt++ {
+		err := sqlitecli.Exec(ctx, dbPath, txSQL, r.sqliteOptions(false))
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !sqlitecli.IsBusyError(err) {
+			return err
+		}
+		if attempt+1 < sqliteBusyRetryAttempts {
+			timer := time.NewTimer(sqliteBusyRetryBackoff * time.Duration(attempt+1))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
-	cmd.Env = envList
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		if strings.Contains(detail, "AgentDatabaseNotInitializedError") {
-			return nil, ErrAgentDatabaseNotInitialized{AgentDir: arg}
-		}
-		return nil, errors.New(detail)
-	}
-	return stdout.Bytes(), nil
+	return fmt.Errorf("auth-profile-sqlite: %s held busy after %d attempts — %v", label, sqliteBusyRetryAttempts, lastErr)
 }
 
 func fileExists(p string) bool {
@@ -385,7 +261,7 @@ func (r NodeStoreReader) sharedPostgresOwner(ctx context.Context, ops runtimeres
 	if withArgs, ok := ops.(interface {
 		QueryWithValues(context.Context, runtimerestore.PostgresAnchor, string, ...any) ([]map[string]any, error)
 	}); ok {
-		rows, err = withArgs.QueryWithValues(ctx, *anchor, "SELECT value_json AS payload FROM $schema.config_machine_state WHERE state_key = $1", "auth.sharedStore")
+		rows, err = withArgs.QueryWithValues(ctx, *anchor, "SELECT value_json AS payload FROM $schema.config_machine_state WHERE state_key = $1", sharedStoreOwnershipKey)
 	} else {
 		rows, err = ops.QueryPostgresStore(ctx, *anchor, "SELECT value_json AS payload FROM $schema.config_machine_state WHERE state_key = 'auth.sharedStore'")
 	}
@@ -409,20 +285,10 @@ func (r NodeStoreReader) resolveOwner(ctx context.Context, agentDir string) (aut
 		return authProfileOwner{kind: "state", anchor: *sharedAnchor}, nil
 	}
 	if sharedAnchor == nil {
-		if sharedStateDbCandidatePath(agentDir) != "" {
-			raw, err := r.runSQLiteScript(ctx, "isSharedState", agentDir, nil)
-			if err != nil {
-				return authProfileOwner{}, err
-			}
-			var out struct {
-				Shared bool `json:"shared"`
-			}
-			if err := json.Unmarshal(raw, &out); err != nil {
-				return authProfileOwner{}, err
-			}
-			if out.Shared {
-				return authProfileOwner{kind: "sqlite", agentOnly: false}, nil
-			}
+		if sharedPath, err := r.sharedSQLiteDbPath(ctx, agentDir); err != nil {
+			return authProfileOwner{}, err
+		} else if sharedPath != "" {
+			return authProfileOwner{kind: "sqlite", agentOnly: false}, nil
 		}
 	}
 	dbPath := filepath.Join(agentDir, agentStoreFilename)
@@ -452,17 +318,11 @@ func (r NodeStoreReader) SharedAuthStoreUsable(ctx context.Context, openclawDir 
 	if sharedAnchor != nil {
 		return loc == "state-db" || fileExists(filepath.Join(mainDir, agentStoreFilename)), nil
 	}
-	raw, err := r.runSQLiteScript(ctx, "sharedUsable", openclawDir, nil)
+	sharedPath, err := r.sharedSQLiteDbPath(ctx, mainDir)
 	if err != nil {
 		return false, err
 	}
-	var out struct {
-		Usable bool `json:"usable"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return false, err
-	}
-	return out.Usable, nil
+	return sharedPath != "" || fileExists(filepath.Join(mainDir, agentStoreFilename)), nil
 }
 
 func (r NodeStoreReader) readStringField(ctx context.Context, state bool, agentDir string) (*string, error) {
@@ -476,38 +336,48 @@ func (r NodeStoreReader) readStringField(ctx context.Context, state bool, agentD
 		return nil, err
 	}
 	if owner.kind == "sqlite" {
-		op := "readStore"
-		if state {
-			op = "readState"
-			if owner.agentOnly {
-				op = "readAgentState"
+		if !owner.agentOnly {
+			sharedPath, err := r.sharedSQLiteDbPath(ctx, agentDir)
+			if err != nil {
+				return nil, err
 			}
-		} else if owner.agentOnly {
-			op = "readAgentStore"
+			if sharedPath != "" {
+				key := sharedStoreStateKey
+				if state {
+					key = sharedStateStateKey
+				}
+				return r.readSQLiteCell(
+					ctx,
+					sharedPath,
+					"SELECT value_json AS v FROM config_machine_state WHERE state_key = "+sqlitecli.TextLiteral(key),
+				)
+			}
 		}
-		raw, err := r.runSQLiteScript(ctx, op, agentDir, nil)
-		if err != nil {
-			return nil, err
+		dbPath := filepath.Join(agentDir, agentStoreFilename)
+		if state {
+			return r.readSQLiteCell(
+				ctx,
+				dbPath,
+				"SELECT state_json AS v FROM auth_profile_state WHERE state_key = "+sqlitecli.TextLiteral(primaryRowKey),
+			)
 		}
-		var out struct {
-			Data *string `json:"data"`
-		}
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
-		}
-		return out.Data, nil
+		return r.readSQLiteCell(
+			ctx,
+			dbPath,
+			"SELECT store_json AS v FROM auth_profile_store WHERE store_key = "+sqlitecli.TextLiteral(primaryRowKey),
+		)
 	}
 
-	key := "primary"
+	key := primaryRowKey
 	query := "SELECT store_json AS payload FROM $schema.auth_profile_store WHERE store_key = $1"
 	if state {
 		query = "SELECT state_json AS payload FROM $schema.auth_profile_state WHERE state_key = $1"
 	}
 	if owner.kind == "state" {
 		query = "SELECT value_json AS payload FROM $schema.config_machine_state WHERE state_key = $1"
-		key = "authProfiles.store"
+		key = sharedStoreStateKey
 		if state {
-			key = "authProfiles.state"
+			key = sharedStateStateKey
 		}
 	}
 	ops := r.anchorOps()
@@ -557,12 +427,38 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 		return err
 	}
 	if owner.kind == "sqlite" {
-		op := "writeStore"
-		if owner.agentOnly {
-			op = "writeAgentStore"
+		if !owner.agentOnly {
+			sharedPath, err := r.sharedSQLiteDbPath(ctx, agentDir)
+			if err != nil {
+				return err
+			}
+			if sharedPath != "" {
+				stmt := fmt.Sprintf(
+					"INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (%s, %s, %s) ON CONFLICT(state_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+					sqlitecli.TextLiteral(sharedStoreStateKey),
+					sqlitecli.TextLiteral(encoded),
+					sqliteNowMsExpr,
+				)
+				return r.execSQLiteWithRetry(ctx, sharedPath, stmt, "writeAuthProfileStore shared BEGIN IMMEDIATE")
+			}
 		}
-		_, err := r.runSQLiteScript(ctx, op, agentDir, []byte(encoded))
-		return err
+		dbPath := filepath.Join(agentDir, agentStoreFilename)
+		if !fileExists(dbPath) {
+			return ErrAgentDatabaseNotInitialized{AgentDir: agentDir}
+		}
+		if err := ensureAuthDbPermissions(agentDir); err != nil {
+			return err
+		}
+		stmt := fmt.Sprintf(
+			"INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES (%s, %s, %s) ON CONFLICT(store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at",
+			sqlitecli.TextLiteral(primaryRowKey),
+			sqlitecli.TextLiteral(encoded),
+			sqliteNowMsExpr,
+		)
+		if err := r.execSQLiteWithRetry(ctx, dbPath, stmt, "writeAuthProfileStore BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		return ensureAuthDbPermissions(agentDir)
 	}
 	pool, err := runtimerestore.GetAgentStorePool(ctx, r.lookupEnv())
 	if err != nil {
@@ -580,7 +476,7 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 					`INSERT INTO %s.config_machine_state (state_key, value_json, updated_at_ms) VALUES ($1, $2, $3) ON CONFLICT (state_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
 					quotedSchema,
 				),
-				"authProfiles.store",
+				sharedStoreStateKey,
 				encoded,
 				now,
 			)
@@ -592,7 +488,7 @@ func (r NodeStoreReader) WriteAuthProfileStore(ctx context.Context, agentDir str
 				`INSERT INTO %s.auth_profile_store (store_key, store_json, updated_at) VALUES ($1, $2, $3) ON CONFLICT (store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at`,
 				quotedSchema,
 			),
-			"primary",
+			primaryRowKey,
 			encoded,
 			now,
 		)
@@ -606,12 +502,25 @@ func (r NodeStoreReader) DeleteAuthProfileStore(ctx context.Context, agentDir st
 		return err
 	}
 	if owner.kind == "sqlite" {
-		op := "deleteStore"
-		if owner.agentOnly {
-			op = "deleteAgentStore"
+		if !owner.agentOnly {
+			sharedPath, err := r.sharedSQLiteDbPath(ctx, agentDir)
+			if err != nil {
+				return err
+			}
+			if sharedPath != "" {
+				stmt := "DELETE FROM config_machine_state WHERE state_key = " + sqlitecli.TextLiteral(sharedStoreStateKey)
+				return r.execSQLiteWithRetry(ctx, sharedPath, stmt, "deleteAuthProfileStore shared BEGIN IMMEDIATE")
+			}
 		}
-		_, err := r.runSQLiteScript(ctx, op, agentDir, nil)
-		return err
+		dbPath := filepath.Join(agentDir, agentStoreFilename)
+		if !fileExists(dbPath) {
+			return nil
+		}
+		stmt := "DELETE FROM auth_profile_store WHERE store_key = " + sqlitecli.TextLiteral(primaryRowKey)
+		if err := r.execSQLiteWithRetry(ctx, dbPath, stmt, "deleteAuthProfileStore BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		return ensureAuthDbPermissions(agentDir)
 	}
 	pool, err := runtimerestore.GetAgentStorePool(ctx, r.lookupEnv())
 	if err != nil {
@@ -625,14 +534,14 @@ func (r NodeStoreReader) DeleteAuthProfileStore(ctx context.Context, agentDir st
 			_, err := tx.Exec(
 				ctx,
 				fmt.Sprintf(`DELETE FROM %s.config_machine_state WHERE state_key = $1`, quotedSchema),
-				"authProfiles.store",
+				sharedStoreStateKey,
 			)
 			return err
 		}
 		_, err := tx.Exec(
 			ctx,
 			fmt.Sprintf(`DELETE FROM %s.auth_profile_store WHERE store_key = $1`, quotedSchema),
-			"primary",
+			primaryRowKey,
 		)
 		return err
 	})
@@ -645,7 +554,7 @@ func assertSharedPostgresWriteOwner(ctx context.Context, tx pgx.Tx, quotedSchema
 		return errors.New("PostgreSQL state store identity differs from its anchor")
 	}
 	var rawVal any
-	err = tx.QueryRow(ctx, fmt.Sprintf(`SELECT value_json AS payload FROM %s.config_machine_state WHERE state_key = $1 FOR UPDATE`, quotedSchema), "auth.sharedStore").Scan(&rawVal)
+	err = tx.QueryRow(ctx, fmt.Sprintf(`SELECT value_json AS payload FROM %s.config_machine_state WHERE state_key = $1 FOR UPDATE`, quotedSchema), sharedStoreOwnershipKey).Scan(&rawVal)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}

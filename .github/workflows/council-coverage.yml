@@ -29,7 +29,7 @@ jobs:
           cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: '24.24.0'
+          node-version: '26.15.1'
           package-manager-cache: false
       - uses: ceckert/cuttlecouncil/actions/coverage@5fb01ffce64ec50d08b8c0c7eee10c5035817c9a
         with:

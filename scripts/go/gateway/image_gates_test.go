@@ -60,16 +60,18 @@ func node(t *testing.T, script string, args ...string) scripttest.Result {
 func TestRuntimeImageGate(t *testing.T) {
 	t.Parallel()
 	const program = "#!/bin/sh\n"
-	const bundled, aotBundled = "global/openclaw/dist/extensions/", "aot/runtime/dist/extensions/"
+	const aotBundled = "aot/runtime/dist/extensions/"
 	plugins := func(root string) tree {
 		return tree{root + "mattermost/package.json": "{}", root + "codex/package.json": "{}", root + "parallel/package.json": "{}", root + "openshell/package.json": "{}"}
 	}
-	shared := plugins(bundled).with(tree{"deps/": "", "bin/openshell": program})
+	shared := plugins(aotBundled).with(tree{
+		"deps/": "", "global/": "", "octogee/": "", "bin/openshell": program,
+		"aot/openclaw": program, "aot/manifest.json": `{"mode": "aot"}`,
+	})
 	builder := shared.with(tree{
 		"global/@anthropic-ai/claude-code/package.json": "{}", "global/@openai/codex/package.json": "{}",
 		"bin/claude": program, "bin/codex": program, "chromium": program, "gh": program, "lock.json": "lock", "groups.json": "groups",
 	})
-	aot := plugins(aotBundled).with(tree{"deps/": "", "global/": "", "bin/openshell": program, "aot/openclaw": program, "aot/manifest.json": `{"mode": "aot"}`})
 	staged := func(name string) tree { return tree{"deps/projects/x/node_modules/@openclaw/" + name + "/": ""} }
 
 	for name, tc := range map[string]struct {
@@ -79,14 +81,13 @@ func TestRuntimeImageGate(t *testing.T) {
 		refusal string
 	}{
 		"Shared":                          {"gateway", shared, nil, ""},
-		"Shared on the compiled runtime":  {"gateway", aot, nil, ""},
 		"Builder":                         {"isolated", builder, nil, ""},
 		"unknown profile":                 {"builder", shared, nil, "unknown image profile"},
 		"no dependency root":              {"gateway", shared.with(tree{"deps/": "-"}), nil, "dependency root is absent"},
-		"no Mattermost":                   {"gateway", shared.with(tree{bundled + "mattermost/package.json": "-"}), nil, "Mattermost is not bundled"},
-		"no Codex":                        {"gateway", shared.with(tree{bundled + "codex/package.json": "-"}), nil, "Codex is not bundled"},
-		"no Parallel":                     {"gateway", shared.with(tree{bundled + "parallel/package.json": "-"}), nil, "Parallel is not bundled"},
-		"no OpenShell plugin":             {"gateway", shared.with(tree{bundled + "openshell/package.json": "-"}), nil, "OpenShell is not bundled"},
+		"no Mattermost":                   {"gateway", shared.with(tree{aotBundled + "mattermost/package.json": "-"}), nil, "Mattermost is not bundled"},
+		"no Codex":                        {"gateway", shared.with(tree{aotBundled + "codex/package.json": "-"}), nil, "Codex is not bundled"},
+		"no Parallel":                     {"gateway", shared.with(tree{aotBundled + "parallel/package.json": "-"}), nil, "Parallel is not bundled"},
+		"no OpenShell plugin":             {"gateway", shared.with(tree{aotBundled + "openshell/package.json": "-"}), nil, "OpenShell is not bundled"},
 		"second Mattermost":               {"gateway", shared.with(staged("mattermost")), nil, "@openclaw/mattermost must not be staged"},
 		"second Codex":                    {"gateway", shared.with(staged("codex")), nil, "@openclaw/codex must not be staged"},
 		"second Parallel":                 {"gateway", shared.with(staged("parallel-plugin")), nil, "@openclaw/parallel-plugin must not be staged"},
@@ -97,10 +98,12 @@ func TestRuntimeImageGate(t *testing.T) {
 		"Shared with Claude":              {"gateway", shared.with(tree{"bin/claude": program}), nil, "Shared gateway image must not ship"},
 		"Shared with Codex":               {"gateway", shared.with(tree{"bin/codex": program}), nil, "Shared gateway image must not ship"},
 		"Shared with Chromium":            {"gateway", shared.with(tree{"chromium": program}), nil, "Shared gateway image must not ship"},
-		"compiled runtime not executable": {"gateway", aot.with(tree{"aot/openclaw": "x"}), nil, "AOT binary is not executable"},
-		"compiled runtime unlabelled":     {"gateway", aot.with(tree{"aot/manifest.json": "-"}), nil, "manifest.json is absent"},
-		"compiled runtime mislabelled":    {"gateway", aot.with(tree{"aot/manifest.json": `{"mode": "jit"}`}), nil, "does not declare mode=aot"},
-		"two runtimes":                    {"gateway", aot.with(tree{"global/openclaw/": ""}), nil, "must not coexist"},
+		"compiled runtime not executable": {"gateway", shared.with(tree{"aot/openclaw": "x"}), nil, "AOT binary is not executable"},
+		"compiled runtime unlabelled":     {"gateway", shared.with(tree{"aot/manifest.json": "-"}), nil, "manifest.json is absent"},
+		"compiled runtime mislabelled":    {"gateway", shared.with(tree{"aot/manifest.json": `{"mode": "jit"}`}), nil, "does not declare mode=aot"},
+		"two runtimes":                    {"gateway", shared.with(tree{"global/openclaw/": ""}), nil, "must not coexist"},
+		"shipped /octogee/node_modules":   {"gateway", shared.with(tree{"octogee/node_modules/": ""}), nil, "must not ship"},
+		"shipped /octogee/core":           {"gateway", shared.with(tree{"octogee/core/": ""}), nil, "must not ship"},
 		"Builder without Claude package":  {"isolated", builder.with(tree{"global/@anthropic-ai/claude-code/package.json": "-"}), nil, "claude-code is absent"},
 		"Builder without Codex package":   {"isolated", builder.with(tree{"global/@openai/codex/package.json": "-"}), nil, "@openai/codex is absent"},
 		"Builder without claude":          {"isolated", builder.with(tree{"bin/claude": "-"}), nil, "claude is not executable"},
@@ -118,6 +121,7 @@ func TestRuntimeImageGate(t *testing.T) {
 			root := tc.files.put(t)
 			env := map[string]string{
 				"OPENCLAW_RUNTIME_DEPS_ROOT": root + "/deps", "NPM_GLOBAL_ROOT": root + "/global", "OPENCLAW_AOT_ROOT": root + "/aot",
+				"OCTOGEE_ROOT":         root + "/octogee",
 				"OCTOGEE_TOOL_BIN_DIR": root + "/bin", "OCTOGEE_CHROMIUM_BIN": root + "/chromium", "OCTOGEE_GH_BIN": root + "/gh",
 				"OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256":       fmt.Sprintf("%x", sha256.Sum256([]byte("lock"))),
 				"OCTOGEE_BUILDER_TOOLCHAIN_PACKAGE_LOCK_PATH": root + "/lock.json",
@@ -139,6 +143,7 @@ func TestRuntimeImageGate(t *testing.T) {
 	leak := builder.with(tree{"gh": "#!/bin/sh\necho 41 >> '" + root + "/buses'\n"}).put(t)
 	env := map[string]string{
 		"OPENCLAW_RUNTIME_DEPS_ROOT": leak + "/deps", "NPM_GLOBAL_ROOT": leak + "/global", "OPENCLAW_AOT_ROOT": leak + "/aot",
+		"OCTOGEE_ROOT":         leak + "/octogee",
 		"OCTOGEE_TOOL_BIN_DIR": leak + "/bin", "OCTOGEE_CHROMIUM_BIN": leak + "/chromium", "OCTOGEE_GH_BIN": leak + "/gh",
 	}
 	scripttest.Script{Path: "gateway/verify-runtime-image.sh", Args: []string{"isolated"}, Env: env, Tools: map[string]func(scripttest.Call) scripttest.Reply{

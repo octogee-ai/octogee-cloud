@@ -9,28 +9,18 @@ import (
 
 const publishSetupIncompleteExit = 2
 
-func runNodeScriptIfPresent(deps *BootDeps, scriptPath string, ctx context.Context) error {
-	if !deps.FS.IsFile(scriptPath) {
+func runApplyClassPolicy(deps *BootDeps, env map[string]string, ctx context.Context) error {
+	if deps.ApplyClassPolicy == nil {
 		return nil
 	}
-	result, err := deps.Spawn.Run(deps.Paths.NodeBinary, []string{scriptPath}, SpawnRunOptions{
-		Env: cloneEnv(deps.Env),
-		Ctx: ctx,
-	})
-	if err != nil {
-		return err
-	}
-	if result.Status != 0 {
-		return &BootExitError{ExitCode: result.Status}
-	}
-	return nil
+	return deps.ApplyClassPolicy(ctx, cloneEnv(env))
 }
 
 func ApplyInitialConfigPolicyAndIdentityBoot(deps *BootDeps, openclawConfigPath string, ctx context.Context) error {
 	if err := deps.FS.Chmod(openclawConfigPath, 0o600); err != nil {
 		return err
 	}
-	if err := runNodeScriptIfPresent(deps, deps.Paths.ApplyClassPolicy, ctx); err != nil {
+	if err := runApplyClassPolicy(deps, deps.Env, ctx); err != nil {
 		return err
 	}
 	return deps.BeginWorkspaceIdentityBoot(deps.Env)
@@ -95,7 +85,7 @@ func runPreBootPatchStep(deps *BootDeps, gatewayClass GatewayClass, extraArgs []
 	if result.Status != 0 {
 		return &BootExitError{ExitCode: result.Status}
 	}
-	return runNodeScriptIfPresent(deps, deps.Paths.ApplyClassPolicy, ctx)
+	return runApplyClassPolicy(deps, patchEnv, ctx)
 }
 
 func RunPreBootConfigPatches(deps *BootDeps, gatewayClass GatewayClass, openclawConfigPath string, ctx context.Context) error {
@@ -105,9 +95,9 @@ func RunPreBootConfigPatches(deps *BootDeps, gatewayClass GatewayClass, openclaw
 				return err
 			}
 		}
-		if deps.FS.IsFile(deps.Paths.QuarantineUserCronJobs) {
+		if deps.QuarantineUserCronJobs != nil {
 			deps.Log("Pre-boot: quarantining unsafe persisted user cron jobs...")
-			if err := runNodeScriptIfPresent(deps, deps.Paths.QuarantineUserCronJobs, ctx); err != nil {
+			if err := deps.QuarantineUserCronJobs(ctx, cloneEnv(deps.Env)); err != nil {
 				return err
 			}
 		}

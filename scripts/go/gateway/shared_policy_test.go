@@ -145,6 +145,24 @@ func TestSharedAgentsKeepTheirOwnWorkflowTools(t *testing.T) {
 	stricter := newHome(t, "shared", `{"agents": {"list": [{"id": "octogee-alice-coach", "tools": {"deny": ["read", "automations"]}}]}}`).boot()
 	contains(t, stricter, "agents list 0 tools deny", "read")
 	excludes(t, stricter, "agents list 0 tools deny", "automations")
+
+	lanes := newHome(t, "shared", `{"agents": {"entries": {
+		"octogee-myproj-coach": {},
+		"octogee-myproj-proj-app-coach": {},
+		"octogee-alice-proj-app": {},
+		"octogee-alice-proj-bad-id-coach": {}
+	}}}`).boot()
+	contains(t, lanes, "agents entries octogee-myproj-coach tools allow", coachOnly...)
+	wants(t, lanes, map[string]string{
+		"agents entries octogee-myproj-coach tools toolsBySender":            "{}",
+		"agents entries octogee-alice-proj-app tools profile":                `"minimal"`,
+		"agents entries octogee-alice-proj-app tools allow":                  `["session_status"]`,
+		"agents entries octogee-alice-proj-app tools toolsBySender":          "{}",
+		"agents entries octogee-alice-proj-bad-id-coach tools profile":       `"minimal"`,
+		"agents entries octogee-alice-proj-bad-id-coach tools allow":         `["session_status"]`,
+		"agents entries octogee-alice-proj-bad-id-coach tools toolsBySender": "{}",
+	})
+	contains(t, lanes, "agents entries octogee-myproj-proj-app-coach tools toolsBySender * deny", "octogee_google_gmail_search")
 }
 
 // The supervisor rewrites whatever its own rules reject, so a missing rule there undoes this policy after boot.

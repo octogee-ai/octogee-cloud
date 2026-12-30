@@ -1,16 +1,14 @@
 package runtimerestore
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -18,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 )
 
 const (
@@ -60,68 +59,6 @@ type AnchorOps interface {
 	SQLiteHasJournalTable(ctx context.Context, dbPath string) (bool, error)
 }
 
-const nodeAnchorHelperScript = `
-import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-
-const op = process.argv[1];
-if (op === 'readAnchor') {
-  const file = process.argv[2];
-  if (!existsSync(file)) {
-    process.stdout.write(JSON.stringify({ anchor: null }));
-    process.exit(0);
-  }
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    const present = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'openclaw_engine_anchor'").get();
-    if (!present) {
-      process.stdout.write(JSON.stringify({ anchor: null }));
-      process.exit(0);
-    }
-    const rows = db.prepare("SELECT store_id, engine, schema FROM openclaw_engine_anchor").all();
-    const row = rows[0];
-    if (rows.length !== 1 || row?.engine !== 'postgres' || typeof row.store_id !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(row.store_id) ||
-        typeof row.schema !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/u.test(row.schema)) {
-      throw new Error('Invalid PostgreSQL agent anchor: ' + file);
-    }
-    process.stdout.write(JSON.stringify({ anchor: { storeId: row.store_id, schema: row.schema } }));
-  } finally {
-    db.close();
-  }
-} else if (op === 'writeAnchor') {
-  const [, staged, storeId, schema] = process.argv.slice(1);
-  const db = new DatabaseSync(staged);
-  try {
-    db.exec("CREATE TABLE openclaw_engine_anchor (store_id TEXT NOT NULL, engine TEXT NOT NULL CHECK (engine = 'postgres'), schema TEXT NOT NULL)");
-    db.prepare("INSERT INTO openclaw_engine_anchor (store_id, engine, schema) VALUES (?, 'postgres', ?)").run(storeId, schema);
-  } finally {
-    db.close();
-  }
-  process.stdout.write('{}');
-} else if (op === 'schedulerOwners') {
-  const db = new DatabaseSync(process.argv[2], { readOnly: true });
-  try {
-    const cols = new Set(db.prepare('PRAGMA table_info(cron_jobs)').all().map((c) => c.name));
-    const sql = cols.has('owner_agent_id') && cols.has('declaration_key')
-      ? 'SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM cron_jobs'
-      : 'SELECT DISTINCT agent_id FROM cron_jobs';
-    process.stdout.write(JSON.stringify(db.prepare(sql).all()));
-  } finally { db.close(); }
-} else if (op === 'sqliteJournal') {
-  const dbPath = process.argv[2];
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const ok = db.prepare("PRAGMA table_info(agent_deletion_journal)").all().some((c) => c.name === 'agent_id');
-    process.stdout.write(JSON.stringify({ ok }));
-  } finally {
-    db.close();
-  }
-} else {
-  throw new Error('unsupported anchor op: ' + op);
-}
-`
-
 type NodeAnchorOps struct {
 	LookupEnv func(string) string
 }
@@ -140,49 +77,6 @@ func (e *pgQueryError) Unwrap() error {
 	return e.err
 }
 
-func (n NodeAnchorOps) runNode(ctx context.Context, args ...string) ([]byte, error) {
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	allArgs := append([]string{"--input-type=module", "-e", nodeAnchorHelperScript}, args...)
-	cmd := exec.CommandContext(ctx, nodeBin, allArgs...)
-	lookup := n.LookupEnv
-	if lookup == nil {
-		lookup = os.Getenv
-	}
-	overrides := map[string]string{
-		"PATH":                     lookup("PATH"),
-		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),
-		"OPENCLAW_DIR":             lookup("OPENCLAW_DIR"),
-		"OPENCLAW_STATE_DIR":       lookup("OPENCLAW_STATE_DIR"),
-	}
-	var envList []string
-	for _, entry := range os.Environ() {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && overrides[k] == "" {
-			envList = append(envList, entry)
-		}
-	}
-	for k, v := range overrides {
-		if v != "" {
-			envList = append(envList, k+"="+v)
-		}
-	}
-	cmd.Env = envList
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		return nil, errors.New(detail)
-	}
-	return stdout.Bytes(), nil
-}
-
 func (n NodeAnchorOps) ReadPostgresAgentAnchor(ctx context.Context, file string) (*PostgresAnchor, error) {
 	if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -190,36 +84,65 @@ func (n NodeAnchorOps) ReadPostgresAgentAnchor(ctx context.Context, file string)
 	if anchor, handled, err := readSQLiteAnchorNative(file); handled {
 		return anchor, err
 	}
-	raw, err := n.runNode(ctx, "readAnchor", file)
+	opts := sqlitecli.Options{ReadOnly: true, LookupEnv: n.LookupEnv}
+	present, err := sqlitecli.TableExists(ctx, file, "openclaw_engine_anchor", opts)
 	if err != nil {
 		return nil, err
 	}
-	var res struct {
-		Anchor *PostgresAnchor `json:"anchor"`
+	if !present {
+		return nil, nil
 	}
-	if err := json.Unmarshal(raw, &res); err != nil {
+	type anchorRow struct {
+		StoreID     *string `json:"store_id"`
+		Engine      *string `json:"engine"`
+		Schema      *string `json:"schema"`
+		StoreIDType string  `json:"store_id_type"`
+		EngineType  string  `json:"engine_type"`
+		SchemaType  string  `json:"schema_type"`
+	}
+	rows, err := sqlitecli.QueryJSON[anchorRow](
+		ctx,
+		file,
+		"SELECT store_id, engine, schema, typeof(store_id) AS store_id_type, typeof(engine) AS engine_type, typeof(schema) AS schema_type FROM openclaw_engine_anchor",
+		opts,
+	)
+	if err != nil {
 		return nil, err
 	}
-	return res.Anchor, nil
+	if len(rows) != 1 ||
+		rows[0].StoreIDType != "text" || rows[0].EngineType != "text" || rows[0].SchemaType != "text" ||
+		rows[0].Engine == nil || *rows[0].Engine != "postgres" ||
+		rows[0].StoreID == nil || !storeIDShapeRe.MatchString(*rows[0].StoreID) ||
+		rows[0].Schema == nil || !schemaShapeRe.MatchString(*rows[0].Schema) {
+		return nil, fmt.Errorf("Invalid PostgreSQL agent anchor: %s", file)
+	}
+	return &PostgresAnchor{
+		StoreID: *rows[0].StoreID,
+		Schema:  *rows[0].Schema,
+	}, nil
 }
 
 func (n NodeAnchorOps) WriteAnchorTempFile(ctx context.Context, staged string, anchor PostgresAnchor) error {
-	_, err := n.runNode(ctx, "writeAnchor", staged, anchor.StoreID, anchor.Schema)
-	return err
+	sql := fmt.Sprintf(
+		"CREATE TABLE openclaw_engine_anchor (store_id TEXT NOT NULL, engine TEXT NOT NULL CHECK (engine = 'postgres'), schema TEXT NOT NULL);\nINSERT INTO openclaw_engine_anchor (store_id, engine, schema) VALUES (%s, 'postgres', %s);",
+		sqlitecli.TextLiteral(anchor.StoreID),
+		sqlitecli.TextLiteral(anchor.Schema),
+	)
+	return sqlitecli.Exec(ctx, staged, sql, sqlitecli.Options{
+		Create:    true,
+		LookupEnv: n.LookupEnv,
+	})
 }
 
 func (n NodeAnchorOps) SQLiteHasJournalTable(ctx context.Context, dbPath string) (bool, error) {
-	raw, err := n.runNode(ctx, "sqliteJournal", dbPath)
+	cols, err := sqlitecli.TableColumns(ctx, dbPath, "agent_deletion_journal", sqlitecli.Options{
+		ReadOnly:  true,
+		LookupEnv: n.LookupEnv,
+	})
 	if err != nil {
 		return false, err
 	}
-	var res struct {
-		OK bool `json:"ok"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return false, err
-	}
-	return res.OK, nil
+	return slices.Contains(cols, "agent_id"), nil
 }
 
 func (n NodeAnchorOps) QueryPostgresStore(ctx context.Context, anchor PostgresAnchor, sql string) ([]map[string]any, error) {
@@ -925,11 +848,14 @@ func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[
 	if anchor, err := n.ReadPostgresAgentAnchor(ctx, file); err == nil && anchor != nil {
 		return QuerySchedulerOwnersInPostgres(ctx, n, *anchor)
 	}
-	raw, err := n.runNode(ctx, "schedulerOwners", file)
+	opts := sqlitecli.Options{ReadOnly: true, LookupEnv: n.LookupEnv}
+	cols, err := sqlitecli.TableColumns(ctx, file, "cron_jobs", opts)
 	if err != nil {
 		return nil, err
 	}
-	var rows []map[string]any
-	err = json.Unmarshal(raw, &rows)
-	return rows, err
+	query := "SELECT DISTINCT agent_id FROM cron_jobs"
+	if slices.Contains(cols, "owner_agent_id") && slices.Contains(cols, "declaration_key") {
+		query = "SELECT DISTINCT agent_id, owner_agent_id, declaration_key FROM cron_jobs"
+	}
+	return sqlitecli.QueryRows(ctx, file, query, opts)
 }

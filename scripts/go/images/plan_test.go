@@ -91,7 +91,7 @@ func TestPublishesEveryImageByDigestFromThisRepositoryAlone(t *testing.T) {
 }
 
 func TestBuildsTheIsolatedGatewayFromItsPinnedToolchain(t *testing.T) {
-	build := plan(t, "--platform=linux/amd64", "--images="+builder, "--runtime=node")
+	build := plan(t, "--platform=linux/amd64", "--images="+builder)
 	if want := []string{builder}; !slices.Equal(build.Group.Default.Targets, want) {
 		t.Fatalf("the run builds %q, want %q", build.Group.Default.Targets, want)
 	}
@@ -110,8 +110,8 @@ func TestBuildsTheIsolatedGatewayFromItsPinnedToolchain(t *testing.T) {
 
 func TestBuildsTheRuntimeThePinNames(t *testing.T) {
 	pin := nodetest.Decode[struct{ RuntimeMode string }](t, nodetest.Read(t, scripttest.Path("gateway/openclaw-tarball/current.json")))
-	if pin.RuntimeMode == "" {
-		pin.RuntimeMode = "node"
+	if pin.RuntimeMode != "bun-aot" {
+		t.Fatalf("current.json pins runtimeMode=%q, want bun-aot", pin.RuntimeMode)
 	}
 	gateway := func(args ...string) string {
 		return planned(t, append([]string{"--platform=linux/amd64", "--images=octogee-gateway," + builder + ",gateway-edge"}, args...)...).Succeeded(t).Stdout
@@ -119,15 +119,10 @@ func TestBuildsTheRuntimeThePinNames(t *testing.T) {
 	if gateway() != gateway("--runtime="+pin.RuntimeMode) {
 		t.Errorf("the default plan does not build the pinned %s runtime", pin.RuntimeMode)
 	}
-	for runtime, want := range map[string]string{"node": "", "bun-aot": "bun-aot"} {
-		build := nodetest.Decode[bake](t, gateway("--runtime="+runtime))
-		for _, name := range []string{"octogee-gateway-base", "octogee-gateway-builder-base", "octogee-gateway", builder} {
-			if got := build.Target[name].Args["OPENCLAW_RUNTIME_MODE"]; got != want {
-				t.Errorf("--runtime=%s builds %s with OPENCLAW_RUNTIME_MODE=%q", runtime, name, got)
-			}
-		}
-		if _, set := build.Target["gateway-edge"].Args["OPENCLAW_RUNTIME_MODE"]; set {
-			t.Error("gateway-edge takes an OpenClaw runtime")
+	build := nodetest.Decode[bake](t, gateway("--runtime=bun-aot"))
+	for _, name := range []string{"octogee-gateway-base", "octogee-gateway-builder-base", "octogee-gateway", builder, "gateway-edge"} {
+		if _, set := build.Target[name].Args["OPENCLAW_RUNTIME_MODE"]; set {
+			t.Errorf("%s still passes retired OPENCLAW_RUNTIME_MODE build arg", name)
 		}
 	}
 }
@@ -166,13 +161,13 @@ func TestCachesSharedLayersButNotTheIsolatedImages(t *testing.T) {
 }
 
 func TestTagsImagesForALocalOrQualificationInstall(t *testing.T) {
-	base := "inputs-" + strings.Repeat("b", 64)
+	base := "inputs-aot-" + strings.Repeat("b", 64)
 	isolated := base + "-builder-" + strings.Repeat("c", 12)
 	loaded := plan(t, "--platform=linux/arm64", "--images=octogee-api", "--load", "--tag-prefix=localhost:5001/")
 	if image := loaded.Target["octogee-api"]; !slices.Equal(image.Tags, []string{"localhost:5001/octogee-api:aaaaaaa"}) || !slices.Equal(image.Output, []string{"type=docker"}) {
 		t.Errorf("--load tags %q and outputs %q", image.Tags, image.Output)
 	}
-	pushed := plan(t, "--platform=linux/amd64", "--images="+builder, "--runtime=node", "--push", "--tag-prefix=registry.example/", "--base-tag="+base, "--isolated-base-tag="+isolated)
+	pushed := plan(t, "--platform=linux/amd64", "--images="+builder, "--push", "--tag-prefix=registry.example/", "--base-tag="+base, "--isolated-base-tag="+isolated)
 	for name, tag := range map[string]string{"octogee-gateway-base": base, "octogee-gateway-builder-base": isolated, builder: "aaaaaaa"} {
 		if image := pushed.Target[name]; !slices.Equal(image.Tags, []string{"registry.example/" + name + ":" + tag}) || !slices.Equal(image.Output, []string{"type=image,push=true"}) {
 			t.Errorf("--push tags %s as %q and outputs %q", name, image.Tags, image.Output)
@@ -184,8 +179,8 @@ func TestTagsImagesForALocalOrQualificationInstall(t *testing.T) {
 }
 
 func TestRefusesAPlanItCannotPublish(t *testing.T) {
-	base := "inputs-" + strings.Repeat("b", 64)
-	push := []string{"--platform=linux/amd64", "--runtime=node", "--push", "--tag-prefix=registry.example/"}
+	base := "inputs-aot-" + strings.Repeat("b", 64)
+	push := []string{"--platform=linux/amd64", "--push", "--tag-prefix=registry.example/"}
 	for name, test := range map[string]struct {
 		args   []string
 		reason string
@@ -194,13 +189,14 @@ func TestRefusesAPlanItCannotPublish(t *testing.T) {
 		"registry with a tag":    {[]string{"--platform=linux/amd64", "--registry=ghcr.io/octogee-ai/octogee-cloud:v1"}, "Invalid registry"},
 		"unknown platform":       {[]string{"--platform=windows/amd64"}, "Unsupported platform"},
 		"unknown runtime":        {[]string{"--platform=linux/amd64", "--runtime=deno"}, "Unsupported OpenClaw runtime mode"},
+		"retired node runtime":   {[]string{"--platform=linux/amd64", "--runtime=node"}, "Unsupported OpenClaw runtime mode"},
 		"unknown image":          {[]string{"--platform=linux/amd64", "--images=octogee-api,sidecar"}, "Unknown platform image: sidecar"},
 		"image of other arch":    {[]string{"--platform=linux/arm64", "--images=" + builder}, "not published for linux/arm64"},
 		"load and push":          {append(slices.Clone(push), "--load"), "either load or push"},
 		"load without a prefix":  {[]string{"--platform=linux/amd64", "--load"}, "tag prefix is required"},
 		"mutable base tag":       {append(slices.Clone(push), "--base-tag=latest"), "immutable gateway base tag"},
-		"base of other runtime":  {append(slices.Clone(push), "--base-tag=inputs-aot-"+strings.Repeat("b", 64)), "immutable gateway base tag"},
-		"isolated of other base": {append(slices.Clone(push), "--base-tag="+base, "--isolated-base-tag=inputs-"+strings.Repeat("d", 64)+"-builder-"+strings.Repeat("c", 12)), "must derive from"},
+		"legacy node base tag":   {append(slices.Clone(push), "--base-tag=inputs-"+strings.Repeat("b", 64)), "immutable gateway base tag"},
+		"isolated of other base": {append(slices.Clone(push), "--base-tag="+base, "--isolated-base-tag=inputs-aot-"+strings.Repeat("d", 64)+"-builder-"+strings.Repeat("c", 12)), "must derive from"},
 		"base outside the run":   {append(slices.Clone(push), "--images=octogee-api", "--base-tag="+base), "not in this build plan"},
 		"base tag without push":  {[]string{"--platform=linux/amd64", "--base-tag=" + base}, "require load or push"},
 	} {

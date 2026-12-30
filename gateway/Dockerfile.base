@@ -1,5 +1,4 @@
 ARG OS_PACKAGE_REFRESH=2026-12-30
-ARG OPENCLAW_RUNTIME_MODE=node
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
 
@@ -220,28 +219,7 @@ RUN set -e; \
     rm -f /tmp/oc-plugin.log /tmp/oc-codex-inspect.json; \
     npm cache clean --force
 
-FROM gateway-core-system AS openclaw-selected-node
-
-COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/parallel /usr/local/lib/node_modules/openclaw/dist/extensions/parallel
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/openshell /usr/local/lib/node_modules/openclaw/dist/extensions/openshell
-COPY --from=openclaw-full-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/codex /usr/local/lib/node_modules/openclaw/dist/extensions/codex
-COPY --from=openclaw-full-plugin-installer --chown=node:node /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
-RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json').bin.openclaw")" = "openclaw.mjs" \
-    && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
-    && openclaw --version \
-    && test -d /opt/openclaw-runtime-deps/npm \
-    && for plugin in mattermost parallel codex openshell; do \
-      test -f "/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json" \
-        || { echo "Missing bundled OpenClaw plugin: $plugin" >&2; exit 1; }; \
-    done \
-    && for package in mattermost parallel-plugin codex; do \
-      test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
-        || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
-    done
-
-FROM gateway-core-system AS openclaw-selected-bun-aot
+FROM gateway-core-system AS gateway-runtime
 
 RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/tmp/openclaw-aot.tgz,readonly \
     set -euo pipefail; \
@@ -272,5 +250,3 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/t
       test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
         || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
     done
-
-FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime

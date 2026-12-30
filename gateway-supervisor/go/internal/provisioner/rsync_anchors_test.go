@@ -17,8 +17,8 @@ import (
 
 func anchorTransferFixture(t *testing.T) (sourcetransferstage.PostgresHandoff, string, []sourcetransferstage.TransferSource) {
 	t.Helper()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("requires Node 24 SQLite helper")
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("requires sqlite3 CLI")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

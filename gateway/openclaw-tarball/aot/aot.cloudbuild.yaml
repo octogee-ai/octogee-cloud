@@ -12,7 +12,7 @@ substitutions:
   _ARTIFACTS: ''
 steps:
 - id: build-openclaw-aot
-  name: node:24.24.0-bookworm
+  name: node:26.15.1-bookworm
   entrypoint: bash
   env:
   - 'OPENCLAW_REPO=${_OPENCLAW_REPO}'

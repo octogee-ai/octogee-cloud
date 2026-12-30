@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/classpolicy"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/cronquarantine"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 )
@@ -106,13 +108,9 @@ type BootPaths struct {
 	SharedMaintenanceMarker string
 	HobbyDesktopBinary      string
 	OpenClawTemplate        string
-	ApplyClassPolicy        string
-	PublishGatewayToken     string
-	QuarantineUserCronJobs  string
 	ImageExtensionsDir      string
 	RuntimeDepsNpmDir       string
 	ScriptsEntrypointsDir   string
-	NodeBinary              string
 	GitBinary               string
 	OpenClawBinary          string
 }
@@ -184,6 +182,8 @@ type BootDeps struct {
 	Log                        func(message string)
 	Stderr                     func(message string)
 	Signals                    BootSignals
+	ApplyClassPolicy           func(ctx context.Context, env map[string]string) error
+	QuarantineUserCronJobs     func(ctx context.Context, env map[string]string) error
 	BeginWorkspaceIdentityBoot func(env map[string]string) error
 	PublishGatewayToken        func(ctx context.Context, env map[string]string, log func(string)) int
 	HealthPollInterval         time.Duration
@@ -224,13 +224,6 @@ func ExitStatusFrom(waitErr error) int {
 	return 1
 }
 
-func defaultNodeBinary() string {
-	if _, err := os.Stat("/usr/local/bin/node"); err == nil {
-		return "/usr/local/bin/node"
-	}
-	return "node"
-}
-
 func NewDefaultBootPaths(env map[string]string) BootPaths {
 	homeDir := env["HOME"]
 	if homeDir == "" {
@@ -244,13 +237,9 @@ func NewDefaultBootPaths(env map[string]string) BootPaths {
 		SharedMaintenanceMarker: "/etc/octogee/shared-maintenance-startup.json",
 		HobbyDesktopBinary:      "/usr/local/bin/octogee-hobby-desktop",
 		OpenClawTemplate:        "/octogee/gateway/openclaw.template.json",
-		ApplyClassPolicy:        "/octogee/gateway/apply-gateway-class-policy.mjs",
-		PublishGatewayToken:     "/octogee/scripts/publish-gateway-token.mjs",
-		QuarantineUserCronJobs:  "/octogee/gateway/quarantine-user-cron-jobs.mjs",
 		ImageExtensionsDir:      "/octogee/extensions",
 		RuntimeDepsNpmDir:       "/opt/openclaw-runtime-deps/npm",
 		ScriptsEntrypointsDir:   DefaultScriptsEntrypointsDir,
-		NodeBinary:              defaultNodeBinary(),
 		GitBinary:               "git",
 		OpenClawBinary:          "openclaw",
 	}
@@ -637,16 +626,33 @@ func defaultFetch(ctx context.Context, rawURL string) (bool, error) {
 func NewDefaultBootDeps() *BootDeps {
 	env := environMap()
 	return &BootDeps{
-		Env:                        env,
-		Paths:                      NewDefaultBootPaths(env),
-		FS:                         NewDefaultBootFS(),
-		Spawn:                      NewDefaultBootSpawn(),
-		Execve:                     defaultExecve,
-		Fetch:                      defaultFetch,
-		Sleep:                      DefaultSleep,
-		Log:                        func(message string) { _, _ = fmt.Fprintln(os.Stdout, FormatBootLogLine(message, time.Now())) },
-		Stderr:                     func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
-		Signals:                    NewDefaultBootSignals(),
+		Env:     env,
+		Paths:   NewDefaultBootPaths(env),
+		FS:      NewDefaultBootFS(),
+		Spawn:   NewDefaultBootSpawn(),
+		Execve:  defaultExecve,
+		Fetch:   defaultFetch,
+		Sleep:   DefaultSleep,
+		Log:     func(message string) { _, _ = fmt.Fprintln(os.Stdout, FormatBootLogLine(message, time.Now())) },
+		Stderr:  func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
+		Signals: NewDefaultBootSignals(),
+		ApplyClassPolicy: func(ctx context.Context, env map[string]string) error {
+			code := classpolicy.RunWithIO(ctx, nil, func(k string) string { return env[k] }, os.Stdout, os.Stderr)
+			if code != 0 {
+				return &BootExitError{ExitCode: code}
+			}
+			return nil
+		},
+		QuarantineUserCronJobs: func(ctx context.Context, env map[string]string) error {
+			_, err := cronquarantine.Quarantine(ctx, func(k string) string { return env[k] }, func(line string) {
+				_, _ = fmt.Fprintln(os.Stdout, line)
+			})
+			if err != nil {
+				_, _ = fmt.Fprintln(os.Stderr, err.Error())
+				return &BootExitError{ExitCode: 1}
+			}
+			return nil
+		},
 		BeginWorkspaceIdentityBoot: identity.BeginWorkspaceIdentityBoot,
 		PublishGatewayToken: func(ctx context.Context, env map[string]string, log func(string)) int {
 			return publishgatewaytoken.Publish(ctx, publishgatewaytoken.Options{

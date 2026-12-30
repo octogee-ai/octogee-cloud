@@ -1,9 +1,11 @@
 package runtimerestore
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -103,10 +106,16 @@ func TestFormatSchemaQueryAndNormalizePGValue(t *testing.T) {
 	}
 }
 
-func TestReadSQLiteAnchorNativeMatchesNodeCreatedAnchors(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("requires node 24 sqlite helper")
+func execTestSQLite(t *testing.T, dbPath, sql string) {
+	t.Helper()
+	cmd := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath, sql)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 %s failed: %v %s", dbPath, err, out)
 	}
+}
+
+func TestReadSQLiteAnchorNativeMatchesCreatedAnchorsWithoutNode(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin")
 	dir := t.TempDir()
 	anchorPath := filepath.Join(dir, "openclaw-agent.sqlite")
 	want := PostgresAnchor{
@@ -129,36 +138,132 @@ func TestReadSQLiteAnchorNativeMatchesNodeCreatedAnchors(t *testing.T) {
 		t.Fatalf("ReadPostgresAgentAnchor native path failed: got=%+v err=%v", gotViaOps, err)
 	}
 
-	plainPath := filepath.Join(dir, "plain.sqlite")
-	cmd := exec.Command("node", "--input-type=module", "-e",
-		`import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1]); db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'a');"); db.close();`,
-		plainPath,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("node create plain sqlite failed: %v %s", err, out)
+	walAnchorPath := filepath.Join(dir, "wal-anchor.sqlite")
+	execTestSQLite(t, walAnchorPath, fmt.Sprintf(
+		"PRAGMA journal_mode = WAL; CREATE TABLE openclaw_engine_anchor (store_id TEXT NOT NULL, engine TEXT NOT NULL, schema TEXT NOT NULL); INSERT INTO openclaw_engine_anchor VALUES ('%s', 'postgres', '%s');",
+		want.StoreID, want.Schema,
+	))
+	if err := os.WriteFile(walAnchorPath+"-journal", []byte("nonempty"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	if _, handledWAL, err := readSQLiteAnchorNative(walAnchorPath); handledWAL || err != nil {
+		t.Fatalf("expected non-empty journal sidecar to defer to sqlite3 fallback: handled=%v err=%v", handledWAL, err)
+	}
+	_ = os.Remove(walAnchorPath + "-journal")
+	gotWAL, err := noPathOps.ReadPostgresAgentAnchor(context.Background(), walAnchorPath)
+	if err != nil || gotWAL == nil || *gotWAL != want {
+		t.Fatalf("ReadPostgresAgentAnchor WAL path failed: got=%+v err=%v", gotWAL, err)
+	}
+
+	plainPath := filepath.Join(dir, "plain.sqlite")
+	execTestSQLite(t, plainPath, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'a');")
 	gotPlain, handledPlain, err := readSQLiteAnchorNative(plainPath)
 	if err != nil || !handledPlain || gotPlain != nil {
 		t.Fatalf("expected plain sqlite to return nil anchor natively: got=%+v handled=%v err=%v", gotPlain, handledPlain, err)
 	}
+	hasJournal, err := ops.SQLiteHasJournalTable(context.Background(), plainPath)
+	if err != nil || hasJournal {
+		t.Fatalf("expected false SQLiteHasJournalTable on plain db: got=%v err=%v", hasJournal, err)
+	}
+	execTestSQLite(t, plainPath, "CREATE TABLE agent_deletion_journal (agent_id TEXT PRIMARY KEY, deleted_at INTEGER);")
+	hasJournal, err = ops.SQLiteHasJournalTable(context.Background(), plainPath)
+	if err != nil || !hasJournal {
+		t.Fatalf("expected true SQLiteHasJournalTable: got=%v err=%v", hasJournal, err)
+	}
+	execTestSQLite(t, plainPath, "CREATE TABLE cron_jobs (agent_id TEXT, owner_agent_id TEXT, declaration_key TEXT); INSERT INTO cron_jobs VALUES (NULL, NULL, 'memory-core:memory-dreaming-promotion');")
+	owners, err := ops.SchedulerOwners(context.Background(), plainPath)
+	if err != nil || len(owners) != 1 || owners[0]["agent_id"] != nil || owners[0]["declaration_key"] != "memory-core:memory-dreaming-promotion" {
+		t.Fatalf("SchedulerOwners mismatch: got=%+v err=%v", owners, err)
+	}
 
 	invalidPath := filepath.Join(dir, "invalid-anchor.sqlite")
-	cmd = exec.Command("node", "--input-type=module", "-e",
-		`import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1]); db.exec("CREATE TABLE openclaw_engine_anchor (store_id TEXT, engine TEXT, schema TEXT); INSERT INTO openclaw_engine_anchor VALUES ('not-a-uuid', 'postgres', 'octogee_x');"); db.close();`,
-		invalidPath,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("node create invalid anchor failed: %v %s", err, out)
-	}
+	execTestSQLite(t, invalidPath, "CREATE TABLE openclaw_engine_anchor (store_id TEXT, engine TEXT, schema TEXT); INSERT INTO openclaw_engine_anchor VALUES ('not-a-uuid', 'postgres', 'octogee_x');")
 	if _, handledInvalid, err := readSQLiteAnchorNative(invalidPath); !handledInvalid || err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
 		t.Fatalf("expected invalid anchor error natively: handled=%v err=%v", handledInvalid, err)
 	}
-
 	if err := os.WriteFile(anchorPath+"-wal", []byte("wal-frame"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, handledWAL, err := readSQLiteAnchorNative(anchorPath); handledWAL || err != nil {
-		t.Fatalf("expected non-empty WAL to defer to fallback: handled=%v err=%v", handledWAL, err)
+		t.Fatalf("expected non-empty WAL sidecar to defer to sqlite3 fallback: handled=%v err=%v", handledWAL, err)
+	}
+	_ = os.Remove(anchorPath + "-wal")
+
+	holdUncheckpointedWAL := func(dbPath, insertValues string) func() {
+		execTestSQLite(t, dbPath, "PRAGMA journal_mode = WAL; CREATE TABLE openclaw_engine_anchor (store_id TEXT, engine TEXT, schema TEXT);")
+		holder := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath)
+		stdin, err := holder.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := holder.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Start(); err != nil {
+			t.Fatal(err)
+		}
+		script := "PRAGMA wal_autocheckpoint = 0;\n" +
+			"INSERT INTO openclaw_engine_anchor VALUES (" + insertValues + ");\n" +
+			"BEGIN;\n" +
+			"SELECT count(*) FROM openclaw_engine_anchor;\n" +
+			"SELECT 'WAL_HELD';\n"
+		if _, err := io.WriteString(stdin, script); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(stdout)
+		ready := make(chan bool, 1)
+		go func() {
+			for scanner.Scan() {
+				if strings.Contains(scanner.Text(), "WAL_HELD") {
+					ready <- true
+					return
+				}
+			}
+			ready <- false
+		}()
+		select {
+		case ok := <-ready:
+			if !ok {
+				t.Fatal("WAL holder exited early")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for WAL holder")
+		}
+		info, err := os.Stat(dbPath + "-wal")
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty uncheckpointed -wal for %s: info=%v err=%v", dbPath, info, err)
+		}
+		if _, handled, err := readSQLiteAnchorNative(dbPath); handled || err != nil {
+			t.Fatalf("expected live non-empty -wal to defer native reader: handled=%v err=%v", handled, err)
+		}
+		return func() {
+			_, _ = io.WriteString(stdin, "COMMIT;\n.quit\n")
+			_ = stdin.Close()
+			_ = holder.Wait()
+		}
+	}
+
+	liveValidPath := filepath.Join(dir, "live-valid-wal.sqlite")
+	releaseValid := holdUncheckpointedWAL(liveValidPath, fmt.Sprintf("'%s', 'postgres', '%s'", want.StoreID, want.Schema))
+	defer releaseValid()
+	gotLiveValid, err := ops.ReadPostgresAgentAnchor(context.Background(), liveValidPath)
+	if err != nil || gotLiveValid == nil || *gotLiveValid != want {
+		t.Fatalf("expected valid uncheckpointed WAL anchor via fallback, got=%+v err=%v", gotLiveValid, err)
+	}
+
+	liveInvalidPath := filepath.Join(dir, "live-invalid-wal.sqlite")
+	releaseInvalid := holdUncheckpointedWAL(liveInvalidPath, "'not-a-uuid', 'postgres', 'octogee_x'")
+	defer releaseInvalid()
+	if _, err := ops.ReadPostgresAgentAnchor(context.Background(), liveInvalidPath); err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
+		t.Fatalf("expected invalid uncheckpointed WAL anchor error, got %v", err)
+	}
+
+	liveBlobPath := filepath.Join(dir, "live-blob-wal.sqlite")
+	releaseBlob := holdUncheckpointedWAL(liveBlobPath, fmt.Sprintf("CAST('%s' AS BLOB), 'postgres', '%s'", want.StoreID, want.Schema))
+	defer releaseBlob()
+	if _, err := ops.ReadPostgresAgentAnchor(context.Background(), liveBlobPath); err == nil || !strings.Contains(err.Error(), "Invalid PostgreSQL agent anchor") {
+		t.Fatalf("expected BLOB store_id in fallback anchor reader to fail, got %v", err)
 	}
 }
 

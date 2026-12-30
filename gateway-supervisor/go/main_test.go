@@ -51,6 +51,8 @@ func TestResolveDispatch(t *testing.T) {
 		"migrate-user-stores",
 		"runner-metrics-exporter",
 		"supervise-runner",
+		"apply-gateway-class-policy",
+		"quarantine-user-cron-jobs",
 	}
 
 	unsupportedNames := []string{"unported-entrypoint", ""}

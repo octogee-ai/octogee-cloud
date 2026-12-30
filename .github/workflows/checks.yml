@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Exercise chat, GitHub and promotion policy with local fixtures
         run: node --test deploy/connectors/*.test.mjs docs/examples/software-factory/*.test.mjs
       - name: Check test hygiene ratchet (no new test-only prod exports or test source-scraping)
@@ -70,15 +70,15 @@ jobs:
           fail-on-severity: moderate
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Install pnpm
         run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/pnpm-store
-          key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
+          key: pnpm-store-${{ runner.os }}-node26-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
-            pnpm-store-${{ runner.os }}-node24-
+            pnpm-store-${{ runner.os }}-node26-
       - name: Install workspace dependencies
         env:
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
@@ -91,9 +91,9 @@ jobs:
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/eslint-cache
-          key: eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-${{ github.sha }}
+          key: eslint-${{ runner.os }}-node26-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-${{ github.sha }}
           restore-keys: |
-            eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-
+            eslint-${{ runner.os }}-node26-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-
       - name: Lint
         env:
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
@@ -113,7 +113,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         if: matrix.go
         with:
@@ -130,9 +130,9 @@ jobs:
         if: ${{ !matrix.goOnly }}
         with:
           path: ${{ runner.temp }}/pnpm-store
-          key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
+          key: pnpm-store-${{ runner.os }}-node26-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
-            pnpm-store-${{ runner.os }}-node24-
+            pnpm-store-${{ runner.os }}-node26-
       - name: Install Helm 4.3.3
         if: matrix.helm
         run: |
@@ -156,7 +156,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/openclaw-native-cache
-          key: openclaw-native-${{ runner.os }}-node24-${{ hashFiles('gateway/openclaw-tarball/current.json') }}
+          key: openclaw-native-${{ runner.os }}-node26-${{ hashFiles('gateway/openclaw-tarball/current.json') }}
       - name: Install dependencies and build workspace libraries
         if: ${{ !matrix.goOnly }}
         env:

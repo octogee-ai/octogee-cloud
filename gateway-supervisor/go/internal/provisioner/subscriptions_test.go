@@ -233,8 +233,8 @@ type subscriptionStores struct {
 
 func newSubscriptionStores(t *testing.T, agents ...string) subscriptionStores {
 	t.Helper()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node is required to open OpenClaw's SQLite stores")
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 is required to open OpenClaw's SQLite stores")
 	}
 	s := subscriptionStores{t: t, root: t.TempDir(), home: t.TempDir()}
 	for _, agent := range agents {
@@ -253,9 +253,11 @@ func (s subscriptionStores) dir(agent string) string {
 
 func (s subscriptionStores) sql(agent, statement string, values ...string) {
 	s.t.Helper()
-	script := `import { DatabaseSync } from "node:sqlite"; const [file, sql, ...values] = process.argv.slice(1); new DatabaseSync(file).prepare(sql).run(...values);`
-	args := append([]string{"--input-type=module", "-e", script, filepath.Join(s.dir(agent), "openclaw-agent.sqlite"), statement}, values...)
-	if out, err := exec.CommandContext(s.t.Context(), "node", args...).CombinedOutput(); err != nil {
+	for _, v := range values {
+		statement = strings.Replace(statement, "?", fmt.Sprintf("CAST(X'%x' AS TEXT)", []byte(v)), 1)
+	}
+	cmd := exec.CommandContext(s.t.Context(), "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(s.dir(agent), "openclaw-agent.sqlite"), statement)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		s.t.Fatalf("%s: %v %s", statement, err, out)
 	}
 }
