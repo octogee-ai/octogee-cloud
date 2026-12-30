@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Publish a packed OpenClaw build write-once and pin it: publish.mjs --root=<tgz> --mattermost=<tgz> [--aot=<tgz>] [--runtime-mode=node|bun-aot] --checkout=<dir> --release-tag=<tag>
+// Publish a packed OpenClaw build write-once and pin it: publish.mjs --root=<tgz> --mattermost=<tgz> --aot=<tgz> [--runtime-mode=bun-aot] --checkout=<dir> --release-tag=<tag>
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -34,7 +34,7 @@ const OBJECT_PREFIX = {
   mattermost: "openclaw-mattermost",
   aot: "openclaw-aot",
 };
-const RUNTIME_MODES = ["node", "bun-aot"];
+const RUNTIME_MODES = ["bun-aot"];
 
 export function objectName(kind, hash) {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("A full sha256 is required");
@@ -132,9 +132,8 @@ export function mirrorRelease({ repository, tag, sourceSha, objects, date }, run
 }
 
 export async function verifyMirror({ repository, tag, objects }, download) {
-  const hasAot = objects.some(object => object.kind === "aot");
-  const pin = pinFor({ sourceSha: "0".repeat(40), objects, repository, tag, runtimeMode: hasAot ? "bun-aot" : undefined });
-  await Promise.all(releaseAssets(pin, { runtime: hasAot ? "bun-aot" : "node" }).map(async asset => {
+  const pin = pinFor({ sourceSha: "0".repeat(40), objects, repository, tag });
+  await Promise.all(releaseAssets(pin, { runtime: "bun-aot" }).map(async asset => {
     const bytes = await download(asset.url);
     const actual = sha256(bytes);
     if (actual !== asset.sha256) throw new Error(`Mirror asset ${asset.name} has sha256 ${actual}, not ${asset.sha256}`);
@@ -142,22 +141,22 @@ export async function verifyMirror({ repository, tag, objects }, download) {
   return objects.map(object => `https://github.com/${repository}/releases/download/${tag}/${object.name}`);
 }
 
-export function pinFor({ sourceSha, objects, repository, tag, runtimeMode, aotCarryPatches }) {
-  if (runtimeMode !== undefined && !RUNTIME_MODES.includes(runtimeMode)) {
+export function pinFor({ sourceSha, objects, repository, tag, runtimeMode = "bun-aot", aotCarryPatches }) {
+  if (!RUNTIME_MODES.includes(runtimeMode)) {
     throw new Error(`Unsupported OpenClaw runtime mode: ${runtimeMode}`);
   }
   const root = objects.find(object => object.kind === "root");
   const mattermost = objects.find(object => object.kind === "mattermost");
   const aot = objects.find(object => object.kind === "aot");
-  if (runtimeMode === "bun-aot" && !aot) {
-    throw new Error("--aot is required when --runtime-mode=bun-aot");
+  if (!aot) {
+    throw new Error("--aot is required");
   }
   return {
     upstreamRef: "main", sourceSha,
     openclawObject: root.name, mattermostObject: mattermost.name,
     openclawSha256: root.sha256, mattermostSha256: mattermost.sha256,
-    ...(aot ? { aotObject: aot.name, aotSha256: aot.sha256, aotCarryPatches } : {}),
-    ...(runtimeMode === "bun-aot" ? { runtimeMode: "bun-aot" } : {}),
+    aotObject: aot.name, aotSha256: aot.sha256, aotCarryPatches,
+    runtimeMode: "bun-aot",
     releaseRepository: repository, releaseTag: tag,
   };
 }
@@ -199,15 +198,14 @@ async function publishTogether(specs, runAsync, scratch) {
 }
 
 function resolveRuntimeAndAot(options) {
-  const runtimeMode = options["runtime-mode"] ?? options.runtimeMode;
-  if (runtimeMode !== undefined && !RUNTIME_MODES.includes(runtimeMode)) {
+  const runtimeMode = options["runtime-mode"] ?? options.runtimeMode ?? "bun-aot";
+  if (!RUNTIME_MODES.includes(runtimeMode)) {
     throw new Error(`Unsupported OpenClaw runtime mode: ${runtimeMode}`);
   }
-  const hasAot = typeof options.aot === "string" && options.aot.length > 0;
-  if (runtimeMode === "bun-aot" && !hasAot) {
-    throw new Error("--aot is required when --runtime-mode=bun-aot");
+  if (typeof options.aot !== "string" || options.aot.length === 0) {
+    throw new Error("--aot is required");
   }
-  return { runtimeMode, aot: hasAot ? resolve(options.aot) : undefined };
+  return { runtimeMode, aot: resolve(options.aot) };
 }
 
 function validatePublishOptions(options) {

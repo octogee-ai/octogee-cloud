@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -22,6 +23,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 )
 
 const (
@@ -55,7 +58,6 @@ var (
 	doctorBackupDirRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
 	agentDoctorBackupFileRe = regexp.MustCompile(`(?i)^openclaw-agent\.sqlite\.(?:pre-startup-migration-(?:restart-recovery-)?([0-9a-f-]{36})(?:\.scoped)?|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
 	hex16Re                 = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	nodeErrorExtractRe      = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
 	requestFieldNames       = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
 	transferIdentityFields  = []string{"executionId", "operationId", "migrationId", "uid", "sourceGatewayId", "sourcePodUid", "transferUser"}
 	sqliteCarryExcludeArgs  = []string{
@@ -84,57 +86,6 @@ var (
 		"--filter=H /git-metadata/*/projects/*.git/**.lock",
 	}
 )
-
-const codexWorkerScript = `
-import { DatabaseSync, backup } from 'node:sqlite';
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { chmod, stat } from 'node:fs/promises';
-const [source, target, max] = process.argv.slice(1);
-const limit = Number(max);
-if ((await stat(source)).size > limit) throw Error('database exceeds optional byte budget');
-const db = new DatabaseSync(source, { readOnly: true });
-try {
-  db.exec('PRAGMA busy_timeout=100');
-  const pageSize = Number(db.prepare('PRAGMA page_size').get().page_size);
-  if (Number(db.prepare('PRAGMA page_count').get().page_count) * pageSize > limit) throw Error('database exceeds optional byte budget');
-  if (target) await backup(db, target, { progress: ({ totalPages }) => {
-    if (totalPages * pageSize > limit) throw Error('database exceeds optional byte budget');
-  }});
-} finally { db.close(); }
-const file = target || source;
-const verify = new DatabaseSync(file, { readOnly: true });
-try {
-  verify.exec('PRAGMA busy_timeout=100');
-  if (verify.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw Error('optional database integrity check failed');
-} finally { verify.close(); }
-const size = (await stat(file)).size;
-if (size > limit) throw Error('database exceeds optional byte budget');
-if (target) await chmod(target, 0o600);
-const hash = createHash('sha256');
-for await (const chunk of createReadStream(file)) hash.update(chunk);
-process.stdout.write(JSON.stringify({ sha256: hash.digest('hex'), size }));
-`
-
-const postgresAnchorCheckScript = `
-import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-const file = process.argv[1];
-if (!existsSync(file)) { process.stdout.write('false'); process.exit(0); }
-const db = new DatabaseSync(file, { readOnly: true });
-try {
-  const present = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'openclaw_engine_anchor'").get();
-  if (!present) { process.stdout.write('false'); process.exit(0); }
-  const rows = db.prepare("SELECT store_id, engine, schema FROM openclaw_engine_anchor").all();
-  const row = rows[0];
-  if (rows.length !== 1 || row?.engine !== 'postgres' || typeof row.store_id !== 'string' ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(row.store_id) ||
-      typeof row.schema !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/u.test(row.schema)) {
-    throw new Error('Invalid PostgreSQL agent anchor: ' + file);
-  }
-  process.stdout.write('true');
-} finally { db.close(); }
-`
 
 type TransferSource struct {
 	Cwd  string
@@ -730,32 +681,23 @@ func findPortableAgentStores(sources []TransferSource) ([]PortableAgentStore, er
 	return out, nil
 }
 
-func resolveNodeExecutable() string {
-	if _, err := os.Stat("/usr/local/bin/node"); err == nil {
-		return "/usr/local/bin/node"
-	}
-	return "node"
-}
-
 func defaultCheckPostgresAnchor(ctx context.Context, file string) (bool, error) {
-	if _, err := os.Stat(file); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
+	anchor, err := (runtimerestore.NodeAnchorOps{}).ReadPostgresAgentAnchor(ctx, file)
+	if err != nil {
 		return false, err
 	}
-	cmd := exec.CommandContext(ctx, resolveNodeExecutable(), "--input-type=module", "-e", postgresAnchorCheckScript, file)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return false, errors.New(msg)
+	return anchor != nil, nil
+}
+
+func mapCodexSQLiteError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return errors.New("optional database time budget exhausted")
 	}
-	return strings.TrimSpace(stdout.String()) == "true", nil
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return errors.New("optional database worker failed")
+	}
+	return errors.New(msg)
 }
 
 func defaultExportCodexSnapshot(ctx context.Context, source, target string, maxBytes int64) (codexArtifact, error) {
@@ -767,35 +709,84 @@ func defaultExportCodexSnapshot(ctx context.Context, source, target string, maxB
 	if err != nil || !info.Mode().IsRegular() {
 		return codexArtifact{}, errors.New("optional database is not a regular file")
 	}
-	limit := codexMaxBytes
-	if maxBytes < int64(limit) {
-		limit = int(maxBytes)
+	limit := int64(codexMaxBytes)
+	if maxBytes < limit {
+		limit = maxBytes
 	}
-	cmd := exec.CommandContext(ctx, resolveNodeExecutable(), "--input-type=module", "-e", codexWorkerScript, source, target, fmt.Sprintf("%d", limit))
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"LANG=C.UTF-8",
-		"NODE_NO_WARNINGS=1",
-		"UV_THREADPOOL_SIZE=1",
-		"NODE_OPTIONS=--jitless --max-old-space-size=64 --max-semi-space-size=4 --v8-pool-size=1",
+	if info.Size() > limit {
+		return codexArtifact{}, errors.New("database exceeds optional byte budget")
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return codexArtifact{}, errors.New("optional database time budget exhausted")
+
+	timeoutMs := 100
+	qOpts := sqlitecli.Options{
+		ReadOnly:      true,
+		BusyTimeoutMs: &timeoutMs,
+	}
+	type pageSizeRow struct {
+		PageSize int64 `json:"page_size"`
+	}
+	psRows, err := sqlitecli.QueryJSON[pageSizeRow](ctx, source, "PRAGMA page_size", qOpts)
+	if err != nil {
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
+	}
+	type pageCountRow struct {
+		PageCount int64 `json:"page_count"`
+	}
+	pcRows, err := sqlitecli.QueryJSON[pageCountRow](ctx, source, "PRAGMA page_count", qOpts)
+	if err != nil {
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
+	}
+	if len(psRows) == 1 && len(pcRows) == 1 && psRows[0].PageSize*pcRows[0].PageCount > limit {
+		return codexArtifact{}, errors.New("database exceeds optional byte budget")
+	}
+
+	if target != "" {
+		if err := sqlitecli.Backup(ctx, source, target, timeoutMs, os.Getenv); err != nil {
+			return codexArtifact{}, mapCodexSQLiteError(ctx, err)
 		}
-		if m := nodeErrorExtractRe.FindStringSubmatch(stderr.String()); m != nil {
-			return codexArtifact{}, errors.New(m[1])
-		}
-		return codexArtifact{}, errors.New("optional database worker failed")
 	}
-	var art codexArtifact
-	if err := json.Unmarshal(stdout.Bytes(), &art); err != nil {
+
+	verifyFile := source
+	if target != "" {
+		verifyFile = target
+	}
+	type quickCheckRow struct {
+		QuickCheck string `json:"quick_check"`
+	}
+	qcRows, err := sqlitecli.QueryJSON[quickCheckRow](ctx, verifyFile, "PRAGMA quick_check(1)", qOpts)
+	if err != nil {
+		return codexArtifact{}, mapCodexSQLiteError(ctx, err)
+	}
+	if len(qcRows) != 1 || qcRows[0].QuickCheck != "ok" {
+		return codexArtifact{}, errors.New("optional database integrity check failed")
+	}
+
+	verifyInfo, err := os.Stat(verifyFile)
+	if err != nil {
 		return codexArtifact{}, err
 	}
-	return art, nil
+	if verifyInfo.Size() > limit {
+		return codexArtifact{}, errors.New("database exceeds optional byte budget")
+	}
+	if target != "" {
+		if err := os.Chmod(target, 0o600); err != nil {
+			return codexArtifact{}, err
+		}
+	}
+
+	f, err := os.Open(verifyFile)
+	if err != nil {
+		return codexArtifact{}, err
+	}
+	defer func() { _ = f.Close() }()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		return codexArtifact{}, err
+	}
+	return codexArtifact{
+		SHA256: hex.EncodeToString(hasher.Sum(nil)),
+		Size:   verifyInfo.Size(),
+	}, nil
 }
 
 func pendingImportAppliedFingerprint(fp string) string {

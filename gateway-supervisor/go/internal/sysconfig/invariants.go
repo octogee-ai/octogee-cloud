@@ -264,6 +264,18 @@ func UserCodeDeniedTools() []string {
 	return out
 }
 
+func SharedCoachCoreTools() []string {
+	return slices.Clone(sharedCoachCoreTools)
+}
+
+func SharedCoachAllowedTools() []string {
+	return sharedCoachAllowedTools()
+}
+
+func UserStructuredAvailableTools() []string {
+	return slices.Clone(userStructuredAvailableTools)
+}
+
 func SharedUnknownAgentAllowedTools() []string {
 	out := make([]string, len(sharedUnknownAgentAllowedTools))
 	copy(out, sharedUnknownAgentAllowedTools)

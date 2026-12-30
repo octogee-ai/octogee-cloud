@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
@@ -70,25 +71,60 @@ func (h home) missing(names ...string) {
 	}
 }
 
-func (h home) run(script string, env ...string) scripttest.Result {
-	h.t.Helper()
-	return h.runAt(scripttest.Path("gateway", script), env...)
+var buildSupervisorOnce = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "octogee-supervisor-test-")
+	if err != nil {
+		return "", err
+	}
+	bin := filepath.Join(dir, "octogee-supervisor")
+	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd.Dir = scripttest.Path("gateway-supervisor", "go")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", &buildError{msg: string(out), err: err}
+	}
+	return bin, nil
+})
+
+type buildError struct {
+	msg string
+	err error
 }
 
-func (h home) runAt(script string, env ...string) scripttest.Result {
+func (e *buildError) Error() string { return e.err.Error() + ": " + e.msg }
+
+func supervisorBinary(t *testing.T) string {
+	t.Helper()
+	bin, err := buildSupervisorOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func (h home) run(subcommand string, env ...string) scripttest.Result {
 	h.t.Helper()
-	given := map[string]string{"OPENCLAW_DIR": h.dir, "HOME": h.path("home")}
+	return h.runBinary(supervisorBinary(h.t), []string{subcommand}, env...)
+}
+
+func (h home) runBinary(binary string, args []string, env ...string) scripttest.Result {
+	h.t.Helper()
+	given := map[string]string{
+		"OPENCLAW_DIR": h.dir,
+		"HOME":         h.path("home"),
+		"PATH":         "/usr/bin:/bin",
+	}
 	for _, setting := range slices.Concat(h.env, env) {
 		name, value, _ := strings.Cut(setting, "=")
 		given[name] = value
 	}
-	return scripttest.Script{Path: script, Env: given}.Run(h.t)
+	return scripttest.Script{Path: binary, Args: args, Env: given}.Run(h.t)
 }
 
 // boot applies the class policy and returns the configuration OpenClaw would start with.
 func (h home) boot(env ...string) object {
 	h.t.Helper()
-	h.run("apply-gateway-class-policy.mjs", env...).Succeeded(h.t)
+	h.run("apply-gateway-class-policy", env...).Succeeded(h.t)
 	return decode[object](h.t, h.read("openclaw.json"))
 }
 
@@ -106,7 +142,7 @@ func (h home) mode(name string, want fs.FileMode) {
 // settled boots again and requires that nothing is left to change.
 func (h home) settled(env ...string) {
 	h.t.Helper()
-	if result := h.run("apply-gateway-class-policy.mjs", env...).Succeeded(h.t); !strings.Contains(result.Stdout, "skipped: already-set") {
+	if result := h.run("apply-gateway-class-policy", env...).Succeeded(h.t); !strings.Contains(result.Stdout, "skipped: already-set") {
 		h.t.Errorf("a second boot changed the configuration again: %s", result.Output())
 	}
 }
@@ -115,31 +151,56 @@ func (h home) settled(env ...string) {
 func (h home) refuses(reason string, env ...string) {
 	h.t.Helper()
 	before := h.read("openclaw.json")
-	h.run("apply-gateway-class-policy.mjs", env...).Refused(h.t, reason)
+	h.run("apply-gateway-class-policy", env...).Refused(h.t, reason)
 	if h.read("openclaw.json") != before {
 		h.t.Error("a refused boot changed the configuration")
 	}
 }
 
-// sql runs statements against a SQLite file with the driver the scripts use and returns the last result.
+// sql runs statements against a SQLite file and returns the last statement's rows.
 func (h home) sql(name string, statements ...string) []object {
 	h.t.Helper()
 	if err := os.MkdirAll(filepath.Dir(h.path(name)), 0o755); err != nil {
 		h.t.Fatal(err)
 	}
-	command := exec.Command("node", append([]string{"-e", `
-const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
-let rows = [];
-for (const statement of process.argv.slice(2)) rows = db.prepare(statement).all();
-db.close();
-console.log(JSON.stringify(rows));`, h.path(name)}, statements...)...)
+	if len(statements) == 0 {
+		return []object{}
+	}
+	const sentinel = `[{"__s":"__OCTOGEE_TEST_RESULT__"}]`
+	var script strings.Builder
+	for _, stmt := range statements[:len(statements)-1] {
+		script.WriteString(stmt)
+		if !strings.HasSuffix(strings.TrimSpace(stmt), ";") {
+			script.WriteString(";")
+		}
+		script.WriteString("\n")
+	}
+	script.WriteString("SELECT '__OCTOGEE_TEST_RESULT__' AS __s;\n")
+	last := statements[len(statements)-1]
+	script.WriteString(last)
+	if !strings.HasSuffix(strings.TrimSpace(last), ";") {
+		script.WriteString(";")
+	}
+	script.WriteString("\n")
+
+	command := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-json", "-init", "/dev/null", h.path(name))
+	command.Stdin = strings.NewReader(script.String())
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	output, err := command.Output()
 	if err != nil {
 		h.t.Fatalf("%v: %s", err, stderr.String())
 	}
-	return decode[[]object](h.t, string(output))
+	text := string(output)
+	idx := strings.Index(text, sentinel)
+	if idx < 0 {
+		h.t.Fatalf("missing sqlite3 sentinel in %q", text)
+	}
+	after := strings.TrimSpace(text[idx+len(sentinel):])
+	if after == "" {
+		return []object{}
+	}
+	return decode[[]object](h.t, after)
 }
 
 func quote(text string) string { return "'" + strings.ReplaceAll(text, "'", "''") + "'" }

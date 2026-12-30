@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 )
 
 type fakeStoreReader struct {
@@ -265,8 +266,8 @@ func TestGooglePlanAndAuthHealthAndRunLoop(t *testing.T) {
 }
 
 func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node required for sqlite roundtrip test")
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 required for sqlite roundtrip test")
 	}
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agents", "main", "agent")
@@ -278,12 +279,11 @@ func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
 		t.Fatal("expected error when openclaw-agent.sqlite does not exist yet")
 	}
 	dbPath := filepath.Join(agentDir, "openclaw-agent.sqlite")
-	initJS := `import { DatabaseSync } from "node:sqlite";
-const db = new DatabaseSync(process.argv[1]);
-db.exec("CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);");
-db.exec("CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);");
-db.close();`
-	cmd := exec.Command("node", "--input-type=module", "-e", initJS, dbPath)
+	cmd := exec.Command("sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath,
+		`CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);
+CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);
+INSERT INTO auth_profile_state VALUES ('primary', '{"lastUsed":"openai:octogee-chatgpt"}', 1);`,
+	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("init sqlite: %s %v", out, err)
 	}
@@ -294,14 +294,21 @@ db.close();`
 	if err := reader.WriteAuthProfileStore(context.Background(), agentDir, map[string]any{
 		"version": 1,
 		"profiles": map[string]any{
-			"openai:octogee-chatgpt": map[string]any{"type": "oauth", "access": "a1", "refresh": "r1"},
+			"openai:octogee-chatgpt": map[string]any{"type": "oauth", "access": "a'1\n.dot", "refresh": "r1"},
 		},
 	}); err != nil {
 		t.Fatalf("WriteAuthProfileStore: %v", err)
 	}
+	if dbInfo, err := os.Stat(dbPath); err != nil || dbInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 dbPath mode, got %v %v", dbInfo, err)
+	}
 	got, err := reader.ReadAuthProfileStore(context.Background(), agentDir)
-	if err != nil || got == nil || !strings.Contains(*got, `"access":"a1"`) {
+	if err != nil || got == nil || !strings.Contains(*got, `"access":"a'1\n.dot"`) {
 		t.Fatalf("ReadAuthProfileStore = %v, %v", got, err)
+	}
+	stateVal, err := reader.ReadAuthProfileState(context.Background(), agentDir)
+	if err != nil || stateVal == nil || !strings.Contains(*stateVal, `"lastUsed":"openai:octogee-chatgpt"`) {
+		t.Fatalf("ReadAuthProfileState = %v, %v", stateVal, err)
 	}
 	if err := reader.DeleteAuthProfileStore(context.Background(), agentDir); err != nil {
 		t.Fatalf("DeleteAuthProfileStore: %v", err)
@@ -313,8 +320,8 @@ db.close();`
 }
 
 func TestSharedLoginsComeFromTheStateDatabaseThatOwnsThem(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node is required to open OpenClaw's SQLite stores")
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 is required to open OpenClaw's SQLite stores")
 	}
 	for name, tc := range map[string]struct {
 		owner, saved, want string
@@ -330,18 +337,16 @@ func TestSharedLoginsComeFromTheStateDatabaseThatOwnsThem(t *testing.T) {
 			if err := errors.Join(os.MkdirAll(agentDir, 0o700), os.MkdirAll(stateDir, 0o700)); err != nil {
 				t.Fatal(err)
 			}
-			script := `import { DatabaseSync } from "node:sqlite";
-const [agent, state, owner, saved] = process.argv.slice(1);
-const agentDb = new DatabaseSync(agent);
-agentDb.exec("CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER)");
-agentDb.prepare("INSERT INTO auth_profile_store VALUES ('primary', ?, 1)").run('{"in":"agent"}');
-const stateDb = new DatabaseSync(state);
-stateDb.exec("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)");
-const insert = stateDb.prepare("INSERT INTO config_machine_state VALUES (?, ?, 1)");
-insert.run("auth.sharedStore", owner);
-insert.run("authProfiles.store", saved);`
-			if out, err := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", script, filepath.Join(agentDir, "openclaw-agent.sqlite"), filepath.Join(stateDir, "openclaw.sqlite"), tc.owner, tc.saved).CombinedOutput(); err != nil {
-				t.Fatalf("create stores: %v %s", err, out)
+			agentSQL := `CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);
+INSERT INTO auth_profile_store VALUES ('primary', '{"in":"agent"}', 1);`
+			if out, err := exec.CommandContext(t.Context(), "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(agentDir, "openclaw-agent.sqlite"), agentSQL).CombinedOutput(); err != nil {
+				t.Fatalf("create agent store: %v %s", err, out)
+			}
+			stateSQL := `CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER);
+INSERT INTO config_machine_state VALUES ('auth.sharedStore', ` + sqlitecli.TextLiteral(tc.owner) + `, 1);
+INSERT INTO config_machine_state VALUES ('authProfiles.store', ` + sqlitecli.TextLiteral(tc.saved) + `, 1);`
+			if out, err := exec.CommandContext(t.Context(), "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(stateDir, "openclaw.sqlite"), stateSQL).CombinedOutput(); err != nil {
+				t.Fatalf("create state store: %v %s", err, out)
 			}
 			got, err := NodeStoreReader{}.ReadAuthProfileStore(t.Context(), agentDir)
 			if err != nil || got == nil || *got != tc.want {

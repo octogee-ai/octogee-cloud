@@ -360,17 +360,19 @@ func (s *mockSpawn) bgSnapshot() []bgCall {
 }
 
 type testHarness struct {
-	deps      *BootDeps
-	fs        *mockFS
-	spawn     *mockSpawn
-	sigs      *fakeSignals
-	mu        sync.Mutex
-	logs      []string
-	stderr    []string
-	sleepCnt  int
-	execveErr error
-	execCalls []bgCall
-	fetchFn   func(ctx context.Context, url string) (bool, error)
+	deps            *BootDeps
+	fs              *mockFS
+	spawn           *mockSpawn
+	sigs            *fakeSignals
+	mu              sync.Mutex
+	logs            []string
+	stderr          []string
+	sleepCnt        int
+	policyCalls     int
+	quarantineCalls int
+	execveErr       error
+	execCalls       []bgCall
+	fetchFn         func(ctx context.Context, url string) (bool, error)
 }
 
 func newTestHarness(env map[string]string) *testHarness {
@@ -421,7 +423,19 @@ func newTestHarness(env map[string]string) *testHarness {
 			h.stderr = append(h.stderr, msg)
 			h.mu.Unlock()
 		},
-		Signals:                    sigs,
+		Signals: sigs,
+		ApplyClassPolicy: func(context.Context, map[string]string) error {
+			h.mu.Lock()
+			h.policyCalls++
+			h.mu.Unlock()
+			return nil
+		},
+		QuarantineUserCronJobs: func(context.Context, map[string]string) error {
+			h.mu.Lock()
+			h.quarantineCalls++
+			h.mu.Unlock()
+			return nil
+		},
 		BeginWorkspaceIdentityBoot: func(map[string]string) error { return nil },
 		HealthPollInterval:         5 * time.Millisecond,
 		HealthFetchTimeout:         50 * time.Millisecond,
@@ -638,8 +652,6 @@ func TestRunGatewayBootShared(t *testing.T) {
 	h.fs.dirs["/octogee/extensions"] = true
 	h.fs.dirs["/opt/openclaw-runtime-deps/npm"] = true
 	h.fs.files["/home/node/.openclaw/openclaw.json"] = "{}"
-	h.fs.files["/octogee/gateway/apply-gateway-class-policy.mjs"] = ""
-	h.fs.files["/octogee/gateway/quarantine-user-cron-jobs.mjs"] = ""
 
 	openclaw := newFakeBgChild(500)
 	h.spawn.spawnBgFn = func(cmd string, _ []string, _ map[string]string) BackgroundChildHandle {
@@ -685,13 +697,13 @@ func TestRunGatewayBootShared(t *testing.T) {
 	if !identityBootCalled {
 		t.Fatal("expected BeginWorkspaceIdentityBoot called")
 	}
+	if h.policyCalls != 2 || h.quarantineCalls != 1 {
+		t.Fatalf("expected 2 ApplyClassPolicy and 1 QuarantineUserCronJobs calls, got policy=%d quarantine=%d", h.policyCalls, h.quarantineCalls)
+	}
 
 	wantScripts := []string{
 		BootEntrypoints.RecoverLocks,
-		"/octogee/gateway/apply-gateway-class-policy.mjs",
 		BootEntrypoints.PreBootConfig,
-		"/octogee/gateway/apply-gateway-class-policy.mjs",
-		"/octogee/gateway/quarantine-user-cron-jobs.mjs",
 		BootEntrypoints.PrepareOpenclawSqliteJournals,
 		BootEntrypoints.OpenclawBootSentinel,
 		BootEntrypoints.OpenclawBootSentinel,
@@ -716,7 +728,6 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 		})
 		h.fs.dirs["/octogee/extensions"] = true
 		h.fs.dirs["/opt/openclaw-runtime-deps/npm"] = true
-		h.fs.files["/octogee/gateway/apply-gateway-class-policy.mjs"] = ""
 		h.spawn.runFn = func(_ string, args []string, _ SpawnRunOptions) (SpawnRunResult, error) {
 			if len(args) > 0 && args[0] == BootEntrypoints.UserIdentity {
 				if held {
@@ -787,6 +798,9 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 			if _, ok := h.deps.Env["OCTOGEE_DURABLE_REBUILD_HELD"]; ok {
 				t.Fatal("expected OCTOGEE_DURABLE_REBUILD_HELD unset")
 			}
+			if h.policyCalls != 2 || h.quarantineCalls != 0 {
+				t.Fatalf("isolated expected 2 ApplyClassPolicy and 0 QuarantineUserCronJobs calls, got policy=%d quarantine=%d", h.policyCalls, h.quarantineCalls)
+			}
 			want := []string{
 				BootEntrypoints.UserIdentity,
 				BootEntrypoints.CleanUserProjectPlaceholders,
@@ -798,9 +812,7 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 				BootEntrypoints.AgentAnchorRestore,
 				"-C",
 				"-C",
-				"/octogee/gateway/apply-gateway-class-policy.mjs",
 				BootEntrypoints.PreBootConfig,
-				"/octogee/gateway/apply-gateway-class-policy.mjs",
 				BootEntrypoints.EnsureConfiguredAgentRuntimeDirs,
 				BootEntrypoints.UserClaim,
 			}

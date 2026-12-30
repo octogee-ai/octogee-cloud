@@ -261,7 +261,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		write(src, home+"tmp/ignored", "ignored")
 		write(src, "customers/alice/.system/.mounted", "ignored")
 		write(src, "git-metadata/alice/workspace.git/HEAD", "ref: refs/heads/main")
-		if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync} =require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec('CREATE TABLE data(i); INSERT INTO data VALUES(42)');db.close()", filepath.Join(src, home, "state.sqlite")).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(src, home, "state.sqlite"), "CREATE TABLE data(i); INSERT INTO data VALUES(42);").CombinedOutput(); err != nil {
 			t.Fatalf("seed Codex database: %v %s", err, out)
 		}
 		write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
@@ -302,7 +302,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			t.Fatalf("landed %s: %v %q", name, err, raw)
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});if(db.prepare('SELECT i FROM data').get().i!==42) process.exit(1);db.close()", filepath.Join(landing, home, "state.sqlite")).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "sqlite3", "-bail", "-batch", "-noheader", "-init", "/dev/null", filepath.Join(landing, home, "state.sqlite"), "SELECT i FROM data;").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "42" {
 		t.Fatalf("Codex database: %v %s", err, out)
 	}
 	for _, name := range []string{"customers/alice/.system/.mounted", home + "tmp", home + ".octogee-codex-snapshots", "agents/octogee-alice-coach/agent/.octogee-snapshot"} {

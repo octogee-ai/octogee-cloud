@@ -29,17 +29,18 @@ esac
 
 test -d "$runtime_root" || fail "OpenClaw runtime dependency root is absent: $runtime_root"
 
+octogee_root="${OCTOGEE_ROOT:-/octogee}"
 node_openclaw_root="$global_root/openclaw"
-if [ -d "$aot_root/runtime/dist/extensions" ]; then
-  bundled_extensions_root="$aot_root/runtime/dist/extensions"
-  test -x "$aot_root/openclaw" || fail "OpenClaw AOT binary is not executable: $aot_root/openclaw"
-  test -f "$aot_root/manifest.json" || fail "OpenClaw AOT manifest.json is absent: $aot_root/manifest.json"
-  node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (m.mode !== "aot") process.exit(1);' "$aot_root/manifest.json" \
-    || fail "OpenClaw AOT manifest.json does not declare mode=aot"
-  test ! -e "$node_openclaw_root" || fail "Node OpenClaw root must not coexist with Bun AOT runtime: $node_openclaw_root"
-else
-  bundled_extensions_root="$node_openclaw_root/dist/extensions"
-fi
+test -d "$aot_root/runtime/dist/extensions" \
+  || fail "OpenClaw AOT bundled extensions root is absent: $aot_root/runtime/dist/extensions"
+bundled_extensions_root="$aot_root/runtime/dist/extensions"
+test -x "$aot_root/openclaw" || fail "OpenClaw AOT binary is not executable: $aot_root/openclaw"
+test -f "$aot_root/manifest.json" || fail "OpenClaw AOT manifest.json is absent: $aot_root/manifest.json"
+node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (m.mode !== "aot") process.exit(1);' "$aot_root/manifest.json" \
+  || fail "OpenClaw AOT manifest.json does not declare mode=aot"
+test ! -e "$node_openclaw_root" || fail "Node OpenClaw root must not coexist with Bun AOT runtime: $node_openclaw_root"
+test ! -e "$octogee_root/node_modules" || fail "Gateway runtime must not ship $octogee_root/node_modules"
+test ! -e "$octogee_root/core" || fail "Gateway runtime must not ship $octogee_root/core"
 
 test -f "$bundled_extensions_root/mattermost/package.json" \
   || fail "Mattermost is not bundled under $bundled_extensions_root"

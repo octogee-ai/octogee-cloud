@@ -72,18 +72,16 @@ spec:
                   exit 1
                 fi
               done
-              openclaw_found=0
-              for root in /opt/openclaw-aot /usr/local/lib/node_modules/openclaw; do
-                if [ -e "$root" ]; then
-                  roots="$roots $root"
-                  count=$(( count + 1 ))
-                  openclaw_found=1
-                fi
-              done
-              if [ "$openclaw_found" -ne 1 ]; then
-                echo "isolated-balloon: no OpenClaw runtime root found (/opt/openclaw-aot or /usr/local/lib/node_modules/openclaw)" >&2
+              if [ -e /usr/local/lib/node_modules/openclaw ]; then
+                echo "isolated-balloon: unexpected Node OpenClaw runtime root /usr/local/lib/node_modules/openclaw" >&2
                 exit 1
               fi
+              if [ ! -e /opt/openclaw-aot ]; then
+                echo "isolated-balloon: OpenClaw AOT runtime root /opt/openclaw-aot is missing from the image" >&2
+                exit 1
+              fi
+              roots="$roots /opt/openclaw-aot"
+              count=$(( count + 1 ))
               find -H $roots -type f -exec cat {} + >/dev/null
               echo "isolated-balloon: warmed $count roots in $(( $(date +%s) - started )) s"
               exec sleep infinity

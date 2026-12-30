@@ -7,13 +7,12 @@ set -euo pipefail
 : "${TEMPLATE:?TEMPLATE is required}"
 : "${DSN:?DSN is required}"
 
-if [ -d "${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}/runtime" ]; then
-  OPENCLAW_INSTALL_ROOT="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
-  OPENCLAW_RUNTIME_ROOT="$OPENCLAW_INSTALL_ROOT/runtime"
-else
-  OPENCLAW_INSTALL_ROOT="/usr/local/lib/node_modules/openclaw"
-  OPENCLAW_RUNTIME_ROOT="/usr/local/lib/node_modules/openclaw"
-fi
+OPENCLAW_INSTALL_ROOT="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
+OPENCLAW_RUNTIME_ROOT="$OPENCLAW_INSTALL_ROOT/runtime"
+test -d "$OPENCLAW_RUNTIME_ROOT"
+test -x "$OPENCLAW_INSTALL_ROOT/openclaw"
+test ! -e /usr/local/lib/node_modules/openclaw
+test ! -e /octogee/node_modules
 
 cat "$OPENCLAW_INSTALL_ROOT/dist/build-info.json"
 ACTUAL_SHA=$(node -p 'require(process.argv[1]).commit' "$OPENCLAW_INSTALL_ROOT/dist/build-info.json")
@@ -71,7 +70,7 @@ export USER_NAME="refresh-fixture"
 export USER_EMAIL="refresh-fixture@example.invalid"
 
 /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/pre-boot-config.ts
-node /octogee/gateway/apply-gateway-class-policy.mjs
+/usr/local/bin/octogee-supervisor apply-gateway-class-policy
 
 if ! openclaw config validate --json > /tmp/validate.json 2> /tmp/validate.err; then
   echo "=== config validate FAILED ===" >&2
@@ -123,12 +122,9 @@ if (list.length < 50) throw new Error(`Too few plugins indexed: ${list.length}`)
 for (const id of ["mattermost", "codex", "parallel"]) if (!list.some(p => p.id === id)) throw new Error(`Missing bundled plugin ${id}`);
 console.log(`Plugin registry lists ${list.length} plugins`);
 '
-if [ "$OPENCLAW_RUNTIME_ROOT" = "$OPENCLAW_INSTALL_ROOT" ]; then
-  node /tmp/verify-codex-native-hook-runtime.mjs "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex/package.json"
-else
-  # The AOT binary holds the Codex modules, so there are no files to import; its own report must name the bundled plugin.
-  openclaw plugins inspect codex --json > /tmp/codex-inspect.json
-  node - /tmp/codex-inspect.json "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex" <<'NODE'
+# The AOT binary holds the Codex modules, so there are no files to import; its own report must name the bundled plugin.
+openclaw plugins inspect codex --json > /tmp/codex-inspect.json
+node - /tmp/codex-inspect.json "$OPENCLAW_RUNTIME_ROOT/dist/extensions/codex" <<'NODE'
 const fs = require("node:fs");
 const [file, expectedRoot] = process.argv.slice(2);
 const raw = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -139,13 +135,12 @@ if (plugin.id !== "codex" || plugin.origin !== "bundled" || plugin.trust?.reason
 if (plugin.rootDir !== expectedRoot) throw new Error(`Codex resolved outside the AOT runtime: ${plugin.rootDir}`);
 console.log(`Codex AOT gate: PASS (bundled ${plugin.version} at ${plugin.rootDir})`);
 NODE
-  # AOT embeds the modules. Probe in a fresh state directory because Shared disables Codex.
-  probe=$(mktemp -d)
-  printf '%s\n' '{"plugins":{"allow":["codex"],"entries":{"codex":{"enabled":true}}}}' > "$probe/openclaw.json"
-  OPENCLAW_STATE_DIR="$probe" OPENCLAW_CONFIG_PATH="$probe/openclaw.json" \
-    "$OPENCLAW_INSTALL_ROOT/openclaw" plugins inspect codex --runtime --json \
-    | node /tmp/verify-codex-aot.mjs "$OPENCLAW_INSTALL_ROOT/manifest.json"
-fi
+# AOT embeds the modules. Probe in a fresh state directory because Shared disables Codex.
+probe=$(mktemp -d)
+printf '%s\n' '{"plugins":{"allow":["codex"],"entries":{"codex":{"enabled":true}}}}' > "$probe/openclaw.json"
+OPENCLAW_STATE_DIR="$probe" OPENCLAW_CONFIG_PATH="$probe/openclaw.json" \
+  "$OPENCLAW_INSTALL_ROOT/openclaw" plugins inspect codex --runtime --json \
+  | node /tmp/verify-codex-aot.mjs "$OPENCLAW_INSTALL_ROOT/manifest.json"
 
 openclaw skills list --agent "$AGENT" --json > /tmp/skills.json
 node -e '

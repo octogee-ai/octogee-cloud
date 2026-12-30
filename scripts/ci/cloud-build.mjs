@@ -20,16 +20,15 @@ const unpublished = [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE, NODE_BASE_IMAG
 const uncached = [ISOLATED_BASE, ISOLATED_GATEWAY];
 const stageContexts = new Set(unpublished);
 const stagesOf = { "octogee-gateway": [GATEWAY_BASE, GATEWAY_SYSTEM], [ISOLATED_GATEWAY]: [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE] };
-const placeholderBase = `inputs-${"0".repeat(64)}`;
 const placeholderAotBase = `inputs-aot-${"0".repeat(64)}`;
-const RUNTIME_MODES = ["node", "bun-aot"];
+const RUNTIME_MODES = ["bun-aot"];
 const ISOLATED_TOOLCHAIN = "gateway/isolated-toolchain";
 
 function readPinnedRuntimeMode(root) {
   const pinPath = join(root, "gateway/openclaw-tarball/current.json");
-  if (!existsSync(pinPath)) return "node";
+  if (!existsSync(pinPath)) return "bun-aot";
   const pin = JSON.parse(readFileSync(pinPath, "utf8"));
-  return pin.runtimeMode ?? "node";
+  return pin.runtimeMode ?? "bun-aot";
 }
 
 const imagePlatforms = { [ISOLATED_GATEWAY]: ["linux/amd64"] };
@@ -43,7 +42,7 @@ function checkImages(images, platform) {
   if (elsewhere.length) throw new Error(`${elsewhere.join(", ")} is not published for ${platform}`);
 }
 
-function checkInputs({ registry, sha, platform, runtimeMode = "node" }) {
+function checkInputs({ registry, sha, platform, runtimeMode = "bun-aot" }) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(registry ?? "")) throw new Error("Invalid registry repository");
   if (!PLATFORMS.includes(platform)) throw new Error(`Unsupported platform: ${platform}`);
@@ -57,7 +56,7 @@ function toolchainPins(root) {
 
 function gatewayTargets(registry, sha, root, wanted, runtimeMode) {
   const isolated = wanted.has(ISOLATED_GATEWAY);
-  const base = runtimeMode === "bun-aot" ? placeholderAotBase : placeholderBase;
+  const base = placeholderAotBase;
   return gatewayBakePlan({
     repository: registry, sha, base, isolatedBase: `${base}-builder-${"0".repeat(12)}`, runtimeMode,
     toolchain: isolated ? toolchainPins(root) : {},
@@ -105,23 +104,22 @@ function cacheFor(cache, name, platform, registry) {
 }
 
 const BASE_TAG_PATTERNS = {
-  node: { base: /^inputs-[a-f0-9]{64}$/, isolated: /^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
-  "bun-aot": { base: /^inputs-aot-[a-f0-9]{64}$/, isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
+  base: /^inputs-aot-[a-f0-9]{64}$/,
+  isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/,
 };
 
-function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag, runtimeMode = "node" }, wanted) {
+function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
   if (!baseTag && !isolatedBaseTag) return {};
   if (!load && !push) throw new Error("Base image tags require load or push");
   if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
-  const patterns = BASE_TAG_PATTERNS[runtimeMode];
   const tags = {};
   if (baseTag) {
-    if (!patterns.base.test(baseTag)) throw new Error("An immutable gateway base tag is required");
+    if (!BASE_TAG_PATTERNS.base.test(baseTag)) throw new Error("An immutable gateway base tag is required");
     if (!wanted.has(GATEWAY_BASE)) throw new Error(`${GATEWAY_BASE} is not in this build plan`);
     tags[GATEWAY_BASE] = baseTag;
   }
   if (isolatedBaseTag) {
-    if (!patterns.isolated.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
+    if (!BASE_TAG_PATTERNS.isolated.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
     if (baseTag && !isolatedBaseTag.startsWith(`${baseTag}-`)) throw new Error("Isolated gateway base tag must derive from the gateway base tag");
     if (!wanted.has(ISOLATED_BASE)) throw new Error(`${ISOLATED_BASE} is not in this build plan`);
     tags[ISOLATED_BASE] = isolatedBaseTag;

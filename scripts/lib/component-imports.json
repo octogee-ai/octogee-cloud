@@ -3,7 +3,6 @@
     "shared"
   ],
   "exceptions": [
-    "desktop/acceptance/openclaw-browser.mts -> shared",
-    "gateway/apply-gateway-class-policy.mjs -> shared"
+    "desktop/acceptance/openclaw-browser.mts -> shared"
   ]
 }

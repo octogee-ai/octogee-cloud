@@ -151,11 +151,13 @@ func TestBalloonWarmsTheRuntimeItsImageHas(t *testing.T) {
 	script := charttest.Text(mainContainer(t, deployment(t, umbrella(set{"builderBalloon.replicas": "1"}), "octogee-builder-balloon")), "command.2")
 	for name, tc := range map[string]struct {
 		runtimes []string
+		ok       bool
 		output   string
 	}{
-		"compiled": {[]string{"/opt/openclaw-aot"}, "warmed"},
-		"node":     {[]string{"/usr/local/lib/node_modules/openclaw"}, "warmed"},
-		"none":     {nil, "no OpenClaw runtime root found"},
+		"compiled": {[]string{"/opt/openclaw-aot"}, true, "warmed"},
+		"node":     {[]string{"/usr/local/lib/node_modules/openclaw"}, false, "unexpected Node OpenClaw runtime root"},
+		"both":     {[]string{"/opt/openclaw-aot", "/usr/local/lib/node_modules/openclaw"}, false, "unexpected Node OpenClaw runtime root"},
+		"none":     {nil, false, "is missing from the image"},
 	} {
 		root := t.TempDir()
 		start := strings.Index(script, `roots="`) + len(`roots="`)
@@ -168,7 +170,7 @@ func TestBalloonWarmsTheRuntimeItsImageHas(t *testing.T) {
 		local := warmRoot.ReplaceAllString(script, "${1}"+root+"${2}")
 		cmd := exec.Command("sh", "-c", strings.ReplaceAll(local, "exec sleep infinity", "exit 0"))
 		output, err := cmd.CombinedOutput()
-		if (err == nil) != (tc.runtimes != nil) || !strings.Contains(string(output), tc.output) {
+		if (err == nil) != tc.ok || !strings.Contains(string(output), tc.output) {
 			t.Errorf("%s: %v\n%s", name, err, output)
 		}
 	}

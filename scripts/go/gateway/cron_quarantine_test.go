@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
 
 const (
@@ -148,7 +146,7 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 		for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id, job_json FROM cron_jobs") {
 			documents[row["job_id"]] = row["job_json"]
 		}
-		h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
+		h.run("quarantine-user-cron-jobs").Succeeded(t)
 		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
 			var left []string
 			for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id FROM "+table+" ORDER BY job_id") {
@@ -175,7 +173,7 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 		}
 		h.mode(quarantineFile, 0o600)
 		before := h.read(quarantineFile)
-		if again := h.run("quarantine-user-cron-jobs.mjs").Succeeded(t); again.Stdout != "" || h.read(quarantineFile) != before {
+		if again := h.run("quarantine-user-cron-jobs").Succeeded(t); again.Stdout != "" || h.read(quarantineFile) != before {
 			t.Errorf("a second run changed something: %s", again.Stdout)
 		}
 	}
@@ -184,16 +182,16 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 func TestQuarantineStopsStartupWhenItCannotJudgeJobs(t *testing.T) {
 	t.Parallel()
 	h := newHome(t, "shared", cronConfig)
-	h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
+	h.run("quarantine-user-cron-jobs").Succeeded(t)
 	h.sql("state/openclaw.sqlite", "CREATE TABLE other (id TEXT)")
-	h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
+	h.run("quarantine-user-cron-jobs").Succeeded(t)
 	h.sql("state/openclaw.sqlite", "CREATE TABLE cron_jobs (store_key TEXT, job_id TEXT, job_json TEXT)")
-	h.run("quarantine-user-cron-jobs.mjs").Refused(t, "missing required safety column")
+	h.run("quarantine-user-cron-jobs").Refused(t, "missing required safety column")
 
 	h = newHome(t, "shared", cronConfig)
 	h.seedJobs()
 	h.write(quarantineFile, `{"version": 2}`)
-	h.run("quarantine-user-cron-jobs.mjs").Refused(t, "invalid user cron quarantine file")
+	h.run("quarantine-user-cron-jobs").Refused(t, "invalid user cron quarantine file")
 	if len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_jobs WHERE job_id LIKE 'unsafe-tools%'")) == 0 {
 		t.Error("jobs were deleted without a record")
 	}
@@ -202,7 +200,7 @@ func TestQuarantineStopsStartupWhenItCannotJudgeJobs(t *testing.T) {
 	h.seedJobs()
 	before := len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_job_scratch"))
 	h.sql("state/openclaw.sqlite", "CREATE TRIGGER held BEFORE DELETE ON cron_jobs BEGIN SELECT RAISE(ABORT, 'jobs are held'); END")
-	h.run("quarantine-user-cron-jobs.mjs").Refused(t, "jobs are held")
+	h.run("quarantine-user-cron-jobs").Refused(t, "jobs are held")
 	if after := len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_job_scratch")); after != before {
 		t.Errorf("a failed quarantine left %d of %d scratch rows", after, before)
 	}
@@ -214,31 +212,30 @@ func TestQuarantineKeepsEarlierRecords(t *testing.T) {
 	const earlier = `{"storeKey": "jobs", "jobId": "earlier", "reason": "trigger-script", "jobJson": "{}"}`
 	h.write(quarantineFile, `{"version": 1, "jobs": [`+earlier+`]}`)
 	h.seedJobs()
-	h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
+	h.run("quarantine-user-cron-jobs").Succeeded(t)
 	jobs := decode[object](t, h.read(quarantineFile))["jobs"].([]any)
 	if len(jobs) < 2 || encode(t, jobs[0]) != encode(t, decode[object](t, earlier)) {
 		t.Errorf("the earlier record is lost: %v", jobs[0])
 	}
 }
 
-// The gateway image runs this script before any package is installed.
+// The gateway image runs this supervisor command standalone without Node or npm packages.
 func TestQuarantineNeedsNoInstalledPackages(t *testing.T) {
 	t.Parallel()
 	h := newHome(t, "shared", cronConfig)
 	h.seedJobs()
 	alone := t.TempDir()
-	for _, name := range []string{"quarantine-user-cron-jobs.mjs", "workflow-tools.mjs"} {
-		content, err := os.ReadFile(scripttest.Path("gateway", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(alone, name), content, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	content, err := os.ReadFile(supervisorBinary(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	h.runAt(filepath.Join(alone, "quarantine-user-cron-jobs.mjs")).Succeeded(t)
+	standalone := filepath.Join(alone, "quarantine-user-cron-jobs")
+	if err := os.WriteFile(standalone, content, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.runBinary(standalone, nil).Succeeded(t)
 	if len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_jobs")) != len(keptJobs) {
-		t.Error("the standalone script judged jobs differently")
+		t.Error("the standalone command judged jobs differently")
 	}
 }
 
@@ -269,7 +266,7 @@ func TestSchedulesMayUseTheToolsTheirAgentHas(t *testing.T) {
 	if inserted < 40 {
 		t.Fatalf("the agents hold only %d tools", inserted)
 	}
-	h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
+	h.run("quarantine-user-cron-jobs").Succeeded(t)
 	if left := len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_jobs")); left != inserted {
 		t.Errorf("%d of %d tools are refused: %s", inserted-left, inserted, h.read(quarantineFile))
 	}

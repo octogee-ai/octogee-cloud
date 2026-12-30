@@ -1,26 +1,21 @@
 #!/usr/bin/env node
-// Stage the pinned OpenClaw build for the gateway image: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=node|bun-aot]
+// Stage the pinned OpenClaw build for the gateway image: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=bun-aot]
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const RUNTIME_MODES = ["node", "bun-aot"];
+const RUNTIME_MODES = ["bun-aot"];
 
-export function releaseAssets(pin, { runtime = pin.runtimeMode ?? "node" } = {}) {
+export function releaseAssets(pin, { runtime = pin.runtimeMode ?? "bun-aot" } = {}) {
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(pin.releaseRepository ?? "")) throw new Error("The pin names no release repository");
   if (!/^[A-Za-z0-9._-]+$/.test(pin.releaseTag ?? "")) throw new Error("The pin names no release tag");
   if (!RUNTIME_MODES.includes(runtime)) throw new Error(`Unsupported OpenClaw runtime mode: ${runtime}`);
-  const entries = runtime === "node"
-    ? [
-        ["openclaw", "openclaw-fork.tgz"],
-        ["mattermost", "openclaw-mattermost-fork.tgz"],
-      ]
-    : [
-        ...(pin.openclawObject || pin.openclawSha256 ? [["openclaw", "openclaw-fork.tgz"]] : []),
-        ...(pin.mattermostObject || pin.mattermostSha256 ? [["mattermost", "openclaw-mattermost-fork.tgz"]] : []),
-        ["aot", "openclaw-aot.tgz"],
-      ];
+  const entries = [
+    ...(pin.openclawObject || pin.openclawSha256 ? [["openclaw", "openclaw-fork.tgz"]] : []),
+    ...(pin.mattermostObject || pin.mattermostSha256 ? [["mattermost", "openclaw-mattermost-fork.tgz"]] : []),
+    ["aot", "openclaw-aot.tgz"],
+  ];
   return entries.map(([kind, staged]) => {
     const name = pin[`${kind}Object`];
     const sha256 = pin[`${kind}Sha256`];
@@ -36,7 +31,7 @@ async function downloadFromGitHub(url) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-export async function stageRelease(pin, { to, from, runtime = pin.runtimeMode ?? "node", download = downloadFromGitHub }) {
+export async function stageRelease(pin, { to, from, runtime = pin.runtimeMode ?? "bun-aot", download = downloadFromGitHub }) {
   const assets = releaseAssets(pin, { runtime });
   mkdirSync(to, { recursive: true });
   for (const asset of assets) {
@@ -50,12 +45,12 @@ export async function stageRelease(pin, { to, from, runtime = pin.runtimeMode ??
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const options = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split(/=(.*)/s).slice(0, 2)));
   if (!options.to) {
-    console.error("Usage: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=node|bun-aot]");
+    console.error("Usage: fetch-release.mjs --to=<dir> [--from=<dir>] [--runtime=bun-aot]");
     process.exit(2);
   }
   const pin = JSON.parse(readFileSync(new URL("./current.json", import.meta.url), "utf8"));
   try {
-    await stageRelease(pin, { to: options.to, from: options.from, runtime: options.runtime ?? pin.runtimeMode ?? "node" });
+    await stageRelease(pin, { to: options.to, from: options.from, runtime: options.runtime ?? pin.runtimeMode ?? "bun-aot" });
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
