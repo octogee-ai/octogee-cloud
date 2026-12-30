@@ -422,8 +422,10 @@ func (tx *publication) journalHeldAnchors() error {
 		return nil
 	}
 	entries, err := os.ReadDir(base)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -435,16 +437,21 @@ func (tx *publication) journalHeldAnchors() error {
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		archive := filepath.Join(tx.dir, "held", name)
+		archive := filepath.Join(tx.dir, "held")
 		for _, fn := range files {
 			held := filepath.Join(dirPath, fn)
-			if _, err := os.Lstat(held); err != nil {
+			if _, err := os.Lstat(held); errors.Is(err, os.ErrNotExist) {
 				continue
-			}
-			if err := os.MkdirAll(archive, 0700); err != nil {
+			} else if err != nil {
 				return err
 			}
-			if err := os.Rename(held, filepath.Join(archive, fn)); err != nil {
+			// Never recreate a journal that another attempt already archived.
+			for _, dir := range []string{archive, filepath.Join(archive, name)} {
+				if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+					return err
+				}
+			}
+			if err := os.Rename(held, filepath.Join(archive, name, fn)); err != nil {
 				return err
 			}
 		}

@@ -986,16 +986,24 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, superseded bool,
 		tx, err = m.pendingPublication(ctx, scope, claim, current)
 		check(err)
 		if held {
+			anchors := filepath.Dir(filepath.Dir(heldPath))
+			check(os.Rename(anchors, anchors+".saved"))
+			check(os.WriteFile(anchors, nil, 0600))
+			if err := tx.finishFiles(ctx); err == nil {
+				t.Fatal("archived the journal without reading the held identities")
+			}
+			check(os.Remove(anchors))
+			check(os.Rename(anchors+".saved", anchors))
+			finished := *tx
+			finished.dir = filepath.Join(filepath.Dir(tx.dir), "finished")
+			if err := finished.journalHeldAnchors(); err == nil {
+				t.Fatal("moved held identities into a journal that is already gone")
+			}
+			if _, err := os.Lstat(heldPath); err != nil {
+				t.Fatalf("lost the held identity to an archived journal: %v", err)
+			}
 			// Stop after the held identity moves but before the journal is archived.
-			check(os.Chmod(filepath.Dir(tx.dir), 0500))
-			err := tx.finishFiles(ctx)
-			check(os.Chmod(filepath.Dir(tx.dir), 0700))
-			if err == nil {
-				t.Fatal("archived the journal in a read-only directory")
-			}
-			if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("held identity outside the journal after an interrupted archive")
-			}
+			check(tx.journalHeldAnchors())
 			tx, err = m.pendingPublication(ctx, scope, claim, current)
 			check(err)
 		}
