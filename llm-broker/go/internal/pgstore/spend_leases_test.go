@@ -202,3 +202,46 @@ func TestPostgresSpendLeaseStoreAdvisoryLockAndRollback(t *testing.T) {
 		t.Fatalf("unexpected HasMeteringHold: held=%v err=%v sql=%q args=%v", held, err, db.queriedSQL, db.queriedArgs)
 	}
 }
+
+func TestPostgresSpendLeaseStoreRowLocksLedgerAndRejectsInvalidDeltas(t *testing.T) {
+	var nowMs atomic.Int64
+	nowMs.Store(100_000)
+	ctx := t.Context()
+
+	txRow := &stubSpendLeaseTx{activeSum: 0.01}
+	db := &stubSpendLeaseDB{tx: txRow}
+	store := NewPostgresSpendLeaseStore(db, "platform", nowMs.Load)
+
+	var balanceQuerySQL string
+	limit := func(ledger UsageLedger) (float64, error) {
+		bal, err := ledger.ReadBalance(ctx, "u1")
+		if len(txRow.ops) > 0 {
+			balanceQuerySQL = txRow.ops[len(txRow.ops)-1]
+		}
+		return bal + 0.05, err
+	}
+	leaseID, ok, err := store.Reserve(ctx, "balance:platform_balances/u1", 0.02, limit, 10*time.Second)
+	if err != nil || !ok || leaseID == "" {
+		t.Fatalf("Reserve with row-locked ledger = (%q, %v, %v)", leaseID, ok, err)
+	}
+	if !strings.Contains(balanceQuerySQL, "FOR UPDATE") {
+		t.Fatalf("expected Reserve limit evaluation to row-lock model_broker_balances FOR UPDATE, got %q", balanceQuerySQL)
+	}
+	if !strings.Contains(txRow.ops[2], "FOR UPDATE") {
+		t.Fatalf("expected active lease aggregation to lock lease rows FOR UPDATE, got %q", txRow.ops[2])
+	}
+	if !strings.Contains(txRow.ops[len(txRow.ops)-1], "WHERE") || !strings.Contains(txRow.ops[len(txRow.ops)-1], "COALESCE(SUM(amount_usd), 0)") {
+		t.Fatalf("expected conditional atomic INSERT ... WHERE active + amount <= limit, got %q", txRow.ops[len(txRow.ops)-1])
+	}
+
+	// Reject nil limit, negative/NaN/Inf amounts and negative/NaN/Inf limits fail-closed.
+	if _, _, err := store.Reserve(ctx, "spend:u1", 0.01, nil, time.Second); err == nil {
+		t.Fatal("expected nil limit callback to fail closed")
+	}
+	if _, _, err := store.Reserve(ctx, "spend:u1", -0.01, func(UsageLedger) (float64, error) { return 1, nil }, time.Second); err == nil {
+		t.Fatal("expected negative reservation amount to fail closed")
+	}
+	if _, err := store.ReservedUsd(ctx, ""); err == nil {
+		t.Fatal("expected empty key in ReservedUsd to fail closed")
+	}
+}

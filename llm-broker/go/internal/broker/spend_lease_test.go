@@ -564,3 +564,190 @@ func TestInMemorySpendLeaseStoreTTLExpiryAndValidation(t *testing.T) {
 		t.Fatal("expected error for empty lease key")
 	}
 }
+
+func TestMultiReplicaOmittedMaxTokensSharesDistributedRemainingBudgetAndRejectsInvalidSettlements(t *testing.T) {
+	state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
+	now := nowMs.Load()
+	owner := "u1"
+	tokens.PutToken("ogk_gw1_oai", model.ModelBrokerTokenRecord{
+		GatewayID:  "gw1",
+		Provider:   model.ProviderOpenAI,
+		Purpose:    model.PurposeModel,
+		OwnerUID:   &owner,
+		SecretName: "agent-model-token",
+	})
+	// 0.05 balance at 1.25x multiplier affords ~8,888 output tokens total on gpt-5.4-mini across ALL replicas combined.
+	if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{
+		IdempotencyKey: "topup-multi-oai",
+		OwnerUID:       owner,
+		DeltaUsd:       0.05,
+		NowMs:          now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.PutOwnerGrant(t.Context(), owner, model.OwnerModelBrokerGrant{
+		Rail:            PrepaidBalanceRailID,
+		PriceMultiplier: new(1.25),
+		Policy:          model.ModelBrokerTokenPolicy{HouseFallback: false},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also test explicit large max_tokens (128000 > 65536) across two replicas sharing 4.50 balance on gpt-6.3-astra:
+	// Replica 1 holds ~3.20 (for ~64,000 tokens), leaving ~1.30 on Replica 2 (~26,000 tokens) instead of Replica 2 seeing full 4.50 and getting denied or double-spending!
+	if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{
+		IdempotencyKey: "topup-astra",
+		OwnerUID:       owner,
+		DeltaUsd:       4.45, // total = 4.50
+		NowMs:          now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var mu sync.Mutex
+	var seenMaxTokens []float64
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		meta := readRequestMetadata(raw)
+		mu.Lock()
+		callIdx := len(seenMaxTokens) + 1
+		mt := -1.0
+		if meta.MaxOutputTokens != nil {
+			mt = *meta.MaxOutputTokens
+		}
+		seenMaxTokens = append(seenMaxTokens, mt)
+		mu.Unlock()
+		if callIdx == 1 {
+			close(entered1)
+			<-release1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat-multi","model":"gpt-6.3-astra","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`)
+	})
+
+	newOAIReplica := func() (*BrokerHandler, func()) {
+		upstreamCli, cleanup := newPipeServer(upstream)
+		h, err := NewBrokerHandler(AppDeps{
+			Store:      pgstore.NewCachedTokenStore(tokens, 30_000, 100, nowMs.Load),
+			UsageStore: NewLedgerUsageStore(ledger, nowMs.Load),
+			ProviderKeys: map[model.ModelBrokerProvider]string{
+				model.ProviderOpenAI: "plat-oai-key",
+			},
+			ProviderUpstreamBaseURLs: map[model.ModelBrokerProvider]string{
+				model.ProviderOpenAI: "http://openai.pipe",
+			},
+			HTTPClient:      upstreamCli,
+			Now:             nowMs.Load,
+			Rails:           PlatformRailRegistry(),
+			OwnerResolver:   NewOwnerResolver(state, 30_000, 100, nowMs.Load),
+			GrantResolver:   NewCachedOwnerGrantResolver(state, ledger, PlatformRailRegistry(), model.ModelBrokerTokenLimits{}, 30_000, 100, nowMs.Load, nil),
+			SpendLeaseStore: leaseStore,
+		})
+		if err != nil {
+			cleanup()
+			t.Fatal(err)
+		}
+		return h, cleanup
+	}
+
+	h1, cleanup1 := newOAIReplica()
+	defer cleanup1()
+	h2, cleanup2 := newOAIReplica()
+	defer cleanup2()
+
+	reqBody := `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`
+	var wg sync.WaitGroup
+	var rec1 *httptest.ResponseRecorder
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rec1 = brokerCall(h1, chatCompletionsPath, "ogk_gw1_oai", reqBody)
+	}()
+
+	<-entered1
+	// While Replica 1 holds ~4.50 (lowered to ~89,999 tokens) on 4.50 balance, OR wait:
+	// On 4.50 balance, 128000 tokens costs 128000 * 40/1e6 * 1.25 = 6.40 > 4.50, so Replica 1 lowers to ~89,999 tokens and reserves ~4.50!
+	// Replica 2 must observe Replica 1's distributed reservation in SpendLeaseStore and deny with 402!
+	rec2 := brokerCall(h2, chatCompletionsPath, "ogk_gw1_oai", reqBody)
+	if rec2.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected replica 2 denied 402 when replica 1 holds entire 4.50 balance, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Add 2.00 more balance while Replica 1 is STILL in flight: now Replica 2 can afford ~39,999 tokens (lowering 128000 -> ~39,999) and MUST succeed instead of seeing stale unreserved 6.50 and failing Reserve!
+	if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{
+		IdempotencyKey: "topup-astra-2",
+		OwnerUID:       owner,
+		DeltaUsd:       2.00,
+		NowMs:          now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := brokerCall(h2, chatCompletionsPath, "ogk_gw1_oai", reqBody)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected replica 2 to lower max_tokens to distributed remaining 2.00 budget and succeed 200, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	close(release1)
+	wg.Wait()
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected replica 1 200, got %d", rec1.Code)
+	}
+
+	mu.Lock()
+	caps := append([]float64(nil), seenMaxTokens...)
+	mu.Unlock()
+	if len(caps) != 2 || caps[1] >= 45000 || caps[1] < 35000 {
+		t.Fatalf("expected replica 2 max_tokens lowered to ~40000 for 2.00 remaining distributed budget, got %v", caps)
+	}
+
+	// Settlement boundary validation: negative/NaN/Inf token counts, ReportedCostUsd, or ChargeUsd must fail closed.
+	usageStore := NewLedgerUsageStore(ledger, nowMs.Load)
+	negCharge := -0.5
+	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
+		EventID:        "bad-neg-charge",
+		RequestID:      "r-bad-1",
+		Provider:       model.ProviderAnthropic,
+		GatewayID:      "gw1",
+		OwnerUID:       &owner,
+		Model:          "claude-haiku-4-5",
+		Usage:          model.AnthropicTokenUsage{InputTokens: 10, OutputTokens: 10},
+		Method:         http.MethodPost,
+		Path:           "/v1/messages",
+		UpstreamStatus: 200,
+		ChargeUsd:      &negCharge,
+	}); err == nil {
+		t.Fatal("expected negative ChargeUsd settlement to fail closed")
+	}
+	negReported := -0.1
+	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
+		EventID:         "bad-neg-reported",
+		RequestID:       "r-bad-2",
+		Provider:        model.ProviderOpenRouter,
+		GatewayID:       "gw1",
+		OwnerUID:        &owner,
+		Model:           "z-ai/glm-5.2",
+		Usage:           model.AnthropicTokenUsage{InputTokens: 10, OutputTokens: 10},
+		Method:          http.MethodPost,
+		Path:            chatCompletionsPath,
+		UpstreamStatus:  200,
+		ReportedCostUsd: &negReported,
+	}); err == nil {
+		t.Fatal("expected negative ReportedCostUsd settlement to fail closed")
+	}
+	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
+		EventID:        "bad-neg-tokens",
+		RequestID:      "r-bad-3",
+		Provider:       model.ProviderAnthropic,
+		GatewayID:      "gw1",
+		OwnerUID:       &owner,
+		Model:          "claude-haiku-4-5",
+		Usage:          model.AnthropicTokenUsage{InputTokens: -100, OutputTokens: 200},
+		Method:         http.MethodPost,
+		Path:           "/v1/messages",
+		UpstreamStatus: 200,
+	}); err == nil {
+		t.Fatal("expected negative InputTokens settlement to fail closed")
+	}
+}

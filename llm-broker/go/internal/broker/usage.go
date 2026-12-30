@@ -285,7 +285,19 @@ func estimateCatalogCost(provider string, modelName string, usage model.Anthropi
 	}
 }
 
+func validateTokenUsage(u model.AnthropicTokenUsage) error {
+	for _, v := range []float64{u.InputTokens, u.OutputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("token usage counts must be finite non-negative numbers, got %v", v)
+		}
+	}
+	return nil
+}
+
 func EstimateModelBrokerCost(provider model.ModelBrokerProvider, modelName string, usage model.AnthropicTokenUsage, ttl model.AnthropicCacheWriteTTL) (model.ModelBrokerUsageCost, error) {
+	if err := validateTokenUsage(usage); err != nil {
+		return model.ModelBrokerUsageCost{}, err
+	}
 	if ttl == "" {
 		ttl = model.CacheWrite5m
 	}
@@ -351,8 +363,11 @@ func ResolveRecordedCost(input ModelBrokerUsageRecordInput, ttl model.AnthropicC
 	if err != nil {
 		return model.ModelBrokerUsageCost{}, err
 	}
-	if input.ReportedCostUsd == nil || math.IsNaN(*input.ReportedCostUsd) || math.IsInf(*input.ReportedCostUsd, 0) || *input.ReportedCostUsd < 0 {
+	if input.ReportedCostUsd == nil {
 		return estimated, nil
+	}
+	if math.IsNaN(*input.ReportedCostUsd) || math.IsInf(*input.ReportedCostUsd, 0) || *input.ReportedCostUsd < 0 {
+		return model.ModelBrokerUsageCost{}, fmt.Errorf("reported cost must be a finite non-negative number, got %v", *input.ReportedCostUsd)
 	}
 	reported := *input.ReportedCostUsd
 	scale := 0.0
@@ -380,7 +395,10 @@ func ResolveRecordedCost(input ModelBrokerUsageRecordInput, ttl model.AnthropicC
 }
 
 func ResolvedChargeUsd(input ModelBrokerUsageRecordInput, cost model.ModelBrokerUsageCost) (float64, error) {
-	if input.ChargeUsd != nil && !math.IsNaN(*input.ChargeUsd) && !math.IsInf(*input.ChargeUsd, 0) && *input.ChargeUsd >= 0 {
+	if input.ChargeUsd != nil {
+		if math.IsNaN(*input.ChargeUsd) || math.IsInf(*input.ChargeUsd, 0) || *input.ChargeUsd < 0 {
+			return 0, fmt.Errorf("charge amount must be a finite non-negative number, got %v", *input.ChargeUsd)
+		}
 		return *input.ChargeUsd, nil
 	}
 	mult := input.PriceMultiplier

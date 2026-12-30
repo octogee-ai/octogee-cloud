@@ -24,6 +24,7 @@ const (
 type SpendLeaseStore interface {
 	Ready(context.Context) error
 	Reserve(ctx context.Context, key string, amountUsd float64, limit pgstore.SpendLimit, ttl time.Duration) (leaseID string, reserved bool, err error)
+	ReservedUsd(ctx context.Context, key string) (float64, error)
 	Release(ctx context.Context, leaseID string) error
 	SetMeteringHold(ctx context.Context, ownerID string, ttl time.Duration) error
 	HasMeteringHold(ctx context.Context, ownerID string) (bool, error)
@@ -90,6 +91,9 @@ func (s *InMemorySpendLeaseStore) Reserve(_ context.Context, key string, amountU
 	if err := validateLeaseReservation(key, amountUsd, ttl); err != nil {
 		return "", false, err
 	}
+	if limit == nil {
+		return "", false, errors.New("spend lease limit callback must not be nil")
+	}
 	if amountUsd == 0 {
 		return "", true, nil
 	}
@@ -144,6 +148,31 @@ func (s *InMemorySpendLeaseStore) Reserve(_ context.Context, key string, amountU
 	}
 	ids[leaseID] = struct{}{}
 	return leaseID, true, nil
+}
+
+func (s *InMemorySpendLeaseStore) ReservedUsd(_ context.Context, key string) (float64, error) {
+	if key == "" {
+		return 0, errors.New("spend lease key must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowMs := s.now()
+	var active float64
+	if ids := s.byKey[key]; len(ids) > 0 {
+		for id := range ids {
+			entry, ok := s.leases[id]
+			if !ok || entry.expiresAtMs <= nowMs {
+				delete(s.leases, id)
+				delete(ids, id)
+				continue
+			}
+			active += entry.amountUsd
+		}
+		if len(ids) == 0 {
+			delete(s.byKey, key)
+		}
+	}
+	return active, nil
 }
 
 func (s *InMemorySpendLeaseStore) Release(_ context.Context, leaseID string) error {

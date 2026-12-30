@@ -1695,6 +1695,17 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 	return int64(affordable), proj, true, nil
 }
 
+func (h *BrokerHandler) distributedOrLocalHeldUsd(ctx context.Context, leaseKey string, localHeld float64) (float64, error) {
+	if h.spendLeaseStore == nil {
+		return localHeld, nil
+	}
+	distHeld, err := h.spendLeaseStore.ReservedUsd(ctx, leaseKey)
+	if err != nil {
+		return 0, err
+	}
+	return math.Max(localHeld, distHeld), nil
+}
+
 func (h *BrokerHandler) remainingBudgetUsd(
 	ctx context.Context,
 	record model.ModelBrokerTokenRecord,
@@ -1713,7 +1724,10 @@ func (h *BrokerHandler) remainingBudgetUsd(
 		if err != nil {
 			return 0, false, err
 		}
-		held := h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "balance:"+balanceHoldKey(*meter.Charge.BalanceDebit), h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit))
+		if err != nil {
+			return 0, false, err
+		}
 		return math.Max(0, bal-held) / math.Max(1, meter.Charge.PriceMultiplier), true, nil
 	case gate.BudgetFunded && grant.FundedBudget != nil:
 		ledger, err := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
@@ -1724,10 +1738,16 @@ func (h *BrokerHandler) remainingBudgetUsd(
 			return 0, false, errors.New("funded budget ledger missing")
 		}
 		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
-		held := h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "funded:"+grant.FundedBudget.LedgerKey, h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey))
+		if err != nil {
+			return 0, false, err
+		}
 		return math.Max(0, capUsd-(ledger.ChargeUsd+held)), true, nil
 	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
-		held := h.reservations.ReservedSpendUsd(ownerKey)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "spend:"+ownerKey, h.reservations.ReservedSpendUsd(ownerKey))
+		if err != nil {
+			return 0, false, err
+		}
 		nowMs := h.now()
 		rem := math.Inf(1)
 		if grant.Limits.SpendWindowUsd != nil {
