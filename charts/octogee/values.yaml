@@ -168,8 +168,8 @@ mattermost:
 # readable release metadata while the digest is the immutable runtime identity.
 gitea:
   image:
-    tag: "28.3.0"
-    digest: "sha256:40c5a68a0463c0940e1ae32626c8300dd0572f3558e390073ad8379ca67c0e1d"
+    tag: "28.5.0"
+    digest: "sha256:90653821ae0010ec43d8cc186521dc4a967f24c48b28cece3200468e5409da06"
   # The chart's helm-test hook (a busybox wget → gitea:3000) can't pass under the
   # networkPolicy below, which intentionally blocks arbitrary pods — and it adds
   # no signal over gitea's own readiness probe + the deploy's `helm --wait` gate.
