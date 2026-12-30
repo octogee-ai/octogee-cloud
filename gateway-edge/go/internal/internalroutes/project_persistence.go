@@ -85,6 +85,7 @@ type ProjectPersistenceDeps struct {
 	Client                  *http.Client
 	Runner                  workspace.GitRunner
 	AuthMW                  func(http.Handler) http.Handler
+	Reviewer                auth.Reviewer
 	ClaimedOwnerSlug        func() string
 	ReadUser                func(ctx context.Context, slug string) (PersistenceUser, error)
 	ResolveUser             func(root, slug string) (string, bool)
@@ -1143,7 +1144,11 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 	authMW := svc.deps.AuthMW
 	if authMW == nil {
 		authMW = func(next http.Handler) http.Handler {
-			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{AllowSharedGateway: true, Getenv: getenv}, next)
+			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+				AllowSharedGateway: true,
+				Reviewer:           svc.deps.Reviewer,
+				Getenv:             getenv,
+			}, next)
 		}
 	}
 	limiter := auth.NewRateLimiter(600, time.Minute)

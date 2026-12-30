@@ -1,6 +1,7 @@
 package turncap
 
 import (
+	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -111,6 +112,19 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 // HasSigner reports whether an Ed25519 turn capability signing key is configured.
 func (r *Registry) HasSigner() bool {
 	return r != nil && r.signer != nil
+}
+
+// Verifier returns a local Ed25519 turn capability Verifier backed by the registry's signing key, or nil if unconfigured.
+func (r *Registry) Verifier() *coreturncap.Verifier {
+	if r == nil || r.signer == nil {
+		return nil
+	}
+	pub := r.signer.PublicKey()
+	v, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{r.signer.KeyID(): pub}, coreturncap.WithVerifierClock(r.now))
+	if err != nil {
+		return nil
+	}
+	return v
 }
 
 func turnKey(agentID, turnID string) string {

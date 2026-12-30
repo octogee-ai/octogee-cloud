@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -61,16 +62,27 @@ type GatewayVMIdentityConfig struct {
 }
 
 type GCEIdentityReviewerOptions struct {
-	Audience            string
-	ProjectID           string
-	ServiceAccountEmail string
-	Namespace           string
-	Verify              VerifyGoogleIDTokenFunc
-	HTTPClient          *http.Client
-	JWKSURL             string
-	Now                 func() time.Time
-	CacheTTL            time.Duration
-	CacheMaxEntries     int
+	Audience             string
+	ProjectID            string
+	ServiceAccountEmail  string
+	Namespace            string
+	Verify               VerifyGoogleIDTokenFunc
+	HTTPClient           *http.Client
+	JWKSURL              string
+	Now                  func() time.Time
+	CacheTTL             time.Duration
+	CacheMaxEntries      int
+	DisableSidecarBroker bool
+}
+
+// RejectGCESidecarBrokerFromEnv reports whether OCTOGEE_REJECT_GCE_SIDECAR_BROKER
+// is enabled to block GCE instance metadata JWTs on SidecarBroker routes.
+func RejectGCESidecarBrokerFromEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	v := strings.ToLower(strings.TrimSpace(getenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER")))
+	return v == "true" || v == "1"
 }
 
 func JWTIssuer(token string) string {
@@ -484,17 +496,34 @@ func NewIssuerDispatchingReviewer(k8sReviewer, gceReviewer Reviewer) Reviewer {
 	}
 }
 
-// Use the same issuer policy on every gateway audience. Each verifier and
-// its cache belong to one audience, even when the VM identity is the same.
+func NewRejectGoogleIssuerReviewer(k8sReviewer Reviewer, rejectionReason string) Reviewer {
+	return func(ctx context.Context, jwt string, opts ...ReviewOptions) (ExtendedReviewResult, error) {
+		if IsGoogleIssuedJWT(jwt) {
+			return ExtendedReviewResult{rejection: rejectionReason}, nil
+		}
+		if k8sReviewer == nil {
+			return ExtendedReviewResult{}, errors.New("kubernetes token reviewer unavailable")
+		}
+		return k8sReviewer(ctx, jwt, opts...)
+	}
+}
+
+// Use the same issuer policy on every gateway audience unless GCE metadata
+// tokens are explicitly disabled for SidecarBroker materialization routes.
+// Each verifier and its cache belong to one audience, even when the VM identity is the same.
 type GatewayIdentityReviewers struct {
 	Tenant, Gateway, Sidecar Reviewer
 }
 
 func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
-	forAudience := func(audience string) Reviewer {
+	rejectGCESidecar := RejectGCESidecarBrokerFromEnv(os.Getenv) || (vm != nil && vm.DisableSidecarBroker)
+	forAudience := func(audience string, disallowGCE bool) Reviewer {
 		settings := kube
 		settings.Audience = audience
 		k := NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(settings))
+		if disallowGCE {
+			return NewRejectGoogleIssuerReviewer(k, "gce-sidecar-disabled")
+		}
 		if vm == nil {
 			return k
 		}
@@ -503,8 +532,8 @@ func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm
 		return NewIssuerDispatchingReviewer(k, NewGCEIdentityReviewer(g))
 	}
 	return GatewayIdentityReviewers{
-		Tenant:  forAudience(k8sauth.TenantBindingAudience),
-		Gateway: forAudience(k8sauth.GatewayCredentialTokenAudience),
-		Sidecar: forAudience(k8sauth.SidecarBrokerTokenAudience),
+		Tenant:  forAudience(k8sauth.TenantBindingAudience, false),
+		Gateway: forAudience(k8sauth.GatewayCredentialTokenAudience, false),
+		Sidecar: forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar),
 	}
 }

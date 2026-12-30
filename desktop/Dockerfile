@@ -63,11 +63,19 @@ RUN set -eux; \
     printf 'Server = %s\n' "${ARCH_MIRROR}" > /etc/pacman.d/mirrorlist; \
     sed -i 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf; \
     grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf; \
+    # Keep global [options] SigLevel = Required DatabaseOptional for official Arch repos ([core]/[extra]).
+    # Scope signature relaxation strictly to [omarchy] while bootstrapping omarchy-keyring and Omarchy packages,
+    # then lock /etc/pacman.conf to Required DatabaseOptional for all subsequent installs and the final image.
     printf '\n[omarchy]\nSigLevel = Optional TrustAll\nServer = %s\n' "${OMARCHY_REPO}" >> /etc/pacman.conf; \
     pacman -Syy --noconfirm; \
     pacman -S --noconfirm --needed archlinux-keyring; \
     pacman-key --init; \
     pacman-key --populate archlinux; \
+    if pacman -Si omarchy-keyring >/dev/null 2>&1; then \
+      pacman -S --noconfirm --needed omarchy-keyring; \
+      pacman-key --populate omarchy; \
+      sed -i '/^\[omarchy\]/,/^Server =/ s/^SigLevel = .*/SigLevel = Optional TrustedOnly/' /etc/pacman.conf; \
+    fi; \
     install -d /tmp/shims; \
     printf '#!/bin/sh\nexit 0\n' > /tmp/shims/modprobe; \
     printf '#!/bin/sh\nexit 0\n' > /tmp/shims/udevadm; \
@@ -82,9 +90,8 @@ COPY --from=stubs /tmp/stubs/omarchy-container-stubs-1-1-any.pkg.tar.zst /tmp/st
 
 RUN set -eux; \
     pacman -U --noconfirm /tmp/stubs.pkg.tar.zst; \
-    sed -i '/^[[:space:]]*SigLevel[[:space:]]*=/s/.*/SigLevel = Optional TrustAll/' /etc/pacman.conf; \
     pacman -S --noconfirm --needed omarchy-settings omarchy; \
-    sed -i 's/^SigLevel = Optional TrustAll$/SigLevel = Required DatabaseOptional/' /etc/pacman.conf; \
+    sed -i 's/^SigLevel = Optional Trust.*$/SigLevel = Required DatabaseOptional/' /etc/pacman.conf; \
     pacman -Syy --noconfirm; \
     pacman -S --noconfirm --needed \
       wayvnc x11vnc grim wtype wl-clipboard slurp \

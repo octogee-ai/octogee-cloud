@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -596,5 +600,339 @@ func TestCorsMiddlewareAllowsFirebaseAppCheckHeader(t *testing.T) {
 	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
 	if !strings.Contains(allowHeaders, "X-Firebase-AppCheck") {
 		t.Fatalf("Access-Control-Allow-Headers missing X-Firebase-AppCheck: %q", allowHeaders)
+	}
+}
+
+func TestTokenReviewerInFlightDeduplicationAndDefaultReviewerCache(t *testing.T) {
+	FlushGlobalCaches()
+	t.Cleanup(FlushGlobalCaches)
+
+	dir := t.TempDir()
+	reviewerTokPath := filepath.Join(dir, "reviewer-sa-token")
+	projectedTokPath := filepath.Join(dir, "projected-api-token")
+	caCertPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(reviewerTokPath, []byte("reviewer-bearer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectedTokPath, []byte("projected-api"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var rpcCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+
+	apiServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/apis/authentication.k8s.io/v1/tokenreviews" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer reviewer-bearer" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		rpcCalls.Add(1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": map[string]any{
+				"authenticated": true,
+				"audiences":     []any{TokenReviewAudience},
+				"user": map[string]any{
+					"username": "system:serviceaccount:octogee:octogee-api",
+				},
+			},
+		})
+	}))
+	t.Cleanup(apiServer.Close)
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: apiServer.Certificate().Raw})
+	if err := os.WriteFile(caCertPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parsedURL, err := url.Parse(apiServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, err := net.SplitHostPort(parsedURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"GATEWAY_CLASS":                         "isolated",
+		"GATEWAY_PROFILE":                       "isolated",
+		"GATEWAY_ID":                            "gw-cache-1",
+		"K8S_NAMESPACE":                         "octogee",
+		"OCTOGEE_API_SA_TOKEN_PATH":             projectedTokPath,
+		"KUBERNETES_SERVICE_HOST":               host,
+		"KUBERNETES_SERVICE_PORT_HTTPS":         port,
+		"KUBERNETES_CA_CERT_PATH":               caCertPath,
+		"KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH": reviewerTokPath,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	const callers = 24
+	var wg sync.WaitGroup
+	allDone := make(chan struct{})
+	errs := make(chan error, callers)
+	oks := make(chan bool, callers)
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := IsValidGatewayInternalAuth(t.Context(), "header.eyJpc3MiOiJrdWJlcm5ldGVzIn0.sig", InternalAuthOptions{
+				Getenv: getenv,
+			})
+			errs <- err
+			oks <- ok
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+
+	select {
+	case <-started:
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		cancelDone := make(chan error, 1)
+		go func() {
+			_, cErr := IsValidGatewayInternalAuth(cancelCtx, "header.eyJpc3MiOiJrdWJlcm5ldGVzIn0.sig", InternalAuthOptions{
+				Getenv: getenv,
+			})
+			cancelDone <- cErr
+		}()
+		cancel()
+		if cErr := <-cancelDone; !errors.Is(cErr, context.Canceled) {
+			close(release)
+			t.Fatalf("expected cancelled caller to receive context.Canceled, got %v", cErr)
+		}
+		close(release)
+	case <-allDone:
+		close(release)
+	}
+	<-allDone
+	close(errs)
+	close(oks)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent IsValidGatewayInternalAuth error: %v", err)
+		}
+	}
+	for ok := range oks {
+		if !ok {
+			t.Fatal("expected concurrent IsValidGatewayInternalAuth to succeed")
+		}
+	}
+	if got := rpcCalls.Load(); got != 1 {
+		t.Fatalf("expected 24 concurrent opts.Reviewer==nil calls to coalesce into 1 TokenReview RPC, got %d", got)
+	}
+
+	for range 10 {
+		ok, err := IsValidGatewayInternalAuth(t.Context(), "header.eyJpc3MiOiJrdWJlcm5ldGVzIn0.sig", InternalAuthOptions{
+			Getenv: getenv,
+		})
+		if err != nil || !ok {
+			t.Fatalf("sequential cached IsValidGatewayInternalAuth failed: ok=%v err=%v", ok, err)
+		}
+	}
+	if got := rpcCalls.Load(); got != 1 {
+		t.Fatalf("expected sequential opts.Reviewer==nil calls to hit default reviewer cache (1 total RPC), got %d", got)
+	}
+}
+
+func TestTokenReviewerFlushIsolatesInFlightAndTTLRefreshBoundsOrder(t *testing.T) {
+	dir := t.TempDir()
+	reviewerTokPath := filepath.Join(dir, "reviewer-sa-token")
+	caCertPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(reviewerTokPath, []byte("reviewer-bearer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caCertPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	now := time.Unix(1_800_000_000, 0).UTC()
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	readNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	// Part 1: Flush() must clear in-flight entries so post-Flush callers start a fresh TokenReview,
+	// and completing pre-Flush flights must not delete replacement post-Flush flights.
+	var flushCalls atomic.Int32
+	call1Started := make(chan struct{})
+	releaseCall1 := make(chan struct{})
+	call2Started := make(chan struct{})
+	releaseCall2 := make(chan struct{})
+
+	flushReviewer := NewTokenReviewer(K8sReviewerOptions{
+		ReviewerTokenPath: reviewerTokPath,
+		CAPath:            caCertPath,
+		Now:               readNow,
+		CacheTTL:          30 * time.Second,
+		CacheMaxEntries:   2,
+		Transport: func(_ context.Context, _ TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			n := flushCalls.Add(1)
+			sa := "octogee-gw-post-flush"
+			switch n {
+			case 1:
+				sa = "octogee-gw-pre-flush"
+				close(call1Started)
+				<-releaseCall1
+			case 2:
+				close(call2Started)
+				<-releaseCall2
+			}
+			return TokenReviewHTTPResponse{
+				Status: http.StatusOK,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{TokenReviewAudience},
+						"user": map[string]any{
+							"username": "system:serviceaccount:octogee:" + sa,
+						},
+					},
+				},
+			}, nil
+		},
+	})
+
+	type outcome struct {
+		res ReviewResult
+		err error
+	}
+	preCh := make(chan outcome, 1)
+	go func() {
+		res, err := flushReviewer.Review(t.Context(), "jwt-flush-token")
+		preCh <- outcome{res: res, err: err}
+	}()
+	<-call1Started
+
+	flushReviewer.Flush()
+
+	postCh1 := make(chan outcome, 1)
+	go func() {
+		res, err := flushReviewer.Review(t.Context(), "jwt-flush-token")
+		postCh1 <- outcome{res: res, err: err}
+	}()
+
+	// If Flush() did not clear flights, postCh1 would block waiting on Call 1 instead of starting Call 2!
+	select {
+	case <-call2Started:
+	case <-time.After(2 * time.Second):
+		close(releaseCall1)
+		close(releaseCall2)
+		t.Fatal("post-Flush Review joined stale pre-Flush flight instead of starting a fresh TokenReview")
+	}
+
+	// Complete pre-Flush Call 1 while post-Flush Call 2 is still in flight.
+	close(releaseCall1)
+	preOut := <-preCh
+	if preOut.err != nil || preOut.res.SAName != "octogee-gw-pre-flush" {
+		close(releaseCall2)
+		t.Fatalf("unexpected pre-Flush outcome: %+v", preOut)
+	}
+
+	// A second post-Flush caller arriving after Call 1 finished must coalesce onto still-running Call 2
+	// (proving Call 1 did not delete Call 2 from flights).
+	postCh2 := make(chan outcome, 1)
+	go func() {
+		res, err := flushReviewer.Review(t.Context(), "jwt-flush-token")
+		postCh2 <- outcome{res: res, err: err}
+	}()
+	// Wait until postCh2 is waiting on Call 2 before releasing Call 2.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flushReviewer.mu.Lock()
+		inFlight := flushReviewer.flights != nil && len(flushReviewer.flights) == 1
+		flushReviewer.mu.Unlock()
+		if inFlight {
+			break
+		}
+	}
+	close(releaseCall2)
+
+	for i, ch := range []chan outcome{postCh1, postCh2} {
+		out := <-ch
+		if out.err != nil || out.res.SAName != "octogee-gw-post-flush" {
+			t.Fatalf("post-Flush caller %d expected post-flush result, got %+v", i+1, out)
+		}
+	}
+	if got := flushCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 TokenReview RPCs (1 pre-Flush + 1 post-Flush), got %d", got)
+	}
+
+	// Part 2: Repeated TTL expirations of the same token must deduplicate r.order and preserve LRU eviction order.
+	var ttlCalls atomic.Int32
+	ttlReviewer := NewTokenReviewer(K8sReviewerOptions{
+		ReviewerTokenPath: reviewerTokPath,
+		CAPath:            caCertPath,
+		Now:               readNow,
+		CacheTTL:          30 * time.Second,
+		CacheMaxEntries:   2,
+		Transport: func(_ context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			ttlCalls.Add(1)
+			tok := req.Body["spec"].(map[string]any)["token"].(string)
+			return TokenReviewHTTPResponse{
+				Status: http.StatusOK,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{TokenReviewAudience},
+						"user": map[string]any{
+							"username": "system:serviceaccount:octogee:sa-" + tok,
+						},
+					},
+				},
+			}, nil
+		},
+	})
+
+	// Refresh tok-A across 25 consecutive TTL expirations, with tok-B inserted earlier than the final tok-A refresh.
+	for i := range 25 {
+		if _, err := ttlReviewer.Review(t.Context(), "tok-A"); err != nil {
+			t.Fatalf("tok-A review %d: %v", i, err)
+		}
+		if i == 23 {
+			advance(10 * time.Second)
+			if _, err := ttlReviewer.Review(t.Context(), "tok-B"); err != nil {
+				t.Fatalf("tok-B review: %v", err)
+			}
+			advance(25 * time.Second) // tok-A expired (35s old), tok-B still valid (25s old)
+		} else if i < 23 {
+			advance(31 * time.Second)
+		}
+	}
+	// Now cache holds {tok-B (25s old), tok-A (0s old)} with maxEntries=2.
+	ttlReviewer.mu.Lock()
+	orderLen := len(ttlReviewer.order)
+	ttlReviewer.mu.Unlock()
+	if orderLen > 2 {
+		t.Fatalf("expected order slice length <= maxEntries (2) after 25 TTL expirations, got %d", orderLen)
+	}
+
+	// Inserting tok-C must evict older tok-B, NOT freshly refreshed tok-A!
+	callsBeforeC := ttlCalls.Load()
+	if _, err := ttlReviewer.Review(t.Context(), "tok-C"); err != nil {
+		t.Fatalf("tok-C review: %v", err)
+	}
+	if _, err := ttlReviewer.Review(t.Context(), "tok-A"); err != nil {
+		t.Fatalf("tok-A post-eviction review: %v", err)
+	}
+	if got := ttlCalls.Load() - callsBeforeC; got != 1 {
+		t.Fatalf("expected tok-C to evict older tok-B while keeping freshly refreshed tok-A cached (1 RPC for tok-C, 0 for tok-A), got %d RPCs", got)
 	}
 }

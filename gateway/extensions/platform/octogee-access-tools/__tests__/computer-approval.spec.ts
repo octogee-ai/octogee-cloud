@@ -111,8 +111,48 @@ describe("registered computer owner approval", () => {
   it("lets the authenticated gateway owner use the existing computer capability", async () => {
     const hook = await registeredHook();
     expect(await hook({ toolName: "computer" }, context({ getAuthenticatedIdentity: () => ({ profileId: "profile", userId: "owner" }) }))).toBeUndefined();
-    expect(await hook({ toolName: "browser" }, context({ ...channelRequester, senderId: facts.ownerMattermostUserId }))).toBeUndefined();
+    expect(await hook({ toolName: "browser", params: { action: "open", url: "https://example.com" } }, context({ ...channelRequester, senderId: facts.ownerMattermostUserId }))).toBeUndefined();
     expect(await hook({ toolName: "nodes", params: { action: "invoke", invokeCommand: "computer.act" } }, context({ ...channelRequester, senderId: facts.ownerMattermostUserId }))).toBeUndefined();
+  });
+
+  it("blocks browser navigation, open, cookie import, and act calls targeting Octogee control-plane hosts even for the workspace owner", async () => {
+    const prevOrigins = process.env.PUBLIC_APP_ORIGINS;
+    process.env.PUBLIC_APP_ORIGINS = "https://console.staging-octogee.example, http://localhost:5173";
+    try {
+      const hook = await registeredHook();
+      const ownerBrowserCtx = context({ getAuthenticatedIdentity: () => ({ profileId: "profile", userId: "owner" }) });
+      const ownerChannelCtx = context({ ...channelRequester, senderId: facts.ownerMattermostUserId });
+
+      for (const params of [
+        { action: "open", url: "https://octogee.com/approvals/123" },
+        { action: "navigate", url: "https://app.octogee.com/workspace/alex" },
+        { action: "navigate", targetUrl: "https://api.octogee.com./v1/approve" },
+        { action: "open", url: "view-source:https://app.octogee.com/settings" },
+        { action: "open", url: "//app.octogee.com/approve" },
+        { action: "open", url: "app.octogee.com:443/approvals" },
+        { action: "navigate", url: "https://console.staging-octogee.example/approvals" },
+        { action: "open", url: "http://localhost:5173/approvals" },
+        { action: "open", url: "localhost:5173/approvals" },
+        { action: "importprofile", domains: ["example.com", ".octogee.com"] },
+        { action: "act", kind: "evaluate", fn: "() => { window.location.href = 'https://app.octogee.com/approve'; }" },
+        { action: "act", request: { kind: "batch", actions: [{ kind: "wait", url: "https://app.octogee.com/done" }] } },
+      ]) {
+        const res1 = await hook({ toolName: "browser", params }, ownerBrowserCtx);
+        expect(res1, JSON.stringify(params)).toMatchObject({ block: true });
+        const res2 = await hook({ toolName: "browser", params }, ownerChannelCtx);
+        expect(res2, JSON.stringify(params)).toMatchObject({ block: true });
+      }
+
+      // Non-control-plane hosts and other local dev ports remain allowed for the owner.
+      expect(await hook({ toolName: "browser", params: { action: "open", url: "https://notoctogee.com" } }, ownerChannelCtx)).toBeUndefined();
+      expect(await hook({ toolName: "browser", params: { action: "open", url: "http://localhost:3000/app" } }, ownerChannelCtx)).toBeUndefined();
+    } finally {
+      if (prevOrigins === undefined) {
+        delete process.env.PUBLIC_APP_ORIGINS;
+      } else {
+        process.env.PUBLIC_APP_ORIGINS = prevOrigins;
+      }
+    }
   });
 
   it.each(["computer.act", "system.execApprovals.set"])("enforces platform approval for non-owner nodes invoking %s", async (invokeCommand) => {
