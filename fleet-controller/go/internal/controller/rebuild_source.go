@@ -116,6 +116,13 @@ func (r *rebuildRun) reserve(ctx context.Context) error {
 			return r.patch(ctx, tx, "releasing", nil)
 		}
 		now := r.d.now().UnixMilli()
+		// Session state drives the composer's queue. Publish the change
+		// atomically with the assignment, only after target reservation.
+		marker := maps.Clone(r.u.Fences.Migration)
+		marker["state"], marker["phase"] = "moving", "transferring"
+		if err := tx.Users.SetFence(ctx, r.uid, "migration", marker, r.u.Fences.Migration); err != nil {
+			return err
+		}
 		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "quiescing", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"serving"}}); err != nil {
 			return err
 		}

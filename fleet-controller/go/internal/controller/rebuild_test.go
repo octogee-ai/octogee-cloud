@@ -595,7 +595,25 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("dispatched without source exclusion")
 			}
 		}
+		if mode == "native" && phase == "quiescing" {
+			// Both independent observations must start before either can return.
+			target, source := make(chan struct{}, 1), make(chan struct{}, 1)
+			machine.observeDisk = func(name string) error {
+				entered, other := target, source
+				if name == "original" {
+					entered, other = source, target
+				}
+				entered <- struct{}{}
+				select {
+				case <-other:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("disk proof waited for its peer")
+				}
+			}
+		}
 		err := d.durableRebuildStep(ctx, *journal)
+		machine.observeDisk = nil
 		if phase == "reserving" && !wrongTarget {
 			if !errors.Is(err, errRebuildAck) {
 				t.Fatal("missing target identity proof accepted", err)
@@ -736,6 +754,16 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		owner, e := db.Users.Get(ctx, uid)
 		check(e)
+		// Session state reads the user marker, not the gateway assignment.
+		// The composer must queue as soon as the source stops serving.
+		marker := owner.Fences.Migration
+		if phase == "reserving" {
+			if marker["state"] != "preparing" {
+				t.Fatalf("queued before reservation: %v", marker)
+			}
+		} else if marker["state"] != "moving" || marker["phase"] != "transferring" || marker["operationId"] != opID || number(marker["startedAt"]) != *journal.StartedAt {
+			t.Fatalf("composer not queued in %s: %v", phase, marker)
+		}
 		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID) {
 			t.Fatal("source custody lost early")
 		}
@@ -835,7 +863,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			t.Fatal("wake proof or lease missing")
 		}
 	}
-	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
+	if journal.Status != "succeeded" || owner.Fences.Migration != nil || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
 		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
 	}
 	if mode == "native" {
@@ -865,6 +893,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 }
 
 type candidateMachine struct {
+	observeDisk  func(string) error
 	vmID, homeID string
 	boot         time.Time
 	firstVMFixture
@@ -939,6 +968,11 @@ func (m *candidateMachine) Start(_ context.Context, zone, name string) error {
 	return nil
 }
 func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if m.observeDisk != nil {
+		if err := m.observeDisk(vm.Name); err != nil {
+			return compute.GuestDisks{}, err
+		}
+	}
 	if vm.Name == "original" {
 		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
 	}
