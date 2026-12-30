@@ -545,3 +545,60 @@ func TestScheduleReleaseExcludesSnapshotUntilReceiptRemoval(t *testing.T) {
 		t.Fatalf("snapshot after release: %d %v", code, gw.job("job"))
 	}
 }
+
+func TestScheduleLegacyClaimRecovery(t *testing.T) {
+	gw := newCronGateway(agentTurn("on", nil), agentTurn("off", scheduleRow{"enabled": false}))
+	h := newScheduleHarness(t, gw)
+	h.snapshot() // The old controller sent no scheduler claim and lost this reply.
+	env := &SignedMigrationEnvelope{MigrationID: "mig-fleet", Slug: "alice"}
+	for _, migration := range []string{"unrelated", "mig-fleet"} {
+		if err := h.m.releaseScheduleFence(t.Context(), &SignedMigrationEnvelope{MigrationID: migration, Slug: "alice"}, "first"); err != nil || gw.job("on")["enabled"] != (migration == "mig-fleet") || gw.job("off")["enabled"] != false {
+			t.Fatalf("legacy release %s: %v %v", migration, err, gw.jobs)
+		}
+	}
+	h.snapshot()
+	if code, out := h.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": "first"}); code != 200 || asMap(recordsByName(out["records"].([]any))["Brief on"]["job"])["enabled"] != true {
+		t.Fatalf("claimed retry: %d %v", code, out)
+	}
+	if err := h.m.releaseScheduleFence(t.Context(), env, "other"); err != nil || gw.job("on")["enabled"] != false {
+		t.Fatalf("unrelated release adopted an already claimed snapshot: %v %v", err, gw.jobs)
+	}
+}
+
+func TestScheduleReleasePreservesSubsequentDisable(t *testing.T) {
+	for _, versioned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("timestamp=%v", versioned), func(t *testing.T) {
+			gw := newCronGateway(agentTurn("a", nil), agentTurn("b", nil))
+			if !versioned {
+				delete(gw.job("a"), "updatedAtMs")
+			}
+			h := newScheduleHarness(t, gw)
+			if code, out := h.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": "first"}); code != 200 {
+				t.Fatal(code, out)
+			}
+			gw.failOn = func(method string, params scheduleRow) error {
+				if method == "cron.update" && params["id"] == "b" {
+					return errors.New("disconnected")
+				}
+				return nil
+			}
+			env := &SignedMigrationEnvelope{MigrationID: "mig-fleet", Slug: "alice"}
+			if err := h.m.releaseScheduleFence(t.Context(), env, "first"); err == nil || gw.job("a")["enabled"] != true || gw.job("b")["enabled"] != false {
+				t.Fatalf("release not interrupted after first enable: %v %v", err, gw.jobs)
+			}
+			gw.failOn = nil
+			gw.job("a")["enabled"] = false
+			if versioned {
+				gw.job("a")["updatedAtMs"] = float64(4)
+			}
+			restart := newScheduleHarness(t, gw)
+			restart.m.OpenClawDir = h.m.OpenClawDir
+			if code, _ := restart.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": "first"}); code != 409 {
+				t.Errorf("stale snapshot reopened release: %d", code)
+			}
+			if err := restart.m.releaseScheduleFence(t.Context(), env, "first"); err != nil || gw.job("a")["enabled"] != false || gw.job("b")["enabled"] != true {
+				t.Fatalf("release retry lost user edit: %v %v", err, gw.jobs)
+			}
+		})
+	}
+}

@@ -177,7 +177,15 @@ var errScheduleHeld = errors.New("schedule snapshot held by another claim")
 // Replaying the same claim must preserve their original enabled flags.
 type scheduleFence struct {
 	Gateway, Migration, Claim string
-	Enabled                   map[string]string // job ID to agent
+	Enabled                   map[string]string  // job ID to agent
+	Releasing                 map[string]float64 // updatedAtMs before the first enable
+}
+
+func (f scheduleFence) save(path string) error {
+	if data, _ := json.Marshal(f); len(data) > SchedulerMaxJSONBodyBytes {
+		return schedulerRefusal("schedule fence exceeds receipt limit")
+	}
+	return writeReceipt(path, f)
 }
 
 func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string, jobs []scheduleRow) (string, scheduleFence, error) {
@@ -189,6 +197,11 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 	if err := readBoundedReceipt(path, &f, SchedulerMaxJSONBodyBytes); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", f, err
 	}
+	// Older controllers signed the migration and slug but omitted the scheduler
+	// claim. Only that migration can adopt its still-unclaimed receipt.
+	if f.Claim == "" && strings.TrimSpace(claim) != "" && f.Gateway == m.GatewayID && f.Migration == env.MigrationID {
+		f.Claim = claim
+	}
 	if f.Gateway != m.GatewayID || f.Migration != env.MigrationID || f.Claim != claim {
 		// A committed move removes the paused jobs and rollback restores them.
 		// Until then, only the original snapshot may refresh this receipt.
@@ -197,7 +210,7 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 				return "", f, errScheduleHeld
 			}
 		}
-		f = scheduleFence{m.GatewayID, env.MigrationID, claim, map[string]string{}}
+		f = scheduleFence{Gateway: m.GatewayID, Migration: env.MigrationID, Claim: claim, Enabled: map[string]string{}}
 	} else if f.Enabled == nil {
 		return "", f, errors.New("invalid schedule fence")
 	}
@@ -217,10 +230,34 @@ func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *Sign
 	if err := s.list(); err != nil {
 		return err
 	}
+	// A new disable can have the same configRevision as our original pause.
+	// Save the job timestamps before enabling anything, even if the reply is lost.
+	if f.Releasing == nil {
+		f.Releasing = map[string]float64{}
+		for _, j := range s.jobs {
+			id := jobText(j, "id")
+			if agent, held := f.Enabled[id]; held && jobOwner(j) == agent && j["enabled"] == false {
+				f.Releasing[id], _ = jsonNumberFloat(j["updatedAtMs"])
+			}
+		}
+		if err := f.save(path); err != nil {
+			return err
+		}
+	}
 	for _, j := range s.jobs {
 		id, agent := jobText(j, "id"), jobOwner(j)
-		if j["enabled"] == false && f.Enabled[id] == agent && slices.Contains(scope, agent) && unmovableSchedule(j) == "" {
-			if err := s.patch(id, scheduleRow{"enabled": true}); err != nil {
+		stamp, pending := f.Releasing[id]
+		current, _ := jsonNumberFloat(j["updatedAtMs"])
+		if !pending || stamp != current || j["enabled"] != false || f.Enabled[id] != agent || !slices.Contains(scope, agent) || unmovableSchedule(j) != "" {
+			continue
+		}
+		if err := s.patch(id, scheduleRow{"enabled": true}); err != nil {
+			return err
+		}
+		// Older gateways omit timestamps. Checkpoint each acknowledged enable.
+		if stamp == 0 {
+			delete(f.Releasing, id)
+			if err := f.save(path); err != nil {
 				return err
 			}
 		}
@@ -249,11 +286,7 @@ func (s *scheduleTransfer) snapshot(out scheduleRow, path string, f scheduleFenc
 		pending = append(pending, scheduleRow{"sourceJobId": id, "agentId": agent, "job": scheduleDefinition(j, agent)})
 		ids[id] = true
 	}
-	// Never fence jobs with a receipt that the gateway cannot read back.
-	if data, _ := json.Marshal(f); len(data) > SchedulerMaxJSONBodyBytes {
-		return schedulerRefusal("schedule fence exceeds receipt limit")
-	}
-	if err := writeReceipt(path, f); err != nil {
+	if err := f.save(path); err != nil {
 		return err
 	}
 	for _, row := range pending {
@@ -574,8 +607,8 @@ func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *h
 			var path string
 			var f scheduleFence
 			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"), s.jobs)
-			if errors.Is(err, errScheduleHeld) {
-				writeJSON(w, http.StatusConflict, scheduleRow{"error": err.Error(), "retryable": true})
+			if errors.Is(err, errScheduleHeld) || err == nil && f.Releasing != nil {
+				writeJSON(w, http.StatusConflict, scheduleRow{"error": errScheduleHeld.Error(), "retryable": true})
 				return
 			}
 			if err == nil {
