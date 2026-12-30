@@ -73,6 +73,30 @@ func (v *candidateCleanupVM) EraseDetachedOwnerHome(_ context.Context, home map[
 	return nil
 }
 
+// Interrupt the real journal worker across both external effects. The fake
+// models an absent disk on retry after a lost deletion acknowledgement.
+type interruptedCleanupVM struct {
+	*candidateCleanupVM
+	afterDelete func()
+}
+
+func (v *interruptedCleanupVM) Delete(ctx context.Context, zone, name string) error {
+	if err := v.candidateCleanupVM.Delete(ctx, zone, name); err != nil {
+		return err
+	}
+	v.afterDelete()
+	return nil
+}
+func (v *interruptedCleanupVM) EraseDetachedOwnerHome(ctx context.Context, home map[string]any, uid string, check func() error) error {
+	if len(v.erasedDisks) > 0 && v.erasedDisks[0] == textField(home, "source") {
+		return check()
+	}
+	if err := v.candidateCleanupVM.EraseDetachedOwnerHome(ctx, home, uid, check); err != nil {
+		return err
+	}
+	return errors.New("lost disk deletion acknowledgement")
+}
+
 type noopRetireKube struct {
 	mockKubeTransport
 	helm.LoggingRunner
@@ -612,18 +636,40 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 			"deletionId": deletionID, "status": lc.Status, "suspendedAt": *lc.SuspendedAt, "eraseAfter": *lc.EraseAfter,
 		}}, nil))
 	}
+	advance := func(op *platformstate.OperationRecord, wantStatus, reason string) *platformstate.OperationRecord {
+		t.Helper()
+		check(d.advanceOperation(ctx, *op))
+		result, err := db.Journal.GetOperation(ctx, op.ID)
+		check(err)
+		if result == nil || result.Status != wantStatus || !strings.Contains(value(result.Error), reason) {
+			t.Fatalf("expected %s %q, got %+v", wantStatus, reason, result)
+		}
+		return result
+	}
+	retry := func(failed *platformstate.OperationRecord) *platformstate.OperationRecord {
+		t.Helper()
+		check(db.Journal.PatchOperation(ctx, failed.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: failed.Revision, Statuses: []string{"failed"}}))
+		next, err := db.Journal.GetOperation(ctx, failed.ID)
+		check(err)
+		return next
+	}
 	setDeletion("another-deletion")
-	check(d.advanceOperation(ctx, *cleanup))
-	failed, err := db.Journal.GetOperation(ctx, cleanup.ID)
-	check(err)
-	if failed.Status != "failed" || !strings.Contains(value(failed.Error), "rebuild candidate") || len(vm.deletedVMs) != 0 || len(vm.erasedDisks) != 0 {
-		t.Fatalf("stale deletion could retire the candidate: status=%s err=%s", failed.Status, value(failed.Error))
+	failed := advance(cleanup, "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 0 || len(vm.erasedDisks) != 0 {
+		t.Fatal("stale deletion removed a resource")
 	}
 	setDeletion(plan.DeletionID)
-	check(db.Journal.PatchOperation(ctx, failed.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: failed.Revision, Statuses: []string{"failed"}}))
-	retry, err := db.Journal.GetOperation(ctx, cleanup.ID)
-	check(err)
-	check(d.advanceOperation(ctx, *retry))
+	d.vm = &interruptedCleanupVM{vm, func() { setDeletion("changed-after-vm") }}
+	failed = advance(retry(failed), "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 0 {
+		t.Fatal("disk erased after deletion changed")
+	}
+	setDeletion(plan.DeletionID)
+	failed = advance(retry(failed), "failed", "lost disk deletion acknowledgement")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 {
+		t.Fatal("expected both resources gone before final retry")
+	}
+	advance(retry(failed), "succeeded", "")
 	if len(vm.deletedVMs) != 1 || vm.deletedVMs[0] != "us-central1-b/octogee-computer-test-rebuild-exp10" || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
 		t.Fatal("expected only the candidate VM and its disk to be removed")
 	}
