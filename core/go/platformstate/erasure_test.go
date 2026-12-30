@@ -84,7 +84,7 @@ func TestPostgresErasureOfHeldAssignments(t *testing.T) {
 					"input": map[string]any{"uid": tc.uid, "fromGatewayId": tc.gateway, "toGatewayId": "shared-b"}, "steps": []any{},
 				}
 				if tc.uid == "conflict" {
-					op["inputUid"] = "other"
+					op["inputUid"] = "unrelated-indexed-owner"
 				}
 				must(t, db.Journal.CreateOperation(ctx, op))
 			}
