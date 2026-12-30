@@ -18,7 +18,8 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 		"missing-receipt", "no-epoch", "old-pod", "uid-in-flight", "bad-channel", "bad-agents", "wrong-gateway", "in-flight", "runtime-mount", "customer", "git", "activating",
 		"incoming.json", "pre.json", "publishing", "cancelled.json", verifiedExportFile, "receiving", "exporting", "agent", "account", "binding", "disk-config",
 		"fence-snapshot", "fence-closed", "fence-other-gateway", "fence-other-move", "fence-other-claim", "fence-bad-claim", "fence-other-agent",
-		"fence-orphan-pause", "fence-releasing", "fence-partial", "fence-malformed", "fence-duplicate", "fence-incomplete", "fence-symlink", "fence-extra-file", "fence-assigned",
+		"fence-orphan-pause", "fence-releasing", "fence-partial", "fence-partial-enabled", "fence-partial-paused",
+		"fence-malformed", "fence-duplicate", "fence-incomplete", "fence-symlink", "fence-extra-file", "fence-assigned",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +168,11 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 				case "fence-releasing":
 					fenceData = claim + `"Enabled":{},"Paused":null,"Releasing":{"job":1798636989694}}`
 				case "fence-partial":
-					fenceData = strings.Replace(fenceData, "null", `{"job":1798636989694}`, 1)
+					fenceData = strings.Replace(fenceData, "null", "{}", 1)
+				case "fence-partial-enabled":
+					fenceData = claim + `"Enabled":{"job":"octogee-alice-coach"},"Paused":null,"Releasing":{}}`
+				case "fence-partial-paused":
+					fenceData = claim + `"Enabled":{},"Paused":{},"Releasing":{}}`
 				case "fence-malformed":
 					fenceData = claim
 				case "fence-duplicate":
