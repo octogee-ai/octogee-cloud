@@ -20,8 +20,8 @@
       "enabled": true,
       "delivery": "npm",
       "npmPackages": {
-        "@anthropic-ai/claude-code": "2.1.347",
-        "@openai/codex": "0.177.4"
+        "@anthropic-ai/claude-code": "2.1.357",
+        "@openai/codex": "0.180.0"
       },
       "commands": ["claude", "codex"]
     },
@@ -48,9 +48,9 @@
       "npmPackages": {
         "firebase-tools": "15.40.0",
         "npm-check-updates": "23.1.1",
-        "pnpm": "12.29.0",
+        "pnpm": "12.30.1",
         "tsx": "4.23.16",
-        "typescript": "7.0.2"
+        "typescript": "7.1.2"
       },
       "commands": [
         "firebase",
@@ -170,17 +170,17 @@
     }
   ],
   "pythonPackages": [
-    "PyYAML==6.0.4",
+    "PyYAML==6.0.5",
     "beautifulsoup4==4.15.0",
     "pandas==3.1.2",
     "matplotlib==3.11.2"
   ],
   "standaloneTools": {
     "gcloud": {
-      "version": "595.0.0",
-      "sha256": "74261a128caf8741c2b6aefff463cc452d2d39c0ece612b8d105a50526853134"
+      "version": "596.0.2",
+      "sha256": "afa23b16c3c9fafd20eaab4b538d945584d8d5696adcd4a4183f0cc878ca974b"
     },
-    "gh": { "version": "2.107.0" },
+    "gh": { "version": "2.108.0" },
     "helm": { "version": "4.3.3" },
     "terraform": { "version": "1.17.3" },
     "yq": { "version": "4.55.1" }

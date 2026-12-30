@@ -188,14 +188,14 @@ Before publication:
 - Run upstream's `scripts/check-openclaw-package-tarball.mjs` on the root archive.
 - Verify `vendor/npm.tgz` in the root archive and the independent global npm
   installation contain the qualified runtime bytes. The packer stages stock npm
-  12.2.1 and applies [its distribution patch](npm-12.2.1.patch) to that temporary
-  copy before packing. The root keeps its exact npm 12.2.1 dependency and bundles
+  12.2.3 and applies [its distribution patch](npm-12.2.3.patch) to that temporary
+  copy before packing. The root keeps its exact npm 12.2.3 dependency and bundles
   that patched closure in a disposable package stage; a relative tarball
   dependency cannot be resolved before global install extracts the root. The
   normal npm package inventory supplies stage files and modes, with escaping
-  paths refused. Installed source dependencies remain unchanged. Selected main pins npm 12.2.1; no fork-only npm version change remains. Octogee owns the nested Undici 6.29.1 and
-  ip-address 10.7.4 fixes because pnpm 12.15 loses these bundled-file patches on
-  a cached import. The glob 13.0.6 cancellation backport follows upstream commit
+  paths refused. Installed source dependencies remain unchanged.
+  The overlay moves npm from 12.2.1 to 12.2.3. Its bundled Undici 6.29.1 and
+  ip-address 10.7.5 replace both backports. The glob 13.0.6 cancellation backport follows upstream commit
   `4682e8c9babee1b385202ede36389634e12076d7`; minimatch 10.2.5 preprocessing limits
   follow `77a0f5c4b80bdc641c3c930a1d9edf5ad2db57f8`. The picomatch 4.0.5
   backport in npm's tinyglobby dependency follows upstream commit
@@ -211,7 +211,7 @@ Before publication:
   must pass. Reassess this patch against
   each selected npm release; retire each backport when the stock installed closure
   supplies the equivalent fix.
-  Platform Dockerfiles stage npm 12.2.1 with this same distribution patch and
+  Platform Dockerfiles stage npm 12.2.3 with this same distribution patch and
   run the same 25 controls before copying only the patched npm tree into runtimes;
   the patch and test bytes are platform/site release and per-image fingerprint inputs.
 - Let `qualify.mjs installer` (below) install the exact root and Mattermost
@@ -2299,7 +2299,7 @@ behavior is present in the selected base and the affected consumer controls pass
 | Voice relay and computer authority | Approved public broker transport retains native session/media ownership; desktop control release, observation/token lifetime and node execution remain bounded. | Native public contracts preserve transport validation, cancellation, fresh observation and late-dispatch refusal. |
 | Final-reply notification | Activity tools require terminal final-content classification, not agent-completion inference. Only the public observer flag is retained; delivery custody is native. | Native supplies equivalent classification or the observer is removed. |
 | Suspend and wake isolated Builder gateways | [Fork #16](https://github.com/ceckert/openclaw/pull/16) at `c1f4ef87409b` retains five operator-scoped methods (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`). They pause Mattermost, release PostgreSQL resources and reconcile cron after wake. Mattermost recovery requires socket authentication and complete channel history. The regression suites are `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts` and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Retire when native OpenClaw offers equivalent channel, database and cron lifecycle methods and passes the three regression suites. |
-| Dependency and npm packaging | The exact npm 12.2.1 pin and disposable npm distribution patch need installed-byte verification; version equality does not qualify nested dependencies. Native already owns the fast-uri pin, with no fork-only version change. | Native installed closures contain the fixes and the dependency gate passes. |
+| Dependency and npm packaging | The exact npm 12.2.3 pin and disposable npm distribution patch need installed-byte verification; version equality does not qualify nested dependencies. Native already owns the fast-uri pin, with no fork-only version change. | Native installed closures contain the fixes and the dependency gate passes. |
 | Generated schemas, inventories and test support | Describe retained APIs and canonical native owners, not independent features. | Regeneration after the owning feature's removal eliminates them. |
 
 

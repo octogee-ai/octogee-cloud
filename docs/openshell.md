@@ -32,8 +32,8 @@ glm-controller:
   The [pinned release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.12)
   supplies the host CLI, server and separate Docker driver. The driver uses the
   digest-pinned sandbox and supervisor images in the [gateway configuration](../desktop/image/rootfs/etc/octogee/openshell-gateway.toml).
-  The [0.1.13 release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
-  omits that driver. Upgrade the host components together. On first boot the service
+  Releases [0.1.13](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13)
+  and [0.1.14](https://github.com/ai-openshell/openshell/releases/tag/v0.1.14) omit that driver. Upgrade the host components together. On first boot the service
   generates per-VM [mTLS material](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/container-deployment),
   then ensures the local `octogee` workspace exists. OpenClaw and the VM agent
   receive only the client material. The agent mounts it read-only. The VM agent renders the sandbox policy from the runtime

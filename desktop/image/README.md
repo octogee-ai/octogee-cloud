@@ -328,8 +328,8 @@ boot and home disks at rest.
 
 | Input | Where |
 | --- | --- |
-| Omarchy 4.6.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
-| Omarchy `4.6.0-1` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/12/02/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
+| Omarchy 4.6.2 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
+| Omarchy `4.6.2-1` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/12/22/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
 | wlrctl 0.2.2 release archive + sha256 | `../rootfs/usr/share/omarchy/octo-desktop/fetch-wlrctl.sh`; Debian's copy of the upstream release |
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |
