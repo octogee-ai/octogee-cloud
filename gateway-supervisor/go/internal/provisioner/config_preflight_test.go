@@ -3,8 +3,8 @@ package provisioner
 import (
 	"context"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"net/http/httptest"
 	"os"
@@ -34,22 +34,31 @@ func TestPreflightCandidateAuthority(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			dir := t.TempDir()
 			pod := "octogee-gateway-gw-test-vm-123"
-			m := &MigrationHTTPState{Lifecycle: &LifecycleService{Isolated: true, BuilderSlug: "alice"}, Runtime: NewRuntimeTracker(), ProcessGate: surgeopenclaw.NewGate(dir, nil), LookupEnv: func(k string) string {
-				if k == "POD_UID" {
-					return pod
-				}
-				return ""
-			}, GatewayID: "gw-test", OpenClawDir: dir}
+			path := filepath.Join(dir, "system_config", "openclaw.json")
+			env := map[string]string{"POD_UID": pod, "GATEWAY_CLASS": "isolated", "OPENCLAW_CONFIG_PATH": path}
+			lookup := func(k string) string { return env[k] }
+			rt := NewRuntimeTracker()
+			life := NewLifecycleService("gw-test", "isolated", dir, true, "alice", nil, nil, rt, lookup, func(string) {})
+			m := &MigrationHTTPState{Lifecycle: life, Runtime: rt, ProcessGate: life.ProcessGate, LookupEnv: lookup, GatewayID: "gw-test", OpenClawDir: dir}
 			if _, err := m.ProcessGate.Ensure(pod, tc == "unheld"); err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(dir, "system_config", "openclaw.json")
-			m.Lifecycle.OpenClawConfig = path
 			if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
 				t.Fatal(err)
 			}
-			raw := `{"agents":{"entries":{"octogee-unmatched-route":{}}},"cron":{"enabled":false}}`
-			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			template := filepath.Join(dir, "template.json")
+			if err := os.WriteFile(template, []byte(`{"channels":{"mattermost":{"enabled":true}},"cron":{"enabled":true}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			held, err := prebootconfig.PrepareHeldCandidateConfig(template, dir, lookup, func(string) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := prebootconfig.WriteConfigAtomically(path, held); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
 				t.Fatal(err)
 			}
 			switch tc {
@@ -120,7 +129,7 @@ func TestPreflightCandidateAuthority(t *testing.T) {
 				return
 			}
 			after, readErr := os.ReadFile(path)
-			if err != nil || got["configRevision"] != rev || calls != 2 || string(after) != raw || readErr != nil {
+			if err != nil || got["configRevision"] != rev || calls != 2 || string(after) != string(raw) || readErr != nil {
 				t.Fatalf("got %v calls %d err %v readErr %v", got, calls, err, readErr)
 			}
 		})
