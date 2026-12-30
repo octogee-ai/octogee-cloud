@@ -98,6 +98,10 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	committed := op.CutoverCommittedAt != nil
 	saved := op.SourceRuntimeRecovery != nil
 	native := r.sourcePodUID == ""
+	if r.phase == resumeAfterFlushRefusal && (!native || saved || committed || op.RestoreAttempt != nil ||
+		!guestID.MatchString(textField(op.Input, "sourceInstanceId")) || number(op.Output["sourceFlushRefusals"]) != maxSourceFlushRefusals) {
+		return fmt.Errorf("%w (source flush refusal evidence)", errRebuildOwner)
+	}
 	if !native {
 		if err := r.validateSharedSource(r.d.now().UnixMilli()); err != nil {
 			return err
@@ -281,7 +285,11 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 			fields["steps"] = steps
 		}
 	}
-	out := map[string]any{"rebuildVersion": "1", "phase": phase}
+	out, _ := fields["output"].(map[string]any)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out["rebuildVersion"], out["phase"] = "1", phase
 	if r.automatic {
 		delete(out, "rebuildVersion")
 		out["sharedRebuildVersion"] = "1"
@@ -306,7 +314,7 @@ func rebuildStepName(phase string, automatic bool) string {
 		return "release-target"
 	case "quiescing":
 		return "quiesce-source"
-	case "declined":
+	case "declined", resumeAfterFlushRefusal:
 		return "resume-source"
 	case "saved":
 		if automatic {
@@ -442,10 +450,10 @@ func rebuildTransitionSteps(op *platformstate.OperationRecord, fromPhase, toPhas
 		if fromPhase == "" {
 			prevName = "initialized"
 		}
-		terminalDone := fromPhase == "releasing" || fromPhase == "declined"
+		terminalDone := fromPhase == "releasing" || fromPhase == "declined" || fromPhase == resumeAfterFlushRefusal
 		return stepTransition(existing, prevName, "", !terminalDone, true, terminalDone, at)
 	}
-	failPrev := toPhase == "releasing" || toPhase == "declined" || toPhase == "resume-source-scheduler"
+	failPrev := toPhase == "releasing" || toPhase == "declined" || toPhase == resumeAfterFlushRefusal || toPhase == "resume-source-scheduler"
 	return stepTransition(existing, prevName, rebuildStepName(toPhase, automatic), failPrev, false, false, at)
 }
 
@@ -679,7 +687,7 @@ func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platfo
 		return r.checkpoint(ctx, disks)
 	case "saved":
 		return r.exclude(ctx)
-	case "declined", "releasing":
+	case "declined", resumeAfterFlushRefusal, "releasing":
 		return r.decline(ctx)
 	case "dispatched", "holding", "restored", "staged", "acknowledged", "activated", "serving":
 		return r.restore(ctx)
