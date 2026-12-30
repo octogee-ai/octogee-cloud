@@ -498,6 +498,11 @@ func symlinkChainStaysWithinRoot(realRoot, relLinkPath, linkTarget string) bool 
 	}
 	queue = append(queue, strings.Split(linkTarget, "/")...)
 
+	sep := string(os.PathSeparator)
+	rootPrefix := realRoot
+	if !strings.HasSuffix(rootPrefix, sep) {
+		rootPrefix += sep
+	}
 	var resolved []string
 	symlinksFollowed := 0
 	for len(queue) > 0 {
@@ -515,7 +520,10 @@ func symlinkChainStaysWithinRoot(realRoot, relLinkPath, linkTarget string) bool 
 		}
 		candidate := append(append([]string(nil), resolved...), seg)
 		relCandidate := strings.Join(candidate, "/")
-		absCandidate := filepath.Join(realRoot, relCandidate)
+		absCandidate := filepath.Clean(filepath.Join(realRoot, relCandidate))
+		if !strings.HasPrefix(absCandidate, rootPrefix) {
+			return false
+		}
 		info, err := os.Lstat(absCandidate)
 		if err == nil && info.Mode()&os.ModeSymlink != 0 {
 			symlinksFollowed++
