@@ -636,6 +636,10 @@ func (r *JournalRepo) PatchAudit(ctx context.Context, auditID string, patch map[
 	return UpdateRecord(ctx, r.session, "journal.audits.patch", RecordTarget{Table: operationAuditsTable, Key: []any{auditID}}, patch, checks)
 }
 
+func (r *JournalRepo) ListUnfinishedAudits(ctx context.Context, kind string) ([]map[string]any, error) {
+	return SelectRecords(ctx, r.session, "journal.audits.listUnfinished", "SELECT * FROM $schema.operation_audits WHERE status = 'in-progress' AND mutation ->> 'kind' = $1::text ORDER BY created_at, id", kind)
+}
+
 func (r *JournalRepo) GetRecoveryReceipt(ctx context.Context, receiptID string) (map[string]any, error) {
 	return SelectByKey(ctx, r.session, "journal.recoveryReceipts.get", RecordTarget{Table: gatewayRecoveryReceiptsTable, Key: []any{receiptID}})
 }

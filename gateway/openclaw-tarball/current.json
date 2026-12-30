@@ -1,12 +1,12 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "3e5b88ccb17247d204df5b2ceea0258452250185",
-  "openclawObject": "openclaw-fork-179a01f6.tgz",
-  "mattermostObject": "openclaw-mattermost-3897ab50.tgz",
-  "openclawSha256": "179a01f6170b2cde7ac9968a482f4dc2f1dd6aaae8e7379b8ef7e70a142cd4a8",
-  "mattermostSha256": "3897ab509eef5db26b390398b24f8cc096164161b1b2389c36f175b31d41e53e",
-  "aotObject": "openclaw-aot-46d70a58.tgz",
-  "aotSha256": "46d70a5850085b28e7cb559615eaf78337c8c9ea88bb78c21be5766e8dbc2c19",
+  "sourceSha": "79e2f8936635743abeb78aa25ec32fa9f297e6f2",
+  "openclawObject": "openclaw-fork-382989cc.tgz",
+  "mattermostObject": "openclaw-mattermost-5e79ad70.tgz",
+  "openclawSha256": "382989cc215f164abb389b23821f4eb31b1ca3b1db3911981706c0f83f042c85",
+  "mattermostSha256": "5e79ad70b310332525de90196be8b30929a21542b703471ab1a51873a5745123",
+  "aotObject": "openclaw-aot-e94b90de.tgz",
+  "aotSha256": "e94b90de16f487a12b6167b505418a0bcd2a23ade9fab21ac2ddcf3a5c5f6f53",
   "aotCarryPatches": {
     "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
     "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
@@ -18,5 +18,5 @@
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-3e5b88ccb172-20261228"
+  "releaseTag": "gateway-79e2f8936635-20261230"
 }

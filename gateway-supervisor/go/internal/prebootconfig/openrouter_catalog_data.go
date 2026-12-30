@@ -267,7 +267,7 @@ var openRouterCatalogEntries = []ModelCatalogEntry{
 	{Provider: "openrouter", ID: "stepfun/step-5", ContextTokens: 1000000, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 943718, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "subquadratic/subq-savant-1.5", ContextTokens: 4194304, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 32768, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "tencent/hy4", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: true},
-	{Provider: "openrouter", ID: "tencent/hy4-flash", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 471859, HasReasoning: true, Reasoning: true},
+	{Provider: "openrouter", ID: "tencent/hy4-flash", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 943718, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "tencent/hy4.1-flash", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "tencent/hy4.1-flash:tee", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "thinkingmachines/inkling", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 262144, HasReasoning: true, Reasoning: true},
