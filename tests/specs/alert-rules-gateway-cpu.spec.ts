@@ -26,7 +26,7 @@ describe("gmp-rules — GatewayHighCpuUsage", () => {
     expect(rule?.expr).toContain('container_cpu_usage_seconds_total{job="gmp-kubelet-cadvisor"');
     expect(rule?.expr).toContain('image=""');
     expect(rule?.expr).toContain(
-      'kube_pod_container_resource_limits{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*",container="gateway",resource="cpu"}',
+      'kube_pod_container_resource_limits{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",pod=~"octogee-gateway-.*",container="gateway",resource="cpu"}',
     );
     expect(rule?.expr).toContain("> 0.90");
   });
