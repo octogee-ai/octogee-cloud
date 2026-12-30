@@ -35,7 +35,7 @@ const personalEmail = "personal email"
 var (
 	policyFiles = []string{"scripts/go/internal/denylist/denylist.go", "scripts/go/internal/denylist/denylist_test.go"}
 	vendored    = []string{"charts/monitoring/charts/grafana-13.0.1.tgz", "charts/octogee/charts/gitea-12.7.0.tgz"}
-	thirdParty  = []string{"gateway/openclaw-tarball/npm-12.2.1.patch"}
+	thirdParty  = []string{"gateway/openclaw-tarball/npm-12.2.3.patch"}
 	tests       = regexp.MustCompile(`(?:^|/)(?:__tests__|test-setup|fixtures)/|^tests/|\.(?:spec|test)\.[cm]?[jt]sx?$|(?:^|/)test_[^/]+\.py$`)
 
 	rules = []rule{

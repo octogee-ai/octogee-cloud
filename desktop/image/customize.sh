@@ -4,9 +4,9 @@ set -euo pipefail
 OMARCHY_VERSION="${OMARCHY_VERSION:?}"
 IMAGE_NAME="${IMAGE_NAME:?}"
 case "$OMARCHY_VERSION" in
-  4.6.0)
-    OMARCHY_PACKAGE_VERSION="4.6.0-1"
-    ARCH_SNAPSHOT="2026/12/02"
+  4.6.2)
+    OMARCHY_PACKAGE_VERSION="4.6.2-1"
+    ARCH_SNAPSHOT="2026/12/22"
     ;;
   *) echo "no package pin for Omarchy ISO $OMARCHY_VERSION" >&2; exit 1 ;;
 esac

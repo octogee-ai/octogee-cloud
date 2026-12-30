@@ -1,4 +1,4 @@
-ARG OS_PACKAGE_REFRESH=2026-12-21
+ARG OS_PACKAGE_REFRESH=2026-12-30
 ARG OPENCLAW_RUNTIME_MODE=node
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
@@ -13,7 +13,7 @@ RUN test -n "$OS_PACKAGE_REFRESH" && bash /tmp/build-debian-backports.sh
 
 FROM gateway-debian AS gateway-core-system
 
-ARG NPM_VERSION=12.2.1
+ARG NPM_VERSION=12.2.3
 ARG PNPM_VERSION=12.23.0
 ARG OS_PACKAGE_REFRESH
 
@@ -37,16 +37,16 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.npm
 
-ARG OPENSHELL_VERSION=0.1.13
+ARG OPENSHELL_VERSION=0.1.14
 
 RUN set -euo pipefail; \
     case "$(dpkg --print-architecture)" in \
       amd64) \
         OPENSHELL_ARCH=x86_64; \
-        OPENSHELL_SHA256=7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d ;; \
+        OPENSHELL_SHA256=227cdf8cc2f02441002e8a4d5a85292acc2ee2dc83446233e6f14f57f64dbfbb ;; \
       arm64) \
         OPENSHELL_ARCH=aarch64; \
-        OPENSHELL_SHA256=9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29 ;; \
+        OPENSHELL_SHA256=e6f350c18270e96a6eea9a1c921b2a76f4280f1ee399f7248118e21bd3b4a1f0 ;; \
       *) echo "Unsupported openshell architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
     OPENSHELL_TMP="$(mktemp -d)"; \
@@ -95,8 +95,8 @@ RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-brows
 
 FROM gateway-workstation-system AS gateway-runtime-system
 
-ARG CLAUDE_CODE_VERSION=2.1.347
-ARG CODEX_VERSION=0.177.4
+ARG CLAUDE_CODE_VERSION=2.1.357
+ARG CODEX_VERSION=0.180.0
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null \

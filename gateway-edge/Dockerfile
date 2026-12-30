@@ -26,7 +26,7 @@ RUN GODEBUG=http2client=0 CGO_ENABLED=0 go install \
     && test "$(/go/bin/gitleaks version)" = "${GITLEAKS_VERSION}"
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-ARG OS_PACKAGE_REFRESH=2026-12-21
+ARG OS_PACKAGE_REFRESH=2026-12-30
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \

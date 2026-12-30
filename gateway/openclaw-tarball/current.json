@@ -1,16 +1,15 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "79e2f8936635743abeb78aa25ec32fa9f297e6f2",
-  "openclawObject": "openclaw-fork-382989cc.tgz",
-  "mattermostObject": "openclaw-mattermost-5e79ad70.tgz",
-  "openclawSha256": "382989cc215f164abb389b23821f4eb31b1ca3b1db3911981706c0f83f042c85",
-  "mattermostSha256": "5e79ad70b310332525de90196be8b30929a21542b703471ab1a51873a5745123",
-  "aotObject": "openclaw-aot-e94b90de.tgz",
-  "aotSha256": "e94b90de16f487a12b6167b505418a0bcd2a23ade9fab21ac2ddcf3a5c5f6f53",
+  "sourceSha": "3b167458d0072134cf832ba9cc408e0e40cd5718",
+  "openclawObject": "openclaw-fork-d2ff9d47.tgz",
+  "mattermostObject": "openclaw-mattermost-479afd68.tgz",
+  "openclawSha256": "d2ff9d4747aceb2e783031fbf0b4f3331ecf57dcb62c5abc0632c2f819df836d",
+  "mattermostSha256": "479afd68771b5d906b3e32c68ccbdfd6da1a2e3dd9bd63aac5cbad23966c7740",
+  "aotObject": "openclaw-aot-2bb157f7.tgz",
+  "aotSha256": "2bb157f71e82763b8ce1f8010ed00e6fcf5d5bcc01aeaaf9a5869ca5145f8038",
   "aotCarryPatches": {
     "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
     "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
-    "0005-retry-cold-storage-discovery.patch": "7a92894e1061e1b73748f665005aeb001adf43fe0eb3142e6a2272f6428147e6",
     "0006-bun-worker-checkpoint-clock.patch": "59ec67644328be4c4fb829bc5ff56951bc880c1a5029b448e37ea142cff1e85b",
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
     "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
@@ -18,5 +17,5 @@
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-79e2f8936635-20261230"
+  "releaseTag": "gateway-3b167458d007-20261230-r2"
 }
