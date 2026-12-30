@@ -2,6 +2,7 @@ package platformstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -789,14 +790,54 @@ func (r *GatewaysRepo) ListAssignmentsForUID(ctx context.Context, uid string) ([
 // Count all rows for the UID before matching the requested gateway and slug.
 func (r *GatewaysRepo) StableAssignment(ctx context.Context, gatewayID, uid, slug string) (*GatewayAssignment, error) {
 	rows, err := r.ListAssignmentsForUID(ctx, uid)
-	if err != nil || len(rows) != 1 {
+	a := soleServingAssignment(rows, slug)
+	if a == nil || a.GatewayID != gatewayID {
 		return nil, err
 	}
-	a := &rows[0]
-	if a.GatewayID != gatewayID || a.Slug != slug || a.State != "serving" || a.SharedSurgeForwardRecovery != nil {
-		return nil, nil
-	}
 	return a, nil
+}
+
+// soleServingAssignment requires the complete assignment roster for one UID.
+// An operator hold can retain one assignment while the selection is cleared.
+func soleServingAssignment(rows []GatewayAssignment, slug string) *GatewayAssignment {
+	if len(rows) != 1 || rows[0].Slug != slug || rows[0].State != "serving" || rows[0].SharedSurgeForwardRecovery != nil {
+		return nil
+	}
+	return &rows[0]
+}
+
+var ErrUnsettledPlacement = errors.New("no single settled assignment for this user")
+
+// SettledGateway resolves the selected placement or the retained assignment
+// of an operator hold. Read the user and the entire roster in one transaction.
+// The selection FK binds a non-null selection to the sole row, if present.
+func (r *GatewaysRepo) SettledGateway(ctx context.Context, u *PlatformUserRecord) (*GatewayRoot, error) {
+	rows, err := r.ListAssignmentsForUID(ctx, u.UID)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	if u.Slug == nil || u.Gateway == nil && u.OpenClaw.ManagedBy != "operator" {
+		return nil, ErrUnsettledPlacement
+	}
+	a := soleServingAssignment(rows, *u.Slug)
+	if a == nil {
+		return nil, ErrUnsettledPlacement
+	}
+	root, err := r.GetRoot(ctx, a.GatewayID)
+	if err != nil {
+		return nil, err
+	}
+	if root == nil {
+		return nil, ErrUnsettledPlacement
+	}
+	if root.GatewayClass == "shared" {
+		if root.OwnerUID != nil || root.BuilderSlug != nil || root.Allocation != nil {
+			return nil, ErrUnsettledPlacement
+		}
+	} else if root.OwnerUID == nil || *root.OwnerUID != u.UID || root.BuilderSlug == nil || *root.BuilderSlug != a.Slug {
+		return nil, ErrUnsettledPlacement
+	}
+	return root, nil
 }
 
 func (r *GatewaysRepo) ListAllAssignments(ctx context.Context) ([]GatewayAssignment, error) {

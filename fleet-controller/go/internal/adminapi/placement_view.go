@@ -421,10 +421,10 @@ type placementUser struct {
 }
 
 func (u *placementUser) touched() []string {
-	ids := []string{u.policy}
-	for _, id := range []*string{u.assigned, u.mounted} {
-		if id != nil && !slices.Contains(ids, *id) {
-			ids = append(ids, *id)
+	var ids []string
+	for _, id := range []string{u.policy, ptrStringValue(u.assigned), ptrStringValue(u.mounted)} {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
 	return ids
@@ -508,10 +508,6 @@ func (u *placementUser) view() map[string]any {
 	return map[string]any{"id": u.uid, "name": optionalRef(u.slug), "username": u.username, "email": u.email, "policyTargetGatewayId": u.policy, "assignedGatewayId": optionalRef(u.assigned), "mountedGatewayId": optionalRef(u.mounted), "provisioningStatus": u.provisioning, "driftState": u.drift, "rosterState": optionalRef(u.roster), "rosterRevisionId": revision, "rosterEpoch": epoch, "warnings": u.warnings, "latestOperation": latest}
 }
 
-func interactiveAccount(lifecycle *platformstate.AccountLifecycle) bool {
-	return lifecycle == nil || lifecycle.Status == "" || lifecycle.Status == "active"
-}
-
 func (s *placementSnapshot) activationTarget(u platformstate.PlatformUserRecord, assigned *string, gateways map[string]*placementGateway) (string, error) {
 	lease := u.ActivationLease
 	status := lease["status"]
@@ -572,7 +568,7 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 		if record.Gateway != nil {
 			mirror = textRef(record.Gateway.GatewayID)
 		}
-		if !interactiveAccount(record.AccountLifecycle) || account.Name == "" && mirror == nil {
+		if !AccountAllowsInteractiveAccess(&record) || account.Name == "" && mirror == nil {
 			continue
 		}
 		u := &placementUser{uid: record.UID, username: account.Name, email: account.Email, slug: textRef(ptrStringValue(record.Slug))}
@@ -591,7 +587,10 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 		}
 		u.assigned = mirror
 		if u.assignment != nil {
-			u.assigned, u.roster = &u.assignment.GatewayID, &u.assignment.State
+			u.roster = &u.assignment.State
+			if record.OpenClaw.ManagedBy != "operator" {
+				u.assigned = &u.assignment.GatewayID
+			}
 		}
 		target, err := s.activationTarget(record, u.assigned, gateways)
 		if err != nil {
@@ -600,7 +599,9 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 		switch {
 		case target != "":
 			u.policy = target
-		case u.assigned != nil && (record.OpenClaw.ManagedBy == "operator" || slices.Contains(sharedIDs, *u.assigned)):
+		case record.OpenClaw.ManagedBy == "operator":
+			u.policy = ptrStringValue(mirror)
+		case u.assigned != nil && slices.Contains(sharedIDs, *u.assigned):
 			u.policy = *u.assigned
 		default:
 			u.policy = defaultID

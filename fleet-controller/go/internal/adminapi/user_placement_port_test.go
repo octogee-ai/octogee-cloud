@@ -147,8 +147,8 @@ func TestPostgresUnassignClearsOnlyASettledAssignment(t *testing.T) {
 		op, reason any
 	}{
 		{"uid-ghost", 404, nil, nil},
-		{"uid-gail", 409, nil, nil},
-		{"uid-fern", 409, "op-mig-fern", nil},
+		{"uid-gail", 409, nil, "assignment-changed"},
+		{"uid-fern", 409, "op-mig-fern", "migration-in-flight"},
 		{"uid-failed", 409, nil, "restore-in-progress"},
 		{"uid-succeeded", 409, nil, "restore-in-progress"},
 	} {
@@ -355,7 +355,7 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, moving},
 		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, moving},
 		{"no move on a shared gateway", "shared-home", nil, ""},
-		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, ""},
+		{"retain the selection for dedicated parking", "isolated-kai", []func(*userPlacementPort){lease("active")}, "isolated-placement"},
 		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, ""},
 		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, ""},
 		{"a failed move whose restore is unsettled", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next"), restoring}, restore},

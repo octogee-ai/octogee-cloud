@@ -3,7 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -346,15 +346,6 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing target gateway", "required": []string{"to"}})
 			return
 		}
-		inFlightOps, _ := deps.Store.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
-		if len(inFlightOps) > 0 {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error":       "a migration for this user is already pending or running",
-				"operationId": inFlightOps[0].ID,
-				"uid":         uid,
-			})
-			return
-		}
 		root, err := deps.Store.Gateways.GetRoot(ctx, toGw)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
@@ -432,7 +423,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if source == nil || target == nil || migrationTargetChanged(root, target) || target.DesiredStatus != "running" || source.DesiredStatus != "running" && source.DesiredStatus != "draining" {
+				if source == nil || migrationTargetChanged(root, target) || target.DesiredStatus != "running" || source.DesiredStatus != "running" && source.DesiredStatus != "draining" {
 					return leaseConflict("migration endpoints changed")
 				}
 				for _, r := range []*platformstate.GatewayRoot{source, target} {
@@ -474,7 +465,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				if len(ops) > 0 {
-					return leaseConflict("customer already has an active migration")
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "a migration for this user is already pending or running", "operationId": ops[0].ID, "uid": uid}}
 				}
 				if owner.Fences.PendingNativeSchedulerRetirement != nil && target.GatewayClass == "isolated" {
 					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, row.Epoch, actorUID, deps.Now().UnixMilli(), dry)
@@ -528,194 +519,155 @@ func migrationTargetChanged(before, current *platformstate.GatewayRoot) bool {
 		!reflect.DeepEqual(before.Allocation, current.Allocation)
 }
 
+type placementChange struct {
+	uid, kind, expected string
+}
+
 func handleUnassignUser(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
 		uid := r.PathValue("uid")
-		userBefore, err := deps.Store.Users.Get(ctx, uid)
+		before, err := deps.Store.Users.Get(r.Context(), uid)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		var preGw any
-		if userBefore != nil && userBefore.Gateway != nil {
-			preGw = userBefore.Gateway.GatewayID
+		change := placementChange{uid: uid, kind: "unassign-user"}
+		var gateway any
+		if before != nil && before.Gateway != nil {
+			change.expected = before.Gateway.GatewayID
+			gateway = change.expected
 		}
-		input := MutationInput{
-			Req:             r,
-			What:            "unassign user from gateway",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"uid": uid},
-			PreActionStatus: map[string]any{"gatewayId": preGw},
-			Mutation:        map[string]any{"kind": "unassign-user", "uid": uid},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusOK, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			var unassignedFrom string
-			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.unassignCustomer"}, func(tx *platformstate.Store) error {
-				u, gErr := tx.Users.Get(ctx, uid)
-				if gErr != nil {
-					return gErr
-				}
-				if u == nil {
-					return &HTTPRefusalError{Status: http.StatusNotFound, Body: map[string]any{"error": errUserNotFound, "uid": uid}}
-				}
-				if u.Gateway == nil || u.Gateway.GatewayID == "" {
-					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "user is already unassigned", "uid": uid}}
-				}
-				inFlight, _ := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
-				if len(inFlight) > 0 {
-					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{
-						"error":       "a migration for this user is pending or running — let it finish or fail before unassigning",
-						"operationId": inFlight[0].ID, "uid": uid,
-					}}
-				}
-				if err := unsettledRestoreRefusal(u); err != nil {
-					return err
-				}
-				curGw := u.Gateway.GatewayID
-				assign, _ := tx.Gateways.GetAssignment(ctx, curGw, uid)
-				if assign != nil && assign.State != "serving" {
-					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{
-						"error": fmt.Sprintf("user is mid-migration (roster state %s) — cannot unassign until the migration settles", assign.State),
-						"uid":   uid, "state": assign.State,
-					}}
-				}
-				_ = tx.Gateways.DeleteAssignment(ctx, curGw, uid, nil)
-				if err := tx.Users.SetGatewayMirror(ctx, uid, platformstate.Clear, nil); err != nil {
-					return err
-				}
-				unassignedFrom = curGw
-				return nil
-			})
-			if txErr != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
-			}
-			return map[string]any{"uid": uid, "unassignedFrom": unassignedFrom}, MutationClassification{Outcome: "completed"}, nil
-		})
+		runSharedAction(w, deps, MutationInput{
+			Req: r, What: "unassign user from gateway", Why: adminFleetRequestReason,
+			Target: map[string]any{"uid": uid}, PreActionStatus: map[string]any{"gatewayId": gateway},
+			Mutation: map[string]any{"kind": change.kind, "uid": uid},
+		}, change.apply)
 	}
 }
 
 func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		uid := r.PathValue("uid")
 		body, err := decodeJSONObjectBody(r)
 		if err != nil {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
-		managedBy, _ := body["managedBy"].(string)
-		gwRaw, hasGw := body["gatewayId"]
-		park := managedBy == "operator" && hasGw && gwRaw == nil
-		release := managedBy == "cowboy" && !hasGw
-		if !park && !release {
+		uid := r.PathValue("uid")
+		gateway, hasGateway := body["gatewayId"]
+		expected, hasExpected := body["expectedGatewayId"]
+		change := placementChange{uid: uid, expected: asString(expected)}
+		var what string
+		switch {
+		case body["managedBy"] == "operator" && hasGateway && gateway == nil:
+			change.kind, what = "park-user", "park user"
+		case body["managedBy"] == "cowboy" && !hasGateway:
+			change.kind, what = "place-user", "release user to the fleet controller"
+		default:
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "choose operator with gatewayId=null to park, or cowboy to release"})
 			return
 		}
-		expectedRaw, hasExpected := body["expectedGatewayId"]
-		expected, _ := expectedRaw.(string)
-		if hasExpected && (!release || expected == "") {
+		if hasExpected && (change.kind != "place-user" || change.expected == "") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedGatewayId names the shared gateway a user is released on, and only with cowboy"})
 			return
 		}
-		what := "release user to the fleet controller"
-		kind := "place-user"
-		if park {
-			what = "park user"
-			kind = "park-user"
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            what,
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"uid": uid},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": kind, "uid": uid},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusOK, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.customerPlacement"}, func(tx *platformstate.Store) error {
-				u, gErr := tx.Users.Get(ctx, uid)
-				if gErr != nil {
-					return gErr
-				}
-				if u == nil {
-					return &HTTPRefusalError{Status: http.StatusNotFound, Body: map[string]any{"error": errUserNotFound, "uid": uid}}
-				}
-				if release {
-					if hasExpected {
-						if err := holdReleaseBlocker(ctx, tx, u, expected); err != nil {
-							return err
-						}
-					}
-					return tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil)
-				}
-				moving, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
-				if err != nil {
-					return err
-				}
-				if len(moving) > 0 {
-					return sharedRefusal("migration-in-flight", "migration "+moving[0].ID+" is "+moving[0].Status+" for this user")
-				}
-				if err := unsettledRestoreRefusal(u); err != nil {
-					return err
-				}
-				if err := tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil); err != nil {
-					return err
-				}
-				return tx.Users.SetGatewayMirror(ctx, uid, platformstate.Clear, nil)
-			})
-			if txErr != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
-			}
-			if park {
-				return map[string]any{"uid": uid, "parked": true, "managedBy": "operator"}, MutationClassification{Outcome: "completed"}, nil
-			}
-			return map[string]any{"uid": uid, "managedBy": "cowboy"}, MutationClassification{Outcome: "completed"}, nil
-		})
+		runSharedAction(w, deps, MutationInput{
+			Req: r, What: what, Why: adminFleetRequestReason, Target: map[string]any{"uid": uid},
+			PreActionStatus: map[string]any{}, Mutation: map[string]any{"kind": change.kind, "uid": uid},
+		}, change.apply)
 	}
 }
 
-func unsettledRestoreRefusal(u *platformstate.PlatformUserRecord) error {
-	if u.Fences.RestoreFence == nil {
-		return nil
-	}
-	return sharedRefusal("restore-in-progress", "a restore for this user has not settled, so their gateway cannot be cleared. Let it finish, or if a schedule restore retry left the fence, confirm its result and call schedule-restore/release")
-}
-
-func holdReleaseBlocker(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, expected string) error {
-	current := "no gateway"
-	if u.Gateway != nil && u.Gateway.GatewayID != "" {
-		current = u.Gateway.GatewayID
-	}
-	if current != expected {
-		return sharedRefusal("assignment-changed", "user is on "+current+", not "+expected)
-	}
-	root, err := tx.Gateways.GetRoot(ctx, expected)
+// A hold removes routing while the assignment retains custody. Only an
+// unfinished signup without stores can relinquish its assignment.
+func (c placementChange) apply(ctx context.Context, tx *platformstate.Store, _ int64, dry bool) (map[string]any, error) {
+	u, err := tx.Users.Get(ctx, c.uid)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if root == nil || root.GatewayClass != "shared" {
-		return sharedRefusal("assignment-changed", "not on a shared gateway")
+	if u == nil {
+		return nil, &HTTPRefusalError{Status: 404, Body: map[string]any{"error": errUserNotFound, "uid": c.uid}}
 	}
-	assignment, err := tx.Gateways.GetAssignment(ctx, expected, u.UID)
+	op, err := tx.Journal.ActiveOperationForUID(ctx, c.uid)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if assignment == nil || assignment.State != "serving" {
-		state := "missing"
-		if assignment != nil {
-			state = assignment.State
+	if op != nil {
+		code := "operation-in-flight"
+		if op.Kind == "migrate-user" {
+			code = "migration-in-flight"
 		}
-		return sharedRefusal("assignment-changed", "assignment is "+state)
+		return nil, &HTTPRefusalError{Status: 409, Body: map[string]any{
+			"code": "precondition-failed", "reasonCode": code, "uid": c.uid, "operationId": op.ID,
+			"error": "operation " + op.ID + " is " + op.Status,
+		}}
 	}
-	active, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"pending", "running"})
+	if err := (placementRequest{uid: c.uid, first: true}).eligible(u); err != nil {
+		return nil, err
+	}
+	if (c.expected != "" || c.kind == "unassign-user") && (u.Gateway == nil || u.Gateway.GatewayID != c.expected) {
+		return nil, sharedRefusal("assignment-changed", "selected gateway changed")
+	}
+	if c.kind == "place-user" && u.OpenClaw.ManagedBy != "operator" {
+		return nil, sharedRefusal("assignment-changed", "there is no operator hold")
+	}
+	root, err := tx.Gateways.SettledGateway(ctx, u)
+	if errors.Is(err, platformstate.ErrUnsettledPlacement) {
+		return nil, sharedRefusal("assignment-changed", err.Error())
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(active) > 0 {
-		return sharedRefusal("assignment-changed", "operation "+active[0].ID+" is "+active[0].Status)
+	complete := u.Provisioning.Status == "complete" || u.OpenClaw.Status == "complete"
+	switch {
+	case root == nil:
+		if complete || u.Gateway != nil {
+			return nil, sharedRefusal("assignment-changed", "no retained placement")
+		}
+	case root.DesiredStatus == "retired" || root.RetirementClaim != nil:
+		return nil, sharedRefusal("assignment-changed", "gateway retiring or retired")
+	case root.GatewayClass == "isolated":
+		if c.kind != "place-user" {
+			return nil, sharedRefusal("isolated-placement", "park the isolated gateway or return the user to Shared")
+		}
+		if c.expected != "" || !ParkedCandidate(root, u, c.uid) {
+			return nil, sharedRefusal("assignment-changed", "cannot release this isolated placement")
+		}
 	}
-	return nil
+
+	if c.kind == "unassign-user" {
+		if complete {
+			return nil, sharedRefusal("placement-required", "park a provisioned user to retain the assignment")
+		}
+		stores, err := tx.AgentStores.List(ctx, c.uid)
+		if err != nil {
+			return nil, err
+		}
+		if len(stores) != 0 {
+			return nil, sharedRefusal("placement-required", "park the user to retain store custody")
+		}
+		if !dry {
+			if err := tx.Gateways.DeleteAssignment(ctx, c.expected, c.uid, nil); err != nil {
+				return nil, err
+			}
+			err = tx.Users.SetGatewayMirror(ctx, c.uid, platformstate.Clear, &platformstate.UserFence{Revision: u.Revision})
+		}
+		return map[string]any{"uid": c.uid, "unassignedFrom": c.expected}, err
+	}
+
+	reply := map[string]any{"uid": c.uid, "managedBy": "cowboy"}
+	var selected any = platformstate.Clear
+	if c.kind == "park-user" {
+		reply["managedBy"], reply["parked"] = "operator", true
+	} else if root != nil {
+		selected = root.GatewayID
+	}
+	if !dry {
+		err = tx.Users.Patch(ctx, c.uid, map[string]any{
+			"openclaw": map[string]any{"managedBy": reply["managedBy"]},
+			"gateway":  map[string]any{"gatewayId": selected},
+		}, &platformstate.UserFence{Revision: u.Revision})
+	}
+	return reply, err
 }
 
 // CheckNewAccountName is also called inside the admission transaction, since

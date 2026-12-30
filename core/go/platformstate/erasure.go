@@ -33,8 +33,9 @@ var (
 const stoppedTeardownRefusal = "a cloud teardown of this user stopped part way and left it erasing; retry its deprovision-user operation to finish it"
 
 type DeletionConflictError struct {
-	Reason  string
-	Details map[string]any
+	Reason        string
+	WorkspaceBusy bool
+	Details       map[string]any
 }
 
 func (e *DeletionConflictError) Error() string {
@@ -113,61 +114,77 @@ func (s *Store) ScheduleCustomerDeletion(ctx context.Context, q DeletionRequest)
 			}
 			return conflict
 		}
-		ops, err := tx.Journal.ListOperationsForUID(ctx, q.UID, "", []string{"running", "pending"})
-		if err != nil {
-			return err
-		}
-		for _, blocks := range []func(OperationRecord) bool{
-			OperationRecord.MigrationBlocksDeletion,
-			func(op OperationRecord) bool {
-				return op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user"
-			},
-		} {
-			for _, op := range ops {
-				if blocks(op) {
-					return &DeletionConflictError{Details: map[string]any{"operationId": op.ID}}
-				}
-			}
-		}
-		if err := tx.CancelQueuedMigrations(ctx, q.UID, id, q.Now); err != nil {
-			return err
-		}
 		after := q.Now
 		if !q.EraseNow {
 			after += 90 * 86400000
 		}
-		var slug, gateway any
-		if u.Slug != nil {
-			slug = *u.Slug
-		}
-		patch := map[string]any{"accountLifecycle": map[string]any{"status": "deletion_scheduled", "deletionId": id, "suspendedAt": q.Now, "eraseAfter": after}}
-		if u.Gateway != nil && u.Gateway.GatewayID != "" {
-			gateway = u.Gateway.GatewayID
-			patch["gateway"] = map[string]any{"gatewayId": Clear, "gatewayAssignedAt": Clear, "gatewayProfile": Clear, "controlUiEnabled": Clear}
-			if err := tx.Gateways.DeleteAssignment(ctx, u.Gateway.GatewayID, q.UID, nil); err != nil {
-				return err
-			}
-		}
-		if err := tx.Users.Patch(ctx, q.UID, patch, &UserFence{Revision: u.Revision}); err != nil {
-			return err
-		}
-		job := map[string]any{"deletionId": id, "version": 1, "uid": q.UID, "slug": slug, "status": "suspension_pending", "requestedBy": q.Actor, "requestedAt": q.Now, "eraseAfter": after, "currentGatewayId": gateway, "suspensionOperationId": suspend, "erasureOperationId": erase, "productContext": q.ProductContext}
-		if err := tx.Jobs.CreateDeletion(ctx, job); err != nil {
-			return err
-		}
-		for _, item := range []struct{ kind, key string }{{"suspend-user", suspend}, {"erase-user", erase}} {
-			rec := map[string]any{"id": item.key, "kind": item.kind, "status": "pending", "createdBy": q.Actor, "createdAt": q.Now, "startedAt": nil, "completedAt": nil, "input": map[string]any{"uid": q.UID, "deletionId": id}, "inputUid": q.UID, "steps": []any{}}
-			if item.kind == "erase-user" {
-				rec["nextAttemptAt"] = after
-			}
-			if err := tx.Journal.CreateOperation(ctx, rec); err != nil {
-				return err
-			}
-		}
 		plan = DeletionPlan{Status: "deletion_scheduled", DeletionID: id, SuspensionOperationID: suspend, ErasureOperationID: erase, EraseAfter: after, Slug: u.Slug}
-		return nil
+		return tx.ClaimDeletion(ctx, u, q, plan)
 	})
-	return plan, err
+	if err != nil {
+		return DeletionPlan{}, err
+	}
+	return plan, nil
+}
+
+// ClaimDeletion applies an admitted admin or self-service deletion in the
+// caller's transaction, preserving the prior gateway for suspension.
+func (tx *Store) ClaimDeletion(ctx context.Context, u *PlatformUserRecord, q DeletionRequest, plan DeletionPlan) error {
+	if !tx.Transactional() || u.UID != q.UID {
+		return ErrDeletionConflict
+	}
+	ops, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" {
+			return &DeletionConflictError{Details: map[string]any{"operationId": op.ID}}
+		}
+	}
+	var gateway *string
+	if u.Gateway != nil {
+		gateway = &u.Gateway.GatewayID
+	} else {
+		root, err := tx.Gateways.SettledGateway(ctx, u)
+		if errors.Is(err, ErrUnsettledPlacement) {
+			return ErrDeletionConflict
+		}
+		if err != nil {
+			return err
+		}
+		if root != nil {
+			gateway = &root.GatewayID
+		}
+	}
+	id, suspend, erase, after := plan.DeletionID, plan.SuspensionOperationID, plan.ErasureOperationID, plan.EraseAfter
+	if err := tx.cancelQueuedMigrations(ctx, ops, id, q.Now); err != nil {
+		return err
+	}
+	patch := map[string]any{"accountLifecycle": map[string]any{"status": "deletion_scheduled", "deletionId": id, "suspendedAt": q.Now, "eraseAfter": after}}
+	if gateway != nil {
+		patch["gateway"] = map[string]any{"gatewayId": Clear, "gatewayAssignedAt": Clear, "gatewayProfile": Clear, "controlUiEnabled": Clear}
+		if err := tx.Gateways.DeleteAssignment(ctx, *gateway, u.UID, nil); err != nil {
+			return err
+		}
+	}
+	if err := tx.Users.Patch(ctx, u.UID, patch, &UserFence{Revision: u.Revision}); err != nil {
+		return err
+	}
+	job := map[string]any{"deletionId": id, "version": 1, "uid": u.UID, "slug": u.Slug, "status": "suspension_pending", "requestedBy": q.Actor, "requestedAt": q.Now, "eraseAfter": after, "currentGatewayId": gateway, "suspensionOperationId": suspend, "erasureOperationId": erase, "productContext": q.ProductContext}
+	if err := tx.Jobs.CreateDeletion(ctx, job); err != nil {
+		return err
+	}
+	for _, item := range []struct{ kind, key string }{{"suspend-user", suspend}, {"erase-user", erase}} {
+		rec := map[string]any{"id": item.key, "kind": item.kind, "status": "pending", "createdBy": q.Actor, "createdAt": q.Now, "startedAt": nil, "completedAt": nil, "input": map[string]any{"uid": u.UID, "deletionId": id}, "inputUid": u.UID, "steps": []any{}}
+		if item.kind == "erase-user" {
+			rec["nextAttemptAt"] = after
+		}
+		if err := tx.Journal.CreateOperation(ctx, rec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (tx *Store) accelerateErasure(ctx context.Context, q DeletionRequest, u *PlatformUserRecord) (DeletionPlan, error) {
@@ -218,7 +235,11 @@ func (s *Store) SuspendPlatformAccess(ctx context.Context, uid, deletionID strin
 	if u == nil || u.Gateway != nil || u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.AccountLifecycle.DeletionID != deletionID || u.Fences.RestoreFence != nil {
 		return ErrDeletionConflict
 	}
-	if err := s.CancelQueuedMigrations(ctx, uid, deletionID, now); err != nil {
+	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	if err := s.cancelQueuedMigrations(ctx, ops, deletionID, now); err != nil {
 		return err
 	}
 	for _, q := range []string{
@@ -242,14 +263,13 @@ func (s *Store) ArtifactWorkersDrained(ctx context.Context, uid string) (bool, e
 	return ok, err
 }
 
-func (s *Store) CancelQueuedMigrations(ctx context.Context, uid, deletionID string, now int64) error {
-	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
-	if err != nil {
-		return err
-	}
+func (s *Store) cancelQueuedMigrations(ctx context.Context, ops []OperationRecord, deletionID string, now int64) error {
 	for _, op := range ops {
-		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
-			return ErrDeletionConflict
+		if op.Kind != "migrate-user" {
+			continue
+		}
+		if op.MigrationBlocksDeletion() {
+			return &DeletionConflictError{WorkspaceBusy: true, Details: map[string]any{"operationId": op.ID}}
 		}
 		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
 			return err

@@ -520,7 +520,7 @@ client treats an absent or unknown `reasonCode` as an unclassified refusal.
 | `scheduler-retirement-pending` | The user's retained computer was powered off and must start once more before the user can run on a profile without a home disk. The answer stays the same until that computer has started on its own sizing key. | `isolated-gateway/allocate` |
 | `source-not-stranded` | The user has no quiescing assignment left by a failed move of that user out of that gateway. | `restore-serving` |
 | `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving`, `schedule-restore` |
-| `restore-in-progress` | A restore for the user has not settled, even if its operation ended, so the user's gateway cannot be cleared. Let the restore finish. If a schedule restore retry left the fence, confirm its result and call `schedule-restore/release`. | `unassign`, `PATCH /users/<uid>/placement` when parking |
+| `restore-in-progress` | A restore for the user has not settled, even if its operation ended, so the user's gateway cannot be cleared. Let the restore finish. If a schedule restore retry left the fence, confirm its result and call `schedule-restore/release`. | `unassign`, `PATCH /users/<uid>/placement` when parking or releasing |
 | `rollback-not-proven` | The failed move committed its cutover, holds forward state, its recorded steps do not show the target unmount tried and only the source ingress left to resume, the target unmount it left unconfirmed has no current target heartbeat to prove it, or an earlier attempt did not finish its rollback. | `restore-serving` |
 | `account-not-active` | The user's account is suspended, scheduled for deletion or being erased, so the user is not served. | `restore-serving`, `schedule-restore` |
 | `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving`, `schedule-restore` |
@@ -1011,11 +1011,28 @@ reservation. Without a pod reader it mounts none of these routes.
 A dry run runs the reservation transaction read-only, owner check included.
 It neither reserves nor reads the pods.
 
-## `PATCH /users/<id>/placement`
+## Administrative placement
 
-`{"managedBy": "cowboy", "expectedGatewayId": "<gateway>"}` releases an
-operator hold only while the user is on that shared gateway with a serving
-assignment and no operation in flight.
+Preview and apply both check the current user, operations and assignments in
+a transaction. A pending or running operation, an unsettled restore or a
+second assignment blocks changes. Use a fresh preview after a conflict.
+
+| Request | Result |
+| --- | --- |
+| `POST /users/<uid>/unassign` | Removes the selection and the sole settled Shared assignment of an unfinished signup without stores. |
+| `PATCH /users/<uid>/placement` with `{"managedBy":"operator","gatewayId":null}` | Places an operator hold. On Shared it clears routing and retains the assignment, epoch, lease and stores. |
+| The same PATCH with `{"managedBy":"cowboy"}` | Releases the hold. It selects the retained gateway again or returns an unplaced signup to automatic placement. |
+| The same PATCH with `{"managedBy":"cowboy","expectedGatewayId":"shared-a"}` | Releases an operator hold only if the selected Shared gateway is still shared-a. A stale request cannot undo an explicit park. |
+
+A completed user needs an assignment. A `placement-required` refusal means
+the caller must keep custody. Use an operator hold on Shared. For an
+`isolated-placement` refusal, park the dedicated gateway or complete a return
+to Shared first. Clearing a selection cannot stop a dedicated runtime.
+
+A parked activation lease can coexist with a selected gateway. The lease
+describes capacity. A user hold controls routing. Deletion records the prior
+gateway for suspension and removes the retained assignment in the same
+transaction. Keep deletion and retention outside the move graph.
 
 ## `POST /users/<uid>/restore-serving`
 

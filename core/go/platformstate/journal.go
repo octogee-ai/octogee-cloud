@@ -486,6 +486,17 @@ func (r *JournalRepo) ListLegacyBuilderRetirements(ctx context.Context, uid stri
 	return decodeOperationRows(rows), nil
 }
 
+// ActiveOperationForUID includes legacy operations that only recorded input.uid.
+func (r *JournalRepo) ActiveOperationForUID(ctx context.Context, uid string) (*OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.activeForUID", `SELECT * FROM $schema.operations
+ WHERE (input_uid = $1 OR input_uid_raw = $1) AND status IN ('pending','running') ORDER BY id LIMIT 1`, uid)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	op := decodeOperationRow(rows[0])
+	return &op, nil
+}
+
 func (r *JournalRepo) ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	conds := []string{"input_uid = " + params.Add(uid, "text")}

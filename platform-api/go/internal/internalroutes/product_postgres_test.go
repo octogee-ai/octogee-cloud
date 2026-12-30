@@ -193,6 +193,25 @@ func TestPostgresProductBroker(t *testing.T) {
 		}
 		checkTerminationAfterReturn(t, h)
 	})
+	// A retained assignment is meaningful only on an explicit operator hold.
+	{
+		const uid = "held"
+		must(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, Persona: map[string]any{"name": uid}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		must(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "shared-held", "gatewayClass": "shared", "createdAt": 1, "createdBy": "op", "updatedAt": 1, "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "imageProfile": "standard"}))
+		must(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{UID: uid, Slug: uid, GatewayID: "shared-held", State: "serving", Source: "onboarding", Epoch: 0, CreatedAt: 3, UpdatedAt: 3}))
+		check("POST", "/users/held/self-deletion", `{}`, 409, "conflict")
+		must(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete", "managedBy": "operator"}}, nil))
+		check("POST", "/users/held/self-deletion", `{}`, 200, `"status":"scheduled"`)
+		u, err := db.Users.Get(ctx, uid)
+		must(err)
+		job, err := db.Jobs.GetDeletion(ctx, u.AccountLifecycle.DeletionID)
+		must(err)
+		rows, err := db.Gateways.ListAssignmentsForUID(ctx, uid)
+		must(err)
+		if len(rows) != 0 || job == nil || job.CurrentGatewayID == nil || *job.CurrentGatewayID != "shared-held" {
+			t.Fatalf("lost operator hold during deletion: %+v %+v", job, rows)
+		}
+	}
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
