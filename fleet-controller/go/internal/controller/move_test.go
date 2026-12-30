@@ -575,6 +575,24 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			if err == nil || held.Status != "running" || held.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["restore"] != 0 {
 				t.Fatal("activation crossed wrong verification receipt", err, held.Status, sends)
 			}
+			// A resumed controller must never issue pre-cutover work for a
+			// committed placement, even with a valid claim and endpoints.
+			if which == "starter-builder" {
+				steps := append([]any(nil), held.Steps...)
+				last := maps.Clone(steps[len(steps)-1].(map[string]any))
+				steps[len(steps)-1] = last
+				for _, phase := range []string{"remove-schedules", "keys-sync-state", "retire-source-scheduler", "unmount-source", "restore-schedules"} {
+					last["name"] = phase
+					check(db.Journal.PatchOperation(ctx, id, map[string]any{"steps": steps}, nil))
+					wrong, before := load(), maps.Clone(sends)
+					e := sm.Run(ctx, wrong)
+					if e == nil || load().Revision != wrong.Revision || !maps.Equal(sends, before) {
+						t.Fatalf("committed activation replayed %q: %v, requests %v -> %v", phase, e, before, sends)
+					}
+				}
+				check(db.Journal.PatchOperation(ctx, id, map[string]any{"steps": held.Steps}, nil))
+				held = load()
+			}
 			changed := sm
 			changed.Target.Name = "replacement"
 			if changed.Run(ctx, held) == nil || sends["verify"] != 1 || load().Revision != held.Revision {

@@ -82,6 +82,48 @@ The image carries pinned `helm` and `kubectl` binaries, and bakes the
 `charts/octogee` and `charts/octogee-gateway` charts in at `/charts`, so a
 controller always renders gateways from the chart of its own build.
 
+## Live move transitions
+
+A live move starts with the source serving the user at assignment epoch *e*.
+[Cutover](go/internal/migration/cutover.go) changes ownership at most once.
+It records the destination assignment at *e + 1* and the commit timestamp in
+one transaction. A return trip needs a new operation.
+
+For one user and gateway pair, the following table projects the journal onto
+assignment, migration fence and schedule transfer. It includes both pending
+shapes. Retries that leave these facts unchanged stay in the same row.
+
+| State | Serving rights | Migration fence | Schedules | Next active states |
+| --- | --- | --- | --- | --- |
+| Pending | Source | None | No transfer | Preparing |
+| Released retry | Source | Preparing | No transfer | Preparing |
+| Preparing | Source | Preparing | No transfer | Quiescing |
+| Quiescing | Source paused | Moving | No transfer | Preparing if busy, otherwise captured |
+| Captured | Source paused | Moving | Snapshot or native export | Committed or source restored |
+| Source restored | Source | Preparing | Restored to source | Await rollback cleanup |
+| Committed | Target | None | Captured | Target restored |
+| Target restored | Target | None | Restored to target | Await completion |
+
+Contract the busy loop between preparing and quiescing to obtain an acyclic
+graph. A [sleeping destination](go/internal/migration/sleep_recovery.go)
+can require the source to resume before the worker finishes target cleanup.
+The restored source still owns its original epoch.
+
+Before commit, cancellation or rollback can end with the source retained.
+A replaced source may still need its schedules restored. After commit, the
+worker must finish forward. A [proven diskless writer exclusion](go/internal/controller/diskless_exclusion.go)
+can fail the operation while the target remains assigned. Check the commit
+receipt before interpreting a failed journal entry.
+
+[The move graph](go/internal/migration/move_path.go) binds each allowed
+checkpoint to its action and successor. The [worker](go/internal/migration/move.go)
+runs that edge directly. Cutover changes ownership at the same checkpoint.
+Diskless returns verify **before** commit and diskless activations verify
+**after** commit. VM returns export schedules in place of the pre-copy.
+Only the VM cleanup policy allows a forced stop. Current receipts and the
+exact journal revision still gate each effect. [Durable rebuild and recovery](go/internal/controller/worker.go)
+use separate flows.
+
 ## What it serves
 
 All routes are served by [`go/internal/adminapi/server.go`](go/internal/adminapi/server.go).

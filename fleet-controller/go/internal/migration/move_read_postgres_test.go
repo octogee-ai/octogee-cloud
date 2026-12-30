@@ -147,7 +147,8 @@ func (f *sharedCutoverFixture) readMoveBuild(t *testing.T, stage string) sharedC
 		return m
 	}
 	f.completeTransferTasks(t, m.in)
-	sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+	f.reloadMoveOperation(t, &m)
+	sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 	done = append(done, finalStep)
 	f.readMovePatch(t, m, map[string]any{"steps": readMoveSteps(done, readMoveStep(restoreStep, "running", 105))})
 	if stage == readRestoring {

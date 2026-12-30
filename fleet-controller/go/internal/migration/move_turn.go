@@ -53,7 +53,7 @@ func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 	}
 	op := m.Operation
 	return false, m.Worker.DB.Journal.PatchOperation(ctx, op.ID, map[string]any{"waitingOn": waitForRemoval, "nextAttemptAt": now + removalPoll.Milliseconds()},
-		&platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		runningMoveFence(op))
 }
 
 func lastSeen(op platformstate.OperationRecord) int64 {
@@ -68,10 +68,14 @@ func lastSeen(op platformstate.OperationRecord) int64 {
 }
 
 func currentStep(op platformstate.OperationRecord) map[string]any {
-	if len(op.Steps) == 0 {
+	return stepFromEnd(op.Steps, 1)
+}
+
+func stepFromEnd(steps []any, n int) map[string]any {
+	if len(steps) < n {
 		return nil
 	}
-	step, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+	step, _ := steps[len(steps)-n].(map[string]any)
 	return step
 }
 

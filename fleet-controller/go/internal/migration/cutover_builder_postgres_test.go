@@ -336,7 +336,7 @@ func builderCutoverDeref[T any](p *T) any {
 }
 
 func (c *builderCutoverCase) commit() error {
-	return commitSharedCutover(c.f.ctx, c.f.db, c.in, c.now, c.opRevision)
+	return CommitSharedCutover(c.f.ctx, c.f.db, c.in, c.now, c.opRevision)
 }
 
 func (c *builderCutoverCase) refuse(t *testing.T, want string) {
@@ -638,6 +638,11 @@ func builderCutoverReturnRefusals(path string) []builderCutoverRefusal {
 			builderCutoverRefusal{name: "registry-missing", want: pod, act: func(c *builderCutoverCase) { c.f.check(c.f.db.FleetRegistry.Delete(c.f.ctx, c.iso)) }},
 			builderCutoverRefusal{name: "operation-names-return-instance", want: pod, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Output["returnInstance"] = c.instance }},
 		)
+	}
+	for _, mode := range []string{"keys", "final"} {
+		refusals = append(refusals, builderCutoverRefusal{name: "missing-" + mode + "-transfer", reads: true, want: "missing completed transfer proof", act: func(c *builderCutoverCase) {
+			c.sql("DELETE FROM $schema.migration_transfer_tasks WHERE id = $1", platformstate.MigrationTransferTaskID(c.in.MigrationID, mode))
+		}})
 	}
 	return append(refusals,
 		builderCutoverRefusal{name: "native-export-missing", want: snapshot, edit: func(c *builderCutoverCase, s *builderCutoverSpec) { s.Transfer.NativeExport = nil }},

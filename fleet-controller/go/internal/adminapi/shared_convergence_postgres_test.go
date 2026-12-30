@@ -115,7 +115,9 @@ func (f *placementFixture) cutOver(move PlacementMove, a platformstate.GatewayAs
 		f.check(f.db.MigrationTasks.Claim(ctx, task, "", true))
 		f.check(f.db.MigrationTasks.Finish(ctx, taskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "a1", LeaseOwner: owner}, f.now+2, nil))
 	}
-	f.check(migration.CommitSharedCutover(ctx, f.db, in, f.now+3))
+	op, err = f.db.Journal.GetOperation(ctx, move.ID)
+	f.check(err)
+	f.check(migration.CommitSharedCutover(ctx, f.db, in, f.now+3, op.Revision))
 }
 
 func TestPostgresPreCutoverRolledBackActivation(t *testing.T) {

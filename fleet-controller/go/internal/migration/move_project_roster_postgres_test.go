@@ -30,7 +30,7 @@ func TestPostgresQuiescedMoveCommitsWithStorelessProjectAgent(t *testing.T) {
 			if err := f.sharedCutoverReadMove(m); err != nil {
 				t.Fatalf("quiesced move refused a project agent the source has not stored yet: %v", err)
 			}
-			sharedCutoverCheck(t, CommitSharedCutover(f.ctx, f.db, m.in, sharedCutoverNow))
+			sharedCutoverCheck(t, CommitSharedCutover(f.ctx, f.db, m.in, sharedCutoverNow, m.op.Revision))
 			f.sharedCutoverAssertCommitted(t, m)
 			op, err := f.db.Journal.GetOperation(f.ctx, m.in.OperationID)
 			sharedCutoverCheck(t, err)

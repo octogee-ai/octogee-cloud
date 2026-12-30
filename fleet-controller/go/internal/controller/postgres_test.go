@@ -357,12 +357,14 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if len(pending) != 1 || len(pending[0].Records) != 1 {
 		t.Fatalf("snapshot was not durable: %+v", pending)
 	}
+	checkpoint, err := db.Journal.GetOperation(ctx, move.OperationID)
+	check(err)
 	stale := move
 	stale.Epoch++
-	if err := migration.CommitSharedCutover(ctx, db, stale, 103); err == nil {
+	if err := migration.CommitSharedCutover(ctx, db, stale, 103, checkpoint.Revision); err == nil {
 		t.Fatal("stale cutover committed")
 	}
-	check(migration.CommitSharedCutover(ctx, db, move, 104))
+	check(migration.CommitSharedCutover(ctx, db, move, 104, checkpoint.Revision))
 	user, err := db.Users.Get(ctx, uid)
 	check(err)
 	assignments, err := db.Gateways.ListAssignmentsForUID(ctx, uid)

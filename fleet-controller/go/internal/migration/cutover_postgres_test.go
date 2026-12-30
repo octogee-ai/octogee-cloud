@@ -209,9 +209,20 @@ func TestPostgresSharedCutover(t *testing.T) {
 	f := sharedCutoverDB(t)
 	ctx, db := f.ctx, f.db
 
+	t.Run("refuses a missing checkpoint revision", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		before := f.sharedCutoverSnapshot(t, m.in)
+		if err := CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""); err == nil || !strings.Contains(err.Error(), "migration checkpoint changed") {
+			t.Fatalf("commit without checkpoint revision: %v", err)
+		}
+		if !reflect.DeepEqual(before, f.sharedCutoverSnapshot(t, m.in)) {
+			t.Fatal("commit without checkpoint revision wrote state")
+		}
+	})
+
 	t.Run("commits a quiesced shared move", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.sharedCutoverAssertCommitted(t, m)
 	})
 
@@ -219,7 +230,8 @@ func TestPostgresSharedCutover(t *testing.T) {
 		m := f.sharedCutoverMove(t)
 		m.op.Input["source"] = "continuous-placement-policy"
 		sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.op.ID, map[string]any{"input": m.op.Input}, nil))
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		f.reloadMoveOperation(t, &m)
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		row, err := db.Gateways.GetAssignment(ctx, m.in.To, m.in.UID)
 		sharedCutoverCheck(t, err)
 		if row == nil || row.UpdatedByOperationID == nil || *row.UpdatedByOperationID != m.op.ID {
@@ -246,6 +258,30 @@ func TestPostgresSharedCutover(t *testing.T) {
 		}))
 		if next.GatewayID != m.in.To || next.Epoch != 1 || next.State != "serving" || len(rebound) != 1 || *rebound[0].GatewayID != m.in.To {
 			t.Fatalf("plan %+v %+v", next, rebound)
+		}
+	})
+
+	t.Run("rollback needs a stable source but can reclaim stores from an unavailable target", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.op.ID, map[string]any{
+			"steps": []any{map[string]any{"name": revertStep, "status": "running", "startedAt": 103}},
+		}, nil))
+		f.sharedCutoverRelease(t, m.in.To, false)
+		state, err := ReadSharedCutover(ctx, db, m.in)
+		sharedCutoverCheck(t, err)
+		if _, _, err := PlanSharedCutover(m.in, state, sharedCutoverNow); err == nil {
+			t.Fatal("planned forward cutover to a target between releases")
+		}
+		anchors, err := CheckRollbackStoreHandoff(m.in, state, sharedCutoverNow)
+		sharedCutoverCheck(t, err)
+		if !reflect.DeepEqual(anchors, m.in.Anchors) {
+			t.Fatalf("rollback returned %+v, want original anchors %+v", anchors, m.in.Anchors)
+		}
+		f.sharedCutoverRelease(t, m.in.From, false)
+		state, err = ReadSharedCutover(ctx, db, m.in)
+		sharedCutoverCheck(t, err)
+		if _, err := CheckRollbackStoreHandoff(m.in, state, sharedCutoverNow); err == nil {
+			t.Fatal("reclaimed stores for a source between releases")
 		}
 	})
 
@@ -332,7 +368,7 @@ func TestPostgresSharedCutover(t *testing.T) {
 			patchOp(t, *m, map[string]any{"status": "failed", "completedAt": 103, "error": "stalled"})
 		}},
 		{"refuses a second commit", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
-			sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+			sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		}},
 		{"refuses after the operation was claimed again", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"startedAt": 103})
@@ -529,12 +565,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
 			m := f.sharedCutoverMove(t)
-			revision := ""
-			if tc.want == "migration checkpoint changed" {
-				op, err := db.Journal.GetOperation(ctx, m.in.OperationID)
-				sharedCutoverCheck(t, err)
-				revision = op.Revision
-			}
 			tc.change(t, &m)
 			readWant, listed := moveReads[tc.name]
 			if !listed {
@@ -544,7 +574,11 @@ func TestPostgresSharedCutover(t *testing.T) {
 				t.Fatalf("move read error %v, want %q", err, readWant)
 			}
 			before := f.sharedCutoverSnapshot(t, m.in)
-			err := commitSharedCutover(ctx, db, m.in, sharedCutoverNow+1, revision)
+			revision := before.Op.Revision
+			if tc.want == "migration checkpoint changed" {
+				revision = m.op.Revision
+			}
+			err := CommitSharedCutover(ctx, db, m.in, sharedCutoverNow+1, revision)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("commit error %v, want %q", err, tc.want)
 			}
@@ -559,7 +593,7 @@ func TestPostgresSharedCutover(t *testing.T) {
 		sharedCutoverCheck(t, db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 2}}, ""))
 		f.sharedCutoverUser(t, m.other, m.otherSlug, m.in.To)
 		f.sharedCutoverUser(t, m.other+"-b", m.otherSlug+"b", m.in.To)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.sharedCutoverAssertCommitted(t, m)
 		rows, err := db.Gateways.ListAssignments(ctx, m.in.To, 0)
 		sharedCutoverCheck(t, err)

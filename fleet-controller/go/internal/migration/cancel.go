@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -45,6 +44,10 @@ func refuseCancel(code, reason string) (CancelPlan, error) {
 	return CancelPlan{}, &CancelRefusal{Code: code, Reason: reason}
 }
 
+func finalCopyStarted() (CancelPlan, error) {
+	return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
+}
+
 func Cancelled(op platformstate.OperationRecord) bool {
 	if op.Kind != "migrate-user" {
 		return false
@@ -58,20 +61,15 @@ func Cancelled(op platformstate.OperationRecord) bool {
 }
 
 func RollingBack(op platformstate.OperationRecord) bool {
-	if op.Kind != "migrate-user" || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || len(op.Steps) == 0 {
+	if op.Kind != "migrate-user" || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil {
 		return false
 	}
-	last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+	last := currentStep(op)
 	return last["name"] == revertStep && last["status"] == "running"
 }
 
 func cancelledRevert(steps []any) bool {
-	n := len(steps)
-	if n < 2 {
-		return false
-	}
-	prior, _ := steps[n-2].(map[string]any)
-	last, _ := steps[n-1].(map[string]any)
+	last, prior := stepFromEnd(steps, 1), stepFromEnd(steps, 2)
 	return last["name"] == revertStep && prior["status"] == "failed" && prior["error"] == cancelledStep
 }
 
@@ -89,16 +87,13 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	if op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
 		return refuseCancel("move-committed", "the move has committed its cutover or recorded forward recovery; it can only finish forward")
 	}
-	if op.Input["durableRebuild"] != nil || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil ||
-		op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SourceRuntimeRecovery != nil {
+	if op.Input["durableRebuild"] != nil || separateRecovery(&op) {
 		return refuseCancel("move-not-cancellable", "this move is recovered through its own routes")
 	}
-	plan := CancelPlan{}
-	plan.From, _ = op.Input["fromGatewayId"].(string)
-	plan.To, _ = op.Input["toGatewayId"].(string)
-	uid, _ := op.Input["uid"].(string)
+	in := moveRequest(&op)
+	plan := CancelPlan{From: in.From, To: in.To}
 	if op.Status == "pending" {
-		if op.StartedAt != nil || len(op.Steps) != 0 || op.Output != nil {
+		if !unclaimedMove(&op) {
 			return refuseCancel("move-not-cancellable", "the pending move carries a claim")
 		}
 		return plan, nil
@@ -107,11 +102,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	if op.Output["sharedMoveVersion"] != "1" || op.StartedAt == nil || len(op.Steps) == 0 {
 		return refuseCancel("move-not-cancellable", "the move was not started by this controller")
 	}
-	source, err := tx.Gateways.GetRoot(ctx, plan.From)
-	if err != nil {
-		return plan, err
-	}
-	target, err := tx.Gateways.GetRoot(ctx, plan.To)
+	source, target, err := in.readGateways(ctx, tx)
 	if err != nil {
 		return plan, err
 	}
@@ -121,7 +112,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	if source.GatewayClass != "shared" {
 		return refuseCancel("return-in-flight", "a started return from an isolated gateway only finishes forward; the isolated gateway may hold the only complete copy of the home")
 	}
-	last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+	last := currentStep(op)
 	if last["status"] != "running" {
 		return refuseCancel("move-not-cancellable", "the move's checkpoint is not running")
 	}
@@ -129,7 +120,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	case keysStep, preStep, drainStep, stopStep, removeStep, flushStep:
 	case finalStep:
 		if !opts.AllowUncommittedFinal || target.GatewayClass != "isolated" || target.Allocation == nil || target.Allocation.LeaseID == "" {
-			return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
+			return finalCopyStarted()
 		}
 		plan.FinalUncommitted = true
 	case revertStep:
@@ -137,28 +128,13 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	case resumeStep:
 		return refuseCancel("source-resume-pending", "the move is resuming its busy source; cancel once it waits for active work again")
 	default:
-		return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
+		return finalCopyStarted()
 	}
-	migrationID := "mig-" + op.ID
-	for _, mode := range []string{"keys", "pre", "final"} {
-		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migrationID, mode))
-		if err != nil {
-			return plan, err
-		}
-		if task != nil && task.Status == "running" {
-			return refuseCancel("transfer-in-flight", "a copy to the target is running; cancel after it ends")
-		}
-		if task != nil && mode == "final" {
-			if !plan.FinalUncommitted {
-				return refuseCancel("final-copy-started", "the final copy has started; the target may hold the only complete copy of the home")
-			}
-			if task.Status != "failed" || task.Error == nil {
-				return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
-			}
-			plan.FinalAttemptID = task.AttemptID
-		}
+	plan, err = plan.checkTransfers(ctx, tx, in.MigrationID)
+	if err != nil {
+		return plan, err
 	}
-	a, err := tx.Gateways.GetAssignment(ctx, plan.From, uid)
+	a, err := tx.Gateways.GetAssignment(ctx, in.From, in.UID)
 	if err != nil {
 		return plan, err
 	}
@@ -171,8 +147,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 		return refuseCancel("move-not-cancellable", "the move recorded no source pod")
 	}
 	if plan.FinalUncommitted {
-		plan.MigrationID = migrationID
-		plan.Slug, _ = op.Input["userSlug"].(string)
+		plan.MigrationID, plan.Slug = in.MigrationID, in.Slug
 		plan.TargetPodUID, _ = op.Output["targetPodUid"].(string)
 		if plan.Slug == "" || plan.TargetPodUID == "" {
 			return refuseCancel("move-not-cancellable", "the move recorded no target endpoint")
@@ -181,7 +156,33 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	return plan, nil
 }
 
+// Task claims can change without bumping the operation revision. Apply
+// repeats the same check under the write transaction and pins the attempt.
+func (plan CancelPlan) checkTransfers(ctx context.Context, tx *platformstate.Store, migrationID string) (CancelPlan, error) {
+	plan.FinalAttemptID = ""
+	for _, mode := range []string{"keys", "pre", "final"} {
+		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migrationID, mode))
+		if err != nil {
+			return plan, err
+		}
+		if task != nil && task.Status == "running" {
+			return refuseCancel("transfer-in-flight", "a copy to the target is running; cancel after it ends")
+		}
+		if task != nil && mode == "final" {
+			if !plan.FinalUncommitted {
+				return finalCopyStarted()
+			}
+			if task.Status != "failed" || task.Error == nil {
+				return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
+			}
+			plan.FinalAttemptID = task.AttemptID
+		}
+	}
+	return plan, nil
+}
+
 func ApplyCancel(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, plan CancelPlan, now int64, note map[string]any) error {
+	changed := &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
 	var err error
 	if !plan.Started {
 		uid, _ := op.Input["uid"].(string)
@@ -195,42 +196,32 @@ func ApplyCancel(ctx context.Context, tx *platformstate.Store, op platformstate.
 			err = tx.Users.SetFence(ctx, uid, "migration", platformstate.Clear, u.Fences.Migration)
 		}
 	} else {
-		// Re-verify transfer tasks inside the write transaction because claiming
-		// a transfer task writes to migration_tasks before patching op.Revision.
-		migrationID := "mig-" + op.ID
-		for _, mode := range []string{"keys", "pre", "final"} {
-			task, tErr := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migrationID, mode))
-			if tErr != nil {
-				return tErr
-			}
-			if task != nil && task.Status == "running" {
-				return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
-			}
-			if task != nil && mode == "final" {
-				if !plan.FinalUncommitted || task.Status != "failed" || task.Error == nil || task.AttemptID != plan.FinalAttemptID {
-					return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
-				}
-			} else if mode == "final" && plan.FinalAttemptID != "" {
-				return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
-			}
+		current, checkErr := plan.checkTransfers(ctx, tx, "mig-"+op.ID)
+		var refused *CancelRefusal
+		if errors.As(checkErr, &refused) || current.FinalAttemptID != plan.FinalAttemptID && checkErr == nil {
+			return changed
 		}
-		steps := slices.Clone(op.Steps)
-		last, _ := steps[len(steps)-1].(map[string]any)
+		if checkErr != nil {
+			return checkErr
+		}
 		failed := maps.Clone(note)
-		failed["name"], failed["status"], failed["startedAt"], failed["completedAt"], failed["error"] = last["name"], "failed", last["startedAt"], now, cancelledStep
-		steps[len(steps)-1] = failed
-		steps = append(steps, map[string]any{"name": revertStep, "status": "running", "startedAt": now})
+		failed["error"] = cancelledStep
+		steps := moveSteps(op, revertStep, now, failed)
 		fields := map[string]any{"steps": steps, "lastProgressAt": now, "nextAttemptAt": now, "waitingOn": platformstate.Clear}
 		if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
 			park := maps.Clone(op.StallPark)
 			park["resumedAt"], park["resumedBy"], park["resumeReason"], park["resumeAuditId"] = now, note["cancelledBy"], cancelledStep, note["cancelAuditId"]
 			fields["stallPark"] = park
 		}
-		err = tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		err = tx.Journal.PatchOperation(ctx, op.ID, fields, runningMoveFence(op))
 	}
 	var stale *platformstate.FenceMismatchError
 	if errors.As(err, &stale) {
-		return &CancelRefusal{Code: "operation-changed", Reason: "the operation changed before the cancel was recorded; read it again"}
+		return changed
 	}
 	return err
+}
+
+func runningMoveFence(op platformstate.OperationRecord) *platformstate.OperationFence {
+	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
