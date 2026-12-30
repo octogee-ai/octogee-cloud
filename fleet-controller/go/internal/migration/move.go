@@ -505,11 +505,27 @@ func (m *moveSession) earlyCopy(ctx context.Context) error {
 	return m.abortOnError(ctx, cause)
 }
 
+// A released snapshot claim is terminal. The busy backoff makes the latest
+// completed resume a stable retry boundary, including after a worker restart.
+// Keep the durable scheduler handoff unchanged.
+func (m *moveSession) snapshotClaim() string {
+	for _, raw := range slices.Backward(m.Operation.Steps) {
+		step, _ := raw.(map[string]any)
+		if step["name"] == keysStep {
+			break
+		}
+		if step["name"] == resumeStep && step["status"] == "done" {
+			return fmt.Sprintf("%s:resume:%d", m.scheduler, retirementTime(step, "completedAt"))
+		}
+	}
+	return m.scheduler
+}
+
 func (m *moveSession) resume(ctx context.Context) error {
 	// If snapshot never committed, only the source knows which jobs it paused.
 	var release string
-	if m.phase == revertStep && m.Transfer == nil {
-		release = m.scheduler
+	if m.Transfer == nil && (m.phase == revertStep || m.Assignment.State == "quiescing") {
+		release = m.snapshotClaim()
 	}
 	return m.Worker.Client.Resume(ctx, m.src, false, release)
 }
@@ -540,7 +556,7 @@ func (m *moveSession) capture(ctx context.Context) error {
 	if err := m.check(ctx); err != nil {
 		return err
 	}
-	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src, m.scheduler)
+	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src, m.snapshotClaim())
 	if err == nil {
 		var captured map[string]bool
 		if _, captured, err = m.Request.captureJobs(records); err == nil {

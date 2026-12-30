@@ -1609,3 +1609,61 @@ func testPlacementVerb(t *testing.T, db *platformstate.Store, uid, path, body st
 		t.Fatalf("%s %d: %s", path, rec.Code, rec.Body.String())
 	}
 }
+
+func TestPostgresBusyResumeReleasesUnjournaledSnapshot(t *testing.T) {
+	db, closeStore := openWakeTestStore(t)
+	t.Cleanup(closeStore)
+	from, to := "shared-a", "shared-b"
+	seedSharedGateways(t, db, from, to)
+	a := newMoveBetween(t, db, 1, from, to)
+	target := isolatedPod("dst", "10.0.0.2")
+	var snapshots []string
+	var released string
+	a.client.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/resume/"+from || req.URL.Path == "/schedules/"+from {
+			var body map[string]any
+			copy, err := req.GetBody()
+			a.check(err)
+			defer copy.Close()
+			a.check(json.NewDecoder(copy).Decode(&body))
+			if body["migrationId"] != "mig-"+a.id || body["slug"] != a.slug {
+				t.Fatal("unexpected source scope", body)
+			}
+			if body["op"] == "snapshot" {
+				snapshots = append(snapshots, fmt.Sprint(body["schedulerMigrationId"]))
+			} else if req.URL.Path == "/resume/"+from {
+				released, _ = body["releaseScheduleFence"].(string)
+			}
+		}
+		return a.serve(req)
+	})
+	first := a.move("first", target)
+	first.CheckPair = func(context.Context, migration.MoveState) error {
+		if len(snapshots) != 0 {
+			return errStopMove // lost the worker before the snapshot write
+		}
+		return nil
+	}
+	if err := first.Run(t.Context(), a.load()); !errors.Is(err, errStopMove) {
+		t.Fatalf("expected interruption after snapshot: %v", err)
+	}
+	op := a.load()
+	claim, _ := op.SchedulerHandoff["migrationId"].(string)
+	tr, err := db.ScheduleTransfers.Get(t.Context(), a.uid, "mig-"+a.id)
+	a.check(err)
+	if tr != nil || claim == "" || len(snapshots) != 1 || snapshots[0] != claim {
+		t.Fatal("expected a source-only snapshot", snapshots)
+	}
+	a.replying = true
+	restarted := a.move("second", target)
+	a.check(restarted.Run(t.Context(), op))
+	if gw, ok := a.served(); !ok || gw != from || a.load().NextAttemptAt == nil || released != claim {
+		t.Fatalf("busy resume released %q, want %q and serving source", released, claim)
+	}
+	a.replying = false
+	a.clock = a.clock.Add(time.Minute)
+	a.check(restarted.Run(t.Context(), a.load()))
+	if op := a.load(); op.Status != "succeeded" || op.SchedulerHandoff["migrationId"] != claim || len(snapshots) != 2 || !strings.HasPrefix(snapshots[1], claim+":resume:") || a.sends["restore"] != 1 {
+		t.Fatalf("retry did not move with a fresh snapshot claim: %v %v", snapshots, a.sends)
+	}
+}
