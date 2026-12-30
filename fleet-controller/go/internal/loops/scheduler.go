@@ -18,22 +18,33 @@ type BackgroundLoopSpec struct {
 	Tick     func(ctx context.Context) error
 }
 
+const repeatedTickErrorLogInterval = 5 * time.Minute
+
+type loopErrorLogState struct {
+	lastErr      string
+	lastLoggedAt time.Time
+	suppressed   int
+}
+
 type BackgroundLoopRunner struct {
 	Logger *servicelogger.Logger
 
-	mu       sync.Mutex
-	loops    []BackgroundLoopSpec
-	running  map[string]*atomic.Bool
-	triggers map[string]chan struct{}
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	loops       []BackgroundLoopSpec
+	running     map[string]*atomic.Bool
+	triggers    map[string]chan struct{}
+	errLogMu    sync.Mutex
+	errLogState map[string]loopErrorLogState
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 func NewBackgroundLoopRunner(logger *servicelogger.Logger) *BackgroundLoopRunner {
 	return &BackgroundLoopRunner{
-		Logger:   logger,
-		running:  map[string]*atomic.Bool{},
-		triggers: map[string]chan struct{}{},
+		Logger:      logger,
+		running:     map[string]*atomic.Bool{},
+		triggers:    map[string]chan struct{}{},
+		errLogState: map[string]loopErrorLogState{},
 	}
 }
 
@@ -97,17 +108,54 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 		}()
 		tickErr = target.Tick(ctx)
 	}()
-	if tickErr != nil && r.Logger != nil {
+	if tickErr == nil {
+		r.resetErrorLogState(name)
+		return true, nil
+	}
+	if r.Logger != nil {
 		fields := servicelogger.Fields{"loop": name, "error": tickErr.Error()}
 		switch {
 		case ctx.Err() != nil && (errors.Is(tickErr, context.Canceled) || errors.Is(tickErr, context.DeadlineExceeded)):
 		case IsRetrying(tickErr):
+			r.resetErrorLogState(name)
 			r.Logger.Warn("background loop tick will retry", fields)
 		default:
-			r.Logger.Error("background loop tick failed", fields)
+			if shouldLog, suppressed := r.recordTerminalError(name, tickErr.Error(), time.Now()); shouldLog {
+				if suppressed > 0 {
+					fields["suppressedRepeats"] = suppressed
+				}
+				r.Logger.Error("background loop tick failed", fields)
+			}
 		}
 	}
 	return true, tickErr
+}
+
+func (r *BackgroundLoopRunner) resetErrorLogState(name string) {
+	r.errLogMu.Lock()
+	delete(r.errLogState, name)
+	r.errLogMu.Unlock()
+}
+
+func (r *BackgroundLoopRunner) recordTerminalError(name, errMsg string, now time.Time) (shouldLog bool, suppressed int) {
+	r.errLogMu.Lock()
+	defer r.errLogMu.Unlock()
+	if r.errLogState == nil {
+		r.errLogState = map[string]loopErrorLogState{}
+	}
+	st, ok := r.errLogState[name]
+	if !ok || st.lastErr != errMsg {
+		r.errLogState[name] = loopErrorLogState{lastErr: errMsg, lastLoggedAt: now}
+		return true, 0
+	}
+	if now.Sub(st.lastLoggedAt) < repeatedTickErrorLogInterval {
+		st.suppressed++
+		r.errLogState[name] = st
+		return false, 0
+	}
+	suppressed = st.suppressed
+	r.errLogState[name] = loopErrorLogState{lastErr: errMsg, lastLoggedAt: now}
+	return true, suppressed
 }
 
 func (r *BackgroundLoopRunner) Start(parent context.Context) error {

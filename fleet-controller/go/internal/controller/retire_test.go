@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -919,4 +921,50 @@ func TestDeleteRetiredResourcesCustomTurnCapabilitySecretOwnership(t *testing.T)
 			})
 		}
 	})
+}
+
+func TestRetirementFailureLogIncludesErrorAndRetirementVMStage(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	logger := servicelogger.New("glm-controller", servicelogger.WithWriters(&stdout, &stderr), servicelogger.WithLevel(servicelogger.LevelInfo))
+	emit := controllerLog(logger)
+
+	d := &deploymentReconciler{emit: emit}
+	ownerUID := "u-owner"
+	vmRuntime := "gce-vm"
+	r := retirement{
+		root: &platformstate.GatewayRoot{GatewayID: "gw-retire", OwnerUID: &ownerUID},
+		rt:   &platformstate.FleetRegistryRecord{GatewayID: "gw-retire", Runtime: &vmRuntime, VM: map[string]any{"instanceName": "vm-1"}},
+	}
+	stage := "authority"
+	_, err := d.verifyRetirementVM(t.Context(), r, &stage)
+	if err == nil {
+		t.Fatal("expected verifyRetirementVM to fail for unverified parked guest")
+	}
+	if stage != "retirement-vm" {
+		t.Fatalf("stage = %q, want %q", stage, "retirement-vm")
+	}
+
+	op := platformstate.OperationRecord{
+		ID:    "op-retire-1",
+		Input: map[string]any{"gatewayId": "gw-retire"},
+	}
+	emitRetirementFailed(d.emit, op, stage, err)
+
+	if stdout.Len() != 0 {
+		t.Fatalf("expected ERROR log on stderr only, got stdout=%q", stdout.String())
+	}
+	var row map[string]any
+	if uerr := json.Unmarshal(stderr.Bytes(), &row); uerr != nil {
+		t.Fatalf("unmarshal retirement_failed log: %v (raw=%q)", uerr, stderr.String())
+	}
+	if row["schema"] != "octogee.retirement.v1" ||
+		row["recordType"] != "retirement_failed" ||
+		row["severity"] != "ERROR" ||
+		row["stage"] != "retirement-vm" ||
+		row["message"] != "[retire-gateway] retirement-vm failed" ||
+		row["gatewayId"] != "gw-retire" ||
+		row["operationId"] != "op-retire-1" ||
+		row["error"] != err.Error() {
+		t.Fatalf("unexpected retirement_failed log row: %+v", row)
+	}
 }

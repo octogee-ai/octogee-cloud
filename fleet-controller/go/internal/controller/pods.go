@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"sort"
 	"strconv"
@@ -34,7 +33,7 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 	out := make([]surge.SurgePod, 0, len(pods))
 	for _, p := range pods {
 		if p.Metadata.UID == "" || p.Metadata.Name == "" || p.Metadata.Labels["gateway-id"] != id || p.Metadata.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
-			return nil, errors.New("waiting for a stable pod set")
+			return nil, convergenceWait("waiting for a stable pod set")
 		}
 		pod := surge.SurgePod{UID: p.Metadata.UID, Name: p.Metadata.Name, PodIP: textField(p.Status, "podIP"), Ready: podConditionReady(p)}
 		containers, _ := p.Spec["containers"].([]any)
@@ -64,7 +63,7 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 			}
 		}
 		if pod.PodIP == "" || !pod.GatewayContainerRunning || surge.ImmutableImage(pod.Image) == "" || surge.ImmutableImage(pod.Image) != surge.ImmutableImage(pod.ObservedGatewayImage) || surge.ImmutableImage(pod.EdgeImage) == "" || surge.ImmutableImage(pod.EdgeImage) != surge.ImmutableImage(pod.ObservedEdgeImage) {
-			return nil, fmt.Errorf("waiting for installed container images on %s", pod.Name)
+			return nil, convergenceWaitf("waiting for installed container images on %s", pod.Name)
 		}
 		out = append(out, pod)
 	}
@@ -148,7 +147,7 @@ func (d *deploymentReconciler) currentSharedTargetPodInNamespace(ctx context.Con
 		}
 	}
 	if dep.Metadata.Generation > 0 && number(dep.Status["observedGeneration"]) < dep.Metadata.Generation {
-		return "", errors.New("waiting for shared deployment observation")
+		return "", convergenceWait("waiting for shared deployment observation")
 	}
 	depRev, err := strconv.ParseInt(dep.Metadata.Annotations["deployment.kubernetes.io/revision"], 10, 64)
 	if err != nil || depRev <= 0 {
@@ -222,7 +221,7 @@ func (d *deploymentReconciler) currentSharedTargetPodInNamespace(ctx context.Con
 		return "", errors.New("ambiguous current revision standby pod")
 	}
 	if currentPodCount != 1 || currentPodUID == "" {
-		return "", errors.New("waiting for current revision standby pod")
+		return "", convergenceWait("waiting for current revision standby pod")
 	}
 	return currentPodUID, nil
 }

@@ -369,3 +369,90 @@ func TestTransferPayloadBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestLogSeverityForRoutinePollsAndBenign404s(t *testing.T) {
+	var nextStatus int
+	respond := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(nextStatus)
+	}
+	mux := http.NewServeMux()
+	for _, route := range []string{
+		"POST /internal/chat-artifacts/claim",
+		"POST /internal/fleet/user-snapshot",
+		"POST /internal/fleet/assigned-users",
+		"POST /internal/fleet/schedule-checkpoint",
+		"POST /internal/fleet/system-config-status",
+		"POST /internal/fleet/vm-runtime",
+		"POST /internal/fleet/uid-for-slug",
+		"POST /internal/fleet/agent-anchors/read",
+		"POST /internal/connectors/access-token",
+		"GET /api/projects/{id}",
+	} {
+		mux.HandleFunc(route, respond)
+	}
+
+	var logBuf bytes.Buffer
+	log := servicelogger.New("api",
+		servicelogger.WithWriter(&logBuf),
+		servicelogger.WithEnvLookup(func(k string) string {
+			if k == "LOG_LEVEL" {
+				return "debug"
+			}
+			return ""
+		}),
+	)
+	h := Wrap(mux, Options{Logger: log, Metrics: NewMetrics()})
+
+	for _, tc := range []struct {
+		name         string
+		method, path string
+		status       int
+		wantSeverity string
+	}{
+		// Routine internal polling endpoints (<400 -> DEBUG; claim only on 204).
+		{"chat artifacts claim 204", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusNoContent, "DEBUG"},
+		{"chat artifacts claim 200 stays INFO", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusOK, "INFO"},
+		{"chat artifacts claim 403 stays WARN", http.MethodPost, "/internal/chat-artifacts/claim", http.StatusForbidden, "WARN"},
+		{"user snapshot 200", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusOK, "DEBUG"},
+		{"assigned users 200", http.MethodPost, "/internal/fleet/assigned-users", http.StatusOK, "DEBUG"},
+		{"schedule checkpoint 204", http.MethodPost, "/internal/fleet/schedule-checkpoint", http.StatusNoContent, "DEBUG"},
+		{"system config status 204", http.MethodPost, "/internal/fleet/system-config-status", http.StatusNoContent, "DEBUG"},
+		{"vm runtime 200", http.MethodPost, "/internal/fleet/vm-runtime", http.StatusOK, "DEBUG"},
+		{"vm runtime 204", http.MethodPost, "/internal/fleet/vm-runtime", http.StatusNoContent, "DEBUG"},
+		{"uid for slug 200", http.MethodPost, "/internal/fleet/uid-for-slug", http.StatusOK, "DEBUG"},
+		{"agent anchors read 200", http.MethodPost, "/internal/fleet/agent-anchors/read", http.StatusOK, "DEBUG"},
+		{"user snapshot 403 stays WARN", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusForbidden, "WARN"},
+		{"user snapshot 500 stays ERROR", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusInternalServerError, "ERROR"},
+		// Unconnected OAuth connector polls (POST /internal/connectors/access-token 404 -> DEBUG).
+		{"connectors access-token 404", http.MethodPost, "/internal/connectors/access-token", http.StatusNotFound, "DEBUG"},
+		{"connectors access-token 200 stays INFO", http.MethodPost, "/internal/connectors/access-token", http.StatusOK, "INFO"},
+		{"connectors access-token 401 stays WARN", http.MethodPost, "/internal/connectors/access-token", http.StatusUnauthorized, "WARN"},
+		{"connectors access-token 403 stays WARN", http.MethodPost, "/internal/connectors/access-token", http.StatusForbidden, "WARN"},
+		{"connectors access-token 500 stays ERROR", http.MethodPost, "/internal/connectors/access-token", http.StatusInternalServerError, "ERROR"},
+		// Unmatched external scanner probes (404 -> DEBUG), while matched external 404s and internal 404s stay WARN.
+		{"scanner probe .env", http.MethodGet, "/api/.env", http.StatusNotFound, "DEBUG"},
+		{"scanner probe .git/config", http.MethodGet, "/api/.git/config", http.StatusNotFound, "DEBUG"},
+		{"scanner probe appsettings.json", http.MethodGet, "/api/appsettings.json", http.StatusNotFound, "DEBUG"},
+		{"scanner probe swagger.json", http.MethodGet, "/api/swagger.json", http.StatusNotFound, "DEBUG"},
+		{"matched external domain 404 stays WARN", http.MethodGet, "/api/projects/missing", http.StatusNotFound, "WARN"},
+		{"unmatched internal 404 stays WARN", http.MethodGet, "/internal/unknown-route", http.StatusNotFound, "WARN"},
+		{"matched internal 404 stays WARN", http.MethodPost, "/internal/fleet/user-snapshot", http.StatusNotFound, "WARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			nextStatus = tc.status
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+				t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+			}
+			if entry["severity"] != tc.wantSeverity {
+				t.Fatalf("%s %s (%d): severity = %v, want %s (entry: %s)", tc.method, tc.path, tc.status, entry["severity"], tc.wantSeverity, logBuf.String())
+			}
+		})
+	}
+}

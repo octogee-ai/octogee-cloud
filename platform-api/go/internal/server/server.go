@@ -511,7 +511,10 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 		_, _ = io.WriteString(w, metrics.RenderPrometheus())
 	})
 	if handler != nil {
-		mux.Handle("/", handler)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			r.Pattern = ""
+			handler.ServeHTTP(w, r)
+		})
 	}
 
 	wrapped := BodyLimitMiddleware(opts.MaxBodyBytes, mux)
@@ -550,11 +553,34 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 				if rec.status >= 500 {
 					writeLog = log.ErrorContext
 				} else if rec.status >= 400 {
-					writeLog = log.WarnContext
+					if rec.status == http.StatusNotFound && isBenignNotFoundRequest(r) {
+						writeLog = log.DebugContext
+					} else {
+						writeLog = log.WarnContext
+					}
 				} else {
 					switch r.URL.Path {
-					case "/health", "/healthz", "/ready", "/readyz", "/api/health", "/metrics", "/internal/fleet/assignment-roster", "/internal/byok/agent-model-token", "/internal/openclaw/activity/agent-identity":
+					case "/health",
+						"/healthz",
+						"/ready",
+						"/readyz",
+						"/api/health",
+						"/metrics",
+						"/internal/fleet/assignment-roster",
+						"/internal/byok/agent-model-token",
+						"/internal/openclaw/activity/agent-identity",
+						"/internal/fleet/user-snapshot",
+						"/internal/fleet/assigned-users",
+						"/internal/fleet/schedule-checkpoint",
+						"/internal/fleet/system-config-status",
+						"/internal/fleet/vm-runtime",
+						"/internal/fleet/uid-for-slug",
+						"/internal/fleet/agent-anchors/read":
 						writeLog = log.DebugContext
+					case "/internal/chat-artifacts/claim":
+						if rec.status == http.StatusNoContent {
+							writeLog = log.DebugContext
+						}
 					}
 				}
 				writeLog(r.Context(), "http request", servicelogger.Fields{
@@ -570,6 +596,17 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 
 		wrapped.ServeHTTP(rec, r)
 	})
+}
+
+func isBenignNotFoundRequest(r *http.Request) bool {
+	if r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token" {
+		return true
+	}
+	if r.Pattern != "" {
+		return false
+	}
+	lower := strings.ToLower(r.URL.Path)
+	return lower != "/internal" && !strings.HasPrefix(lower, "/internal/")
 }
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {

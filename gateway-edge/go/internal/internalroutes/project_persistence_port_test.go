@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
@@ -229,6 +231,55 @@ func TestProjectFlushSavesOnlyEnabledActiveCheckouts(t *testing.T) {
 	}
 	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable || p.savedCount() != 1 {
 		t.Fatalf("a missing enabled project: %d saved=%d", rec.Code, p.savedCount())
+	}
+}
+
+func TestProjectFlushLogsInfoOnlyWhenChangesPersisted(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	p := newPersistenceHarness(t, isolatedBuilderEnv())
+	p.svc.deps.Logger = logging.NewLoggerWithWriters("gateway-edge", logging.LevelInfo, &stdout, &stderr)
+
+	// 0 projects: no-op pass must not emit INFO logs.
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: nil}
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("empty flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs for 0-project flush, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 1 clean project (nothing to commit): no-op pass must not emit INFO logs.
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: []PersistenceProject{siteProject(true)}}
+	}
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("clean flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs for clean no-op flush, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 1 dirty project committed & pushed: must emit concise INFO log.
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: true, Pushed: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("dirty flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr on dirty flush: %q", stderr.String())
+	}
+	var row map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &row); err != nil {
+		t.Fatalf("expected structured INFO log on dirty flush, got %q (%v)", stdout.String(), err)
+	}
+	if row["severity"] != "INFO" || row["slug"] != "builder" || row["projects"] != float64(1) || row["committed"] != float64(1) {
+		t.Fatalf("unexpected dirty flush log row: %+v", row)
 	}
 }
 

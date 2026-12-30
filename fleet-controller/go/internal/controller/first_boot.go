@@ -746,7 +746,7 @@ func (d *deploymentReconciler) reconcileArchivedFirstBootUpgrade(ctx context.Con
 		}
 	}
 	if vm.Status != "RUNNING" {
-		return errors.New("waiting for a running first boot guest")
+		return convergenceWait("waiting for a running first boot guest")
 	}
 	bridge, err := d.bridgeIP(ctx)
 	if err != nil {
@@ -819,7 +819,7 @@ func (d *deploymentReconciler) reconcileArchivedFirstBootUpgrade(ctx context.Con
 		}); err != nil {
 			return err
 		}
-		return errors.New("waiting for first guest boot proof")
+		return convergenceWait("waiting for first guest boot proof")
 	}
 	return d.admitFirstVM(ctx, root, vm)
 }
@@ -900,7 +900,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		if candidate != nil {
 			if number(bundle["renderedAt"]) > number(rt.VMImages["observedAt"]) || !adminapi.HeldRebuildGuest(root, rt, rel.Payload, d.now().UnixMilli()) {
-				return errors.New("waiting for a verified held candidate")
+				return convergenceWait("waiting for a verified held candidate")
 			}
 			return tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision})
 		}
@@ -909,11 +909,11 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if initialBoot && rt.VMInstance["firstOperatorHome"] != nil && rt.VM["provisioningModel"] == "SPOT" {
 			boot := number(rt.VM["startedAt"])
 			if boot <= 0 || number(rt.Heartbeat["startedAt"]) < boot || number(rt.Heartbeat["lastHeartbeatAt"]) < boot {
-				return errors.New("waiting for current first Spot heartbeat")
+				return convergenceWait("waiting for current first Spot heartbeat")
 			}
 		}
 		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), "") {
-			return errors.New("waiting for first guest boot proof")
+			return convergenceWait("waiting for first guest boot proof")
 		}
 		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 			return err

@@ -543,6 +543,33 @@ func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gateway
 	return nil
 }
 
+func emitRetirementFailed(emit func(string), op platformstate.OperationRecord, stage string, err error) {
+	if emit == nil {
+		return
+	}
+	payload := map[string]any{
+		"schema":      "octogee.retirement.v1",
+		"severity":    "ERROR",
+		"recordType":  "retirement_failed",
+		"message":     "[retire-gateway] " + stage + " failed",
+		"gatewayId":   textField(op.Input, "gatewayId"),
+		"stage":       stage,
+		"operationId": op.ID,
+	}
+	if err != nil {
+		payload["error"] = err.Error()
+	}
+	body, _ := json.Marshal(payload)
+	emit(string(body))
+}
+
+func (d *deploymentReconciler) verifyRetirementVM(ctx context.Context, r retirement, stage *string) (map[string]any, error) {
+	if stage != nil {
+		*stage = "retirement-vm"
+	}
+	return d.retirementVM(ctx, r)
+}
+
 func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformstate.OperationRecord) error {
 	now := func() int64 { return d.now().UnixMilli() }
 	stage := "authority"
@@ -550,14 +577,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if d.emit != nil {
-			body, _ := json.Marshal(map[string]any{
-				"schema": "octogee.retirement.v1", "severity": "ERROR", "recordType": "retirement_failed",
-				"message": "[retire-gateway] " + stage + " failed", "gatewayId": textField(op.Input, "gatewayId"),
-				"stage": stage, "operationId": op.ID,
-			})
-			d.emit(string(body))
-		}
+		emitRetirementFailed(d.emit, op, stage, err)
 		return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": err.Error(), "completedAt": now(), "lastProgressAt": now()}, opFence(op))
 	}
 	var r retirement
@@ -594,7 +614,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if err := d.deleteRebuildCandidateVM(ctx, r, authority); err != nil {
 			return finish(err)
 		}
-	} else if _, err := d.retirementVM(ctx, r); err != nil {
+	} else if _, err := d.verifyRetirementVM(ctx, r, &stage); err != nil {
 		return finish(err)
 	}
 	source := *r.root
@@ -685,7 +705,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	var parked map[string]any
 	if !r.rebuildCandidate {
 		var err error
-		parked, err = d.retirementVM(ctx, r)
+		parked, err = d.verifyRetirementVM(ctx, r, &stage)
 		if err != nil {
 			return finish(err)
 		}

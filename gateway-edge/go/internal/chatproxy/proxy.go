@@ -1751,7 +1751,7 @@ func (p *ChatProxy) bridgeOpenClawWS(
 		filtered := map[string]int{}
 		logFiltered := func() {
 			if len(filtered) > 0 {
-				p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS fan-out filtered frames uid=%s window=%dms counts=%s (correct per-user routing, not lost messages)", redeemed.UID, frameDropLogWindow.Milliseconds(), drainFilteredCounts(filtered)))
+				p.cfg.Logger.Debug(fmt.Sprintf("[proxy] OC WS fan-out filtered frames uid=%s window=%dms counts=%s (correct per-user routing, not lost messages)", redeemed.UID, frameDropLogWindow.Milliseconds(), drainFilteredCounts(filtered)))
 			}
 		}
 		defer logFiltered()

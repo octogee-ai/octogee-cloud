@@ -28,7 +28,7 @@ func TestJournalForwardPlanAndEnsure(t *testing.T) {
 		}
 	}
 
-	spec := PlanJournalForward("gw-1", "sha256:agent")
+	spec := PlanJournalForward("gw-1", "sha256:agent", "", "")
 	if spec.Config.Image != "sha256:agent" || !spec.Config.NetworkDisabled {
 		t.Fatalf("unexpected spec config: %+v", spec.Config)
 	}
@@ -37,6 +37,34 @@ func TestJournalForwardPlanAndEnsure(t *testing.T) {
 	}
 	if spec.Config.Labels[GatewayIDLabel] != "gw-1" {
 		t.Fatalf("missing gateway label")
+	}
+	if _, ok := spec.Config.Labels[NamespaceLabel]; ok {
+		t.Fatalf("unexpected namespace label when empty: %v", spec.Config.Labels)
+	}
+	if _, ok := spec.Config.Labels[UserSlugLabel]; ok {
+		t.Fatalf("unexpected builder slug label when empty: %v", spec.Config.Labels)
+	}
+	wantMinimalLabels := strings.Join([]string{GatewayIDLabel, ContainerNameLabel, ContainerRoleLabel}, ",")
+	if got := spec.Config.HostConfig.LogConfig.Config["labels"]; got != wantMinimalLabels {
+		t.Fatalf("minimal gcplogs labels = %q, want %q", got, wantMinimalLabels)
+	}
+
+	labeledSpec := PlanJournalForward("gw-1", "sha256:agent", "octogee-staging", "alice")
+	if labeledSpec.Config.Labels[NamespaceLabel] != "octogee-staging" || labeledSpec.Config.Labels[UserSlugLabel] != "alice" {
+		t.Fatalf("missing namespace/builder labels: %v", labeledSpec.Config.Labels)
+	}
+	wantFullLabels := strings.Join([]string{GatewayIDLabel, NamespaceLabel, ContainerNameLabel, ContainerRoleLabel, UserSlugLabel}, ",")
+	if got := labeledSpec.Config.HostConfig.LogConfig.Config["labels"]; got != wantFullLabels {
+		t.Fatalf("full gcplogs labels = %q, want %q", got, wantFullLabels)
+	}
+	if SpecVersion(labeledSpec) == SpecVersion(spec) {
+		t.Fatal("spec version did not change when namespace/builder labels were added")
+	}
+	if SpecVersion(labeledSpec) == SpecVersion(PlanJournalForward("gw-1", "sha256:agent", "octogee-prod", "alice")) {
+		t.Fatal("spec version did not change when namespace value changed")
+	}
+	if SpecVersion(labeledSpec) == SpecVersion(PlanJournalForward("gw-1", "sha256:agent", "octogee-staging", "bob")) {
+		t.Fatal("spec version did not change when builder slug value changed")
 	}
 	cmd := *spec.Config.Entrypoint
 	if !reflect.DeepEqual(cmd[:6], []string{"/usr/bin/nsenter", "--target", "1", "--mount", "--", "/usr/bin/journalctl"}) {
@@ -100,10 +128,14 @@ func TestJournalForwardPlanAndEnsure(t *testing.T) {
 		t.Fatal("stopped forwarder was not restarted")
 	}
 
-	if err := EnsureJournalForward(context.Background(), docker, PlanJournalForward("gw-1", "sha256:newer"), logs.fn()); err != nil {
+	if err := EnsureJournalForward(context.Background(), docker, PlanJournalForward("gw-1", "sha256:newer", "octogee-staging", "alice"), logs.fn()); err != nil {
 		t.Fatal(err)
 	}
 	if docker.containers[spec.Name].Config["Image"] != "sha256:newer" {
 		t.Fatalf("expected replaced image, got %v", docker.containers[spec.Name].Config["Image"])
+	}
+	gotLabels, _ := docker.containers[spec.Name].Config["Labels"].(map[string]any)
+	if gotLabels[NamespaceLabel] != "octogee-staging" || gotLabels[UserSlugLabel] != "alice" {
+		t.Fatalf("expected replaced container to carry namespace and builder slug labels, got %v", gotLabels)
 	}
 }

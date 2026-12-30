@@ -1,15 +1,20 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
-	"strings"
-	"testing"
 )
 
 func TestHeartbeatTargetsVmAndCluster(t *testing.T) {
@@ -300,5 +305,67 @@ func TestReconcilePodResumesParkedIsolatedGatewayAcrossAmbientChartDrift(t *test
 	}
 	if len(runner.writes) != 0 {
 		t.Fatalf("expected no upsert on non-replica intent drift, got %+v", runner.writes)
+	}
+}
+
+func TestRecordGatewayConvergenceErrorLogsTransientWaitsAtDebugAndFailuresAtWarn(t *testing.T) {
+	_, unstablePodErr := observeSurgePods("gw-wait", []kube.K8sObject{{
+		Metadata: kube.ObjectMeta{UID: "u-1", Name: "pod-1", Labels: map[string]string{"gateway-id": "gw-wait"}},
+		Status:   map[string]any{"phase": "Pending"},
+	}})
+	if unstablePodErr == nil || unstablePodErr.Error() != "waiting for a stable pod set" {
+		t.Fatalf("observeSurgePods err = %v, want waiting for a stable pod set", unstablePodErr)
+	}
+
+	waitErrors := []struct {
+		id  string
+		err error
+	}{
+		{"gw-wait-pod", unstablePodErr},
+		{"gw-wait-ready", errMovePodNotReady},
+		{"gw-wait-prelaunch", convergenceWait("waiting for claimed isolated prelaunch")},
+	}
+
+	var infoOut, infoErr bytes.Buffer
+	infoLogger := servicelogger.New("glm-controller", servicelogger.WithWriters(&infoOut, &infoErr), servicelogger.WithLevel(servicelogger.LevelInfo))
+	var failedIDs []string
+	for _, tc := range waitErrors {
+		recordGatewayConvergenceError(infoLogger, &failedIDs, tc.id, "gateway", tc.err)
+	}
+	if infoOut.Len() != 0 || infoErr.Len() != 0 {
+		t.Fatalf("expected transient convergence waits to stay off INFO/WARN, got stdout=%q stderr=%q", infoOut.String(), infoErr.String())
+	}
+
+	recordGatewayConvergenceError(infoLogger, &failedIDs, "gw-broken", "gateway", convergence.ErrMissingReleasePayload)
+	var warnRow map[string]any
+	if err := json.Unmarshal(infoErr.Bytes(), &warnRow); err != nil {
+		t.Fatalf("expected WARN log for real failure, got %q (%v)", infoErr.String(), err)
+	}
+	if warnRow["severity"] != "WARN" || warnRow["message"] != "gateway convergence failed" || warnRow["gatewayId"] != "gw-broken" {
+		t.Fatalf("unexpected WARN row: %+v", warnRow)
+	}
+
+	// Metrics must still track waited gateways so 15m stuck-wait alerts fire.
+	metrics := adminapi.NewMetricsRegistry()
+	metrics.RecordGatewayFailures(failedIDs)
+	rendered := metrics.Render()
+	for _, id := range []string{"gw-wait-pod", "gw-wait-ready", "gw-wait-prelaunch", "gw-broken"} {
+		want := `glm_gateway_reconcile_failed{gateway_id="` + id + `"} 1`
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("metrics missing %s:\n%s", want, rendered)
+		}
+	}
+
+	// At DEBUG level, transient waits emit structured DEBUG logs.
+	var dbgOut, dbgErr bytes.Buffer
+	dbgLogger := servicelogger.New("glm-controller", servicelogger.WithWriters(&dbgOut, &dbgErr), servicelogger.WithLevel(servicelogger.LevelDebug))
+	var dbgIDs []string
+	recordGatewayConvergenceError(dbgLogger, &dbgIDs, "gw-wait-pod", "gateway", unstablePodErr)
+	var dbgRow map[string]any
+	if err := json.Unmarshal(dbgOut.Bytes(), &dbgRow); err != nil {
+		t.Fatalf("expected DEBUG log for transient wait, got %q (%v)", dbgOut.String(), err)
+	}
+	if dbgRow["severity"] != "DEBUG" || dbgRow["gatewayId"] != "gw-wait-pod" || dbgRow["error"] != "waiting for a stable pod set" {
+		t.Fatalf("unexpected DEBUG row: %+v", dbgRow)
 	}
 }

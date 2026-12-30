@@ -72,6 +72,7 @@ func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
 			"channels.mattermost.defaultAccount": absentSentinel, "channels.mattermost.replyToMode": absentSentinel,
 			"agents.defaults.model": absentSentinel, "agents.defaults.subagents.model": absentSentinel,
 			"agents.defaults.typingMode": "instant", "agents.defaults.verboseDefault": "off",
+			"logging.consoleStyle":          "json",
 			"channels.mattermost.streaming": map[string]any{"preview": map[string]any{"toolProgress": true}, "progress": map[string]any{"toolProgress": true}},
 			"meta.migrations": map[string]any{
 				"modelPolicyAllowlist": true, "skillLibraryToolSplit": true, "skillWorkshopPlugin": true, "utilityModelSeparation": true, "webhookListeners": true,

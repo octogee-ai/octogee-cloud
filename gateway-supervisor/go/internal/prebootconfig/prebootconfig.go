@@ -1079,6 +1079,23 @@ func ApplyVerboseDefault(config map[string]any, logFn func(string)) bool {
 	return true
 }
 
+func ApplyConsoleLoggingStylePatch(config map[string]any, logFn func(string)) bool {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	logging := ensureNullishObjectProperty(config, "logging")
+	if logging == nil {
+		logFn("left logging.consoleStyle unset because logging is not an object")
+		return false
+	}
+	if logging["consoleStyle"] == "json" {
+		return false
+	}
+	logging["consoleStyle"] = "json"
+	logFn(`set logging.consoleStyle = "json" (structured single-line JSON console logs)`)
+	return true
+}
+
 func applyWorkspaceIdentityBootstrapPolicy(config map[string]any, lookup func(string) string, logFn func(string)) bool {
 	if lookup == nil {
 		lookup = os.Getenv
@@ -1268,6 +1285,9 @@ func ApplyPreBootPatches(config map[string]any, lookup func(string) string, logF
 		changed = true
 	}
 	if ApplyVerboseDefault(config, logFn) {
+		changed = true
+	}
+	if ApplyConsoleLoggingStylePatch(config, logFn) {
 		changed = true
 	}
 	return changed, nil

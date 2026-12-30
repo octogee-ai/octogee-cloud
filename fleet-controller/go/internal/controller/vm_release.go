@@ -243,7 +243,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		return err
 	}
 	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
-		return errors.New("VM release waiting for an active owned runtime")
+		return convergenceWait("VM release waiting for an active owned runtime")
 	}
 	user, err := d.store.Users.Get(ctx, *root.OwnerUID)
 	if err != nil {
@@ -260,9 +260,9 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		}
 		if !ok {
 			if !eligibleVM(root, rt, vm) {
-				return errors.New("VM release waiting for an active owned runtime")
+				return convergenceWait("VM release waiting for an active owned runtime")
 			}
-			return errors.New("VM release waiting for current lease")
+			return convergenceWait("VM release waiting for current lease")
 		}
 	}
 	validVM := func(live *platformstate.FleetRegistryRecord, obs *compute.VmDescription, ts int64) bool {
@@ -273,7 +273,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 			currentOwnerVMIdentity(root, live, obs) && vmhealth.UnavailableBootSample(live, ts)
 	}
 	if !validVM(rt, vm, now) {
-		return errors.New("VM release waiting for an active owned runtime")
+		return convergenceWait("VM release waiting for an active owned runtime")
 	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {
@@ -313,7 +313,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		ready := !vmhealth.BootRecoveryBlocked(rt) && guestReady(root, rt, rel, bundle, now)
 		if !ready && parkedMig != "" && heldGuest(root, rt, rel, bundle, now, parkedMig) {
 			if d.surge == nil || !net.ParseIP(vm.InternalIP).IsPrivate() {
-				return errors.New("waiting for installed guest release")
+				return convergenceWait("waiting for installed guest release")
 			}
 			img := isolatedReleaseImage(rel.Payload)
 			pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
@@ -322,7 +322,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 				return err
 			}
 			if !validPrelaunch(root, pod, h, parkedMig) {
-				return errors.New("waiting for installed guest release")
+				return convergenceWait("waiting for installed guest release")
 			}
 			held = true
 			ready = true
@@ -341,7 +341,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 					}
 				}
 			}
-			return errors.New("waiting for installed guest release")
+			return convergenceWait("waiting for installed guest release")
 		}
 	}
 	observed, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)

@@ -63,7 +63,7 @@ func (d *deploymentReconciler) admitHeldPod(ctx context.Context, r platformstate
 		return err
 	}
 	if !validPrelaunch(r, pod, h, "") {
-		return errors.New("waiting for claimed isolated prelaunch")
+		return convergenceWait("waiting for claimed isolated prelaunch")
 	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.claim-prelaunch"}, func(tx *platformstate.Store) error {
 		root, err := tx.Gateways.GetRoot(ctx, r.GatewayID)

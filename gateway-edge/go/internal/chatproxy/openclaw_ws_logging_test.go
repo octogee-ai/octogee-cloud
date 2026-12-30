@@ -21,11 +21,11 @@ func (*revisionUnavailableBroker) RedeemOpenClawWS(context.Context, string, stri
 	return RedeemOutcome{Kind: "revision-unavailable", Reason: "rolling"}, nil
 }
 
-func openClawWSLoggingProxy(logs *lockedBuffer, broker RuntimeBroker, upstream func(context.Context, string) (*ws.Conn, bool, error)) *ChatProxy {
+func openClawWSLoggingProxyAtLevel(logs *lockedBuffer, level logging.Level, broker RuntimeBroker, upstream func(context.Context, string) (*ws.Conn, bool, error)) *ChatProxy {
 	return NewChatProxy(ProxyConfig{
 		GatewayID:      "gw-1",
 		MMInternalURL:  "http://mm.internal",
-		Logger:         logging.NewLoggerWithWriters("gateway-edge", logging.LevelInfo, logs, logs),
+		Logger:         logging.NewLoggerWithWriters("gateway-edge", level, logs, logs),
 		RuntimeBroker:  broker,
 		OpenOCUpstream: upstream,
 		Getenv: func(k string) string {
@@ -35,6 +35,10 @@ func openClawWSLoggingProxy(logs *lockedBuffer, broker RuntimeBroker, upstream f
 			return ""
 		},
 	})
+}
+
+func openClawWSLoggingProxy(logs *lockedBuffer, broker RuntimeBroker, upstream func(context.Context, string) (*ws.Conn, bool, error)) *ChatProxy {
+	return openClawWSLoggingProxyAtLevel(logs, logging.LevelInfo, broker, upstream)
 }
 
 func openClawWSUpgradeRequest(path, origin string) *http.Request {
@@ -93,6 +97,11 @@ func startOpenClawWSLoggingEdge(t *testing.T, logs *lockedBuffer) *ws.PipeListen
 
 func startOpenClawWSLoggingEdgeWithUpstream(t *testing.T, logs *lockedBuffer, upstream func(*ws.Conn)) *ws.PipeListener {
 	t.Helper()
+	return startOpenClawWSLoggingEdgeWithUpstreamAtLevel(t, logs, logging.LevelInfo, upstream)
+}
+
+func startOpenClawWSLoggingEdgeWithUpstreamAtLevel(t *testing.T, logs *lockedBuffer, level logging.Level, upstream func(*ws.Conn)) *ws.PipeListener {
+	t.Helper()
 	upLn := ws.NewPipeListener()
 	t.Cleanup(func() { _ = upLn.Close() })
 	upSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +115,7 @@ func startOpenClawWSLoggingEdgeWithUpstream(t *testing.T, logs *lockedBuffer, up
 	go func() { _ = upSrv.Serve(upLn) }()
 	t.Cleanup(func() { _ = upSrv.Close() })
 
-	proxy := openClawWSLoggingProxy(logs, &fakeBroker{redeemed: &RedeemedOpenClawWS{UID: "u-alice", GatewayID: "gw-1", ExpectedAgentID: "octogee-alice-coach"}},
+	proxy := openClawWSLoggingProxyAtLevel(logs, level, &fakeBroker{redeemed: &RedeemedOpenClawWS{UID: "u-alice", GatewayID: "gw-1", ExpectedAgentID: "octogee-alice-coach"}},
 		func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error) {
 			c, _, err := ws.Dial(ctx, "ws://127.0.0.1:18789/", ws.DialOptions{DialContext: upLn.DialContext})
 			return c, false, err
@@ -173,21 +182,57 @@ func TestOpenClawWSBridgeLogsADroppedInboundFrameWithoutItsContent(t *testing.T)
 }
 
 func TestOpenClawWSBridgeLogsFilteredFramesWhenTheConnectionEnds(t *testing.T) {
-	logs := &lockedBuffer{}
-	browserLn := startOpenClawWSLoggingEdgeWithUpstream(t, logs, func(c *ws.Conn) {
+	sendFiltered := func(c *ws.Conn) {
 		_ = c.WriteText(`{"type":"event","event":"agent","payload":{"sessionKey":"agent:octogee-other-coach:main","runId":"r-other"}}`)
 		_ = c.WriteText(`{"type":"event","event":"agent","payload":{"sessionKey":"agent:octogee-other-coach:main","runId":"r-other"}}`)
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	client, _, err := ws.Dial(ctx, "ws://pipe.local"+ocWSTestPath, DialOpts(http.Header{"Origin": []string{"https://app.example.com"}}, browserLn))
-	if err != nil {
-		t.Fatalf("dial openclaw ws: %v", err)
 	}
-	defer client.Close()
 
-	line := logs.waitFor(t, "[proxy] OC WS fan-out filtered frames uid=u-alice window=60000ms counts=")
-	if !strings.Contains(line, `"INFO"`) || !strings.Contains(line, "=2 (correct per-user routing, not lost messages)") {
-		t.Fatalf("filtered frame summary: %s", line)
-	}
+	t.Run("debug level emits filtered frame summary", func(t *testing.T) {
+		logs := &lockedBuffer{}
+		browserLn := startOpenClawWSLoggingEdgeWithUpstreamAtLevel(t, logs, logging.LevelDebug, sendFiltered)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, _, err := ws.Dial(ctx, "ws://pipe.local"+ocWSTestPath, DialOpts(http.Header{"Origin": []string{"https://app.example.com"}}, browserLn))
+		if err != nil {
+			t.Fatalf("dial openclaw ws: %v", err)
+		}
+		defer client.Close()
+
+		line := logs.waitFor(t, "[proxy] OC WS fan-out filtered frames uid=u-alice window=60000ms counts=")
+		if !strings.Contains(line, `"DEBUG"`) || !strings.Contains(line, "=2 (correct per-user routing, not lost messages)") {
+			t.Fatalf("filtered frame summary: %s", line)
+		}
+	})
+
+	t.Run("info level suppresses routine filtered frame summary", func(t *testing.T) {
+		logs := &lockedBuffer{}
+		browserLn := startOpenClawWSLoggingEdgeWithUpstreamAtLevel(t, logs, logging.LevelInfo, func(c *ws.Conn) {
+			sendFiltered(c)
+			// Send a frame for Alice's own session to prove the filtered frames above were processed.
+			_ = c.WriteText(`{"type":"event","event":"agent","payload":{"sessionKey":"agent:octogee-alice-coach:main","runId":"r-alice"}}`)
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, _, err := ws.Dial(ctx, "ws://pipe.local"+ocWSTestPath, DialOpts(http.Header{"Origin": []string{"https://app.example.com"}}, browserLn))
+		if err != nil {
+			t.Fatalf("dial openclaw ws: %v", err)
+		}
+		_, data, err := client.ReadMessage()
+		if err != nil {
+			t.Fatalf("read forwarded frame: %v", err)
+		}
+		if !strings.Contains(string(data), "r-alice") {
+			t.Fatalf("unexpected forwarded frame: %s", string(data))
+		}
+		// Trigger a known WARNING log on the bridge, then close so deferred logFiltered runs.
+		if err := client.WriteText(`{"type":"req","id":"1","method":"exec.eval","params":{"code":"sentinel"}}`); err != nil {
+			t.Fatal(err)
+		}
+		_ = logs.waitFor(t, "[proxy] OC WS: dropped inbound frame uid=u-alice reason=")
+		_ = client.Close()
+		time.Sleep(50 * time.Millisecond)
+		if strings.Contains(logs.String(), "[proxy] OC WS fan-out filtered frames") {
+			t.Fatalf("expected filtered frames to stay off INFO, got: %s", logs.String())
+		}
+	})
 }

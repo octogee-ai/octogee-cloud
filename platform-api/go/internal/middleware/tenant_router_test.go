@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -69,6 +71,110 @@ func TestTenantAccessLogScope(t *testing.T) {
 	var rec map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil || rec["category"] != "data-access" || rec["status"] != float64(204) || rec["path"] != "/internal/sample" || strings.Contains(buf.String(), "omitted") {
 		t.Fatalf("unexpected access event %s", buf.String())
+	}
+}
+
+func TestTenantAccessLogExemptsRoutineNoContentPollsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		tenant        *BoundTenant
+		method, path  string
+		body          string
+		handlerStatus int
+		wantLogged    bool
+		wantDecision  string
+		wantStatus    int
+	}{
+		{"artifact claim 204 exempted", platformTenant("artifact-worker"), http.MethodPost, "/internal/chat-artifacts/claim", `{"workerId":"w1"}`, http.StatusNoContent, false, "", http.StatusNoContent},
+		{"schedule checkpoint 204 exempted", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/schedule-checkpoint", `{"gatewayId":"g1"}`, http.StatusNoContent, false, "", http.StatusNoContent},
+		{"system config status 204 exempted", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/system-config-status", `{"gatewayId":"g1"}`, http.StatusNoContent, false, "", http.StatusNoContent},
+		{"vm runtime 204 exempted", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/vm-runtime", `{"gatewayId":"g1"}`, http.StatusNoContent, false, "", http.StatusNoContent},
+		// Negative controls: 200 responses, >=400 errors, denied decisions, credential routes, and arbitrary 204 routes stay audited.
+		{"artifact claim 200 stays audited", platformTenant("artifact-worker"), http.MethodPost, "/internal/chat-artifacts/claim", `{"workerId":"w1"}`, http.StatusOK, true, "admitted", http.StatusOK},
+		{"vm runtime 200 stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/vm-runtime", `{"gatewayId":"g1"}`, http.StatusOK, true, "admitted", http.StatusOK},
+		{"schedule checkpoint 409 stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/schedule-checkpoint", `{"gatewayId":"g1"}`, http.StatusConflict, true, "admitted", http.StatusConflict},
+		{"artifact claim denied stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/chat-artifacts/claim", `{"gatewayId":"g1"}`, http.StatusNoContent, true, "denied", http.StatusForbidden},
+		{"system config status denied stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/fleet/system-config-status", `{"gatewayId":"g2"}`, http.StatusNoContent, true, "denied", http.StatusForbidden},
+		{"agent model token 200 stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodPost, "/internal/byok/agent-model-token", `{"agentId":"octogee-alice-coach"}`, http.StatusOK, true, "admitted", http.StatusOK},
+		{"arbitrary internal 204 stays audited", &BoundTenant{Kind: "gateway", GatewayID: "g1"}, http.MethodGet, "/internal/sample?gatewayId=g1", "", http.StatusNoContent, true, "admitted", http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			onAccess := TenantAccessLogger(servicelogger.New("test", servicelogger.WithWriter(&buf)))
+			h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{OnAccess: onAccess}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.handlerStatus)
+			}))
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			if tc.tenant != nil {
+				req = req.WithContext(WithBoundTenant(req.Context(), *tc.tenant))
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("http status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			logged := strings.TrimSpace(buf.String())
+			if !tc.wantLogged {
+				if logged != "" {
+					t.Fatalf("expected no data-access log, got %s", logged)
+				}
+				return
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(logged), &entry); err != nil {
+				t.Fatalf("expected JSON data-access log, got %q: %v", logged, err)
+			}
+			if entry["category"] != "data-access" || entry["decision"] != tc.wantDecision || entry["status"] != float64(tc.wantStatus) {
+				t.Fatalf("unexpected data-access entry: %v", entry)
+			}
+		})
+	}
+}
+
+func TestTenantBindingPreservesMatchedPatternForRequestLogSeverity(t *testing.T) {
+	store := tenantFixtureStore()
+	store.roots["walter"] = configuredWalterRoot(nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/model-credentials/subscription/auth-state", func(w http.ResponseWriter, _ *http.Request) {
+		server.WriteError(w, http.StatusNotFound, "not_found")
+	})
+	bound := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer: func(_ context.Context, _ string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+			return saReview("octogee-gw-walter", true), nil
+		},
+		Store:     store,
+		Namespace: "octogee",
+	}, mux)
+
+	var logBuf bytes.Buffer
+	log := servicelogger.New("api",
+		servicelogger.WithWriter(&logBuf),
+		servicelogger.WithEnvLookup(func(k string) string {
+			if k == "LOG_LEVEL" {
+				return "debug"
+			}
+			return ""
+		}),
+	)
+	h := server.Wrap(bound, server.Options{Logger: log, Metrics: server.NewMetrics()})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/model-credentials/subscription/auth-state", nil)
+	req.Header.Set(k8sauth.K8sSATokenHeader, makeWellFormedJWT("kubernetes/serviceaccount"))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+		t.Fatalf("invalid log line %q: %v", logBuf.String(), err)
+	}
+	if entry["severity"] != "WARN" {
+		t.Fatalf("matched external 404 with attached tenant logged at %v, want WARN (%s)", entry["severity"], logBuf.String())
 	}
 }
 

@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	errMovePodNotReady     = errors.New("waiting for a unique ready gateway pod")
+	errMovePodNotReady     = convergenceWait("waiting for a unique ready gateway pod")
 	errMoveRosterMounting  = errors.New("shared migration roster not settled")
 	errBuilderAckRecovered = errors.New("builder handoff acknowledgment recovered")
 )

@@ -47,13 +47,24 @@ func journalMatches() []string {
 	return out
 }
 
-func PlanJournalForward(gatewayID, image string) DockerContainerSpec {
+func PlanJournalForward(gatewayID, image, namespace, builderSlug string) DockerContainerSpec {
+	namespace = strings.TrimSpace(namespace)
+	builderSlug = strings.TrimSpace(builderSlug)
 	labels := map[string]string{
 		GatewayIDLabel:     gatewayID,
 		ContainerNameLabel: "journal-forward",
 		ContainerRoleLabel: "host-journal",
 	}
-	labelKeys := []string{GatewayIDLabel, ContainerNameLabel, ContainerRoleLabel}
+	labelKeys := []string{GatewayIDLabel}
+	if namespace != "" {
+		labels[NamespaceLabel] = namespace
+		labelKeys = append(labelKeys, NamespaceLabel)
+	}
+	labelKeys = append(labelKeys, ContainerNameLabel, ContainerRoleLabel)
+	if builderSlug != "" {
+		labels[UserSlugLabel] = builderSlug
+		labelKeys = append(labelKeys, UserSlugLabel)
+	}
 	entrypoint := append([]string{
 		"/usr/bin/nsenter", "--target", "1", "--mount", "--",
 		"/usr/bin/journalctl", "--follow", "--boot", "--lines=all", "--output=short-iso-precise", "--no-pager",

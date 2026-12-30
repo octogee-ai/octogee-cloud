@@ -25,6 +25,9 @@
       "mode": "off"
     }
   },
+  "logging": {
+    "consoleStyle": "json"
+  },
   "auth": {
     "profiles": {
       "anthropic:default": {

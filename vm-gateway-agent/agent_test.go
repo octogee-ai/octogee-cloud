@@ -693,6 +693,40 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 		}
 	})
 
+	t.Run("labels host journal forwarder with namespace and builder slug from rendered bundle", func(t *testing.T) {
+		bundle := bundleFixture()
+		bundle.Namespace = strPtr("octogee-staging")
+		bundle.BuilderIdentity = &RuntimeUserIdentity{OwnerUID: "uid-alice", BuilderSlug: "alice"}
+		var converged atomic.Bool
+		h := newAgentHarness(func() (int, any) {
+			converged.Store(true)
+			return runtimeReplyBody(bundle, nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  converged.Load,
+		})
+		journal := h.docker.containers[JournalForwardContainer]
+		if journal == nil || !journal.Running {
+			t.Fatalf("expected running journal forwarder, got %+v", journal)
+		}
+		labels, _ := journal.Config["Labels"].(map[string]any)
+		if labels[NamespaceLabel] != "octogee-staging" {
+			t.Fatalf("journal forwarder %s = %q, want %q", NamespaceLabel, labels[NamespaceLabel], "octogee-staging")
+		}
+		if labels[UserSlugLabel] != "alice" {
+			t.Fatalf("journal forwarder %s = %q, want %q", UserSlugLabel, labels[UserSlugLabel], "alice")
+		}
+		hostCfg, _ := journal.Config["HostConfig"].(map[string]any)
+		logCfg, _ := hostCfg["LogConfig"].(map[string]any)
+		logOpts, _ := logCfg["Config"].(map[string]any)
+		wantLabels := strings.Join([]string{GatewayIDLabel, NamespaceLabel, ContainerNameLabel, ContainerRoleLabel, UserSlugLabel}, ",")
+		if got, _ := logOpts["labels"].(string); got != wantLabels {
+			t.Fatalf("gcplogs labels = %q, want %q", got, wantLabels)
+		}
+	})
+
 	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
 		clock := newAtomicClock(1_000)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")
