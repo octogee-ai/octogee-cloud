@@ -225,12 +225,16 @@ func ExitStatusFrom(waitErr error) int {
 }
 
 func NewDefaultBootPaths(env map[string]string) BootPaths {
-	homeDir := env["HOME"]
+	homeDir := strings.TrimSpace(env["HOME"])
 	if homeDir == "" {
 		homeDir = "/home/node"
 	}
+	openclawDir := DefaultOpenClawDir
+	if homeDir != "/home/node" {
+		openclawDir = filepath.Join(homeDir, ".openclaw")
+	}
 	return BootPaths{
-		OpenClawDir:             DefaultOpenClawDir,
+		OpenClawDir:             openclawDir,
 		HomeDir:                 homeDir,
 		BundledRunner:           "/octogee/gateway/bundled-entrypoint-runner.sh",
 		SharedAuxiliaryRunner:   "/octogee/gateway/shared-auxiliary-runner.sh",
@@ -362,13 +366,24 @@ func environMap() map[string]string {
 	return out
 }
 
-type osBootSpawn struct{}
-
-func NewDefaultBootSpawn() BootSpawn {
-	return osBootSpawn{}
+type osBootSpawn struct {
+	inProcess map[string]InProcessCommandFunc
 }
 
-func (osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (SpawnRunResult, error) {
+func NewDefaultBootSpawn() BootSpawn {
+	return osBootSpawn{inProcess: defaultInProcessCommands()}
+}
+
+func NewBootSpawnWithInProcess(commands map[string]InProcessCommandFunc) BootSpawn {
+	return osBootSpawn{inProcess: commands}
+}
+
+func (s osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (SpawnRunResult, error) {
+	if stem, subArgs, ok := ExtractBundledEntrypointStem(command, args); ok {
+		if fn, found := s.inProcess[stem]; found && fn != nil {
+			return runInProcess(fn, subArgs, options), nil
+		}
+	}
 	cmd := exec.Command(command, args...)
 	if options.Env != nil {
 		cmd.Env = envToSlice(options.Env)
@@ -442,6 +457,53 @@ func (osBootSpawn) Run(command string, args []string, options SpawnRunOptions) (
 			ctx = context.Background()
 		}
 	}
+}
+
+func runInProcess(fn InProcessCommandFunc, args []string, options SpawnRunOptions) SpawnRunResult {
+	ctx := options.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if options.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, options.Timeout)
+		defer cancel()
+	}
+
+	env := options.Env
+	if env == nil {
+		env = environMap()
+	}
+	var stdoutBuf bytes.Buffer
+	var stdout io.Writer = os.Stdout
+	if options.CaptureStdout {
+		stdout = &stdoutBuf
+	}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- fn(ctx, args, env, stdout)
+	}()
+
+	if options.Timeout > 0 {
+		select {
+		case status := <-done:
+			return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return SpawnRunResult{Status: 124, Stdout: stdoutBuf.String(), TimedOut: true}
+			}
+			select {
+			case status := <-done:
+				return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
+			case <-time.After(100 * time.Millisecond):
+				return SpawnRunResult{Status: 1, Stdout: stdoutBuf.String()}
+			}
+		}
+	}
+
+	status := <-done
+	return SpawnRunResult{Status: status, Stdout: stdoutBuf.String()}
 }
 
 type osBackgroundChild struct {

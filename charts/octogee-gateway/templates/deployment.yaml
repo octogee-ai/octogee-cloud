@@ -62,6 +62,7 @@
 {{- if not $preset -}}
 {{- fail (printf "octogee-gateway: no preset defined for sizingTier=%q (add it under .Values.tiers in values.yaml)" $tier) -}}
 {{- end -}}
+{{- if not .Values.warmPoolManaged }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -685,7 +686,11 @@ spec:
                   - sh
                   - -c
                   - |
-                    remaining={{ add (.Values.preStopFlush.timeoutSeconds | default 10) 2 }}
+                    {{- $edgePreStopTimeout := .Values.preStopFlush.timeoutSeconds | default 10 }}
+                    {{- if and $isolatedClass (eq (int $edgePreStopTimeout) 10) }}
+                    {{- $edgePreStopTimeout = .Values.preStopFlush.isolatedTimeoutSeconds | default 20 }}
+                    {{- end }}
+                    remaining={{ add $edgePreStopTimeout 2 }}
                     while [ ! -f /home/node/.openclaw/prestop-finished ] && [ "$remaining" -gt 0 ]; do
                       sleep 1
                       remaining=$((remaining - 1))
@@ -1061,3 +1066,4 @@ spec:
               - key: policy.yaml
                 path: policy.yaml
         {{- end }}
+{{- end }}

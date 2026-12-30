@@ -69,6 +69,7 @@ type HelmInstance struct {
 	ImageProfile                    string                          `json:"imageProfile,omitempty"`
 	SizingTier                      string                          `json:"sizingTier,omitempty"`
 	Replicas                        *int                            `json:"replicas,omitempty"`
+	WarmPoolManaged                 bool                            `json:"warmPoolManaged,omitempty"`
 }
 
 type SharedInstallationObservation struct {
@@ -109,6 +110,7 @@ type UpsertInstanceOpts struct {
 	RollStrategy                    string
 	WaitForReady                    *bool
 	EphemeralHomeGiB                *int
+	WarmPoolManaged                 bool
 	DeferVMPause                    bool
 	TurnCapabilitySecretName        string
 	OpenShell                       *OpenShellConfig
@@ -614,6 +616,9 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.EphemeralHomeGiB != nil {
 		args = append(args, "--set", fmt.Sprintf("ephemeralHomeGiB=%d", *opts.EphemeralHomeGiB))
 	}
+	if opts.WarmPoolManaged {
+		args = append(args, "--set", "warmPoolManaged=true")
+	}
 	if opts.ServiceAccount != nil {
 		b, _ := json.Marshal(opts.ServiceAccount)
 		args = append(args, "--set-json", "serviceAccount="+string(b))
@@ -788,6 +793,9 @@ func (r *SubprocessRunner) instanceFromConfig(v map[string]any, releaseName stri
 	}
 	if rep, ok := asInt(v["replicas"]); ok && rep >= 0 {
 		inst.Replicas = &rep
+	}
+	if wpm, ok := v["warmPoolManaged"].(bool); ok {
+		inst.WarmPoolManaged = wpm
 	}
 	if sri, ok := v["sharedRuntimeIntent"].(string); ok && deployedRev > 0 && inst.GatewayClass == "shared" &&
 		releaseName == ReleaseNameForGateway(gatewayID) && sharedIntentRe.MatchString(sri) {

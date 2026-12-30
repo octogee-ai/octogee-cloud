@@ -297,6 +297,89 @@ func StartUsageEventTailer(ctx context.Context, opts UsageEventTailerOptions) fu
 	}
 }
 
+type OpenClawBuildInfo struct {
+	Version string
+	Commit  string
+}
+
+func readJSONBuildMetadata(filePath string) (version, commit string) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return "", ""
+	}
+	if v, ok := doc["version"].(string); ok {
+		version = strings.TrimSpace(v)
+	}
+	if version == "" {
+		if v, ok := doc["openclawVersion"].(string); ok {
+			version = strings.TrimSpace(v)
+		}
+	}
+	if c, ok := doc["commit"].(string); ok {
+		commit = strings.TrimSpace(c)
+	}
+	return version, commit
+}
+
+// ReadFastOpenClawBuildInfo resolves OpenClaw version and commit from env vars
+// and on-disk build-info.json / package.json metadata without spawning a subprocess.
+func ReadFastOpenClawBuildInfo(binaryPath string, lookup func(string) string) OpenClawBuildInfo {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	info := OpenClawBuildInfo{
+		Version: strings.TrimSpace(lookup("OPENCLAW_VERSION")),
+		Commit:  strings.TrimSpace(lookup("OPENCLAW_FORK_SHA")),
+	}
+	if info.Version != "" && info.Commit != "" {
+		return info
+	}
+
+	candidates := []string{
+		"/opt/openclaw-aot/runtime/dist/build-info.json",
+		"/opt/openclaw-aot/dist/build-info.json",
+	}
+	if strings.TrimSpace(binaryPath) != "" {
+		resolved := binaryPath
+		if realPath, err := filepath.EvalSymlinks(binaryPath); err == nil && realPath != "" {
+			resolved = realPath
+		}
+		dir := filepath.Dir(resolved)
+		candidates = append(candidates,
+			filepath.Join(dir, "runtime", "dist", "build-info.json"),
+			filepath.Join(dir, "dist", "build-info.json"),
+			filepath.Join(dir, "package.json"),
+		)
+	}
+	candidates = append(candidates,
+		"/usr/local/lib/node_modules/openclaw/dist/build-info.json",
+		"/usr/local/lib/node_modules/openclaw/package.json",
+	)
+
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		if _, dup := seen[candidate]; dup {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		v, c := readJSONBuildMetadata(candidate)
+		if info.Version == "" && v != "" {
+			info.Version = v
+		}
+		if info.Commit == "" && c != "" {
+			info.Commit = c
+		}
+		if info.Version != "" && info.Commit != "" {
+			break
+		}
+	}
+	return info
+}
+
 func ProbeOpenClawVersion(binaryPath string) string {
 	if strings.TrimSpace(binaryPath) == "" {
 		binaryPath = "/usr/local/bin/openclaw"

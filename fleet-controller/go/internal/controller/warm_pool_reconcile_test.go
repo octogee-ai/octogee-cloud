@@ -1,0 +1,269 @@
+package controller
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
+)
+
+type stubControllerWarmDriver struct{}
+
+func (stubControllerWarmDriver) Name() string { return sleepdriver.WarmPoolGCSDriverName }
+func (stubControllerWarmDriver) Freeze(context.Context, sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
+	return sleepdriver.SnapshotRef{Driver: sleepdriver.WarmPoolGCSDriverName}, nil
+}
+func (stubControllerWarmDriver) Restore(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
+	return sleepdriver.WakeResult{CacheTier: "warm"}, nil
+}
+func (stubControllerWarmDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) error {
+	return nil
+}
+
+type captureHelmRunner struct {
+	upserts []helm.UpsertInstanceOpts
+}
+
+func (r *captureHelmRunner) ReadDeployedInstances(context.Context, string) (map[string]helm.HelmInstance, error) {
+	return map[string]helm.HelmInstance{}, nil
+}
+func (r *captureHelmRunner) ReadDeployedInstance(context.Context, string, string) (*helm.HelmInstance, error) {
+	return nil, nil
+}
+func (r *captureHelmRunner) UpsertInstance(_ context.Context, opts helm.UpsertInstanceOpts) error {
+	r.upserts = append(r.upserts, opts)
+	return nil
+}
+func (r *captureHelmRunner) RemoveInstance(context.Context, string, string) error { return nil }
+func (r *captureHelmRunner) ListPendingReleases(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+func (r *captureHelmRunner) RecoverRelease(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (r *captureHelmRunner) ReadSharedInstallation(context.Context, string, string, bool) (*helm.SharedInstallationObservation, error) {
+	return nil, nil
+}
+func (r *captureHelmRunner) MatchesDeployedManifest(context.Context, helm.UpsertInstanceOpts, int) (bool, error) {
+	return true, nil
+}
+
+func TestReconcilePodSetsWarmPoolManagedForIsolatedTierS(t *testing.T) {
+	runner := &captureHelmRunner{}
+	var recordedOpts helm.UpsertInstanceOpts
+	var recordedLive bool
+
+	d := &deploymentReconciler{
+		sleepDriver:      stubControllerWarmDriver{},
+		runner:           runner,
+		namespace:        "octogee",
+		gatewayNamespace: "octogee-gateways",
+		chart:            "/charts/octogee-gateway",
+		chartFP:          "fp-1",
+		env:              map[string]string{},
+		now:              func() time.Time { return time.UnixMilli(1798220000000) },
+		beforeWrite:      func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record: func(_ context.Context, _ platformstate.GatewayRoot, opts helm.UpsertInstanceOpts, live bool) error {
+			recordedOpts = opts
+			recordedLive = live
+			return nil
+		},
+	}
+
+	tierS := "s"
+	root := platformstate.GatewayRoot{
+		GatewayID:      "gw-warm-alice",
+		Revision:       "r1",
+		DesiredRelease: 1,
+		LatestRelease:  1,
+		DesiredStatus:  "running",
+		GatewayClass:   "isolated",
+		ImageProfile:   "isolated",
+		SizingTier:     &tierS,
+	}
+	const validTag = "abcdef1234"
+	payload := map[string]any{
+		"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		"imageTag":        validTag,
+		"profileImages": map[string]any{
+			"isolated": map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+				"imageTag":        validTag,
+			},
+		},
+		"gatewayEdgeImage": map[string]any{
+			"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+			"imageTag":        validTag,
+		},
+	}
+	rel := &platformstate.GatewayRelease{
+		GatewayID:   "gw-warm-alice",
+		Release:     1,
+		Payload:     payload,
+		PayloadHash: helm.CanonicalFingerprint(payload),
+	}
+
+	if err := d.reconcilePod(context.Background(), root, rel, nil, nil, false); err != nil {
+		t.Fatalf("reconcilePod(upsert): %v", err)
+	}
+	if len(runner.upserts) != 1 || !runner.upserts[0].WarmPoolManaged {
+		t.Fatalf("expected WarmPoolManaged=true on UpsertInstance, got %+v", runner.upserts)
+	}
+	if !recordedOpts.WarmPoolManaged || recordedLive {
+		t.Fatalf("unexpected record call: warmPoolManaged=%v live=%v", recordedOpts.WarmPoolManaged, recordedLive)
+	}
+
+	// Once Helm has applied Services/NetworkPolicy and the bare claimed warm pod is Ready,
+	// reconcilePod marks the gateway live without requiring a Deployment.
+	replicas := 1
+	current := &helm.HelmInstance{
+		Enabled:                     true,
+		GatewayID:                   "gw-warm-alice",
+		Namespace:                   "octogee-gateways",
+		Image:                       helm.ImageSpec{Repository: "us-docker.pkg.dev/proj/repo/octogee-gateway", Tag: validTag},
+		GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: "us-docker.pkg.dev/proj/repo/gateway-edge", ImageTag: validTag},
+		Replicas:                    &replicas,
+		ChartFingerprint:            "fp-1",
+		DeploymentIntentFingerprint: runner.upserts[0].DeploymentIntentFingerprint,
+		WarmPoolManaged:             true,
+	}
+	if err := d.reconcilePod(context.Background(), root, rel, current, nil, true); err != nil {
+		t.Fatalf("reconcilePod(mark-live): %v", err)
+	}
+	if !recordedLive {
+		t.Fatal("expected warmPoolManaged root with ready claimed pod to be marked live")
+	}
+
+	// Non-"s" isolated tier must NOT be warmPoolManaged.
+	tierM := "m"
+	root.SizingTier = &tierM
+	if d.isWarmPoolManaged(root) {
+		t.Fatal("tier m isolated gateway must not be warmPoolManaged")
+	}
+}
+
+func TestObserveWriterTracksClaimedWarmPodAndSkipsDuringSleep(t *testing.T) {
+	a := &platformstate.IsolatedGatewayAllocation{
+		Kind:         "disposable-builder",
+		Generation:   3,
+		LeaseID:      "lease",
+		ClaimedByUID: "owner",
+	}
+	w := map[string]any{"podName": "octogee-warm-slot07", "podUid": "pod-uid-7"}
+	root := platformstate.GatewayRoot{
+		GatewayID:       "gw",
+		Revision:        "r1",
+		CreatedAt:       1000,
+		GatewayClass:    "isolated",
+		DesiredStatus:   "running",
+		OwnerUID:        new("owner"),
+		Allocation:      a,
+		EphemeralWriter: w,
+	}
+
+	// Running claimed warm pod skips API check when node is already bound.
+	w["node"] = map[string]any{"providerId": writerProviderID, "instanceId": "123"}
+	pods := []kube.K8sObject{{
+		Metadata: kube.ObjectMeta{UID: "pod-uid-7", Name: "octogee-warm-slot07"},
+		Status:   map[string]any{"phase": "Running"},
+	}}
+	called := false
+	obs := &warmWriterStub{onObserve: func() { called = true }}
+	changed, err := observeWriter(context.Background(), root, pods, 5000, "writer-fixture", obs, nil, nil)
+	if err != nil || changed || called {
+		t.Fatalf("expected running warm pod to skip API observe: changed=%v err=%v called=%v", changed, err, called)
+	}
+
+	// Sleeping warm pod must never be marked excluded when deleted during Freeze.
+	changed, err = observeWriter(context.Background(), root, nil, 5000, "writer-fixture", obs, nil, nil, platformstate.SleepStateSleeping)
+	if err != nil || changed || called {
+		t.Fatalf("expected sleeping warm pod to skip observeWriter: changed=%v err=%v called=%v", changed, err, called)
+	}
+
+	// Terminal claimed warm pod (Spot preemption) gets marked excluded even when EphemeralHomeGiB is nil.
+	delete(w, "node")
+	obs.result = kube.WriterObservation{Terminal: true}
+	var patched map[string]any
+	roots := &warmWriterRootStub{onPatch: func(p map[string]any) { patched = p }}
+	changed, err = observeWriter(context.Background(), root, nil, 5000, "writer-fixture", obs, nil, roots, platformstate.SleepStateAwake)
+	if err != nil || !changed || !called {
+		t.Fatalf("expected terminal warm pod to be excluded: changed=%v err=%v called=%v", changed, err, called)
+	}
+	nextW, _ := patched["ephemeralWriter"].(map[string]any)
+	if nextW["exclusion"] == nil {
+		t.Fatalf("expected exclusion recorded on terminal warm pod: %+v", patched)
+	}
+}
+
+type warmWriterStub struct {
+	onObserve func()
+	result    kube.WriterObservation
+}
+
+func (s *warmWriterStub) ObserveWriter(_ context.Context, _, _, _ string, _, _ int64, _ bool) (kube.WriterObservation, error) {
+	if s.onObserve != nil {
+		s.onObserve()
+	}
+	return s.result, nil
+}
+
+type warmWriterRootStub struct {
+	onPatch func(map[string]any)
+}
+
+func (s *warmWriterRootStub) PatchRoot(_ context.Context, _ string, patch map[string]any, _ *platformstate.GatewayRootFence) error {
+	if s.onPatch != nil {
+		s.onPatch(patch)
+	}
+	return nil
+}
+
+func TestResolveCurrentWarmPoolImages(t *testing.T) {
+	artifact := map[string]any{
+		"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		"imageTag":        "sha-shared",
+		"profileImages": map[string]any{
+			"isolated": map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+				"imageTag":        "sha-iso-123",
+			},
+		},
+		"gatewayEdgeImage": map[string]any{
+			"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+			"imageTag":        "sha-edge-123",
+		},
+	}
+	gw, edge, err := resolveCurrentWarmPoolImages(context.Background(), nil, artifact)
+	if err != nil {
+		t.Fatalf("resolveCurrentWarmPoolImages: %v", err)
+	}
+	if gw != "us-docker.pkg.dev/proj/repo/octogee-gateway:sha-iso-123" || edge != "us-docker.pkg.dev/proj/repo/gateway-edge:sha-edge-123" {
+		t.Fatalf("unexpected resolved images: gw=%q edge=%q", gw, edge)
+	}
+
+	digestArtifact := map[string]any{
+		"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		"imageTag":        "sha256:1111",
+		"profileImages": map[string]any{
+			"isolated": map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+				"imageTag":        "sha256:2222",
+			},
+		},
+		"gatewayEdgeImage": map[string]any{
+			"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+			"imageTag":        "sha256:3333",
+		},
+	}
+	gwDigest, edgeDigest, err := resolveCurrentWarmPoolImages(context.Background(), nil, digestArtifact)
+	if err != nil {
+		t.Fatalf("resolveCurrentWarmPoolImages(digest): %v", err)
+	}
+	if gwDigest != "us-docker.pkg.dev/proj/repo/octogee-gateway@sha256:2222" || edgeDigest != "us-docker.pkg.dev/proj/repo/gateway-edge@sha256:3333" {
+		t.Fatalf("unexpected digest resolved images: gw=%q edge=%q", gwDigest, edgeDigest)
+	}
+}

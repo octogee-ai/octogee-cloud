@@ -24,6 +24,7 @@ const (
 	SleepDriverK8sCheckpoint  = "k8s-checkpoint"
 	SleepDriverKataCLH        = "kata-clh"
 	SleepDriverGCESuspend     = "gce-suspend"
+	SleepDriverWarmPoolGCS    = "warm-pool-gcs"
 
 	// TransitionOwnerCleanupScaleDown marks a waking row created solely to
 	// scale down a stale compensating restore or rollback and revert back to

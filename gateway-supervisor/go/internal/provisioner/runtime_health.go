@@ -117,10 +117,65 @@ func ProbeOpenClawHealth(ctx context.Context, client *http.Client, healthURL str
 }
 
 type RuntimeHealthOptions struct {
-	OpenClawDir  string
-	LookupEnv    func(string) string
-	ProbeHealthy func(context.Context) bool
-	Now          func() time.Time
+	OpenClawDir       string
+	LookupEnv         func(string) string
+	ProbeHealthy      func(context.Context) bool
+	OpenClawVersionFn func() string
+	Now               func() time.Time
+}
+
+// PublishInitialRuntimeStatus immediately writes an initial system_config.status.json
+// using fast on-disk build-info metadata so gateway-edge CapabilityHeartbeat never
+// stalls waiting for a 5s ticker or synchronous openclaw --version subprocess.
+func PublishInitialRuntimeStatus(openclawDir, binaryPath string, lookup func(string) string, nowFn func() time.Time) (string, bool) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	info := ReadFastOpenClawBuildInfo(binaryPath, lookup)
+	version := info.Version
+	needsAsyncProbe := false
+	if version == "" {
+		version = "unknown"
+		needsAsyncProbe = true
+	}
+	commit := info.Commit
+	if commit == "" {
+		commit = "unknown"
+	}
+	current := sysconfig.ReadFullStatus(openclawDir)
+	patch := map[string]any{
+		"openclawVersion": version,
+		"openclawForkSha": commit,
+	}
+	if state, ok := current["state"]; ok && state != nil {
+		patch["state"] = state
+	}
+	_, _ = sysconfig.UpdateStatus(openclawDir, patch, nowFn)
+	return version, needsAsyncProbe
+}
+
+// StartAsyncOpenClawVersionProbe resolves openclaw --version in the background
+// and updates system_config.status.json when a concrete version is discovered.
+func StartAsyncOpenClawVersionProbe(ctx context.Context, openclawDir, binaryPath string, probeFn func(string) string, onUpdated func(string)) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if probeFn == nil {
+		probeFn = ProbeOpenClawVersion
+	}
+	probed := strings.TrimSpace(probeFn(binaryPath))
+	if probed == "" || probed == "unknown" {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	_, _ = sysconfig.UpdateStatus(openclawDir, map[string]any{
+		"openclawVersion": probed,
+	}, time.Now)
+	if onUpdated != nil {
+		onUpdated(probed)
+	}
 }
 
 func RefreshSystemConfigRuntimeHealth(ctx context.Context, opts RuntimeHealthOptions) (map[string]any, error) {
@@ -157,6 +212,9 @@ func RefreshSystemConfigRuntimeHealth(ctx context.Context, opts RuntimeHealthOpt
 		runtimeReady = false
 	}
 	ocVer := strings.TrimSpace(lookup("OPENCLAW_VERSION"))
+	if ocVer == "" && opts.OpenClawVersionFn != nil {
+		ocVer = strings.TrimSpace(opts.OpenClawVersionFn())
+	}
 	if ocVer == "" {
 		ocVer = "unknown"
 	}

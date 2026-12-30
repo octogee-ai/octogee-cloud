@@ -1,9 +1,12 @@
 package gatewayboot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 func RunGatewayBoot(deps *BootDeps) (int, error) {
@@ -125,8 +128,24 @@ func RunGatewayBoot(deps *BootDeps) (int, error) {
 	return AwaitLifecycleExit(deps, supervisor, validated.GatewayClass), nil
 }
 
-func Run(_ []string) int {
-	code, err := RunGatewayBoot(NewDefaultBootDeps())
+func Run(args []string) int {
+	deps := NewDefaultBootDeps()
+	if IsWarmStandbyRequested(args, deps.Env) {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		claimedEnv, claimed, err := RunStandbyClaim(ctx, deps, StandbyClaimOptions{})
+		stop()
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[entrypoint] FATAL: %s\n", err.Error())
+			return 1
+		}
+		if !claimed {
+			return 0
+		}
+		applyClaimedEnvToProcess(claimedEnv)
+		deps.Env = claimedEnv
+		deps.Paths = NewDefaultBootPaths(claimedEnv)
+	}
+	code, err := RunGatewayBoot(deps)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "[entrypoint] FATAL: %s\n", err.Error())
 		return 1
