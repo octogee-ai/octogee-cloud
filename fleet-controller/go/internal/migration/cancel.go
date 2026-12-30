@@ -131,7 +131,8 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	default:
 		return finalCopyStarted()
 	}
-	plan, err = plan.checkTransfers(ctx, tx, in.MigrationID)
+	in.ClaimStartedAt = *op.StartedAt
+	plan, err = plan.checkTransfers(ctx, tx, in)
 	if err != nil {
 		return plan, err
 	}
@@ -157,11 +158,23 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	return plan, nil
 }
 
+// Task keys normalize punctuation. Check every returned row against the
+// original claim before authorizing cancellation or discarding any import.
+func (in HandoffRequest) rollbackTasks(ctx context.Context, tx *platformstate.Store) (map[string]*platformstate.MigrationTransferTask, error) {
+	tasks, err := tx.MigrationTasks.GetModes(ctx, in.MigrationID, in.transferModes())
+	for _, task := range tasks {
+		if !in.matchesTransfer(task) {
+			return nil, &CancelRefusal{Code: "move-not-cancellable", Reason: "the copy does not belong to this move claim"}
+		}
+	}
+	return tasks, err
+}
+
 // Task claims can change without bumping the operation revision. Apply
 // repeats the same check under the write transaction and pins the attempt.
-func (plan CancelPlan) checkTransfers(ctx context.Context, tx *platformstate.Store, migrationID string) (CancelPlan, error) {
+func (plan CancelPlan) checkTransfers(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CancelPlan, error) {
 	plan.FinalAttemptID = ""
-	tasks, err := tx.MigrationTasks.GetModes(ctx, migrationID, []string{"keys", "pre", "final"})
+	tasks, err := in.rollbackTasks(ctx, tx)
 	if err != nil {
 		return plan, err
 	}
@@ -174,7 +187,7 @@ func (plan CancelPlan) checkTransfers(ctx context.Context, tx *platformstate.Sto
 		if !plan.FinalUncommitted {
 			return finalCopyStarted()
 		}
-		if task.Status != "failed" || task.Error == nil {
+		if task.Status != "failed" {
 			return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
 		}
 		plan.FinalAttemptID = task.AttemptID
@@ -196,8 +209,12 @@ func ApplyCancel(ctx context.Context, tx *platformstate.Store, op platformstate.
 		if err == nil && u != nil && u.Fences.Migration["operationId"] == op.ID {
 			err = tx.Users.SetFence(ctx, uid, "migration", platformstate.Clear, u.Fences.Migration)
 		}
+	} else if op.StartedAt == nil {
+		return changed
 	} else {
-		current, checkErr := plan.checkTransfers(ctx, tx, "mig-"+op.ID)
+		in := moveRequest(&op)
+		in.ClaimStartedAt = *op.StartedAt
+		current, checkErr := plan.checkTransfers(ctx, tx, in)
 		var refused *CancelRefusal
 		if errors.As(checkErr, &refused) || current.FinalAttemptID != plan.FinalAttemptID && checkErr == nil {
 			return changed

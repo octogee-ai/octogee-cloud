@@ -918,9 +918,6 @@ func (d *deploymentReconciler) recoverReleasedBuilder(ctx context.Context, s mig
 			return unavailable
 		}
 	}
-	if task.Status == "running" && value(task.LeaseOwner) == "" {
-		return errors.New("builder handoff recovery scope changed")
-	}
 	return d.recordBuilderReceipt(ctx, *task, at.Pod, s, 15*time.Second)
 }
 
@@ -958,7 +955,7 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 			return err
 		}
 		// Every claim and status change assigns a fresh task revision.
-		if liveTask == nil || liveTask.Revision != task.Revision || liveTask.Status != "failed" && value(liveTask.LeaseOwner) == "" {
+		if liveTask == nil || liveTask.Revision != task.Revision {
 			return errors.New("builder transfer claim changed")
 		}
 		if liveTask.Status == "failed" {

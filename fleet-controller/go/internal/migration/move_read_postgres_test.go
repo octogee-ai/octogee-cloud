@@ -97,10 +97,7 @@ func (f *sharedCutoverFixture) readMoveBuild(t *testing.T, stage string) sharedC
 		f.readMoveQueuedRetry(t, m)
 		return m
 	}
-	auth, err := ReadSourceAuthority(ctx, db, from)
-	sharedCutoverCheck(t, err)
-	m.in.Anchors, err = auth.Anchors()
-	sharedCutoverCheck(t, err)
+	m.in.Anchors = fixtureAnchors(uid, slug, store)
 	m.in.ClaimStartedAt = 101
 	h := map[string]any{"migrationId": m.in.MigrationID + ":scheduler:1:claim:101", "uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": to, "scheduleTransfer": true}
 	output := map[string]any{"sharedMoveVersion": "1", "identity": "fixture-identity", "targetEndpoint": map[string]any{"name": "target-pod", "uid": "target-pod-uid"}, "sourcePodUid": "source-pod-uid"}

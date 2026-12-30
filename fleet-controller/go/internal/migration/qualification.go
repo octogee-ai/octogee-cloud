@@ -156,12 +156,12 @@ func QualifyLegacySharedRecovery(ctx context.Context) error {
 	user := platformstate.PlatformUserRecord{UID: uid, Slug: &slug, OpenClaw: platformstate.UserOpenClawState{Status: "complete"}, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: source}}
 	a := platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: slug, Epoch: epoch, State: "serving"}
 	store := platformstate.AgentStoreRecord{Kind: "agent", StoreID: "12345678-1234-1234-1234-123456789012", Schema: "legacy_fixture", AgentID: agent, GatewayID: &source, AssignmentEpoch: &stale}
-	auth := SourceAuthority{Root: root, Assignments: []platformstate.GatewayAssignment{a}, Users: map[string]platformstate.PlatformUserRecord{uid: user}, Stores: map[string][]platformstate.AgentStoreRecord{uid: {store}}, Projects: map[string][]platformstate.WorkspaceProject{uid: nil}}
+	auth := SourceAuthority{Root: root, Assignment: a, User: user, Stores: []platformstate.AgentStoreRecord{store}, Projects: []platformstate.WorkspaceProject{}}
 	if _, err := auth.Anchors(); err == nil {
 		return errors.New("stale anchor admitted")
 	}
 	store.AssignmentEpoch = &epoch
-	auth.Stores[uid][0] = store
+	auth.Stores[0] = store
 	anchors, err := auth.Anchors()
 	if err != nil {
 		return err

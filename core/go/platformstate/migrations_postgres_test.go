@@ -479,3 +479,36 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresTransferLeaseAndReceipt(t *testing.T) {
+	db := newMigrationDB(t)
+	db.through(44)
+	db.exec(`INSERT INTO $schema.migration_transfer_tasks
+ (id, kind, migration_id, slug, mode, source_gateway_id, target_gateway_id, status, attempt, attempt_id, created_at, updated_at, started_at, completed_at)
+ SELECT 'move-'||i||'__keys', 'gateway-rsync-transfer', 'move-'||i, 'alice', 'keys',
+        'shared-a', 'shared-b', 'succeeded', 1, 'copy', 10, 20, 10, 20 FROM generate_series(1, 2000) i`)
+	const update = "UPDATE $schema.migration_transfer_tasks SET "
+	const one = " WHERE migration_id = 'move-1'"
+	db.exec(update + "completed_at = 9" + one)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade accepted a receipt predating its claim: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "44")
+	db.want("SELECT completed_at::text FROM $schema.migration_transfer_tasks"+one, "9")
+	db.exec(update + "completed_at = 20" + one)
+	db.through(0)
+	for _, bad := range []string{
+		"attempt_id = ''", "completed_at = NULL", "completed_at = 9", "error = 'failed'",
+		"status = 'failed'", "lease_owner = 'stale'", "lease_expires_at = 1",
+		"lease_pod_name = 'stale', lease_pod_uid = 'other'", "lease_restart_count = 0",
+		"status = 'running', completed_at = NULL",
+		"status = 'running', completed_at = NULL, lease_owner = ''",
+		"status = 'running', lease_owner = 'owner'",
+		"status = 'running', completed_at = NULL, lease_owner = 'owner', error = 'failed'",
+	} {
+		db.refuses("23514", update+bad+one)
+	}
+	db.exec(update + "status = 'running', lease_owner = 'owner', completed_at = NULL" + one)
+	db.exec(update + "status = 'failed', lease_owner = NULL, completed_at = 10, error = 'lost reply'" + one)
+	db.want("SELECT count(*)::text FROM $schema.migration_transfer_tasks WHERE status = 'succeeded'", "1999")
+}

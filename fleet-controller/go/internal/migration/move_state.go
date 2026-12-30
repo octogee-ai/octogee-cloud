@@ -116,7 +116,7 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 	}
 	state.Assignment = rows[0]
 	if state.QueuedRetry {
-		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !queuedBeforeTransport(*op, *user, rows[0]) {
+		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !sharedHandoffScope(*op) || !queuedBeforeTransport(*op, *user, rows[0]) {
 			return state, errMoveScope
 		}
 		user.Fences.Migration = nil
@@ -250,8 +250,8 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 	if err != nil {
 		return state, err
 	}
-	auth := SourceAuthority{Root: owner, Assignments: []platformstate.GatewayAssignment{a}, Users: map[string]platformstate.PlatformUserRecord{req.UID: *user}, Projects: map[string][]platformstate.WorkspaceProject{req.UID: projects}, Stores: map[string][]platformstate.AgentStoreRecord{req.UID: stores}}
-	anchors, err := auth.assignmentAnchors(src.Allocation != nil)
+	auth := SourceAuthority{Root: owner, Assignment: a, User: *user, Projects: projects, Stores: stores}
+	anchors, err := auth.assignmentAnchors()
 	if err != nil {
 		return state, err
 	}

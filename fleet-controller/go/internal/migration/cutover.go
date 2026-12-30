@@ -249,8 +249,8 @@ func (in HandoffRequest) matchesTransfer(task *platformstate.MigrationTransferTa
 }
 
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest) bool {
-	return in.matchesTransfer(task) && task.Status == "succeeded" &&
-		task.CompletedAt != nil && *task.CompletedAt >= task.StartedAt && task.Error == nil
+	// PostgreSQL binds terminal rsync status to the completion, error and lease fields.
+	return in.matchesTransfer(task) && task.Status == "succeeded"
 }
 
 // A drain needs the completed prefix. Cutover additionally needs final

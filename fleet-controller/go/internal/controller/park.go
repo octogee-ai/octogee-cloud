@@ -113,14 +113,12 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 					return invalid
 				}
 			}
-			tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+			busy, err := tx.MigrationTasks.InFlight(ctx, &id, nil)
 			if err != nil {
 				return err
 			}
-			for _, task := range tasks {
-				if task.SourceGatewayID == id || task.TargetGatewayID == id {
-					return invalid
-				}
+			if busy {
+				return invalid
 			}
 			if !commit {
 				return nil

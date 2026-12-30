@@ -238,9 +238,11 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	}))
 	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-fixture-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "12345678-1234-1234-1234-123456789012", Schema: "agent_fixture", RecordedAt: 100}
 	check(db.AgentStores.Put(ctx, uid, store))
-	auth, err := migration.ReadSourceAuthority(ctx, db, from)
+	sourceRoot, err := db.Gateways.GetRoot(ctx, from)
 	check(err)
-	session := sharedSession{db: db, root: auth.Root, rows: auth.Assignments, target: "replacement", now: d.now}
+	sourceRows, err := db.Gateways.ListAssignments(ctx, from, 0)
+	check(err)
+	session := sharedSession{db: db, root: *sourceRoot, rows: sourceRows, target: "replacement", now: d.now}
 	check(session.change(ctx, "reserve", ""))
 	if err := session.change(ctx, "activate", ""); err == nil {
 		t.Fatal("activated before forward proof")
@@ -255,8 +257,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if session.rows[0].State != "serving" || session.rows[0].SharedSurgeForwardRecovery != nil {
 		t.Fatal("scheduler handoff failed to return ownership")
 	}
-	anchors, err := auth.Anchors()
-	check(err)
+	anchors := []migration.SourceAnchor{{UID: uid, Slug: slug, Epoch: epoch, AgentID: store.AgentID, StoreID: store.StoreID, Schema: store.Schema}}
 	moveID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 	check(err)
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
@@ -310,24 +311,15 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 			if err := worker.Run(ctx, move, source, target, "final"); err == nil || calls != before {
 				t.Fatal("final transfer skipped the pre-copy")
 			}
-			for _, corrupt := range []string{"kind", "time"} {
-				prior := *task
-				if corrupt == "kind" {
-					prior.Kind = "unrelated-task"
-				} else {
-					early := task.StartedAt - 1
-					prior.CompletedAt = &early
-				}
-				check(db.MigrationTasks.Claim(ctx, prior, task.Revision, false))
-				if err := worker.Run(ctx, move, source, target, "pre"); err == nil || calls != before {
-					t.Fatalf("invalid keys receipt (%s) authorized pre-copy", corrupt)
-				}
-				live, err := db.MigrationTasks.Get(ctx, task.ID)
-				check(err)
-				check(db.MigrationTasks.Claim(ctx, *task, live.Revision, false))
-				task, err = db.MigrationTasks.Get(ctx, task.ID)
-				check(err)
+			prior := *task
+			prior.Kind = "unrelated-task"
+			check(db.MigrationTasks.Claim(ctx, prior, task.Revision, false))
+			if err := worker.Run(ctx, move, source, target, "pre"); err == nil || calls != before {
+				t.Fatal("unrelated keys receipt authorized pre-copy")
 			}
+			live, err := db.MigrationTasks.Get(ctx, task.ID)
+			check(err)
+			check(db.MigrationTasks.Claim(ctx, *task, live.Revision, false))
 		}
 	}
 	if calls != 10 || prepared != 1 {

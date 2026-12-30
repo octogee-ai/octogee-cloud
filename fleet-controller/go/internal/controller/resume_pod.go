@@ -174,14 +174,9 @@ func excludeCompetingTransfers(ctx context.Context, tx *platformstate.Store, a p
 			return fmt.Errorf("%w: competing operation", errResumeChanged)
 		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
-	if err != nil {
-		return err
+	busy, err := tx.MigrationTasks.InFlight(ctx, &id, &a.Slug)
+	if busy {
+		return fmt.Errorf("%w: outstanding transfer attempt", errResumeChanged)
 	}
-	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == a.Slug {
-			return fmt.Errorf("%w: outstanding transfer attempt", errResumeChanged)
-		}
-	}
-	return nil
+	return err
 }

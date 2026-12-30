@@ -116,6 +116,10 @@ func (f *sharedCutoverFixture) completeTransferTasks(t *testing.T, in HandoffReq
 	}
 }
 
+func fixtureAnchors(uid, slug string, store platformstate.AgentStoreRecord) []SourceAnchor {
+	return []SourceAnchor{{UID: uid, Slug: slug, Epoch: *store.AssignmentEpoch, AgentID: store.AgentID, StoreID: store.StoreID, Schema: store.Schema}}
+}
+
 func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove {
 	t.Helper()
 	ctx, db := f.ctx, f.db
@@ -129,10 +133,7 @@ func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove
 	epoch := 0
 	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("%08x-1234-1234-1234-123456789012", n), Schema: fmt.Sprintf("agent_cutover_%d", n), RecordedAt: 100}
 	sharedCutoverCheck(t, db.AgentStores.Put(ctx, uid, store))
-	auth, err := ReadSourceAuthority(ctx, db, from)
-	sharedCutoverCheck(t, err)
-	anchors, err := auth.Anchors()
-	sharedCutoverCheck(t, err)
+	anchors := fixtureAnchors(uid, slug, store)
 	opID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 	sharedCutoverCheck(t, err)
 	sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, opID, map[string]any{"schedulerHandoff": map[string]any{"migrationId": "mig-" + opID, "scheduleTransfer": true}, "output": map[string]any{"sharedMoveVersion": "1"}}, nil))
@@ -290,6 +291,21 @@ func TestPostgresSharedCutover(t *testing.T) {
 		if err := db.Gateways.DeleteAssignment(ctx, m.in.From, m.in.UID, nil); err == nil || !strings.Contains(err.Error(), "mirrors a gateway without an assignment") {
 			t.Fatalf("delete: %v", err)
 		}
+	})
+
+	t.Run("a clock regression cannot finish the final transfer or consume the claim", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		task := sharedCutoverTask(m.in, "final", 103)
+		f.sharedCutoverRetask(t, task, 0, nil)
+		live, err := db.MigrationTasks.Get(ctx, task.ID)
+		sharedCutoverCheck(t, err)
+		claim := platformstate.MigrationTransferClaim{Attempt: live.Attempt, AttemptID: live.AttemptID, LeaseOwner: *live.LeaseOwner}
+		if err := db.MigrationTasks.Finish(ctx, task.ID, claim, task.StartedAt-1, nil); platformstate.SQLState(err) != "23514" {
+			t.Fatalf("finish before start: %v", err)
+		}
+		sharedCutoverCheck(t, db.MigrationTasks.Finish(ctx, task.ID, claim, task.StartedAt, nil))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
+		f.sharedCutoverAssertCommitted(t, m)
 	})
 
 	t.Run("database refuses a transfer task under another mode", func(t *testing.T) {
@@ -463,7 +479,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a running final transfer", proofMissing, retask("final", same, 0, nil)},
 		{"refuses a final transfer started before the claim", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a keys transfer started before the claim", proofMissing, retask("keys", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
-		{"refuses a final transfer completed before it started", proofMissing, retask("final", same, 102, nil)},
 		{"refuses a final transfer to another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.TargetGatewayID = "shared-elsewhere" }, 104, nil)},
 		{"refuses a final transfer from another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.SourceGatewayID = "shared-elsewhere" }, 104, nil)},
 		{"refuses a final transfer for another slug", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Slug = "stranger" }, 104, nil)},
@@ -546,7 +561,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		"refuses a running final transfer":                                "",
 		"refuses a final transfer started before the claim":               "",
 		"refuses a keys transfer started before the claim":                "",
-		"refuses a final transfer completed before it started":            "",
 		"refuses a final transfer to another gateway":                     "",
 		"refuses a final transfer from another gateway":                   "",
 		"refuses a final transfer for another slug":                       "",

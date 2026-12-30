@@ -34,10 +34,11 @@ const transferLease = 3810 * time.Second
 func trustedClaim(task *platformstate.MigrationTransferTask, expected platformstate.MigrationTransferTask, now int64) bool {
 	// The primary-key lookup pins the task ID, and the schema requires
 	// that ID to end in its mode. Normalization still requires the raw migration ID.
+	// A running rsync row has an owner, including a reopened Builder attempt.
 	return task != nil && task.Kind == expected.Kind && task.Status == "running" &&
 		task.MigrationID == expected.MigrationID && task.Attempt == expected.Attempt && task.AttemptID == expected.AttemptID &&
 		task.Slug == expected.Slug && task.SourceGatewayID == expected.SourceGatewayID && task.TargetGatewayID == expected.TargetGatewayID &&
-		task.LeaseOwner != nil && *task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
+		*task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
 }
 
 // A fresh copy, a retry and a discard acquire the same lease. Discard

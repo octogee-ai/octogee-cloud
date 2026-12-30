@@ -177,11 +177,22 @@ func (r *MigrationTasksRepo) GetModes(ctx context.Context, migrationID string, m
 	return out, nil
 }
 
-func (r *MigrationTasksRepo) ListByStatus(ctx context.Context, statuses []string) ([]MigrationTransferTask, error) {
-	if len(statuses) == 0 {
-		return []MigrationTransferTask{}, nil
+// InFlight checks both endpoints and the tenant in the caller's snapshot.
+// A nil argument omits that dimension. Only running tasks can hold a lease.
+func (r *MigrationTasksRepo) InFlight(ctx context.Context, gatewayID, slug *string) (bool, error) {
+	if gatewayID == nil && slug == nil {
+		return false, errors.New("transfer check requires a gateway or tenant")
 	}
-	rows, err := SelectRecords(ctx, r.session, "migrationTasks.listByStatus", "SELECT * FROM $schema.migration_transfer_tasks WHERE status = ANY($1::text[]) ORDER BY id", statuses)
+	var busy bool
+	err := r.session.QueryRow(ctx, "migrationTasks.inFlight", `SELECT EXISTS (
+		SELECT 1 FROM $schema.migration_transfer_tasks WHERE status = 'running'
+		AND ($1::text IN (source_gateway_id, target_gateway_id) OR slug = $2::text)
+	)`, gatewayID, slug).Scan(&busy)
+	return busy, err
+}
+
+func (r *MigrationTasksRepo) ListRunning(ctx context.Context) ([]MigrationTransferTask, error) {
+	rows, err := SelectRecords(ctx, r.session, "migrationTasks.listRunning", "SELECT * FROM $schema.migration_transfer_tasks WHERE status = 'running' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}

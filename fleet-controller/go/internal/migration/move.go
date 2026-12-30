@@ -671,19 +671,17 @@ func (m *moveSession) commit(ctx context.Context) error {
 
 func (m *moveSession) rollback(ctx context.Context) error {
 	in := m.Request
-	var err error
-	finalTaskSeen := false
+	tasks, err := in.rollbackTasks(ctx, m.Worker.DB)
+	if err != nil {
+		return err
+	}
 	replaced := m.discardsReplacedTarget()
-	for _, mode := range []string{"keys", "pre", "final"} {
-		task, e := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
-		if e != nil {
-			return e
-		}
+	for _, mode := range in.transferModes() {
+		task := tasks[mode]
 		if task == nil {
 			continue
 		}
 		final := mode == "final"
-		finalTaskSeen = finalTaskSeen || final
 		if task.Status == "running" && (!final || replaced || m.TargetGone) {
 			reason := "move rolled back before cutover"
 			if m.TargetGone {
@@ -691,11 +689,11 @@ func (m *moveSession) rollback(ctx context.Context) error {
 			} else if replaced {
 				reason = "target pod replaced before cutover"
 			}
-			if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
+			if e := m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 				return e
 			}
 		} else if final && !replaced && !m.lostDisklessTarget() {
-			failedImport := task.Status == "failed" && task.Error != nil && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil
+			failedImport := task.Status == "failed" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil
 			if !failedImport || in.BuilderLease == "" || !(cancelledRevert(m.Operation.Steps) || m.TargetGone) {
 				return errors.New("target import still holds state")
 			}
@@ -709,7 +707,7 @@ func (m *moveSession) rollback(ctx context.Context) error {
 	prior := stepFromEnd(m.Operation.Steps, 2)
 	priorDrainFailed := (prior["name"] == drainStep || prior["name"] == resumeStep) && prior["status"] == "failed"
 	// The rights belong to the gateway, so a replaced source pod needs them too.
-	if finalTaskSeen && m.Assignment.State == "quiescing" && m.RevertStores != nil {
+	if tasks["final"] != nil && m.Assignment.State == "quiescing" && m.RevertStores != nil {
 		if err = m.RevertStores(ctx, in, m.check); err != nil {
 			return err
 		}
@@ -904,10 +902,9 @@ func recordedPod(v any) (surge.SurgePod, error) {
 	return pod, json.Unmarshal(raw, &pod)
 }
 
-// RecoverableTransfer binds a retry to the current move and transfer phase.
+// RecoverableTransfer binds a persisted transfer task to the current move and phase.
 func (in HandoffRequest) RecoverableTransfer(task *platformstate.MigrationTransferTask, mode string) bool {
-	return in.matchesTransfer(task) && task.Mode == mode && task.AttemptID != "" && task.Attempt >= 1 &&
-		(task.Status == "failed" || task.Status == "running")
+	return in.matchesTransfer(task) && task.Mode == mode && (task.Status == "failed" || task.Status == "running")
 }
 
 func (m *moveSession) rebindDestination(ctx context.Context) error {

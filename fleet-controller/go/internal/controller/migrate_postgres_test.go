@@ -10,6 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 func TestPostgresMigrationWaitsForTheCutoverImport(t *testing.T) {
@@ -48,6 +51,17 @@ func TestPostgresMigrationWaitsForTheCutoverImport(t *testing.T) {
 		}
 	}
 	refused("", "", "DEPLOYMENT_TARGET_ID is required")
+	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, Through: 44}); err != nil {
+		t.Fatal(err)
+	}
+	store := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	rt, err := Start(ctx, Options{Store: store, K8sClient: kube.NewClient("octogee-ns", &mockKubeTransport{}), DisableListening: true, Env: map[string]string{"NAMESPACE": "octogee-ns", "POD_NAME": "ctrl-pod-0", "INTERNAL_SERVICE_KEY": "fixture"}})
+	if rt != nil {
+		_ = rt.Shutdown(ctx)
+	}
+	if err == nil || !strings.Contains(err.Error(), "transfer lease") {
+		t.Fatalf("controller without validated transfer receipts: %v", err)
+	}
 	if err := migrate("prod-central", ""); err != nil {
 		t.Fatal(err)
 	}

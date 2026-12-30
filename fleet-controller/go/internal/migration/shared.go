@@ -13,12 +13,13 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+// SourceAuthority describes the single assignment whose stores are moving.
 type SourceAuthority struct {
-	Root        platformstate.GatewayRoot
-	Assignments []platformstate.GatewayAssignment
-	Users       map[string]platformstate.PlatformUserRecord
-	Projects    map[string][]platformstate.WorkspaceProject
-	Stores      map[string][]platformstate.AgentStoreRecord
+	Root       platformstate.GatewayRoot
+	Assignment platformstate.GatewayAssignment
+	User       platformstate.PlatformUserRecord
+	Projects   []platformstate.WorkspaceProject
+	Stores     []platformstate.AgentStoreRecord
 }
 type SourceAnchor struct {
 	UID     string `json:"uid"`
@@ -53,12 +54,21 @@ func assignedUser(u *platformstate.PlatformUserRecord, slug string) bool {
 	return u != nil && u.Slug != nil && *u.Slug == slug && u.Gateway != nil && u.OpenClaw.Status == "complete" && u.Fences.RestoreFence == nil
 }
 
+// Anchors also accepts a synthetic repair snapshot. It has none of the
+// key, epoch or user guarantees of ReadMoveState's database reads.
 func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
-	r := a.Root
-	if r.GatewayID == "" || !sharedGateway(r) || !liveRelease(r) || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || len(a.Assignments) == 0 {
+	r, row := a.Root, a.Assignment
+	if r.GatewayID == "" || !sharedGateway(r) || !liveRelease(r) || r.DesiredStatus != "running" && r.DesiredStatus != "draining" {
 		return nil, errors.New("shared source unavailable")
 	}
-	return a.assignmentAnchors(true)
+	if !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || a.User.UID != row.UID || !assignedUser(&a.User, row.Slug) || a.Projects == nil {
+		return nil, errors.New("source recovery assignment is unavailable")
+	}
+	anchors, err := a.assignmentAnchors()
+	if len(slices.CompactFunc(anchors, func(x, y SourceAnchor) bool { return x.AgentID == y.AgentID })) != len(anchors) {
+		return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
+	}
+	return anchors, err
 }
 
 // The migration broker returns only user agents. Gateway state, auxiliary
@@ -106,88 +116,42 @@ func ArchivedProject(p platformstate.WorkspaceProject) bool {
 	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
 }
 
-func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error) {
-	r := a.Root
-	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
+// The caller has bound one UID and slug. For persisted stores the primary
+// key (uid, store_key) already makes the decoded agent IDs unique.
+func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
+	r, row, u := a.Root, a.Assignment, a.User
+	if row.GatewayID != r.GatewayID || row.State != "serving" || u.Gateway.GatewayID != r.GatewayID || u.Fences.Migration != nil {
+		return nil, errors.New("source recovery assignment is unavailable")
+	}
+	seenSchema, seenStore := map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
-	for _, row := range a.Assignments {
-		u := a.Users[row.UID]
-		if row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || !assignedUser(&u, row.Slug) || u.Gateway.GatewayID != r.GatewayID || u.Fences.Migration != nil {
-			return nil, errors.New("source recovery assignment is unavailable")
+	base := "octogee-" + row.Slug
+	required := map[string]bool{base + "-coach": true}
+	for _, p := range a.Projects {
+		if p.Agent != nil && !ArchivedProject(p) {
+			required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
 		}
-		base := "octogee-" + row.Slug
-		required := map[string]bool{base + "-coach": true}
-		projects, known := a.Projects[row.UID]
-		if !known {
-			return nil, errors.New("project roster unavailable")
+	}
+	for _, s := range a.Stores {
+		if gatewayLocalStore(s) {
+			continue
 		}
-		for _, p := range projects {
-			if complete && p.Agent != nil && !ArchivedProject(p) {
-				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
-			}
+		owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
+		if !owned || !sourceStoreCurrent(r, u, row, a.Projects, s) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
+			return nil, errors.New("source recovery PostgreSQL anchor custody changed")
 		}
-		for _, s := range a.Stores[row.UID] {
-			if gatewayLocalStore(s) {
-				continue
-			}
-			owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
-			if !owned || !sourceStoreCurrent(r, u, row, projects, s) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
-				return nil, errors.New("source recovery PostgreSQL anchor custody changed")
-			}
-			if seenAgent[s.AgentID] || seenSchema[s.Schema] || seenStore[s.StoreID] {
-				return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
-			}
-			seenAgent[s.AgentID], seenSchema[s.Schema], seenStore[s.StoreID] = true, true, true
-			delete(required, s.AgentID)
-			out = append(out, SourceAnchor{row.UID, row.Slug, row.Epoch, s.AgentID, s.StoreID, s.Schema})
+		if seenSchema[s.Schema] || seenStore[s.StoreID] {
+			return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
 		}
-		if len(required) > 0 {
-			return nil, errors.New("source recovery PostgreSQL roster is incomplete")
-		}
+		seenSchema[s.Schema], seenStore[s.StoreID] = true, true
+		delete(required, s.AgentID)
+		out = append(out, SourceAnchor{row.UID, row.Slug, row.Epoch, s.AgentID, s.StoreID, s.Schema})
+	}
+	if len(required) > 0 {
+		return nil, errors.New("source recovery PostgreSQL roster is incomplete")
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AgentID < out[j].AgentID })
 	return out, nil
-}
-
-func ReadSourceAuthority(ctx context.Context, tx *platformstate.Store, gatewayID string) (SourceAuthority, error) {
-	var a SourceAuthority
-	root, err := tx.Gateways.GetRoot(ctx, gatewayID)
-	if err != nil {
-		return a, err
-	}
-	if root == nil {
-		return a, errors.New("source gateway missing")
-	}
-	a.Root = *root
-	a.Assignments, err = tx.Gateways.ListAssignments(ctx, gatewayID, 0)
-	if err != nil {
-		return a, err
-	}
-	uids := make([]string, len(a.Assignments))
-	for i, row := range a.Assignments {
-		uids[i] = row.UID
-	}
-	a.Users, err = tx.Users.GetMany(ctx, uids)
-	if err != nil {
-		return a, err
-	}
-	if len(a.Users) != len(a.Assignments) {
-		return a, errors.New("source user missing or ambiguous")
-	}
-	a.Stores = map[string][]platformstate.AgentStoreRecord{}
-	a.Projects = map[string][]platformstate.WorkspaceProject{}
-	for _, row := range a.Assignments {
-		a.Stores[row.UID], err = tx.AgentStores.List(ctx, row.UID)
-		if err != nil {
-			return a, err
-		}
-		a.Projects[row.UID], err = tx.Workspaces.ListProjects(ctx, row.Slug)
-		if err != nil {
-			return a, err
-		}
-	}
-	_, err = a.Anchors()
-	return a, err
 }
 
 type RepairProof struct {

@@ -148,7 +148,7 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 	if err != nil {
 		return err
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	tasks, err := tx.MigrationTasks.ListRunning(ctx)
 	if err != nil {
 		return err
 	}

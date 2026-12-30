@@ -3,7 +3,6 @@ package migration
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
@@ -184,10 +183,10 @@ func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *p
 	}
 	done := *op.CompletedAt
 	if stop != nil {
-		if transfer == nil || transfer.UID != in.UID || transfer.MigrationID != in.MigrationID || transfer.Slug != in.Slug ||
+		if transfer == nil || transfer.Slug != in.Slug ||
 			transfer.SourceGatewayID != in.From || transfer.TargetGatewayID != in.To || transfer.NativeExport != nil ||
 			transfer.SnapshotAt < retirementTime(stop, "startedAt") || transfer.SnapshotAt > retirementTime(stop, "completedAt") ||
-			transfer.Records == nil || transfer.Skipped == nil || transfer.RestoreFailures == nil || len(transfer.RestoreFailures) != 0 ||
+			transfer.RestoreFailures == nil || len(transfer.RestoreFailures) != 0 ||
 			transfer.RestoreAttemptedTo != in.From || transfer.RestoredTo != in.From || transfer.RestoreAttemptedAt != done || transfer.RestoredAt != done {
 			return errRetirement
 		}
@@ -207,27 +206,17 @@ func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *p
 			}
 			continue
 		}
-		if step == nil || !in.matchesTransfer(task) || task.CompletedAt == nil || *task.CompletedAt < task.StartedAt ||
-			*task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" ||
-			task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil {
+		if step == nil || !in.matchesTransfer(task) || task.CompletedAt == nil ||
+			*task.CompletedAt > retirementTime(step, "completedAt") || (task.Status == "failed") != (step["status"] == "failed") {
 			return errRetirement
 		}
 		if !cancelled && (task.Attempt != 1 || task.StartedAt < retirementTime(step, "startedAt")) {
 			return errRetirement
 		}
-		failed := step["status"] == "failed"
-		if failed != (task.Error != nil) || failed && task.Status != "failed" || !failed && task.Status != "succeeded" {
-			return errRetirement
-		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running"})
-	if err != nil {
-		return err
-	}
-	if slices.ContainsFunc(tasks, func(t platformstate.MigrationTransferTask) bool {
-		return t.Slug == in.Slug || t.TargetGatewayID == in.To || t.SourceGatewayID == in.To
-	}) {
+	busy, err := tx.MigrationTasks.InFlight(ctx, &in.To, &in.Slug)
+	if busy {
 		return errRetirement
 	}
-	return nil
+	return err
 }

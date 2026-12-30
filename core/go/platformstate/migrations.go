@@ -2041,4 +2041,24 @@ CREATE TABLE IF NOT EXISTS model_broker_metering_holds (
 );
 `,
 	},
+	{
+		Version: 45,
+		Name:    "gateway-transfer-lease-and-receipt",
+		SQL: `
+-- A failed Builder import may reopen under a receipt-only owner without a pod.
+-- Keep legacy transfer kinds independent of the gateway worker protocol.
+ALTER TABLE migration_transfer_tasks ADD CONSTRAINT gateway_transfer_lease CHECK (
+  kind <> 'gateway-rsync-transfer' OR (
+    attempt_id <> '' AND
+    CASE WHEN status = 'running' THEN
+      lease_owner IS NOT NULL AND lease_owner <> '' AND completed_at IS NULL AND error IS NULL
+    ELSE
+      lease_owner IS NULL AND lease_pod_name IS NULL AND lease_restart_count IS NULL AND lease_expires_at IS NULL
+      AND completed_at IS NOT NULL AND completed_at >= started_at
+      AND (error IS NOT NULL) = (status = 'failed')
+    END
+  )
+);
+`,
+	},
 }

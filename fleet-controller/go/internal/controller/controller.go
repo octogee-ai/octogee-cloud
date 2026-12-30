@@ -380,6 +380,20 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		ownsStore = true
 	}
 
+	// Runtime cannot read the migration ledger. Check the validated table
+	// contract before any worker relies on a persisted lease or receipt.
+	if pool := store.Pool(); pool != nil {
+		table := pgx.Identifier{store.Schema(), "migration_transfer_tasks"}.Sanitize()
+		var one int
+		if err := pool.QueryRow(ctx, `SELECT 1 FROM pg_catalog.pg_constraint
+			WHERE conrelid = to_regclass($1) AND contype = 'c' AND conname = 'gateway_transfer_lease' AND convalidated`, table).Scan(&one); err != nil {
+			if ownsStore {
+				store.Close()
+			}
+			return nil, fmt.Errorf("gateway transfer lease constraint must be validated before controller startup (migration 45): %w", err)
+		}
+	}
+
 	usage := opts.UsageLedger
 	if usage == nil && store.Pool() != nil {
 		schema := strings.TrimSpace(env["PLATFORM_STATE_SCHEMA"])

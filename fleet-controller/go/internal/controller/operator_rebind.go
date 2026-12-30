@@ -37,7 +37,7 @@ func operatorRebindMove(ctx context.Context, tx *platformstate.Store, root platf
 		return "", 0, err
 	}
 	if len(rows) != 1 || rows[0].GatewayID != source || rows[0].Slug != value(u.Slug) ||
-		rows[0].State != "serving" || rows[0].Epoch < 0 || rows[0].SharedSurgeForwardRecovery != nil {
+		rows[0].State != "serving" || rows[0].SharedSurgeForwardRecovery != nil {
 		return "", 0, errComputerChanged
 	}
 	empty, err := tx.Gateways.IsEmpty(ctx, id)
@@ -47,8 +47,7 @@ func operatorRebindMove(ctx context.Context, tx *platformstate.Store, root platf
 	if !empty {
 		return "", 0, errComputerChanged
 	}
-	active := []string{"pending", "running"}
-	ops, err := tx.Journal.ListOperationsByStatus(ctx, active)
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return "", 0, err
 	}
@@ -56,14 +55,12 @@ func operatorRebindMove(ctx context.Context, tx *platformstate.Store, root platf
 	if move == "" {
 		return "", 0, errComputerChanged
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, active)
+	busy, err := tx.MigrationTasks.InFlight(ctx, &id, &rows[0].Slug)
 	if err != nil {
 		return "", 0, err
 	}
-	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == value(u.Slug) {
-			return "", 0, errComputerChanged
-		}
+	if busy {
+		return "", 0, errComputerChanged
 	}
 	return move, rows[0].Epoch, nil
 }

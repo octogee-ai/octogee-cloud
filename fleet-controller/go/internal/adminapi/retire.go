@@ -36,16 +36,11 @@ func retirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 			return retirementRefusal("gateway operation in flight")
 		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
-	if err != nil {
-		return err
+	busy, err := tx.MigrationTasks.InFlight(ctx, &id, nil)
+	if busy {
+		return retirementRefusal("gateway transfer in flight")
 	}
-	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id {
-			return retirementRefusal("gateway transfer in flight")
-		}
-	}
-	return nil
+	return err
 }
 
 func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now int64) (map[string]any, error) {

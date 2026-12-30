@@ -874,14 +874,12 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			if operated && opRevision == "" {
 				return errors.New("first Spot boot lacks pending operator move")
 			}
-			tasks, e := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+			busy, e := tx.MigrationTasks.InFlight(ctx, &id, &slug)
 			if e != nil {
 				return e
 			}
-			for _, task := range tasks {
-				if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == slug {
-					return errors.New("transfer active before first Spot boot")
-				}
+			if busy {
+				return errors.New("transfer active before first Spot boot")
 			}
 			bundle, revision, e := tx.Gateways.GetVMRuntime(ctx, id)
 			if e != nil {
