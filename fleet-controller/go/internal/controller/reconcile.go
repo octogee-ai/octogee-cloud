@@ -459,6 +459,34 @@ func (d *deploymentReconciler) syncSharedGatewaySecrets(ctx context.Context) err
 	return d.sharedSecrets.EnsureSharedGatewaySecrets(ctx, d.namespace, d.gatewayNS())
 }
 
+type convergenceWaitError struct{ err error }
+
+func (e convergenceWaitError) Error() string { return e.err.Error() }
+func (e convergenceWaitError) Unwrap() error { return e.err }
+
+func convergenceWait(msg string) error {
+	return convergenceWaitError{err: errors.New(msg)}
+}
+
+func convergenceWaitf(format string, args ...any) error {
+	return convergenceWaitError{err: fmt.Errorf(format, args...)}
+}
+
+func isConvergenceWaitError(err error) bool {
+	var waitErr convergenceWaitError
+	return errors.As(err, &waitErr) || errors.Is(err, errDependencyWait)
+}
+
+func recordGatewayConvergenceError(logger *servicelogger.Logger, failedIDs *[]string, id, stage string, err error) {
+	*failedIDs = append(*failedIDs, id)
+	fields := servicelogger.Fields{"gatewayId": id, "stage": stage, "error": err.Error()}
+	if isConvergenceWaitError(err) {
+		logger.Debug("gateway convergence waiting", fields)
+		return
+	}
+	logger.Warn("gateway convergence failed", fields)
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -488,16 +516,12 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	}
 	// Per-gateway waits and failures must not stop the fleet sweep clock.
 	failedIDs := []string{}
-	report := func(id, stage string, e error) {
-		failedIDs = append(failedIDs, id)
-		logger.Warn("gateway convergence failed", servicelogger.Fields{"gatewayId": id, "stage": stage, "error": e.Error()})
-	}
 	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if stage, err := d.convergeRoot(ctx, root, current, conflicts, pending, keys); err != nil {
-			report(root.GatewayID, stage, err)
+			recordGatewayConvergenceError(logger, &failedIDs, root.GatewayID, stage, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -705,7 +729,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		return err
 	}
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
-		return errors.New("waiting for paused deployment to drain")
+		return convergenceWait("waiting for paused deployment to drain")
 	}
 	proof := rel.Payload
 	if convergence.ResolveGatewayImageProfile(root) == "isolated" {

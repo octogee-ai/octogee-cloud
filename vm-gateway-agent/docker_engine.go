@@ -431,6 +431,18 @@ func ContainerPathExists(ctx context.Context, engine DockerEngine, name, path st
 	return true, nil
 }
 
+func StopContainer(ctx context.Context, engine DockerEngine, name string, timeoutSeconds int) error {
+	path := "/containers/" + encodeURIComponent(name) + "/stop"
+	if timeoutSeconds > 0 {
+		path += fmt.Sprintf("?t=%d", timeoutSeconds)
+	}
+	resp, err := engine.Request(ctx, http.MethodPost, path, nil, nil)
+	if err != nil {
+		return err
+	}
+	return assertDockerOK(resp, "stop "+name, http.StatusNotModified, http.StatusNotFound)
+}
+
 func RemoveContainerWithOptions(ctx context.Context, engine DockerEngine, nameOrID string, removeVolumes bool) error {
 	volFlag := "false"
 	if removeVolumes {

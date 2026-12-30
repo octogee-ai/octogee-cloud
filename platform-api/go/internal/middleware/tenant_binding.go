@@ -461,6 +461,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			}
 		}
 		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
+		origReq := r
 		if mapped.Attached {
 			bound := boundTenantForReview(mapped.Tenant, review)
 			ctx := WithBoundTenant(r.Context(), bound)
@@ -473,6 +474,9 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
+		if origReq != r && r.Pattern != "" {
+			origReq.Pattern = r.Pattern
+		}
 	})
 }
 
@@ -848,6 +852,18 @@ func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamP
 	return NewTenantEnforcementMiddleware(policy, routes), nil
 }
 
+func isRoutineNoContentAccessPath(path string) bool {
+	switch path {
+	case "/internal/chat-artifacts/claim",
+		"/internal/fleet/schedule-checkpoint",
+		"/internal/fleet/system-config-status",
+		"/internal/fleet/vm-runtime":
+		return true
+	default:
+		return false
+	}
+}
+
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
 	sleepReader := opts.SleepState
 	if sleepReader == nil && opts.Store != nil {
@@ -864,12 +880,16 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		record := TenantAccessRecord{Method: r.Method, Path: server.RedactRequestPath(r.URL.Path), Tenant: bound, PodName: bound.PodName, Decision: "pending"}
-		if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
+		accessPath := NormalizeTenantPolicyPath(r.URL.Path)
+		if opts.OnAccess != nil && accessPath != "/internal/fleet/assignment-roster" {
 			var status func() int
 			w, status = server.TrackStatus(w)
 			defer func() {
 				record.Status = status()
 				record.ResponseCompleted = record.ResponseCompleted && r.Context().Err() == nil
+				if record.Decision == "admitted" && record.ResponseCompleted && record.Status == http.StatusNoContent && isRoutineNoContentAccessPath(accessPath) {
+					return
+				}
 				opts.OnAccess(record)
 			}()
 		}

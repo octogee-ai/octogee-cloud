@@ -68,7 +68,7 @@ func TestSystemConfigSyncPublishesOnlyAChangedTrackedConfig(t *testing.T) {
 		t.Fatalf("clean checkout published: %v", c.gitea.gitLog())
 	}
 
-	c.edit(t, "logging", map[string]any{"level": "debug"})
+	c.edit(t, "logging", map[string]any{"consoleStyle": "json", "level": "debug"})
 	dirty, err := PushDirtySystemConfigForSlug("acme", c.opts())
 	if err != nil || !dirty.Committed || !dirty.Pushed || dirty.AcceptedCommit != c.head(t) {
 		t.Fatalf("dirty=%+v err=%v", dirty, err)
@@ -83,7 +83,7 @@ func TestSystemConfigSyncPublishesOnlyAChangedTrackedConfig(t *testing.T) {
 		t.Fatalf("committed %q", files)
 	}
 
-	c.edit(t, "logging", map[string]any{"level": "warn"})
+	c.edit(t, "logging", map[string]any{"consoleStyle": "json", "level": "warn"})
 	if err := os.WriteFile(filepath.Join(c.repoDir, ".git", "index"), []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestSystemConfigSyncPublishesOnlyAChangedTrackedConfig(t *testing.T) {
 
 func TestSystemConfigSyncKeepsAnUnpushedCommitPendingUntilItIsPublished(t *testing.T) {
 	c := newAcceptedCheckout(t)
-	c.edit(t, "logging", map[string]any{"level": "debug"})
+	c.edit(t, "logging", map[string]any{"consoleStyle": "json", "level": "debug"})
 	c.gitea.mu.Lock()
 	c.gitea.refusePushes = 100
 	c.gitea.mu.Unlock()

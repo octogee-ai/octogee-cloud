@@ -778,3 +778,55 @@ func TestMattermostPreBootPatchesMigrateAccountMessageWrites(t *testing.T) {
 		t.Fatalf("messageWrites migration failed: %v", account["actions"])
 	}
 }
+
+func TestPreBootPatchesConvergeConsoleLoggingStyleToJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		gatewayClass string
+		initial      map[string]any
+		wantLevel    any
+	}{
+		{
+			name:         "shared missing logging",
+			gatewayClass: "shared",
+			initial:      map[string]any{},
+		},
+		{
+			name:         "shared pretty style preserves level",
+			gatewayClass: "shared",
+			initial:      map[string]any{"logging": map[string]any{"consoleStyle": "pretty", "level": "debug"}},
+			wantLevel:    "debug",
+		},
+		{
+			name:         "isolated compact style preserves level",
+			gatewayClass: "isolated",
+			initial:      map[string]any{"logging": map[string]any{"consoleStyle": "compact", "level": "warn"}},
+			wantLevel:    "warn",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": tc.gatewayClass})
+			changed, err := ApplyPreBootPatches(tc.initial, lookup, nil, PatchOptions{})
+			if err != nil {
+				t.Fatalf("ApplyPreBootPatches failed: %v", err)
+			}
+			if !changed {
+				t.Fatal("expected pre-boot patches to report change when setting logging.consoleStyle=json")
+			}
+			loggingCfg, _ := tc.initial["logging"].(map[string]any)
+			if loggingCfg["consoleStyle"] != "json" {
+				t.Fatalf("logging.consoleStyle = %v, want json", loggingCfg["consoleStyle"])
+			}
+			if tc.wantLevel != nil && loggingCfg["level"] != tc.wantLevel {
+				t.Fatalf("logging.level = %v, want %v", loggingCfg["level"], tc.wantLevel)
+			}
+			secondChanged, err := ApplyPreBootPatches(tc.initial, lookup, nil, PatchOptions{})
+			if err != nil {
+				t.Fatalf("second ApplyPreBootPatches failed: %v", err)
+			}
+			if secondChanged {
+				t.Fatal("expected second ApplyPreBootPatches pass to be idempotent")
+			}
+		})
+	}
+}

@@ -84,6 +84,7 @@ grafana:
             authenticationType: gce
             defaultProject: octogee
   sidecar:
+    logLevel: WARN
     resources:
       requests:
         cpu: 50m

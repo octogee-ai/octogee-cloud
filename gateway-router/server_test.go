@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -439,5 +441,134 @@ func TestServerAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
 			t.Errorf("setting %q, origin %s: allows %q", tc.setting, tc.origin, got)
 		}
+	}
+}
+
+func TestServerLogsUpstreamDNSNotFoundAsWarningAndRealFailuresAsError(t *testing.T) {
+	cases := []struct {
+		name         string
+		gatewayID    string
+		dialErr      error
+		wantSeverity string
+		wantReason   string
+	}{
+		{
+			name:         "unknown gateway NXDOMAIN logs WARNING",
+			gatewayID:    "default",
+			dialErr:      &net.DNSError{Err: "no such host", Name: "gateway-edge-default.octogee.svc.cluster.local", IsNotFound: true},
+			wantSeverity: "WARNING",
+			wantReason:   "gateway_unreachable",
+		},
+		{
+			name:         "connection refused logs ERROR",
+			gatewayID:    "walter",
+			dialErr:      &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			wantSeverity: "ERROR",
+			wantReason:   "gateway_unreachable",
+		},
+		{
+			name:         "DNS server timeout logs ERROR",
+			gatewayID:    "walter",
+			dialErr:      &net.DNSError{Err: "i/o timeout", Name: "gateway-edge-walter.octogee.svc.cluster.local", IsTimeout: true, IsNotFound: false},
+			wantSeverity: "ERROR",
+			wantReason:   "gateway_timeout",
+		},
+		{
+			name:         "dial deadline exceeded logs ERROR",
+			gatewayID:    "walter",
+			dialErr:      context.DeadlineExceeded,
+			wantSeverity: "ERROR",
+			wantReason:   "gateway_timeout",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("http/"+tc.name, func(t *testing.T) {
+			netSim := newPipeNetwork(t)
+			var logBuf bytes.Buffer
+			logger, err := NewLogger("gateway-router", func(string) string { return "" }, &logBuf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			router := NewServer(ServerOptions{
+				Getenv: func(k string) string {
+					if k == "K8S_NAMESPACE" {
+						return "octogee"
+					}
+					return ""
+				},
+				Log:  logger.Error,
+				Warn: logger.Warn,
+				Info: logger.Info,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, tc.dialErr
+				},
+			})
+			routerAddr := netSim.serve("router:3001", router)
+			client := netSim.httpClient()
+
+			res, err := client.Get("http://" + routerAddr + "/g/" + tc.gatewayID + "/byosub/health")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(res.Body).Decode(&payload)
+			res.Body.Close()
+
+			if res.StatusCode != http.StatusBadGateway || payload["error"] != "gateway upstream unavailable" || payload["reason"] != tc.wantReason || payload["gatewayId"] != tc.gatewayID {
+				t.Fatalf("unexpected 502 response: status=%d payload=%v", res.StatusCode, payload)
+			}
+
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+				t.Fatalf("expected structured log line, got %q: %v", logBuf.String(), err)
+			}
+			if entry["severity"] != tc.wantSeverity || entry["message"] != "[gateway-router] upstream HTTP proxy failed" || entry["gatewayId"] != tc.gatewayID {
+				t.Fatalf("unexpected log entry: %v (want severity %s)", entry, tc.wantSeverity)
+			}
+		})
+
+		t.Run("ws/"+tc.name, func(t *testing.T) {
+			netSim := newPipeNetwork(t)
+			var logBuf bytes.Buffer
+			logger, err := NewLogger("gateway-router", func(string) string { return "" }, &logBuf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			router := NewServer(ServerOptions{
+				Getenv: func(k string) string {
+					if k == "K8S_NAMESPACE" {
+						return "octogee"
+					}
+					return ""
+				},
+				Log:  logger.Error,
+				Warn: logger.Warn,
+				Info: logger.Info,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, tc.dialErr
+				},
+			})
+			routerAddr := netSim.serve("router:3001", router)
+
+			conn, err := netSim.dialContext(context.Background(), "tcp", routerAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "GET /g/"+tc.gatewayID+"/mm/websocket HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
+			raw, _ := io.ReadAll(conn)
+			if string(raw) != "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" {
+				t.Fatalf("expected 502 Bad Gateway close response, got %q", string(raw))
+			}
+
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+				t.Fatalf("expected structured log line, got %q: %v", logBuf.String(), err)
+			}
+			if entry["severity"] != tc.wantSeverity || entry["message"] != "[gateway-router] upstream WebSocket proxy failed" || entry["gatewayId"] != tc.gatewayID {
+				t.Fatalf("unexpected log entry: %v (want severity %s)", entry, tc.wantSeverity)
+			}
+		})
 	}
 }

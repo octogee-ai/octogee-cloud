@@ -6,7 +6,12 @@ import (
 	"strings"
 )
 
-const JournalForwardContainer = "octo-journal-forward"
+const (
+	JournalForwardContainer  = "octo-journal-forward"
+	JournalForwardRole       = "host-journal"
+	JournalForwardCursorFile = "/run/octo-journal-forward.cursor"
+	journalForwardStopWait   = 5
+)
 
 var JournalForwardedUnits = []string{
 	"octo-desktop-lifecycle.service",
@@ -47,16 +52,29 @@ func journalMatches() []string {
 	return out
 }
 
-func PlanJournalForward(gatewayID, image string) DockerContainerSpec {
+func PlanJournalForward(gatewayID, image, namespace, builderSlug string) DockerContainerSpec {
+	namespace = strings.TrimSpace(namespace)
+	builderSlug = strings.TrimSpace(builderSlug)
 	labels := map[string]string{
 		GatewayIDLabel:     gatewayID,
 		ContainerNameLabel: "journal-forward",
-		ContainerRoleLabel: "host-journal",
+		ContainerRoleLabel: JournalForwardRole,
 	}
-	labelKeys := []string{GatewayIDLabel, ContainerNameLabel, ContainerRoleLabel}
+	labelKeys := []string{GatewayIDLabel}
+	if namespace != "" {
+		labels[NamespaceLabel] = namespace
+		labelKeys = append(labelKeys, NamespaceLabel)
+	}
+	labelKeys = append(labelKeys, ContainerNameLabel, ContainerRoleLabel)
+	if builderSlug != "" {
+		labels[UserSlugLabel] = builderSlug
+		labelKeys = append(labelKeys, UserSlugLabel)
+	}
 	entrypoint := append([]string{
 		"/usr/bin/nsenter", "--target", "1", "--mount", "--",
-		"/usr/bin/journalctl", "--follow", "--boot", "--lines=all", "--output=short-iso-precise", "--no-pager",
+		"/usr/bin/journalctl", "--follow", "--boot", "--lines=all",
+		"--cursor-file=" + JournalForwardCursorFile,
+		"--output=short-iso-precise", "--no-pager",
 	}, journalMatches()...)
 
 	config := DockerContainerConfig{
@@ -86,6 +104,12 @@ func EnsureJournalForward(ctx context.Context, engine DockerEngine, spec DockerC
 	}
 	if current != nil && current.State != nil && current.State.Running && RunningSpec(current) == SpecVersion(spec) {
 		return nil
+	}
+	if current != nil && current.State != nil && current.State.Running {
+		// Stop gracefully so journalctl flushes --cursor-file before removal.
+		if err := StopContainer(ctx, engine, spec.Name, journalForwardStopWait); err != nil {
+			return err
+		}
 	}
 	if err := RemoveContainer(ctx, engine, spec.Name); err != nil {
 		return err

@@ -255,6 +255,7 @@ type RouterOptions struct {
 	Namespace              string
 	TargetOriginForGateway func(surface, serviceID string) string
 	Log                    LogFunc
+	Warn                   LogFunc
 	UpstreamConnectTimeout time.Duration
 	UpstreamIdleTimeout    time.Duration
 	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -308,6 +309,7 @@ type Router struct {
 	namespace              string
 	targetOriginForGateway func(surface, serviceID string) string
 	log                    LogFunc
+	warn                   LogFunc
 	connectTimeout         time.Duration
 	idleTimeout            time.Duration
 	dialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -357,6 +359,10 @@ func NewRouter(opts RouterOptions) *Router {
 	if logFn == nil {
 		logFn = func(string, map[string]any) {}
 	}
+	warnFn := opts.Warn
+	if warnFn == nil {
+		warnFn = logFn
+	}
 
 	var allowedOrigins map[string]struct{}
 	if len(opts.AllowedOrigins) > 0 {
@@ -372,6 +378,7 @@ func NewRouter(opts RouterOptions) *Router {
 		namespace:              opts.Namespace,
 		targetOriginForGateway: opts.TargetOriginForGateway,
 		log:                    logFn,
+		warn:                   warnFn,
 		connectTimeout:         connectTimeout,
 		idleTimeout:            idleTimeout,
 		dialContext:            baseDial,
@@ -749,7 +756,7 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 			return
 		}
 		reason := upstreamUnavailableReason(err)
-		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+		rt.logUpstreamProxyError(err, "[gateway-router] upstream HTTP proxy failed", map[string]any{
 			"gatewayId": target.GatewayID,
 			"surface":   target.Surface,
 			"reason":    reason,
@@ -800,6 +807,14 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+func (rt *Router) logUpstreamProxyError(err error, message string, meta map[string]any) {
+	if isDNSNotFound(err) {
+		rt.warn(message, meta)
+		return
+	}
+	rt.log(message, meta)
 }
 
 func (rt *Router) writeUpstreamUnavailable(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget, reason string) {
@@ -887,7 +902,7 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	}
 
 	failBeforeResponse := func(err error) {
-		rt.log("[gateway-router] upstream WebSocket proxy failed", map[string]any{
+		rt.logUpstreamProxyError(err, "[gateway-router] upstream WebSocket proxy failed", map[string]any{
 			"gatewayId": target.GatewayID,
 			"surface":   target.Surface,
 			"error":     err.Error(),

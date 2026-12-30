@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
@@ -292,5 +293,112 @@ func (f *fakeRoleClient) Call(_ context.Context, method string, _ map[string]any
 		return json.RawMessage(`{"profile":{"id":"p1","role":"admin"}}`), nil
 	default:
 		return json.RawMessage(`{}`), nil
+	}
+}
+
+func TestCommitAndPushWorkspaceRemoteUpdated(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	olderSHA := strings.Repeat("b", 40)
+
+	cases := []struct {
+		name           string
+		remoteRefTip   string
+		remoteRefErr   bool
+		lsRemoteOut    string
+		wantPushCalled bool
+		wantUpdated    bool
+	}{
+		{
+			name:           "clean checkout matching remote with missing tracking ref does not report update",
+			remoteRefErr:   true,
+			lsRemoteOut:    headSHA + "\trefs/heads/main\n",
+			wantPushCalled: false,
+			wantUpdated:    false,
+		},
+		{
+			name:           "deleted remote branch recreated despite matching stale tracking ref reports update",
+			remoteRefTip:   headSHA,
+			lsRemoteOut:    "",
+			wantPushCalled: true,
+			wantUpdated:    true,
+		},
+		{
+			name:           "unpushed local commit pushed to behind remote reports update",
+			remoteRefTip:   olderSHA,
+			lsRemoteOut:    olderSHA + "\trefs/heads/main\n",
+			wantPushCalled: true,
+			wantUpdated:    true,
+		},
+		{
+			name:           "multi-row ls-remote matching exact ref and head does not report update",
+			remoteRefTip:   headSHA,
+			lsRemoteOut:    olderSHA + "\trefs/heads/archive/refs/heads/main\n" + headSHA + "\trefs/heads/main\n",
+			wantPushCalled: false,
+			wantUpdated:    false,
+		},
+		{
+			name:           "multi-row ls-remote with only suffix ref still pushes missing target branch",
+			remoteRefTip:   headSHA,
+			lsRemoteOut:    headSHA + "\trefs/heads/archive/refs/heads/main\n",
+			wantPushCalled: true,
+			wantUpdated:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			pushCalled := false
+			runner := func(_ context.Context, _ string, args []string, _ string, _ time.Duration) (string, *GitError) {
+				if len(args) == 0 {
+					return "", nil
+				}
+				switch args[0] {
+				case "add", "fetch":
+					return "", nil
+				case "status":
+					return "", nil
+				case "diff":
+					return "", nil
+				case "branch":
+					return "main\n", nil
+				case "rev-parse":
+					if len(args) >= 3 && args[2] == "refs/remotes/origin/main" {
+						if tc.remoteRefErr {
+							return "", &GitError{Code: ErrGitFailed, Message: "unknown ref"}
+						}
+						return tc.remoteRefTip + "\n", nil
+					}
+					return headSHA + "\n", nil
+				case "ls-remote":
+					return tc.lsRemoteOut, nil
+				case "push":
+					pushCalled = true
+					return "", nil
+				default:
+					return "", nil
+				}
+			}
+
+			res, gerr := CommitAndPushWorkspace(t.Context(), runner, dir, CommitAndPushOptions{
+				Message: "autosave: test",
+				Author:  CommitAuthor{Name: "Test", Email: "test@example.com"},
+			})
+			if gerr != nil {
+				t.Fatalf("CommitAndPushWorkspace gerr = %+v", gerr)
+			}
+			if !res.Pushed {
+				t.Fatalf("expected Pushed=true, got %+v", res)
+			}
+			if pushCalled != tc.wantPushCalled {
+				t.Fatalf("pushCalled = %v, want %v", pushCalled, tc.wantPushCalled)
+			}
+			if res.RemoteUpdated != tc.wantUpdated {
+				t.Fatalf("RemoteUpdated = %v, want %v (res=%+v)", res.RemoteUpdated, tc.wantUpdated, res)
+			}
+		})
 	}
 }

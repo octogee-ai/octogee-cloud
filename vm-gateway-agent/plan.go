@@ -405,12 +405,17 @@ type containerSpecHashInput struct {
 	Entrypoint      *[]string        `json:"Entrypoint,omitempty"`
 	Cmd             *[]string        `json:"Cmd,omitempty"`
 	HostConfig      DockerHostConfig `json:"HostConfig"`
+	Namespace       string           `json:"namespace,omitempty"`
 	BuilderSlug     string           `json:"builderSlug,omitempty"`
 	HomeRestore     string           `json:"homeRestore,omitempty"`
 	OpenShellPolicy string           `json:"openshellPolicy,omitempty"`
 }
 
 func ContainerSpecVersion(config DockerContainerConfig) string {
+	var namespace string
+	if config.Labels[ContainerRoleLabel] == JournalForwardRole {
+		namespace = config.Labels[NamespaceLabel]
+	}
 	payload := containerSpecHashInput{
 		Image:           config.Image,
 		User:            config.User,
@@ -419,6 +424,7 @@ func ContainerSpecVersion(config DockerContainerConfig) string {
 		Entrypoint:      config.Entrypoint,
 		Cmd:             config.Cmd,
 		HostConfig:      config.HostConfig,
+		Namespace:       namespace,
 		BuilderSlug:     config.Labels[UserSlugLabel],
 		HomeRestore:     config.Labels[HomeRestoreLabel],
 		OpenShellPolicy: config.Labels[OpenShellPolicyLabel],

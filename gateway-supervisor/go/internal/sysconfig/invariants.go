@@ -420,6 +420,7 @@ func buildInvariantTable(ctx InvariantContext) ([]platformInvariant, error) {
 		platformInvariant{kind: "exact", path: "gateway.controlUi.allowInsecureAuth", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "gateway.controlUi.dangerouslyDisableDeviceAuth", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback", value: false},
+		platformInvariant{kind: "exact", path: "logging.consoleStyle", value: "json"},
 		platformInvariant{kind: "exact", path: "logging.redactSensitive", value: absentSentinel},
 		platformInvariant{kind: "exact", path: "secrets.providers.octogee-mattermost", value: map[string]any{
 			"source": "file",

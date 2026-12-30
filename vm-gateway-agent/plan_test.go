@@ -243,4 +243,39 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("expected none, got %s", PlanInitSpec(pNoInit))
 		}
 	})
+
+	t.Run("namespace label does not drift existing workload container spec versions", func(t *testing.T) {
+		plan, err := PlanBundle(homeBundleFixture(), ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs := append([]DockerContainerSpec{*plan.Init}, plan.Services...)
+		for _, spec := range specs {
+			if spec.Config.Labels[NamespaceLabel] != "shared-demo" {
+				t.Fatalf("%s missing namespace label: %v", spec.Name, spec.Config.Labels)
+			}
+			// Removing NamespaceLabel reproduces the pre-change origin/main hash input (where namespace was never hashed).
+			withoutNS := spec.Config
+			withoutNS.Labels = make(map[string]string, len(spec.Config.Labels))
+			for k, v := range spec.Config.Labels {
+				if k != NamespaceLabel {
+					withoutNS.Labels[k] = v
+				}
+			}
+			if got, want := SpecVersion(spec), ContainerSpecVersion(withoutNS); got != want {
+				t.Fatalf("%s spec version drifted when NamespaceLabel is present: got %q, want pre-change %q", spec.Name, got, want)
+			}
+		}
+
+		// Negative control: journal forwarder (host-journal role) still hashes NamespaceLabel and UserSlugLabel.
+		jfA := PlanJournalForward("gw-1", "sha256:agent", "octogee-staging", "alice")
+		jfB := PlanJournalForward("gw-1", "sha256:agent", "octogee-prod", "alice")
+		jfC := PlanJournalForward("gw-1", "sha256:agent", "octogee-staging", "bob")
+		if SpecVersion(jfA) == SpecVersion(jfB) {
+			t.Fatal("journal forwarder spec version must change when namespace changes")
+		}
+		if SpecVersion(jfA) == SpecVersion(jfC) {
+			t.Fatal("journal forwarder spec version must change when builder slug changes")
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
@@ -229,6 +231,179 @@ func TestProjectFlushSavesOnlyEnabledActiveCheckouts(t *testing.T) {
 	}
 	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable || p.savedCount() != 1 {
 		t.Fatalf("a missing enabled project: %d saved=%d", rec.Code, p.savedCount())
+	}
+}
+
+func TestProjectFlushLogsInfoOnlyWhenChangesPersisted(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	p := newPersistenceHarness(t, isolatedBuilderEnv())
+	p.svc.deps.Logger = logging.NewLoggerWithWriters("gateway-edge", logging.LevelInfo, &stdout, &stderr)
+
+	// 0 projects: no-op pass must not emit INFO logs.
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: nil}
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("empty flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs for 0-project flush, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 1 clean project (nothing to commit): no-op pass must not emit INFO logs.
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: []PersistenceProject{siteProject(true)}}
+	}
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("clean flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs for clean no-op flush, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 1 dirty project committed & pushed: must emit concise INFO log.
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: true, Pushed: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("dirty flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr on dirty flush: %q", stderr.String())
+	}
+	var row map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &row); err != nil {
+		t.Fatalf("expected structured INFO log on dirty flush, got %q (%v)", stdout.String(), err)
+	}
+	if row["severity"] != "INFO" || row["slug"] != "builder" || row["projects"] != float64(1) || row["committed"] != float64(1) || row["pushed"] != float64(1) {
+		t.Fatalf("unexpected dirty flush log row: %+v", row)
+	}
+
+	// Failed push after local commit followed by local HEAD reset to a commit already on remote
+	// (RemoteUpdated=false) must NOT falsely log INFO as a push recovery.
+	stdout.Reset()
+	stderr.Reset()
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: true, Pushed: false, PushError: "remote unavailable", Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed push flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected zero INFO logs on failed push flush, got stdout=%q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, RemoteUpdated: false, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("reset-to-remote flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs when reset checkout already matched remote, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Clean retry that actually pushes an unpushed local commit (RemoteUpdated=true)
+	// must emit INFO with committed=0, pushed=1.
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("retry push flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr on retry push flush: %q", stderr.String())
+	}
+	var retryRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &retryRow); err != nil {
+		t.Fatalf("expected structured INFO log on push-recovery flush, got %q (%v)", stdout.String(), err)
+	}
+	if retryRow["severity"] != "INFO" || retryRow["slug"] != "builder" || retryRow["projects"] != float64(1) || retryRow["committed"] != float64(0) || retryRow["pushed"] != float64(1) {
+		t.Fatalf("unexpected push-recovery flush log row: %+v", retryRow)
+	}
+
+	// Multi-project partial failure: project 1 commits & pushes, project 2 fails push.
+	// Project 1's durable push must still be logged at INFO, and on retry only project 2's
+	// recovered push is logged at INFO.
+	restoredProject(t, p.root, "builder", "docs")
+	docsID := int64(42)
+	enabled := true
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: []PersistenceProject{
+			siteProject(true),
+			{ProjectSlug: "docs", GiteaRepoName: "docs", GiteaRepoID: &docsID, CheckoutEnabled: &enabled},
+		}}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	var succeededProj, failedProj string
+	p.commit = func(dir string, _ workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		base := filepath.Base(dir)
+		if succeededProj == "" {
+			succeededProj = base
+			return workspace.CommitAndPushResult{Committed: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+		}
+		failedProj = base
+		return workspace.CommitAndPushResult{Committed: true, Pushed: false, PushError: "remote unavailable", Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("partial-failure flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var partialRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &partialRow); err != nil {
+		t.Fatalf("expected INFO log for project %s pushed before project %s failed, got stdout=%q (%v)", succeededProj, failedProj, stdout.String(), err)
+	}
+	if partialRow["severity"] != "INFO" || partialRow["committed"] != float64(1) || partialRow["pushed"] != float64(1) || partialRow["partial"] != true {
+		t.Fatalf("unexpected partial-failure INFO log row: %+v", partialRow)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	p.commit = func(dir string, _ workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		if filepath.Base(dir) == failedProj {
+			return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+		}
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, RemoteUpdated: false, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("partial-failure retry status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var recoveryRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &recoveryRow); err != nil {
+		t.Fatalf("expected INFO log on retry pushing %s, got stdout=%q (%v)", failedProj, stdout.String(), err)
+	}
+	if recoveryRow["severity"] != "INFO" || recoveryRow["committed"] != float64(0) || recoveryRow["pushed"] != float64(1) {
+		t.Fatalf("unexpected retry recovery INFO log row: %+v", recoveryRow)
+	}
+
+	// Post-push authority change after a successful project commit+push must still record
+	// the durable push in the partial INFO log.
+	stdout.Reset()
+	stderr.Reset()
+	pushedOnce := false
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: []PersistenceProject{
+			siteProject(!pushedOnce),
+		}}
+	}
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		pushedOnce = true
+		return workspace.CommitAndPushResult{Committed: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post-push authority-change flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var postPushRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &postPushRow); err != nil {
+		t.Fatalf("expected partial INFO log after post-push authority change, got stdout=%q (%v)", stdout.String(), err)
+	}
+	if postPushRow["severity"] != "INFO" || postPushRow["committed"] != float64(1) || postPushRow["pushed"] != float64(1) || postPushRow["partial"] != true {
+		t.Fatalf("unexpected post-push authority-change INFO log row: %+v", postPushRow)
 	}
 }
 

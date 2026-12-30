@@ -3453,6 +3453,12 @@ func WatchPreemption(ctx context.Context, deps *VmAgentDeps, opts WatchPreemptio
 	}
 }
 
+func (d *VmAgentDeps) currentBundle() *GatewayVmRuntimeBundle {
+	d.tokenWriteMu.Lock()
+	defer d.tokenWriteMu.Unlock()
+	return d.activeTokenBundle
+}
+
 func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
 	agent, err := InspectContainer(ctx, deps.Engine, AgentContainer)
 	if err != nil {
@@ -3463,7 +3469,26 @@ func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
 		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s container not found", AgentContainer))
 		return
 	}
-	if err := EnsureJournalForward(ctx, deps.Engine, PlanJournalForward(deps.GatewayID, agent.Image), deps.Log); err != nil {
+	var namespace, builderSlug string
+	bundle := deps.currentBundle()
+	if bundle == nil {
+		current, err := InspectContainer(ctx, deps.Engine, JournalForwardContainer)
+		if err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
+			return
+		}
+		if current != nil && current.State != nil && current.State.Running {
+			return
+		}
+	} else {
+		if bundle.Namespace != nil {
+			namespace = strings.TrimSpace(*bundle.Namespace)
+		}
+		if slug, err := bundleUserSlug(bundle); err == nil {
+			builderSlug = strings.TrimSpace(slug)
+		}
+	}
+	if err := EnsureJournalForward(ctx, deps.Engine, PlanJournalForward(deps.GatewayID, agent.Image, namespace, builderSlug), deps.Log); err != nil {
 		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
 	}
 }
@@ -3748,6 +3773,9 @@ func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOpti
 		state = nextState
 		if err != nil {
 			activeDeps.Log("[vm-agent] converge failed: " + err.Error())
+		}
+		if activeDeps.currentBundle() != nil {
+			keepJournalForwarded(ctx, activeDeps)
 		}
 		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor, preemptWake)
 	}

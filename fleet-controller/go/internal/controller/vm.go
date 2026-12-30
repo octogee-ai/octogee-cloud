@@ -178,7 +178,7 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 	if root.LiveRelease == nil && rt.VM["provisioningModel"] == "SPOT" && rt.VMInstance["firstOperatorHome"] != nil {
 		priorBoot, boot := number(rt.VM["startedAt"]), number(state["startedAt"])
 		if boot < priorBoot || rt.VM["status"] == "TERMINATED" && vm.Status != "TERMINATED" && (vm.Status != "RUNNING" || boot == priorBoot) {
-			return errors.New("waiting for a new first Spot boot timestamp")
+			return convergenceWait("waiting for a new first Spot boot timestamp")
 		}
 		if boot > priorBoot {
 			delete(state, "priorPrelaunch")
@@ -454,7 +454,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	}
 	if root.LiveRelease == nil && rt.Lifecycle == "provisioning" && rt.Release == 0 {
 		if vm.Status != "RUNNING" {
-			return errors.New("waiting for a running first boot guest")
+			return convergenceWait("waiting for a running first boot guest")
 		}
 		return d.admitFirstVM(ctx, root, vm)
 	}

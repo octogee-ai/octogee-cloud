@@ -64,6 +64,8 @@ type PersistResult struct {
 	Projects            int  `json:"projects"`
 	Deferred            bool `json:"deferred,omitempty"`
 	WorkspaceCheckpoint bool `json:"workspaceCheckpoint,omitempty"`
+	committed           int
+	pushed              int
 }
 
 type CheckpointRecordInput struct {
@@ -713,6 +715,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			commit          string
 			nothingToCommit bool
 			committed       bool
+			pushed          bool
 			err             error
 		}
 		outcomes := make([]saveOutcome, len(targets))
@@ -810,6 +813,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 					commit:          res.Commit,
 					nothingToCommit: res.NothingToCommit,
 					committed:       res.Committed,
+					pushed:          res.Committed || res.RemoteUpdated,
 				}
 			}(i, t)
 		}
@@ -817,14 +821,29 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 
 		commits := make(map[string]string, len(outcomes))
 		allClean := true
+		committed := 0
+		pushed := 0
+		var firstErr error
 		for _, o := range outcomes {
+			if o.committed {
+				committed++
+			}
+			if o.pushed {
+				pushed++
+			}
 			if o.err != nil {
-				return PersistResult{}, o.err
+				if firstErr == nil {
+					firstErr = o.err
+				}
+				continue
 			}
 			commits[o.repoName] = o.commit
-			if !o.nothingToCommit || o.committed {
+			if !o.nothingToCommit || o.committed || o.pushed {
 				allClean = false
 			}
+		}
+		if firstErr != nil {
+			return PersistResult{Projects: len(projects), committed: committed, pushed: pushed}, firstErr
 		}
 
 		sig := checkpointSignature(user.UID, user.GatewayID, user.CheckpointEpoch, commits)
@@ -840,27 +859,28 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			return PersistResult{Projects: len(projects)}, nil
 		}
 
+		partial := PersistResult{Projects: len(projects), committed: committed, pushed: pushed}
 		for _, t := range targets {
 			if err := assertCheckpointDir(root, slug, t.project); err != nil {
-				return PersistResult{}, err
+				return partial, err
 			}
 		}
 		cur, err := s.deps.ReadUser(ctx, slug)
 		if err != nil {
-			return PersistResult{}, err
+			return partial, err
 		}
 		if cur.UID != user.UID || cur.GatewayID != user.GatewayID || cur.CheckpointEpoch != user.CheckpointEpoch {
-			return PersistResult{}, errors.New("Shared checkpoint authority changed")
+			return partial, errors.New("Shared checkpoint authority changed")
 		}
 		curProjs, err := sharedGiteaProjects(cur)
 		if err != nil {
-			return PersistResult{}, err
+			return partial, err
 		}
 		for _, t := range targets {
 			if t.project != "" {
 				found, exists := curProjs[t.project]
 				if !sameProjectRepo(found, t.repo, exists) {
-					return PersistResult{}, errors.New("Shared checkpoint authority changed")
+					return partial, errors.New("Shared checkpoint authority changed")
 				}
 			}
 		}
@@ -885,9 +905,9 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		}
 		s.sigMu.Unlock()
 		if err != nil {
-			return PersistResult{}, err
+			return partial, err
 		}
-		return PersistResult{Projects: len(projects)}, nil
+		return partial, nil
 	})
 }
 
@@ -896,8 +916,8 @@ func (s *PersistenceService) PersistUserProjects(ctx context.Context, root, slug
 		return s.deps.PersistProjectsOverride(ctx, root, slug)
 	}
 	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, err := s.persistProjectsOnce(ctx, root, slug, false)
-		return PersistResult{Projects: n}, err
+		_, n, committed, pushed, err := s.persistProjectsOnce(ctx, root, slug, false)
+		return PersistResult{Projects: n, committed: committed, pushed: pushed}, err
 	})
 }
 
@@ -906,8 +926,8 @@ func (s *PersistenceService) ObserveBuilderWorkspaceCheckpoint(ctx context.Conte
 		return s.deps.ObserveBuilderOverride(ctx, root, slug)
 	}
 	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, err := s.persistProjectsOnce(ctx, root, slug, true)
-		return PersistResult{Projects: n}, err
+		_, n, committed, pushed, err := s.persistProjectsOnce(ctx, root, slug, true)
+		return PersistResult{Projects: n, committed: committed, pushed: pushed}, err
 	})
 }
 
@@ -916,35 +936,37 @@ func (s *PersistenceService) PersistBuilderWorkspaceCheckpoint(ctx context.Conte
 		return s.deps.CheckpointOverride(ctx, root, slug)
 	}
 	res, err := s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, err := s.persistProjectsOnceStrict(ctx, root, slug)
-		return PersistResult{Projects: n, WorkspaceCheckpoint: true}, err
+		_, n, committed, pushed, err := s.persistProjectsOnceStrict(ctx, root, slug)
+		return PersistResult{Projects: n, WorkspaceCheckpoint: true, committed: committed, pushed: pushed}, err
 	})
 	return res, err
 }
 
-func (s *PersistenceService) persistProjectsOnce(ctx context.Context, root, slug string, observe bool) (PersistenceUser, int, error) {
+func (s *PersistenceService) persistProjectsOnce(ctx context.Context, root, slug string, observe bool) (PersistenceUser, int, int, int, error) {
 	return s.runProjectSave(ctx, root, slug, observe, false)
 }
 
-func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root, slug string) (PersistenceUser, int, error) {
+func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root, slug string) (PersistenceUser, int, int, int, error) {
 	return s.runProjectSave(ctx, root, slug, true, true)
 }
 
-func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, err error) {
+func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, _ int, _ int, err error) {
 	user, err := s.deps.ReadUser(ctx, slug)
 	if err != nil {
-		return PersistenceUser{}, 0, err
+		return PersistenceUser{}, 0, 0, 0, err
 	}
 	if user.Slug != slug {
-		return PersistenceUser{}, 0, errors.New("Project persistence owner differs")
+		return PersistenceUser{}, 0, 0, 0, errors.New("Project persistence owner differs")
 	}
 	agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
 	defer func() { err = errors.Join(err, agentErr) }()
 	projects, err := userProjectCheckouts(user)
 	if err != nil {
-		return PersistenceUser{}, 0, err
+		return PersistenceUser{}, 0, 0, 0, err
 	}
 	commits := make(map[string]string)
+	committed := 0
+	pushed := 0
 	type projCheckout struct {
 		repo    string
 		dir     string
@@ -975,20 +997,20 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			return nil
 		}
 		if err := assertCurrent(); err != nil {
-			return PersistenceUser{}, 0, err
+			return PersistenceUser{}, len(projects), committed, pushed, err
 		}
 		dir, ok := s.deps.ResolveProject(root, slug, project)
 		if !ok {
-			return PersistenceUser{}, 0, fmt.Errorf("project repository unavailable: %s", project)
+			return PersistenceUser{}, len(projects), committed, pushed, fmt.Errorf("project repository unavailable: %s", project)
 		}
 		isCP := workspace.GithubCheckpointBranch(repo.repo) != ""
 		if !isCP {
 			state, err := workspace.ReadProjectRestoreState(dir, slug, project)
 			if err != nil {
-				return PersistenceUser{}, 0, err
+				return PersistenceUser{}, len(projects), committed, pushed, err
 			}
 			if state == "unrestored" {
-				return PersistenceUser{}, 0, fmt.Errorf("project restore is incomplete: %s", project)
+				return PersistenceUser{}, len(projects), committed, pushed, fmt.Errorf("project restore is incomplete: %s", project)
 			}
 		}
 		res, gerr := s.deps.CommitAndPush(ctx, dir, workspace.CommitAndPushOptions{
@@ -1027,17 +1049,23 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			},
 		})
 		if gerr != nil {
-			return PersistenceUser{}, 0, fmt.Errorf("project %s: %s", project, gerr.Code)
+			return PersistenceUser{}, len(projects), committed, pushed, fmt.Errorf("project %s: %s", project, gerr.Code)
 		}
 		if !res.Pushed {
 			msg := res.PushError
 			if msg == "" {
 				msg = "remote push unconfirmed"
 			}
-			return PersistenceUser{}, 0, fmt.Errorf("project %s: %s", project, msg)
+			return PersistenceUser{}, len(projects), committed, pushed, fmt.Errorf("project %s: %s", project, msg)
+		}
+		if res.Committed {
+			committed++
+		}
+		if res.Committed || res.RemoteUpdated {
+			pushed++
 		}
 		if err := assertCurrent(); err != nil {
-			return PersistenceUser{}, 0, err
+			return PersistenceUser{}, len(projects), committed, pushed, err
 		}
 		if withCheckpoint {
 			trusted := s.deps.TrustedGitea(dir, repo.repo)
@@ -1128,14 +1156,14 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 		}()
 		if pubErr != nil {
 			if requireCheckpoint {
-				return PersistenceUser{}, 0, pubErr
+				return PersistenceUser{}, len(projects), committed, pushed, pubErr
 			}
 			if s.deps.Logger != nil {
 				s.deps.Logger.Warn("Builder workspace checkpoint unavailable after project save", map[string]any{"error": pubErr.Error()})
 			}
 		}
 	}
-	return user, len(projects), nil
+	return user, len(projects), committed, pushed, nil
 }
 
 func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
@@ -1215,6 +1243,18 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 				res, err = svc.PersistSharedUserFiles(r.Context(), persistenceRoot(), slug, false)
 			default:
 				res, err = svc.PersistUserProjects(r.Context(), persistenceRoot(), slug)
+			}
+			if svc.deps.Logger != nil && (res.committed > 0 || res.pushed > 0) {
+				fields := logging.Fields{
+					"slug":      slug,
+					"projects":  res.Projects,
+					"committed": res.committed,
+					"pushed":    res.pushed,
+				}
+				if err != nil {
+					fields["partial"] = true
+				}
+				svc.deps.Logger.Info("project flush persisted changes", fields)
 			}
 			if err != nil {
 				if svc.deps.Logger != nil {
