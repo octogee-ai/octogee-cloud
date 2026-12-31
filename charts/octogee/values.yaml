@@ -132,6 +132,8 @@ pgbouncer:
   upstreamPort: 5432
   upstreamDbName: platform
   authSecretName: platform-state-postgres
+  # Optional ConfigMap with ca-cert when the client Secret omits the upstream CA.
+  caConfigMapName: ""
   authSecretRevision: ""
   tlsMode: verify-ca
   resources:

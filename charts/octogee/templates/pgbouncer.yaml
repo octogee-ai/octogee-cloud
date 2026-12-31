@@ -58,7 +58,7 @@ spec:
         app: pgbouncer
       annotations:
         # Offline helm template renders without live Secret lookup; bump pgbouncer.authSecretRevision when rotating Secret credentials or ca-cert to trigger a rollout.
-        checksum/pgbouncer-config: {{ list $authSecretName $authSecretRevision ($pgb.upstreamHost | default "") $upstreamPort $upstreamDbName $port $poolMode $maxClientConn $defaultPoolSize $minPoolSize $reservePoolSize $tlsMode | toJson | sha256sum | trunc 16 | quote }}
+        checksum/pgbouncer-config: {{ list $authSecretName $authSecretRevision ($pgb.caConfigMapName | default "") ($pgb.upstreamHost | default "") $upstreamPort $upstreamDbName $port $poolMode $maxClientConn $defaultPoolSize $minPoolSize $reservePoolSize $tlsMode | toJson | sha256sum | trunc 16 | quote }}
     spec:
       {{- with (.Values.global).nodeSelector }}
       nodeSelector:
@@ -174,8 +174,13 @@ spec:
                   key: runtime-password
             - name: PGBOUNCER_CA_CERT
               valueFrom:
+                {{- if $pgb.caConfigMapName }}
+                configMapKeyRef:
+                  name: {{ $pgb.caConfigMapName | quote }}
+                {{- else }}
                 secretKeyRef:
                   name: {{ $authSecretName }}
+                {{- end }}
                   key: ca-cert
                   {{- if not $verifyTLS }}
                   optional: true

@@ -30,6 +30,17 @@ func TestPgBouncerDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestPgBouncerSeparateCA(t *testing.T) {
+	t.Parallel()
+	dep := deployment(t, umbrella(set{"pgbouncer.enabled": "true", "pgbouncer.caConfigMapName": "platform-test-ca"}), "pgbouncer")
+	container := mainContainer(t, dep)
+	ca := charttest.Named(t, charttest.List(container, "env"), "PGBOUNCER_CA_CERT")
+	charttest.Equal(t, "dedicated CA", charttest.At(ca, "valueFrom"), "{configMapKeyRef: {name: platform-test-ca, key: ca-cert}}")
+	if !strings.Contains(charttest.Text(container, "command"), "server_tls_sslmode = verify-ca") {
+		t.Fatal("missing upstream CA verification")
+	}
+}
+
 func TestPgBouncerHARenderingSecurityAndDisruptionBudget(t *testing.T) {
 	t.Parallel()
 	enabled := set{"pgbouncer.enabled": "true"}
