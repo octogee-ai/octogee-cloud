@@ -168,6 +168,22 @@ func parkedUnstartedSharedMove(op platformstate.OperationRecord) bool {
 		(op.GatewayID == nil || *op.GatewayID == to)
 }
 
+// A never-claimed activation has no migration fence. Only the automatic
+// lease operation may yield its isolated reservation to a target rollout.
+// The VM reconciler separately verifies the live lease and roster.
+func unclaimedActivationTarget(op platformstate.OperationRecord) string {
+	to := value(op.GatewayID)
+	if !parkedUnstartedSharedMove(op) || op.CancellationRequestedAt != nil || op.SupersededBy != nil ||
+		number(op.StallPark["parkedAt"]) <= 0 || textField(op.StallPark, "auditId") == "" ||
+		value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" ||
+		op.Input["source"] != "builder-activation-lease" || value(op.InputUID) == "" ||
+		!strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") ||
+		to == "" || strings.HasPrefix(to, "shared-") || !strings.HasPrefix(op.ID, "builder-activate-"+to+"-g") {
+		return ""
+	}
+	return "g:" + to
+}
+
 func resources(op platformstate.OperationRecord) []string {
 	var keys []string
 	seen := map[string]bool{}
@@ -346,11 +362,15 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 	}
 	reserve := func(op platformstate.OperationRecord, keys []string, exclusive bool) {
 		if exclusive && parkedUnstartedSharedMove(op) {
+			target := unclaimedActivationTarget(op)
 			for _, k := range keys {
 				if strings.HasPrefix(k, "g:shared-") {
 					parkedShared[k] = true
 				} else {
 					markExclusive(k)
+					if k == target {
+						parkedTargetHolders[k]++
+					}
 				}
 			}
 			return

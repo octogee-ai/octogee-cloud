@@ -193,11 +193,19 @@ func currentOwnerVMIdentity(root platformstate.GatewayRoot, rt *platformstate.Fl
 		vm.Metadata["gateway-id"] == root.GatewayID && vm.Metadata["octogee-owner-uid"] == *root.OwnerUID
 }
 func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (string, bool, error) {
-	if !eligibleLeaseOwner(root, u) || value(root.BuilderSlug) == "" || u.Fences.Migration == nil ||
+	if !eligibleLeaseOwner(root, u) || value(root.BuilderSlug) == "" ||
 		u.ActivationLease["status"] != "activating" || !allocationMatchesLease(root, u.ActivationLease) {
 		return "", false, nil
 	}
+	unclaimed := u.Fences.Migration == nil
 	opID := textField(u.Fences.Migration, "operationId")
+	if unclaimed {
+		opID = fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation)
+		if u.ActivationLease["activationOperationId"] != opID || root.Allocation.ClaimedByUID != u.UID ||
+			root.Allocation.EphemeralHomeGiB != nil || u.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+			return "", false, nil
+		}
+	}
 	if opID == "" {
 		return "", false, nil
 	}
@@ -206,7 +214,14 @@ func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root p
 		return "", false, err
 	}
 	from := textField(op.Input, "fromGatewayId")
-	if op.Kind != "migrate-user" || op.Status != "running" || !hasClaimStallPark(*op) ||
+	if unclaimed {
+		if unclaimedActivationTarget(*op) != "g:"+root.GatewayID || u.ActivationLease["sourceGatewayId"] != from {
+			return "", false, nil
+		}
+	} else if op.Status != "running" || !hasClaimStallPark(*op) {
+		return "", false, nil
+	}
+	if op.Kind != "migrate-user" ||
 		op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CutoverCommittedAt != nil ||
 		textField(op.Input, "uid") != u.UID || textField(op.Input, "userSlug") != *root.BuilderSlug ||
 		textField(op.Input, "toGatewayId") != root.GatewayID || from == "" || from == root.GatewayID ||
@@ -229,6 +244,9 @@ func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root p
 		return "", false, err
 	}
 	as := rows[0]
+	if unclaimed && (as.State != "serving" || as.SharedSurgeForwardRecovery != nil || u.ActivationLease["sourceAssignmentEpoch"] != float64(as.Epoch)) {
+		return "", false, nil
+	}
 	if as.GatewayID != from || as.Slug != *root.BuilderSlug ||
 		(as.State != "serving" && (as.State != "quiescing" || value(as.UpdatedByOperationID) != op.ID)) {
 		return "", false, nil
