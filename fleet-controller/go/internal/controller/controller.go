@@ -562,7 +562,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		InspectTurnCapabilityState: inspectTurnState,
 		K8sClient:                  k8sClient,
 		K8sCache:                   informerCache,
-		ApplyViaServerSide:         true,
 		Logger:                     logger,
 		Now:                        nowFn,
 	})

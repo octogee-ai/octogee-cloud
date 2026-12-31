@@ -441,8 +441,6 @@ type RunnerDeps struct {
 	Logger                     *servicelogger.Logger
 	UpgradeTimeout             string
 	UninstallTimeout           string
-	ApplyViaServerSide         bool
-	FieldManager               string
 	Now                        func() time.Time
 	Wait                       func(ctx context.Context, d time.Duration) error
 	WorkloadDrainTimeoutMs     int
@@ -734,9 +732,6 @@ func NewSubprocessRunner(deps RunnerDeps) *SubprocessRunner {
 				return nil
 			}
 		}
-	}
-	if deps.FieldManager == "" {
-		deps.FieldManager = kube.DefaultHelmFieldManager
 	}
 	return &SubprocessRunner{
 		deps:             deps,
@@ -1142,26 +1137,6 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 				})
 			}
 		}
-	}
-
-	if r.deps.ApplyViaServerSide && r.deps.K8sClient != nil {
-		tplArgs, err := BuildTemplateArgs(callOpts, release, sharedIntent)
-		if err != nil {
-			return err
-		}
-		tplRes, err := r.deps.RunHelm(ctx, tplArgs, 0)
-		if err != nil {
-			return err
-		}
-		if tplRes.Code != 0 {
-			return fmt.Errorf("helm template %s failed (code=%d): %s", release, tplRes.Code, strings.TrimSpace(tplRes.Stderr))
-		}
-		_, err = r.deps.K8sClient.ApplyManifestsServerSide(ctx, tplRes.Stdout, r.deps.FieldManager)
-		if err != nil {
-			return err
-		}
-		cleanupLegacyGlobalTurnSecret()
-		return nil
 	}
 
 	upArgs, err := BuildUpgradeArgs(callOpts, release, r.upgradeTimeout, sharedIntent)
