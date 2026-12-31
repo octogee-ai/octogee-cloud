@@ -1,0 +1,114 @@
+package pgstore
+
+import (
+	"context"
+	"os"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
+)
+
+func TestPostgresResetWaitsForMetering(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	writer, err := pgx.Connect(ctx, dsn)
+	check(err)
+	defer writer.Close(t.Context())
+	reader, err := pgx.Connect(ctx, dsn)
+	check(err)
+	defer reader.Close(t.Context())
+	schema := "reset_contract_" + strconv.Itoa(int(writer.PgConn().PID()))
+	_, err = writer.Exec(ctx, "BEGIN; CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+platformSchema(t)+"; COMMIT")
+	check(err)
+	defer writer.Exec(t.Context(), "DROP SCHEMA "+schema+" CASCADE")
+	ledger := NewPostgresUsageLedger(reader, schema)
+	const now = int64(1700000000000)
+	for _, funded := range []bool{false, true} {
+		uid := schema + strconv.FormatBool(funded)
+		key := "spend:" + uid
+		grant := model.OwnerModelBrokerGrant{Rail: "spend_window", Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(1.0), SpendWeekUsd: new(3.0)}}
+		terms := ResetTerms{Actor: "admin", RequestID: "delayed", Rail: grant.Rail, Window: 1, Week: 3}
+		ev := model.ModelBrokerUsageLedgerEntry{EventID: uid, OwnerKey: uid, CreatedAt: now, ExpiresAt: now + 86400000, TotalTokens: 1, CostUsd: 0.5, ChargeUsd: 0.5, Event: map[string]any{"requestId": uid},
+			SpendPeriods: []model.SpendPeriodEntry{{Period: model.PeriodWindow, StartMs: model.UsageWindowStartMs(now)}, {Period: model.PeriodWeek, StartMs: model.WeekWindowStartMs(now)}}}
+		if funded {
+			key = "funded:" + uid
+			binding := map[string]any{"grantId": uid}
+			_, err = ledger.UpsertFundedBudget(ctx, model.UpsertFundedBudgetInput{LedgerKey: uid, OwnerUID: uid, Binding: binding, ExpiresAtMs: now + 86400000, NowMs: now})
+			check(err)
+			grant = model.OwnerModelBrokerGrant{Rail: "funded_budget", FundedBudget: &model.FundedBudget{OwnerUID: uid, LedgerKey: uid, LedgerBinding: binding, ExpiresAtMs: now + 86400000, CapUsd: 2, HardCapUsd: 5}}
+			terms = ResetTerms{Actor: "admin", RequestID: "delayed", Rail: grant.Rail, LedgerKey: uid}
+			ev.FundedBudget = &model.ModelBrokerUsageLedgerFundedBudgetCharge{LedgerKey: uid, OwnerUID: uid, Binding: binding, ExpiresAtMs: now + 86400000}
+			ev.SpendPeriods = nil
+		}
+		_, err = ledger.PutOwnerGrant(ctx, uid, grant, now-1)
+		check(err)
+		tx, err := writer.Begin(ctx)
+		check(err)
+		_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
+		check(err)
+		pid := int32(reader.PgConn().PID())
+		var clock atomic.Int64
+		clock.Store(now - model.ModelBrokerUsageWindowMs)
+		var receipt Receipt
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			var e error
+			receipt, e = ledger.ResetAllowance(ctx, uid, terms, clock.Load)
+			done <- e
+		}()
+		defer func() { cancel(); <-finished }()
+		// Confirm the waiter before creating the first charge of the new window.
+		for {
+			select {
+			case e := <-done:
+				t.Fatalf("reset bypassed %s lock: %v", key, e)
+			case <-time.After(10 * time.Millisecond):
+			}
+			var blocked bool
+			check(tx.QueryRow(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))", pid).Scan(&blocked))
+			if blocked {
+				break
+			}
+		}
+		clock.Store(now)
+		applied, err := NewPostgresUsageLedger(tx, schema).Record(ctx, ev)
+		check(err)
+		if !applied {
+			t.Fatal("charge not applied")
+		}
+		check(tx.Commit(ctx))
+		check(<-done)
+		if receipt.ResetAt != now {
+			t.Fatal("sampled clock before lock", receipt)
+		}
+		if funded {
+			row, e := ledger.ReadFundedBudgetLedger(ctx, uid)
+			check(e)
+			if receipt.Spent != 0.5 || row.ResetFloorUsd != 2.5 || row.ChargeUsd != 0.5 {
+				t.Fatal(receipt, row)
+			}
+		} else {
+			s, e := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+			check(e)
+			if receipt.WindowCharge != 0.5 || receipt.WeekCharge != 0.5 || s.Window.ChargeUsd != 0 || s.Week.ChargeUsd != 0 {
+				t.Fatal(receipt, s)
+			}
+		}
+	}
+}
