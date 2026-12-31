@@ -83,12 +83,20 @@ var GatewayCredentialRoutes = map[string]struct{}{
 	"/internal/fleet/provision-mattermost":                   {},
 }
 
+const (
+	vmHomeHeader   = "x-octogee-vm-home-token"
+	vmHomeAudience = "octogee-api-vm-home"
+)
+
+var computerHomeRoutes = map[string]struct{}{
+	"/internal/fleet/computer-home/checkpoint-url": {},
+	"/internal/fleet/computer-home/commit":         {},
+	"/internal/fleet/computer-home/download-url":   {},
+	"/internal/fleet/computer-home/prune":          {},
+}
+
 var SidecarBrokerRoutes = map[string]struct{}{
 	"/internal/connectors/access-token":                {},
-	"/internal/fleet/computer-home/checkpoint-url":     {},
-	"/internal/fleet/computer-home/commit":             {},
-	"/internal/fleet/computer-home/download-url":       {},
-	"/internal/fleet/computer-home/prune":              {},
 	"/internal/fleet/blob/project/upload-url":          {},
 	"/internal/fleet/blob/workspace/upload":            {},
 	"/internal/connectors/github-project-clone-access": {},
@@ -1107,6 +1115,43 @@ type GatewayCredentialAuthOptions struct {
 	Namespace        string
 	GatewayNamespace string
 	Logger           *servicelogger.Logger
+}
+
+// NewBrokerRouteAuth verifies the second credential after tenant binding.
+// Legacy home callers still pass through the configured sidecar policy.
+// A VM home proof is accepted only for the host's checkpoint operations.
+func NewBrokerRouteAuth(reviewers GatewayIdentityReviewers, opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
+	protect := func(reviewer Reviewer, header, audience string) http.Handler {
+		o := opts
+		o.Reviewer, o.TokenHeader, o.Audience = reviewer, header, audience
+		return NewGatewayCredentialAuthMiddleware(o, next)
+	}
+	gateway := protect(reviewers.Gateway, k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience)
+	sidecar := protect(reviewers.Sidecar, k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience)
+	home := protect(reviewers.VMHome, vmHomeHeader, vmHomeAudience)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := NormalizeTenantPolicyPath(r.URL.Path)
+		_, isHome := computerHomeRoutes[path]
+		if values := r.Header.Values(vmHomeHeader); len(values) > 0 {
+			if !isHome || r.Method != http.MethodPost || len(values) != 1 ||
+				len(r.Header.Values(k8sauth.SidecarBrokerTokenHeader)) != 0 ||
+				len(r.Header.Values(k8sauth.GatewayCredentialTokenHeader)) != 0 {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			home.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := GatewayCredentialRoutes[path]; ok {
+			gateway.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := SidecarBrokerRoutes[path]; ok || isHome {
+			sidecar.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {

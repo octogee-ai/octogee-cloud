@@ -512,7 +512,7 @@ func NewRejectGoogleIssuerReviewer(k8sReviewer Reviewer, rejectionReason string)
 // tokens are explicitly disabled for SidecarBroker materialization routes.
 // Each verifier and its cache belong to one audience, even when the VM identity is the same.
 type GatewayIdentityReviewers struct {
-	Tenant, Gateway, Sidecar Reviewer
+	Tenant, Gateway, Sidecar, VMHome Reviewer
 }
 
 func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
@@ -531,7 +531,16 @@ func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm
 		g.Audience = audience
 		return NewIssuerDispatchingReviewer(k, NewGCEIdentityReviewer(g))
 	}
+	// The VM agent runs on the host. Its home capability has no Kubernetes
+	// issuer and is never accepted by the general sidecar reviewer.
+	var home Reviewer
+	if vm != nil {
+		opts := *vm
+		opts.Audience = vmHomeAudience
+		home = NewGCEIdentityReviewer(opts)
+	}
 	return GatewayIdentityReviewers{
+		VMHome:  home,
 		Tenant:  forAudience(k8sauth.TenantBindingAudience, false),
 		Gateway: forAudience(k8sauth.GatewayCredentialTokenAudience, false),
 		Sidecar: forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar),

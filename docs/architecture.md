@@ -193,6 +193,13 @@ and no `Retry-After`, because repeating them cannot succeed.
 | Isolated gateway VM image | [`desktop/`](../desktop/README.md) | A Google Cloud virtual machine | The virtual machine image for an isolated gateway that runs on a VM, which adds a desktop with `octo-desktop-control` bound to `127.0.0.1:7777`. Google Cloud only today. |
 | VM bridge | [`vm-bridge/`](../vm-bridge/README.md) | Deployment `octogee-vm-bridge` | A TCP proxy through which a gateway on a virtual machine reaches the platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea, paired with the narrow `octogee-computer-tokenreviewer-<namespace>` `ClusterRole`. Installed only when `global.computer.enabled` is set. |
 
+The VM agent uses the tenant identity and a second Google instance identity
+with audience `octogee-api-vm-home` in `x-octogee-vm-home-token` for home
+download, checkpoint upload, commit and pruning. Both must identify the same
+VM. The API still checks the owner and checkpoint state. Deploy the API before
+the updated VM agent. An older agent uses the sidecar audience and cannot
+restore or checkpoint when `OCTOGEE_REJECT_GCE_SIDECAR_BROKER` is enabled.
+
 The names under "Runs as" are what `kubectl` shows. Two of them,
 `glm-controller` and `octogee-api`, are from before the directories were
 renamed, and the images, service accounts and chart values keys of those two

@@ -38,25 +38,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/whiteboard"
 )
 
-type gatewayAndSidecarMux struct {
-	next          http.Handler
-	gatewayCredMW func(http.Handler) http.Handler
-	sidecarMW     func(http.Handler) http.Handler
-}
-
-func (g *gatewayAndSidecarMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := middleware.NormalizeTenantPolicyPath(r.URL.Path)
-	if _, ok := middleware.GatewayCredentialRoutes[path]; ok && g.gatewayCredMW != nil {
-		g.gatewayCredMW(g.next).ServeHTTP(w, r)
-		return
-	}
-	if _, ok := middleware.SidecarBrokerRoutes[path]; ok && g.sidecarMW != nil {
-		g.sidecarMW(g.next).ServeHTTP(w, r)
-		return
-	}
-	g.next.ServeHTTP(w, r)
-}
-
 func stripMount(prefix string, h http.Handler) http.Handler {
 	return http.StripPrefix(prefix, h)
 }
@@ -828,31 +809,12 @@ func main() {
 	}
 	routesMux.Handle("/internal/agent-imports/", authenticatedUserBroker("/internal/agent-imports", userVerifier, brokers.NewAgentImportBrokerHandler(imports)))
 
-	credProtected := &gatewayAndSidecarMux{
-		next: routesMux,
-		gatewayCredMW: func(next http.Handler) http.Handler {
-			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:         reviewers.Gateway,
-				Store:            tenantAdapter,
-				TokenHeader:      k8sauth.GatewayCredentialTokenHeader,
-				Audience:         k8sauth.GatewayCredentialTokenAudience,
-				Namespace:        namespace,
-				GatewayNamespace: gatewayNamespace,
-				Logger:           logger,
-			}, next)
-		},
-		sidecarMW: func(next http.Handler) http.Handler {
-			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:         reviewers.Sidecar,
-				Store:            tenantAdapter,
-				TokenHeader:      k8sauth.SidecarBrokerTokenHeader,
-				Audience:         k8sauth.SidecarBrokerTokenAudience,
-				Namespace:        namespace,
-				GatewayNamespace: gatewayNamespace,
-				Logger:           logger,
-			}, next)
-		},
-	}
+	credProtected := middleware.NewBrokerRouteAuth(reviewers, middleware.GatewayCredentialAuthOptions{
+		Store:            tenantAdapter,
+		Namespace:        namespace,
+		GatewayNamespace: gatewayNamespace,
+		Logger:           logger,
+	}, routesMux)
 
 	enforced, err := middleware.NewTenantRouter(middleware.TenantEnforcementOptions{
 		Store:           tenantAdapter,
