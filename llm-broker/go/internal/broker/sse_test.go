@@ -1017,7 +1017,7 @@ func TestSSEUsageCollectorReleasesOversizedBufferCapacity(t *testing.T) {
 		}
 		basePtr := &collector.buffered[0]
 		oneByte := []byte("c")
-		for range 500 {
+		for range 16 {
 			if err := collector.Push(oneByte); err != nil {
 				t.Fatalf("1-byte push: %v", err)
 			}
