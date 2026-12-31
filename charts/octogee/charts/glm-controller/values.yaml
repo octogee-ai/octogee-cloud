@@ -209,4 +209,12 @@ computerParking:
   disposable: false
   stateContract: unverified
 
+# Agent-store Postgres role privilege hardening.
+# Set withholdSharedCreate=true to revoke CREATE ON DATABASE from shared-gateway
+# login roles while pre-creating per-tenant schemas with the admin DSN.
+# Set withholdCreate=true to extend the same revocation to isolated gateways.
+agentStore:
+  withholdCreate: false
+  withholdSharedCreate: false
+
 agentStoreCells: {}

@@ -67,6 +67,14 @@ llmBroker:
 		{"Builder sandbox default", "glm-controller", "global: {computer: {vmSpec: {desktop: omarchy}}}\nglm-controller: {builderOpenShell: {defaultImage: '" + sandbox + "'}}\n", map[string]string{
 			"OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE": sandbox,
 		}},
+		{"agent store withhold create", "glm-controller", "glm-controller:\n  agentStore: {withholdCreate: true}\n", map[string]string{
+			"OCTOGEE_WITHHOLD_AGENT_STORE_CREATE":        "true",
+			"OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE": "-",
+		}},
+		{"agent store withhold shared create", "glm-controller", "glm-controller:\n  agentStore: {withholdSharedCreate: true}\n", map[string]string{
+			"OCTOGEE_WITHHOLD_AGENT_STORE_CREATE":        "-",
+			"OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE": "true",
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			absent := map[string]string{}
