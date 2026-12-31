@@ -267,8 +267,8 @@ importers:
   gateway/extensions/platform/octogee-access-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.10
-        version: 1.4.10
+        specifier: ^1.4.13
+        version: 1.4.13
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -304,8 +304,8 @@ importers:
   gateway/extensions/platform/octogee-chat-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.10
-        version: 1.4.10
+        specifier: ^1.4.13
+        version: 1.4.13
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -314,8 +314,8 @@ importers:
   gateway/extensions/platform/octogee-status-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.10
-        version: 1.4.10
+        specifier: ^1.4.13
+        version: 1.4.13
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -343,8 +343,8 @@ importers:
   gateway/extensions/platform/octogee-web-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.10
-        version: 1.4.10
+        specifier: ^1.4.13
+        version: 1.4.13
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -353,8 +353,8 @@ importers:
   gateway/extensions/platform/octogee-workspace-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.10
-        version: 1.4.10
+        specifier: ^1.4.13
+        version: 1.4.13
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -2422,8 +2422,8 @@ packages:
     resolution: {integrity: sha512-XleUoc9uwGXqjWwXaUTZAmzMcFZ5858QA2vvx1Ur5xIcixXIP+8LnFDgRplU30us6teqdlskFfu+ae4K79Ooew==}
     engines: {node: '>= 0.8.0'}
 
-  typebox@1.4.10:
-    resolution: {integrity: sha512-J4vXsQP+0BgbTD/VXngh2nNvCYDoOUmxX86q3f3CMXDns2O5P5HNezEspzwH3pBztHDy6rFQb6X6FqoXsZocqA==}
+  typebox@1.4.13:
+    resolution: {integrity: sha512-8yHx/kHpgzmk1hBFHGkx6ok2Ncsr2Y34Hm1jCxgVVw1ZsQvWT9x5bbRQN4u/YzD5qFTF9Bi64UlEEeaAljXsRQ==}
 
   typescript-eslint@8.76.0:
     resolution: {integrity: sha512-PWauS8t9tmFysH7JwtWPnRc7Pw2B+b8v6YvqCJJFu4q6Sl5j42yIU3eCopRdEuH+H6O19G9esYBn0A1Xlcbq0g==}
@@ -4705,7 +4705,7 @@ snapshots:
     dependencies:
       prelude-ls: 1.2.1
 
-  typebox@1.4.10: {}
+  typebox@1.4.13: {}
 
   typescript-eslint@8.76.0(eslint@10.17.0)(typescript@6.0.3):
     dependencies:
