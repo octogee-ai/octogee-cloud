@@ -82,10 +82,13 @@ func podBelongsToGateway(gatewayID, podName string) bool {
 		return false
 	}
 	prefix := "octogee-gateway-" + gatewayID + "-"
-	if !strings.HasPrefix(podName, prefix) {
-		return false
+	if strings.HasPrefix(podName, prefix) {
+		return podSuffixRe.MatchString(strings.TrimPrefix(podName, prefix))
 	}
-	return podSuffixRe.MatchString(strings.TrimPrefix(podName, prefix))
+	if slot, ok := strings.CutPrefix(podName, "octogee-warm-"); ok && slot != "" {
+		return podSuffixRe.MatchString(slot)
+	}
+	return false
 }
 
 func prepareGatewayStateStore(

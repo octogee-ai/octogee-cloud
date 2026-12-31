@@ -24,8 +24,13 @@ var (
 )
 
 func gatewayPod(b middleware.BoundTenant) bool {
-	rest, ok := strings.CutPrefix(b.PodName, "octogee-gateway-"+b.GatewayID+"-")
-	return ok && podSuffix.MatchString(rest)
+	if rest, ok := strings.CutPrefix(b.PodName, "octogee-gateway-"+b.GatewayID+"-"); ok && podSuffix.MatchString(rest) {
+		return true
+	}
+	if slot, ok := strings.CutPrefix(b.PodName, "octogee-warm-"); ok && b.PodUID != "" && podSuffix.MatchString(slot) {
+		return true
+	}
+	return false
 }
 
 func integer(v any) (int64, bool) {

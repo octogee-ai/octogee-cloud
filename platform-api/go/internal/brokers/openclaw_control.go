@@ -208,7 +208,9 @@ func (d OpenClawControlDeps) serve(w http.ResponseWriter, r *http.Request) {
 	bound, ok := middleware.BoundTenantFromContext(r.Context())
 	gw := bound.GatewayID
 	suffix, pod := strings.CutPrefix(bound.PodName, "octogee-gateway-"+gw+"-")
-	if !ok || bound.Kind != "gateway" || !pod || !controlPodSuffix.MatchString(suffix) || gw == "" || len(gw) > 32 || b["gatewayId"] != gw || b["revisionId"] != gw {
+	warmSlot, isWarm := strings.CutPrefix(bound.PodName, "octogee-warm-")
+	validPod := (pod && controlPodSuffix.MatchString(suffix)) || (isWarm && bound.PodUID != "" && controlPodSuffix.MatchString(warmSlot))
+	if !ok || bound.Kind != "gateway" || !validPod || gw == "" || len(gw) > 32 || b["gatewayId"] != gw || b["revisionId"] != gw {
 		server.WriteError(w, 403, "forbidden")
 		return
 	}

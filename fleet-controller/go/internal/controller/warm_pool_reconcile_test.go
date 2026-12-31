@@ -417,6 +417,13 @@ func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
 	if keyRec == nil || keyRec.KID != info.TurnCapabilityKeyID || keyRec.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM {
 		t.Fatalf("unexpected turn capability key: %+v", keyRec)
 	}
+	rt, err := store.FleetRegistry.Get(ctx, gwID)
+	if err != nil {
+		t.Fatalf("FleetRegistry.Get: %v", err)
+	}
+	if rt == nil || value(rt.Runtime) != "cluster" {
+		t.Fatalf("expected fleet_registry runtime=cluster after pre-bind, got %+v", rt)
+	}
 }
 
 func TestResolveCurrentWarmPoolImagesPrefersNewestLiveSharedReleasePostgres(t *testing.T) {
