@@ -153,6 +153,40 @@ def reviewed_prs(check, associated):
     return prs if prs and summary == success_summary(prs) else []
 
 
+def confirmed_merges(api, sha, successes):
+    keep = set()
+    associated = {
+        pr["number"]: pr
+        for page in api(f"commits/{sha}/pulls?per_page=100")
+        for pr in page
+        if pr["head"]["sha"] == sha
+    }
+    verified = {}
+    for check in successes:
+        prs = reviewed_prs(check, associated)
+        for pr in prs:
+            number = pr["number"]
+            if number not in verified:
+                verified[number] = (
+                    pr["state"] == "closed"
+                    and pr.get("merged_at")
+                    and pr["base"]["ref"] == "main"
+                    and received(api, pr)
+                )
+        if prs and all(verified[pr["number"]] for pr in prs):
+            keep.add(check["id"])
+
+    # The review reads can span multiple pages. Recheck for reuse before
+    # preserving a commit-wide success, including open drafts.
+    if keep and any(
+        pr["head"]["sha"] == sha
+        for page in api("pulls?base=main&state=open&per_page=100")
+        for pr in page
+    ):
+        return set()
+    return keep
+
+
 def retire(api, sha, checks, has_draft):
     # Checks are commit-scoped. Preserve only an existing success for the
     # particular PRs reviewed, never issue a new success from closed PRs.
@@ -160,26 +194,12 @@ def retire(api, sha, checks, has_draft):
     successes = [c for c in checks if c.get("conclusion") == "success"]
     if successes and not has_draft:
         try:
-            associated = {
-                pr["number"]: pr
-                for page in api(f"commits/{sha}/pulls?per_page=100")
-                for pr in page
-                if pr["head"]["sha"] == sha
-            }
-            verified = {}
-            for check in successes:
-                prs = reviewed_prs(check, associated)
-                for pr in prs:
-                    number = pr["number"]
-                    if number not in verified:
-                        verified[number] = (
-                            pr["state"] == "closed"
-                            and pr.get("merged_at")
-                            and pr["base"]["ref"] == "main"
-                            and received(api, pr)
-                        )
-                if prs and all(verified[pr["number"]] for pr in prs):
-                    keep.add(check["id"])
+            try:
+                keep = confirmed_merges(api, sha, successes)
+            except (OSError, subprocess.SubprocessError):
+                # Retry only the read-only verification. Never retry a write
+                # or reinstate a check that has already been retired.
+                keep = confirmed_merges(api, sha, successes)
         except API_ERRORS:
             invalidate(api, checks, "Unable to verify merged pull requests.")
             raise

@@ -313,6 +313,42 @@ class Receipts(unittest.TestCase):
         self.assertEqual(api.checks[0]["conclusion"], "cancelled")
         self.assertEqual(len(api.writes), 2)
 
+    def test_reuse_during_review_lookup_retires_the_shared_success(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+
+        def concurrent_open(path, *args):
+            if path.startswith("pulls/7/reviews?"):
+                api.pulls = [dict(PR, number=8)]
+            return api(path, *args)
+
+        reconcile(concurrent_open, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_transient_merge_lookup_failure_does_not_rewrite_success(self):
+        for endpoint in (f"commits/{HEAD}/pulls?", "pulls/7/reviews?"):
+            with self.subTest(endpoint=endpoint):
+                api = GitHub()
+                api.reviews[7] = [[REVIEW]]
+                reconcile(api)
+                api.pulls = []
+                api.associated = [[MERGED]]
+                unavailable = True
+
+                def flaky(path, *args):
+                    nonlocal unavailable
+                    if unavailable and path.startswith(endpoint):
+                        unavailable = False
+                        raise OSError("temporary outage")
+                    return api(path, *args)
+
+                reconcile(flaky, "Recheck " + HEAD)
+                self.assertEqual(api.checks[0]["conclusion"], "success")
+                self.assertEqual(len(api.writes), 1)
+
     def test_merge_lookup_outage_does_not_leave_a_stale_success(self):
         api = GitHub()
         api.reviews[7] = [[REVIEW]]
