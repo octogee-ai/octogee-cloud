@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -56,10 +55,8 @@ func TestDirectoryStanding(t *testing.T) {
 }
 
 func TestPostgresAdminDirectory(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
+	db := postgresStore(t)
+	pool, schema := db.Pool(), db.Schema()
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -67,16 +64,6 @@ func TestPostgresAdminDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "admin-directory")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("admin_directory_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "admin-directory-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 	ledger := usageledger.NewPostgresUsageLedger(pool, schema)
 	const now int64 = 1795006800000
 	type obj = map[string]any
@@ -84,7 +71,7 @@ func TestPostgresAdminDirectory(t *testing.T) {
 		at := now + int64(i)
 		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: at, ProvisioningStartedAt: at}))
 		check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: uid, Name: "user-" + uid, Email: uid + "@example.test", CreatedAt: at}))
-		_, err = ledger.WriteOwnerGrant(ctx, uid, obj{"rail": "spend_window", "limits": obj{"spendWeekUsd": 10, "spendWindowUsd": 2}, "policy": obj{"houseFallback": false}}, now)
+		_, err := ledger.WriteOwnerGrant(ctx, uid, obj{"rail": "spend_window", "limits": obj{"spendWeekUsd": 10, "spendWindowUsd": 2}, "policy": obj{"houseFallback": false}}, now)
 		check(err)
 		status := "needs_reauth"
 		if i == 1 {
@@ -92,7 +79,7 @@ func TestPostgresAdminDirectory(t *testing.T) {
 		}
 		check(db.Secrets.PutModelCredential(ctx, platformstate.ModelCredentialRecord{UID: uid, Provider: "test", Mode: "api_key", Active: i == 1, Status: status, ReasonCode: "fixture", SecretName: "private-reference", AddedAt: at}))
 	}
-	_, err = ledger.Record(ctx, usageledger.UsageLedgerEntry{EventID: "one", OwnerKey: "alice", CreatedAt: now, ExpiresAt: now + 86400000,
+	_, err := ledger.Record(ctx, usageledger.UsageLedgerEntry{EventID: "one", OwnerKey: "alice", CreatedAt: now, ExpiresAt: now + 86400000,
 		Event: obj{"totalTokens": 81, "costUsd": 1.25, "chargeUsd": 2.75, "model": "synthetic"}, TotalTokens: 81, CostUsd: 1.25, ChargeUsd: 2.75,
 		SpendPeriods: []usageledger.SpendPeriodEntry{{Period: usageledger.SpendPeriodWeek, StartMs: usageledger.WeekWindowStartMs(now)}, {Period: usageledger.SpendPeriodWindow, StartMs: usageledger.UsageWindowStartMs(now)}}})
 	check(err)

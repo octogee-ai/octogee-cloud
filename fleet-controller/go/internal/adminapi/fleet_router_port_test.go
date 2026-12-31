@@ -1,12 +1,9 @@
 package adminapi
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -22,20 +19,7 @@ func newFleetRouterPort(t *testing.T) *fleetRouterPort {
 
 func (p *fleetRouterPort) call(method, path, body string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }}, method, path, body)
 }
 
 func (p *fleetRouterPort) snapshot(uid string) string {

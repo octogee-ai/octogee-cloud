@@ -1,9 +1,6 @@
 package adminapi
 
 import (
-	"context"
-	"encoding/json"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,24 +13,10 @@ const deletionPortNow = int64(5_000_000)
 
 func deletionPortServer(t *testing.T, db *platformstate.Store) func(uid string) (int, map[string]any) {
 	t.Helper()
-	server := NewServer(ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	t.Cleanup(func() { server.Shutdown(context.Background()) })
+	deps := ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) }}
 	return func(uid string) (int, map[string]any) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/delete", strings.NewReader(`{}`))
-		req.Header.Set("Authorization", "Bearer operator")
-		req.Header.Set("Content-Type", "application/json")
-		server.Handler().ServeHTTP(w, req)
-		var body map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatalf("%s: %d %s", uid, w.Code, w.Body.String())
-		}
-		return w.Code, body
+		return adminCall(t, deps, "POST", "/users/"+uid+"/delete", `{}`)
 	}
 }
 

@@ -288,11 +288,8 @@ func TestOwnerOpenShellErrorMappingAndRuleUpsert(t *testing.T) {
 	}
 }
 
-func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
+func TestPostgresOwnerOpenShellRoutes(t *testing.T) {
+	db := postgresStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -300,17 +297,6 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "openshell-owner-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("openshell_owner_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "openshell-fixture"})
-	check(err)
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
-
 	check(db.Users.Admit(ctx, "u-shared", platformstate.AdmitUserInput{Slug: "shareduser", CreatedAt: 1000, ProvisioningStartedAt: 1000}))
 	check(db.Gateways.CreateRoot(ctx, map[string]any{
 		"gatewayId": "shared-alice", "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
@@ -548,5 +534,4 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	if len(woke) == 0 {
 		t.Fatal("expected convergence-reconcile wakeups on OpenShell writes")
 	}
-	_ = helm.OpenShellBackend
 }

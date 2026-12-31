@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,6 +47,8 @@ func TestPostgresDetachedComputerHomeCheckpoint(t *testing.T) {
 	t.Run("accepts", func(t *testing.T) {
 		cpV3 := validCheckpoint()
 		cpV3["writerProtocol"] = 3
+		cpLargest := validCheckpoint()
+		cpLargest["size"] = 4 << 30
 		cpMinimal := validCheckpoint()
 		delete(cpMinimal, "writerProtocol")
 		delete(cpMinimal, "coverage")
@@ -58,6 +61,7 @@ func TestPostgresDetachedComputerHomeCheckpoint(t *testing.T) {
 			{"builder-home-v2-protocol-2", validCheckpoint()},
 			{"builder-home-v2-protocol-3", cpV3},
 			{"optional-fields-omitted", cpMinimal},
+			{"largest-archive", cpLargest},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				home := rec{"homeDisk": disk, "computer": computer, "homeCheckpoint": tc.cp}
@@ -166,8 +170,8 @@ func TestPostgresDetachedComputerHomeCheckpoint(t *testing.T) {
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := run(tc.home()); err == nil {
-					t.Fatalf("expected detached computer %s to be refused", tc.name)
+				if err := run(tc.home()); !errors.Is(err, errNotDetached) {
+					t.Fatalf("got %v, want %v", err, errNotDetached)
 				}
 			})
 		}

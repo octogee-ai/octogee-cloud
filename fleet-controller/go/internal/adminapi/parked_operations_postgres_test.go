@@ -17,19 +17,10 @@ func TestPostgresOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T)
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	const now = int64(2_000_000)
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }}).Handler()
+	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }}
 	call := func(method, path, body string) (int, map[string]any) {
 		t.Helper()
-		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		var out map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return w.Code, out
+		return adminCall(t, deps, method, path, body)
 	}
 	park := map[string]any{"parkedAt": int64(1_000_000), "reason": "repeated-failure", "repeatedError": "import failed", "auditId": "park"}
 	resumed := maps.Clone(park)

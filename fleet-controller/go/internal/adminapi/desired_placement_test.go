@@ -1,15 +1,13 @@
 package adminapi
 
 import (
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
 
 func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 	db := postgresAdminFixture(t)
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}
 	for _, step := range []struct {
 		name, uid, body string
 		want            int
@@ -20,13 +18,8 @@ func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 		{"refuses a stale generation", "u1", `{"desiredMode":"shared","generation":1}`, 409},
 		{"refuses an unknown user", "missing", `{"desiredMode":"shared","generation":1}`, 404},
 	} {
-		r := httptest.NewRequest("PUT", "/api/admin/users/"+step.uid+"/desired-placement", strings.NewReader(step.body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != step.want {
-			t.Fatalf("%s: status %d want %d: %s", step.name, w.Code, step.want, w.Body.String())
+		if code, out := adminCall(t, deps, "PUT", "/users/"+step.uid+"/desired-placement", step.body); code != step.want {
+			t.Fatalf("%s: status %d want %d: %v", step.name, code, step.want, out)
 		}
 	}
 	user, err := db.Users.Get(t.Context(), "u1")

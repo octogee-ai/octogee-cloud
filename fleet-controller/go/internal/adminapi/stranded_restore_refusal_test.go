@@ -2,10 +2,8 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -137,10 +135,7 @@ func journalSteps(steps ...string) []any {
 
 func (f *strandedFixture) restore() (int, placementRow) {
 	f.t.Helper()
-	server := NewServer(ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
+	return adminCall(f.t, ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) },
 		StrandedSourceRPC: func(_ context.Context, id, migration, slug, action string, _ map[string]any) (map[string]any, error) {
 			f.calls = append(f.calls, action+" "+id)
 			ack := placementRow{"migrationId": migration, "slug": slug, "imported": false, "resumed": true}
@@ -152,16 +147,7 @@ func (f *strandedFixture) restore() (int, placementRow) {
 				maps.Copy(ack, reply)
 			}
 			return ack, nil
-		}})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/users/"+f.uid+"/restore-serving", strings.NewReader("{}"))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
-	var body placementRow
-	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	return w.Code, body
+		}}, "POST", "/users/"+f.uid+"/restore-serving", "{}")
 }
 
 func (f *strandedFixture) state() []any {

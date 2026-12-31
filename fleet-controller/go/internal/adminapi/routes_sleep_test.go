@@ -2,13 +2,13 @@ package adminapi
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +22,21 @@ import (
 )
 
 const testValidSleepJWT = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6ZGVmYXVsdDpnYXRld2F5LXJvdXRlciJ9.c2lnbmF0dXJlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA"
+
+// reviewSleepRouter accepts every token as the gateway router in the given namespace.
+func reviewSleepRouter(namespace string) func(context.Context, string) (k8sauth.ReviewResult, error) {
+	return func(context.Context, string) (k8sauth.ReviewResult, error) {
+		return k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: namespace, Audiences: []string{SleepControlAudience}}, nil
+	}
+}
+
+func postInternalSleep(srv *Server, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/"+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
 
 type fakeSleepWakeStore struct {
 	mu                   sync.Mutex
@@ -466,10 +481,7 @@ func TestSleepAuthRejectsInternalServiceKeyAndEnforcesAudienceAndSAAllowlist(t *
 		Namespace:     "octogee",
 		Audiences:     []string{"octogee-api"},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(`{"gateways":{"gw-1":1000}}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec := postInternalSleep(srv, "activity", `{"gateways":{"gw-1":1000}}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("wrong audience got %d, want 403", rec.Code)
 	}
@@ -481,10 +493,7 @@ func TestSleepAuthRejectsInternalServiceKeyAndEnforcesAudienceAndSAAllowlist(t *
 		Namespace:     "octogee",
 		Audiences:     []string{SleepControlAudience},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(`{"gateways":{"gw-1":1000}}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec = postInternalSleep(srv, "activity", `{"gateways":{"gw-1":1000}}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("disallowed SA got %d, want 403", rec.Code)
 	}
@@ -497,10 +506,7 @@ func TestSleepAuthRejectsInternalServiceKeyAndEnforcesAudienceAndSAAllowlist(t *
 		Audiences:     []string{SleepControlAudience},
 	}
 	isLeader = false
-	req = httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(`{"gateways":{"gw-1":1000}}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec = postInternalSleep(srv, "activity", `{"gateways":{"gw-1":1000}}`)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("standby got %d, want 503", rec.Code)
 	}
@@ -512,10 +518,7 @@ func TestSleepAuthRejectsInternalServiceKeyAndEnforcesAudienceAndSAAllowlist(t *
 	isLeader = true
 	for _, sa := range DefaultSleepAllowedServiceAccounts {
 		reviewResult.SAName = sa
-		req = httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(`{"gateways":{"gw-1":1000}}`))
-		req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-		rec = httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
+		rec = postInternalSleep(srv, "activity", `{"gateways":{"gw-1":1000}}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("allowed SA %s got %d (%s), want 200", sa, rec.Code, rec.Body.String())
 		}
@@ -532,14 +535,7 @@ func TestSleepSSEStreamSnapshotCoalescingRemoveResyncAndKeepalive(t *testing.T) 
 		WatchClient:               watch,
 		SleepSSEKeepaliveInterval: 30 * time.Millisecond,
 		LeaderStatus:              func() leader.Status { return leader.Status{IsLeader: true} },
-		ReviewSleepCaller: func(_ context.Context, _ string) (k8sauth.ReviewResult, error) {
-			return k8sauth.ReviewResult{
-				Authenticated: true,
-				SAName:        "gateway-router",
-				Namespace:     "default",
-				Audiences:     []string{SleepControlAudience},
-			}, nil
-		},
+		ReviewSleepCaller:         reviewSleepRouter("default"),
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -748,14 +744,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 		Namespace:         "default",
 		SleepOrchestrator: orch,
 		LeaderStatus:      func() leader.Status { return leader.Status{IsLeader: true} },
-		ReviewSleepCaller: func(_ context.Context, _ string) (k8sauth.ReviewResult, error) {
-			return k8sauth.ReviewResult{
-				Authenticated: true,
-				SAName:        "gateway-router",
-				Namespace:     "default",
-				Audiences:     []string{SleepControlAudience},
-			}, nil
-		},
+		ReviewSleepCaller: reviewSleepRouter("default"),
 	})
 
 	// Fire 4 concurrent sync wake requests + 1 async wake request while Restore is blocked.
@@ -766,10 +755,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			req := httptest.NewRequest(http.MethodPost, "/internal/sleep/gw-starter-1/wake", strings.NewReader(`{"reason":"http","timeoutMs":5000}`))
-			req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-			rec := httptest.NewRecorder()
-			srv.Handler().ServeHTTP(rec, req)
+			rec := postInternalSleep(srv, "gw-starter-1/wake", `{"reason":"http","timeoutMs":5000}`)
 			results[idx] = rec
 		}(i)
 	}
@@ -777,10 +763,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 	<-restoreStarted
 
 	// Async caller joining in-flight wake must get 202 Accepted immediately.
-	asyncReq := httptest.NewRequest(http.MethodPost, "/internal/sleep/gw-starter-1/wake", strings.NewReader(`{"reason":"mattermost_post","async":true}`))
-	asyncReq.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	asyncRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(asyncRec, asyncReq)
+	asyncRec := postInternalSleep(srv, "gw-starter-1/wake", `{"reason":"mattermost_post","async":true}`)
 	if asyncRec.Code != http.StatusAccepted {
 		t.Fatalf("async wake got %d (%s), want 202", asyncRec.Code, asyncRec.Body.String())
 	}
@@ -826,10 +809,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 	store.mu.Unlock()
 
 	// Next wake while already awake returns 200 already_awake without consuming thrash budget.
-	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/gw-starter-1/wake", strings.NewReader(`{"reason":"http"}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec := postInternalSleep(srv, "gw-starter-1/wake", `{"reason":"http"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("already awake got %d", rec.Code)
 	}
@@ -844,10 +824,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 	store.mu.Lock()
 	store.sleepState.SleepState = platformstate.SleepStateSleeping
 	store.mu.Unlock()
-	req = httptest.NewRequest(http.MethodPost, "/internal/sleep/gw-starter-1/wake", strings.NewReader(`{"reason":"http"}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec = postInternalSleep(srv, "gw-starter-1/wake", `{"reason":"http"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("2nd wake got %d (%s), want 200", rec.Code, rec.Body.String())
 	}
@@ -855,10 +832,7 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 	store.mu.Lock()
 	store.sleepState.SleepState = platformstate.SleepStateSleeping
 	store.mu.Unlock()
-	req = httptest.NewRequest(http.MethodPost, "/internal/sleep/gw-starter-1/wake", strings.NewReader(`{"reason":"http"}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
+	rec = postInternalSleep(srv, "gw-starter-1/wake", `{"reason":"http"}`)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("3rd wake (thrash) got %d (%s), want 429", rec.Code, rec.Body.String())
 	}
@@ -867,65 +841,74 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 	}
 }
 
-func TestSleepActivityBatchLimitAndValidation(t *testing.T) {
-	store := &fakeSleepWakeStore{}
-	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-		Store:  store,
-		Driver: &fakeSleepDriver{},
-	})
-	srv := NewServer(ServerDeps{
-		Namespace:         "default",
-		SleepOrchestrator: orch,
-		LeaderStatus:      func() leader.Status { return leader.Status{IsLeader: true} },
-		ReviewSleepCaller: func(_ context.Context, _ string) (k8sauth.ReviewResult, error) {
-			return k8sauth.ReviewResult{
-				Authenticated: true,
-				SAName:        "gateway-router",
-				Namespace:     "default",
-				Audiences:     []string{SleepControlAudience},
-			}, nil
-		},
-	})
-
-	// 501 entries must be rejected with 400.
-	oversized := make(map[string]int64, MaxSleepActivityBatchSize+1)
-	for i := 0; i <= MaxSleepActivityBatchSize; i++ {
-		oversized["gw-"+strings.ReplaceAll(time.Duration(i).String(), ".", "")] = 1798216000000
+func TestSleepActivityAcceptsOnlyABoundedBatchOfCurrentTimes(t *testing.T) {
+	const now = int64(1_798_220_000_000)
+	batch := func(entries int) string {
+		gateways := make(map[string]int64, entries)
+		for i := range entries {
+			gateways[fmt.Sprintf("gw-%d", i)] = now
+		}
+		raw, err := json.Marshal(map[string]any{"gateways": gateways})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
 	}
-	// Build exact 501 valid gateway IDs.
-	oversized = make(map[string]int64, MaxSleepActivityBatchSize+1)
-	for i := 0; i <= MaxSleepActivityBatchSize; i++ {
-		oversized[jsonGatewayID(i)] = 1798216000000
+	at := func(ms int64) string { return fmt.Sprintf(`{"gateways":{"gw-1":%d}}`, ms) }
+	for _, tc := range []struct {
+		name, body, refusal string
+		accepted            int
+	}{
+		{"malformed body", `{"gateways":`, "invalid_request", 0},
+		{"unknown field", `{"gateways":{},"reason":"http"}`, "invalid_request", 0},
+		{"no gateways", `{}`, "invalid_request", 0},
+		{"empty batch", `{"gateways":{}}`, "", 0},
+		{"two gateways", `{"gateways":{"gw-starter-1":1798216000000,"gw-starter-2":1798216001500}}`, "", 2},
+		{"largest batch", batch(MaxSleepActivityBatchSize), "", MaxSleepActivityBatchSize},
+		{"one over the largest batch", batch(MaxSleepActivityBatchSize + 1), "batch_too_large", 0},
+		{"invalid gateway", `{"gateways":{"gw-1":1000,"GW_2":1000}}`, "invalid_request", 0},
+		{"time zero", at(0), "invalid_request", 0},
+		{"first millisecond", at(1), "", 1},
+		{"at the clock skew limit", at(now + maxFutureActivitySkewMs), "", 1},
+		{"past the clock skew limit", at(now + maxFutureActivitySkewMs + 1), "invalid_request", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeSleepWakeStore{}
+			srv := NewServer(ServerDeps{
+				Namespace:         "default",
+				SleepOrchestrator: NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}}),
+				LeaderStatus:      func() leader.Status { return leader.Status{IsLeader: true} },
+				ReviewSleepCaller: reviewSleepRouter("default"),
+				Now:               func() time.Time { return time.UnixMilli(now) },
+			})
+			rec := postInternalSleep(srv, "activity", tc.body)
+			var out struct {
+				Code     string
+				Accepted int
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			want := http.StatusOK
+			if tc.refusal != "" {
+				want = http.StatusBadRequest
+			}
+			if rec.Code != want || out.Code != tc.refusal || out.Accepted != tc.accepted {
+				t.Fatalf("got %d %s, want %d %q accepting %d", rec.Code, rec.Body.String(), want, tc.refusal, tc.accepted)
+			}
+			var stored []map[string]int64
+			if tc.accepted > 0 {
+				var sent struct{ Gateways map[string]int64 }
+				if err := json.Unmarshal([]byte(tc.body), &sent); err != nil {
+					t.Fatal(err)
+				}
+				stored = append(stored, sent.Gateways)
+			}
+			if !reflect.DeepEqual(store.activityBatches, stored) {
+				t.Fatalf("stored %d batches, want %d with the sent times", len(store.activityBatches), len(stored))
+			}
+		})
 	}
-	payload, _ := json.Marshal(map[string]any{"gateways": oversized})
-	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("501 entries got %d, want 400", rec.Code)
-	}
-
-	// Valid 2-entry batch succeeds and calls TouchActivityBatch.
-	req = httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(`{"gateways":{"gw-starter-1":1798216000000,"gw-starter-2":1798216001500}}`))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid activity batch got %d (%s), want 200", rec.Code, rec.Body.String())
-	}
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if out["accepted"] != float64(2) {
-		t.Fatalf("accepted = %v, want 2", out["accepted"])
-	}
-	if len(store.activityBatches) != 1 || store.activityBatches[0]["gw-starter-1"] != 1798216000000 {
-		t.Fatalf("activity batches = %+v", store.activityBatches)
-	}
-}
-
-func jsonGatewayID(i int) string {
-	return "gw-" + strings.Repeat("a", 0) + string(rune('a'+(i/100)%26)) + string(rune('a'+(i/10)%26)) + string(rune('a'+i%26))
 }
 
 func newTestAdminSleepServer(store *fakeSleepWakeStore, drv sleepdriver.SandboxSleepDriver, sup sleepdriver.SupervisorLifecycleClient, isLeader *bool, nowFn func() time.Time) *Server {
@@ -1251,9 +1234,9 @@ func TestAdminSleepBusyVsForceAndCommitCleanup(t *testing.T) {
 	if failRec.Code != http.StatusInternalServerError {
 		t.Fatalf("commit failure got %d (%s), want 500", failRec.Code, failRec.Body.String())
 	}
-	if drv.deleteSnapshotCalls.Load() != 0 || store.sleepState.SleepState != platformstate.SleepStateSleepingPrep {
-		t.Fatalf("expected snapshot preserved and state=sleeping_prep on non-fence CommitSleeping failure, got deletes=%d state=%s",
-			drv.deleteSnapshotCalls.Load(), store.sleepState.SleepState)
+	if drv.deleteSnapshotCalls.Load() != 0 || store.abortSleepPrepCalls != 1 || store.sleepState.SleepState != platformstate.SleepStateSleepingPrep {
+		t.Fatalf("expected snapshot preserved and state=sleeping_prep on non-fence CommitSleeping failure, got deletes=%d aborts=%d state=%s",
+			drv.deleteSnapshotCalls.Load(), store.abortSleepPrepCalls, store.sleepState.SleepState)
 	}
 }
 
@@ -1281,108 +1264,61 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 		}
 	}
 
-	// 2. 409 for shared, retired, paused gateways, wrong sleep states, and noop driver.
-	sharedLive := 1
-	refusalCases := []struct {
-		name     string
-		root     platformstate.GatewayRoot
-		ss       *platformstate.GatewaySleepState
-		drv      sleepdriver.SandboxSleepDriver
-		endpoint string
-		wantCode string
+	// 2. Each gateway state refuses the actions it cannot take, for a dry run and for the real request.
+	const (
+		sharedClass  = "only isolated gateways support sleep and wake"
+		notWakeable  = "gateway is not in a wakeable desired state"
+		notSleepable = "gateway is not in a sleepable desired state"
+	)
+	shared := isolatedRootFixture("gw-a", "running")
+	shared.GatewayClass = "shared"
+	type refusal struct{ code, message string }
+	for _, tc := range []struct {
+		name        string
+		root        platformstate.GatewayRoot
+		state       string
+		drv         sleepdriver.SandboxSleepDriver
+		wake, sleep refusal
 	}{
-		{
-			name:     "shared wake",
-			root:     platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", DesiredRelease: 1, LiveRelease: &sharedLive},
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/shared-a/wake",
-			wantCode: "gateway_not_wakeable",
-		},
-		{
-			name:     "shared sleep",
-			root:     platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", DesiredRelease: 1, LiveRelease: &sharedLive},
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/shared-a/sleep",
-			wantCode: "gateway_not_sleepable",
-		},
-		{
-			name:     "retired wake",
-			root:     isolatedRootFixture("iso-ret", "retired"),
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/iso-ret/wake",
-			wantCode: "gateway_not_wakeable",
-		},
-		{
-			name:     "retired sleep",
-			root:     isolatedRootFixture("iso-ret", "retired"),
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/iso-ret/sleep",
-			wantCode: "gateway_not_sleepable",
-		},
-		{
-			name:     "paused sleep",
-			root:     isolatedRootFixture("iso-paused", "paused"),
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/iso-paused/sleep",
-			wantCode: "gateway_not_sleepable",
-		},
-		{
-			name:     "sleeping_prep wake",
-			root:     isolatedRootFixture("iso-prep", "running"),
-			ss:       &platformstate.GatewaySleepState{GatewayID: "iso-prep", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 5},
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/iso-prep/wake",
-			wantCode: "gateway_not_wakeable",
-		},
-		{
-			name:     "waking sleep",
-			root:     isolatedRootFixture("iso-waking", "running"),
-			ss:       &platformstate.GatewaySleepState{GatewayID: "iso-waking", SleepState: platformstate.SleepStateWaking, SleepEpoch: 5},
-			drv:      &fakeSleepDriver{},
-			endpoint: "/api/admin/gateways/iso-waking/sleep",
-			wantCode: "gateway_not_sleepable",
-		},
-		{
-			name:     "noop driver wake",
-			root:     isolatedRootFixture("iso-noop", "running"),
-			ss:       &platformstate.GatewaySleepState{GatewayID: "iso-noop", SleepState: platformstate.SleepStateSleeping, SleepEpoch: 1},
-			drv:      sleepdriver.NewNoopDriver(),
-			endpoint: "/api/admin/gateways/iso-noop/wake",
-			wantCode: "sleep_unsupported",
-		},
-		{
-			name:     "noop driver sleep",
-			root:     isolatedRootFixture("iso-noop", "running"),
-			ss:       &platformstate.GatewaySleepState{GatewayID: "iso-noop", SleepState: platformstate.SleepStateAwake, SleepEpoch: 1},
-			drv:      sleepdriver.NewNoopDriver(),
-			endpoint: "/api/admin/gateways/iso-noop/sleep",
-			wantCode: "sleep_unsupported",
-		},
+		{"shared", shared, "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", sharedClass}, refusal{"gateway_not_sleepable", sharedClass}},
+		{"retired", isolatedRootFixture("gw-a", "retired"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
+		{"paused", isolatedRootFixture("gw-a", "paused"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
+		{"sleeping_prep", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateSleepingPrep, &fakeSleepDriver{}, refusal{"gateway_not_wakeable", "gateway is preparing to sleep"}, refusal{"gateway_not_sleepable", "gateway is already preparing to sleep"}},
+		{"waking", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateWaking, &fakeSleepDriver{}, refusal{}, refusal{"gateway_not_sleepable", "gateway is currently waking"}},
+		{"noop driver while sleeping", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateSleeping, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
+		{"noop driver while awake", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateAwake, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
+	} {
+		for action, want := range map[string]refusal{"wake": tc.wake, "sleep": tc.sleep} {
+			if want == (refusal{}) {
+				continue
+			}
+			for _, suffix := range []string{"?dryRun=true", ""} {
+				t.Run(tc.name+" "+action+suffix, func(t *testing.T) {
+					st := &fakeSleepWakeStore{precondition: &WakePreconditionState{Root: tc.root}}
+					if tc.state != "" {
+						st.sleepState = &platformstate.GatewaySleepState{GatewayID: "gw-a", SleepState: tc.state, SleepEpoch: 5}
+					}
+					srv := newTestAdminSleepServer(st, tc.drv, &fakeSupervisorClient{}, nil, nil)
+					rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/gw-a/"+action+suffix, `{}`, true)
+					var body map[string]any
+					_ = json.Unmarshal(rec.Body.Bytes(), &body)
+					if rec.Code != http.StatusConflict || body["code"] != want.code || body["error"] != want.message {
+						t.Fatalf("got %d %v, want 409 %v", rec.Code, body, want)
+					}
+					if st.beginWakeCalls != 0 || st.beginSleepPrepCalls != 0 {
+						t.Fatalf("refusal mutated store: beginWake=%d beginSleepPrep=%d", st.beginWakeCalls, st.beginSleepPrepCalls)
+					}
+				})
+			}
+		}
 	}
 
-	for _, tc := range refusalCases {
-		for _, suffix := range []string{"?dryRun=true", ""} {
-			t.Run(tc.name+suffix, func(t *testing.T) {
-				st := &fakeSleepWakeStore{
-					precondition: &WakePreconditionState{Root: tc.root},
-					sleepState:   tc.ss,
-				}
-				leaderFlag := true
-				srv := newTestAdminSleepServer(st, tc.drv, &fakeSupervisorClient{}, &leaderFlag, nil)
-				rec := doAdminSleepReq(srv, http.MethodPost, tc.endpoint+suffix, `{}`, true)
-				if rec.Code != http.StatusConflict {
-					t.Fatalf("got %d (%s), want 409", rec.Code, rec.Body.String())
-				}
-				var body map[string]any
-				_ = json.Unmarshal(rec.Body.Bytes(), &body)
-				if body["code"] != tc.wantCode {
-					t.Fatalf("code = %v, want %s (body=%+v)", body["code"], tc.wantCode, body)
-				}
-				if st.beginWakeCalls != 0 || st.beginSleepPrepCalls != 0 {
-					t.Fatalf("refusal mutated store: beginWake=%d beginSleepPrep=%d", st.beginWakeCalls, st.beginSleepPrepCalls)
-				}
-			})
-		}
+	wakingSrv := newTestAdminSleepServer(&fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: isolatedRootFixture("gw-a", "running")},
+		sleepState:   &platformstate.GatewaySleepState{GatewayID: "gw-a", SleepState: platformstate.SleepStateWaking, SleepEpoch: 5},
+	}, &fakeSleepDriver{}, &fakeSupervisorClient{}, nil, nil)
+	if rec := doAdminSleepReq(wakingSrv, http.MethodPost, "/api/admin/gateways/gw-a/wake?dryRun=true", `{}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("dry-run wake while waking got %d (%s), want 200", rec.Code, rec.Body.String())
 	}
 
 	// 3. Driver returning ErrSleepUnsupported from Freeze aborts sleep prep and returns 409 sleep_unsupported.
@@ -1494,418 +1430,213 @@ func waitForFlightWaiters(t *testing.T, orch *SleepWakeOrchestrator, gatewayID s
 	}
 }
 
-func TestSleepWakeSingleFlightBeginWakeCancellationAndAlreadyAwakePropagation(t *testing.T) {
-	t.Run("caller 1 cancel during BeginWake does not poison caller 2 and async waiter gets real epoch", func(t *testing.T) {
-		nowMs := int64(1_798_220_000_000)
-		inBegin := make(chan struct{})
-		releaseBegin := make(chan struct{})
-		store := &fakeSleepWakeStore{
-			precondition: &WakePreconditionState{
-				Root: platformstate.GatewayRoot{GatewayID: "gw-sf-1", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
-			},
-			sleepState: &platformstate.GatewaySleepState{
-				GatewayID: "gw-sf-1", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10,
-			},
+func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
+	const id, origin = "gw-joined", "http://10.4.2.99:3001"
+	type outcome struct {
+		resp   WakeResponse
+		status int
+		err    error
+	}
+	moved := func(store *fakeSleepWakeStore, state string, epoch int64) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.sleepState.SleepState, store.sleepState.SleepEpoch = state, epoch
+	}
+	lost := func(actual string) error {
+		return &platformstate.FenceMismatchError{
+			Record: platformstate.RecordKey{Aggregate: "sleep-state", Key: id}, Fence: "sleepState",
+			Expected: platformstate.SleepStateSleeping, Actual: actual,
 		}
-		store.beginWakeFn = func(ctx context.Context, _ string, _ string, _, _ int64) (int64, error) {
-			close(inBegin)
-			<-releaseBegin
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			store.beginWakeCalls++
-			store.sleepState.SleepState = platformstate.SleepStateWaking
-			store.sleepState.SleepEpoch = 11
+	}
+	for _, tc := range []struct {
+		name            string
+		cancelInitiator bool
+		begin           func(*fakeSleepWakeStore) (int64, error)
+		status          int
+		tier            string
+		epoch           int64
+	}{
+		{"wake begins after the first caller left", true, func(store *fakeSleepWakeStore) (int64, error) {
+			moved(store, platformstate.SleepStateWaking, 11)
 			return 11, nil
-		}
-		drv := &fakeSleepDriver{}
-		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &fakeSupervisorClient{},
-			Now:        func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		res1Ch := make(chan int, 1)
-		go func() {
-			_, st, _ := orch.Wake(ctx1, "gw-sf-1", WakeRequest{Reason: "http"})
-			res1Ch <- st
-		}()
-
-		<-inBegin
-		type wakeOut struct {
-			resp   WakeResponse
-			status int
-			err    error
-		}
-		res2Ch := make(chan wakeOut, 1)
-		go func() {
-			resp, st, err := orch.Wake(context.Background(), "gw-sf-1", WakeRequest{Reason: "http"})
-			res2Ch <- wakeOut{resp, st, err}
-		}()
-		res3Ch := make(chan wakeOut, 1)
-		go func() {
-			resp, st, err := orch.Wake(context.Background(), "gw-sf-1", WakeRequest{Reason: "mattermost_post", Async: true})
-			res3Ch <- wakeOut{resp, st, err}
-		}()
-
-		waitForFlightWaiters(t, orch, "gw-sf-1", 3)
-		cancel1()
-		close(releaseBegin)
-
-		out2 := <-res2Ch
-		if out2.err != nil || out2.status != http.StatusOK || out2.resp.SleepEpoch != 11 {
-			t.Fatalf("caller 2 = (%+v, %d, %v), want 200 OK epoch 11", out2.resp, out2.status, out2.err)
-		}
-		out3 := <-res3Ch
-		if out3.err != nil || (out3.status != http.StatusAccepted && out3.status != http.StatusOK) || out3.resp.SleepEpoch != 11 {
-			t.Fatalf("async caller 3 = (%+v, %d, %v), want 202/200 with real epoch 11", out3.resp, out3.status, out3.err)
-		}
-		<-res1Ch
-	})
-
-	t.Run("BeginWake already-awake fence propagates 200 OK to joined waiters", func(t *testing.T) {
-		inBegin := make(chan struct{})
-		releaseBegin := make(chan struct{})
-		origin := "http://10.4.2.99:3001"
-		store := &fakeSleepWakeStore{
-			precondition: &WakePreconditionState{
-				Root: platformstate.GatewayRoot{GatewayID: "gw-sf-2", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
-			},
-			sleepState: &platformstate.GatewaySleepState{
-				GatewayID: "gw-sf-2", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 20,
-			},
-		}
-		store.beginWakeFn = func(_ context.Context, gatewayID, _ string, _, _ int64) (int64, error) {
-			close(inBegin)
-			<-releaseBegin
-			store.mu.Lock()
-			store.sleepState.SleepState = platformstate.SleepStateAwake
-			store.sleepState.SleepEpoch = 21
-			store.sleepState.ActiveEndpointOrigin = &origin
-			store.mu.Unlock()
-			return 0, &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-				Fence:    "sleepState",
-				Expected: platformstate.SleepStateSleeping,
-				Actual:   platformstate.SleepStateAwake,
+		}, http.StatusOK, "", 11},
+		{"store fails", false, func(*fakeSleepWakeStore) (int64, error) {
+			return 0, errors.New("db write failure")
+		}, http.StatusBadGateway, "", 0},
+		{"gateway started to sleep", false, func(store *fakeSleepWakeStore) (int64, error) {
+			moved(store, platformstate.SleepStateSleepingPrep, 10)
+			return 0, lost(platformstate.SleepStateSleepingPrep)
+		}, http.StatusConflict, "", 0},
+		{"another writer woke it", false, func(store *fakeSleepWakeStore) (int64, error) {
+			moved(store, platformstate.SleepStateAwake, 33)
+			return 0, lost(platformstate.SleepStateAwake)
+		}, http.StatusOK, "already_awake", 33},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
+			active := origin
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{
+					Root: platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
+				},
+				sleepState: &platformstate.GatewaySleepState{
+					GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10, ActiveEndpointOrigin: &active,
+				},
 			}
-		}
-		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-			Store:  store,
-			Driver: &fakeSleepDriver{},
+			store.beginWakeFn = func(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
+				close(inBegin)
+				<-releaseBegin
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				return tc.begin(store)
+			}
+			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}, Supervisor: &fakeSupervisorClient{}})
+			wake := func(ctx context.Context, req WakeRequest) <-chan outcome {
+				done := make(chan outcome, 1)
+				go func() {
+					resp, status, err := orch.Wake(ctx, id, req)
+					done <- outcome{resp, status, err}
+				}()
+				return done
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			initiator := wake(ctx, WakeRequest{Reason: "http"})
+			<-inBegin
+			joiners := map[string]<-chan outcome{
+				"sync joiner":  wake(t.Context(), WakeRequest{Reason: "http"}),
+				"async joiner": wake(t.Context(), WakeRequest{Reason: "mattermost_post", Async: true}),
+			}
+			waitForFlightWaiters(t, orch, id, 3)
+			if tc.cancelInitiator {
+				cancel()
+			}
+			if tc.tier != "" {
+				joiners["first caller"] = initiator
+			}
+			close(releaseBegin)
+			for name, done := range joiners {
+				got := <-done
+				accepted := name == "async joiner" && tc.status == http.StatusOK && got.status == http.StatusAccepted
+				if got.status != tc.status && !accepted || (got.err == nil) != (tc.status == http.StatusOK) || got.resp.SleepEpoch != tc.epoch {
+					t.Errorf("%s = (%+v, %d, %v), want status %d epoch %d", name, got.resp, got.status, got.err, tc.status, tc.epoch)
+				}
+				if tc.tier != "" && (got.resp.CacheTier != tc.tier || got.resp.Origin != origin) {
+					t.Errorf("%s = %+v, want %s at %s", name, got.resp, tc.tier, origin)
+				}
+			}
+			if tc.tier == "" {
+				<-initiator
+			}
 		})
-
-		type wakeOut struct {
-			resp   WakeResponse
-			status int
-			err    error
-		}
-		ch1 := make(chan wakeOut, 1)
-		go func() {
-			r, st, err := orch.Wake(context.Background(), "gw-sf-2", WakeRequest{Reason: "http"})
-			ch1 <- wakeOut{r, st, err}
-		}()
-		<-inBegin
-		ch2 := make(chan wakeOut, 1)
-		go func() {
-			r, st, err := orch.Wake(context.Background(), "gw-sf-2", WakeRequest{Reason: "http"})
-			ch2 <- wakeOut{r, st, err}
-		}()
-		waitForFlightWaiters(t, orch, "gw-sf-2", 2)
-		close(releaseBegin)
-
-		out1, out2 := <-ch1, <-ch2
-		if out1.err != nil || out1.status != http.StatusOK || out1.resp.CacheTier != "already_awake" {
-			t.Fatalf("caller 1 = (%+v, %d, %v), want 200 already_awake", out1.resp, out1.status, out1.err)
-		}
-		if out2.err != nil || out2.status != http.StatusOK || out2.resp.CacheTier != "already_awake" || out2.resp.Origin != origin {
-			t.Fatalf("joined caller 2 = (%+v, %d, %v), want 200 already_awake with origin %q", out2.resp, out2.status, out2.err, origin)
-		}
-	})
-}
-
-func TestSleepActivityRejectsFarFutureTimestamp(t *testing.T) {
-	nowMs := int64(1_798_220_000_000)
-	store := &fakeSleepWakeStore{}
-	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-		Store: store,
-		Now:   func() time.Time { return time.UnixMilli(nowMs) },
-	})
-	srv := NewServer(ServerDeps{
-		Namespace:         "octogee",
-		SleepOrchestrator: orch,
-		ReviewSleepCaller: func(_ context.Context, _ string) (k8sauth.ReviewResult, error) {
-			return k8sauth.ReviewResult{
-				Authenticated: true,
-				Namespace:     "octogee",
-				SAName:        "gateway-router",
-				Audiences:     []string{SleepControlAudience},
-			}, nil
-		},
-		LeaderStatus: func() leader.Status { return leader.Status{IsLeader: true} },
-		Now:          func() time.Time { return time.UnixMilli(nowMs) },
-	})
-
-	farFuture := nowMs + maxFutureActivitySkewMs + 60_000
-	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/activity", strings.NewReader(
-		fmt.Sprintf(`{"gateways":{"gw-1":%d}}`, farFuture),
-	))
-	req.Header.Set("Authorization", "Bearer "+testValidSleepJWT)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("far-future activity status = %d (%s), want 400", rec.Code, rec.Body.String())
-	}
-	if len(store.activityBatches) != 0 {
-		t.Fatalf("far-future timestamp must not reach store, got %v", store.activityBatches)
 	}
 }
 
-func TestTriggerSleepCommitSleepingFailurePreservesSnapshotAndPrepState(t *testing.T) {
+func TestTriggerSleepCommitFenceMismatchDeletesTheSnapshotAndKeepsThePreparation(t *testing.T) {
 	nowMs := int64(1_798_220_000_000)
 	liveRel := 1
 	owner := "u1"
-
-	t.Run("non-fence CommitSleeping error preserves snapshot and sleeping_prep", func(t *testing.T) {
-		store := &fakeSleepWakeStore{
-			precondition: &WakePreconditionState{
-				Root: platformstate.GatewayRoot{
-					GatewayID: "gw-commit-fail", GatewayClass: "isolated", DesiredStatus: "running",
-					DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
-				},
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{
+			Root: platformstate.GatewayRoot{
+				GatewayID: "gw-commit-fence", GatewayClass: "isolated", DesiredStatus: "running",
+				DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
 			},
-			sleepState: &platformstate.GatewaySleepState{
-				GatewayID: "gw-commit-fail", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
-			},
-			commitSleepingErr: errors.New("db timeout"),
-		}
-		drv := &fakeSleepDriver{}
-		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &fakeSupervisorClient{},
-			Now:        func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fail", "admin", false)
-		if err == nil || status != http.StatusInternalServerError {
-			t.Fatalf("TriggerSleep = (%d, %v), want 500 error", status, err)
-		}
-		if drv.deleteSnapshotCalls.Load() != 0 {
-			t.Fatalf("deleteSnapshotCalls = %d, want 0 (must preserve snapshot after Freeze scaled deployment to 0)", drv.deleteSnapshotCalls.Load())
-		}
-		if store.abortSleepPrepCalls != 0 {
-			t.Fatalf("abortSleepPrepCalls = %d, want 0 (must leave row in sleeping_prep, never awake at 0 replicas)", store.abortSleepPrepCalls)
-		}
+		},
+		sleepState: &platformstate.GatewaySleepState{
+			GatewayID: "gw-commit-fence", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
+		},
+		commitSleepingErr: &platformstate.FenceMismatchError{
+			Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-commit-fence"},
+			Fence:    "sleepEpoch",
+			Expected: "4",
+			Actual:   "5",
+		},
+	}
+	drv := &fakeSleepDriver{}
+	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+		Store:      store,
+		Driver:     drv,
+		Supervisor: &fakeSupervisorClient{},
+		Now:        func() time.Time { return time.UnixMilli(nowMs) },
 	})
 
-	t.Run("fence mismatch CommitSleeping error cleans up unreferenced snapshot without aborting prep", func(t *testing.T) {
-		store := &fakeSleepWakeStore{
-			precondition: &WakePreconditionState{
-				Root: platformstate.GatewayRoot{
-					GatewayID: "gw-commit-fence", GatewayClass: "isolated", DesiredStatus: "running",
-					DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
-				},
-			},
-			sleepState: &platformstate.GatewaySleepState{
-				GatewayID: "gw-commit-fence", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
-			},
-			commitSleepingErr: &platformstate.FenceMismatchError{
-				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-commit-fence"},
-				Fence:    "sleepEpoch",
-				Expected: "4",
-				Actual:   "5",
-			},
-		}
-		drv := &fakeSleepDriver{}
-		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-			Store:      store,
-			Driver:     drv,
-			Supervisor: &fakeSupervisorClient{},
-			Now:        func() time.Time { return time.UnixMilli(nowMs) },
-		})
-
-		_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fence", "admin", false)
-		if err == nil || status != http.StatusConflict {
-			t.Fatalf("TriggerSleep = (%d, %v), want 409 conflict", status, err)
-		}
-		if drv.deleteSnapshotCalls.Load() != 1 {
-			t.Fatalf("deleteSnapshotCalls = %d, want 1", drv.deleteSnapshotCalls.Load())
-		}
-		if store.abortSleepPrepCalls != 0 {
-			t.Fatalf("abortSleepPrepCalls = %d, want 0", store.abortSleepPrepCalls)
-		}
-	})
+	_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fence", "admin", false)
+	if err == nil || status != http.StatusConflict {
+		t.Fatalf("TriggerSleep = (%d, %v), want 409 conflict", status, err)
+	}
+	if drv.deleteSnapshotCalls.Load() != 1 {
+		t.Fatalf("deleteSnapshotCalls = %d, want 1", drv.deleteSnapshotCalls.Load())
+	}
+	if store.abortSleepPrepCalls != 0 {
+		t.Fatalf("abortSleepPrepCalls = %d, want 0", store.abortSleepPrepCalls)
+	}
 }
 
-func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLimit(t *testing.T) {
+func TestSleepWakeAsyncJoinersAreBoundedByMaxWaitersPerGw(t *testing.T) {
 	type wakeOut struct {
 		resp   WakeResponse
 		status int
 		err    error
 	}
-
-	for _, tc := range []struct {
-		name       string
-		beginFn    func(store *fakeSleepWakeStore, gatewayID string) (int64, error)
-		wantStatus int
-		wantTier   string
-	}{
-		{
-			name: "failed BeginWake returns error not 202 epoch 0",
-			beginFn: func(_ *fakeSleepWakeStore, _ string) (int64, error) {
-				return 0, errors.New("db write failure")
-			},
-			wantStatus: http.StatusBadGateway,
+	inBegin := make(chan struct{})
+	releaseBegin := make(chan struct{})
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{
+			Root: platformstate.GatewayRoot{GatewayID: "gw-async-cap", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
 		},
-		{
-			name: "409 conflict BeginWake propagates 409 to async joiner",
-			beginFn: func(store *fakeSleepWakeStore, gatewayID string) (int64, error) {
-				store.mu.Lock()
-				store.sleepState.SleepState = platformstate.SleepStateSleepingPrep
-				store.mu.Unlock()
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: platformstate.SleepStateSleeping,
-					Actual:   platformstate.SleepStateSleepingPrep,
-				}
-			},
-			wantStatus: http.StatusConflict,
+		sleepState: &platformstate.GatewaySleepState{
+			GatewayID: "gw-async-cap", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 5,
 		},
-		{
-			name: "already_awake BeginWake propagates 200 OK to async joiner",
-			beginFn: func(store *fakeSleepWakeStore, gatewayID string) (int64, error) {
-				origin := "http://10.4.2.77:3001"
-				store.mu.Lock()
-				store.sleepState.SleepState = platformstate.SleepStateAwake
-				store.sleepState.SleepEpoch = 33
-				store.sleepState.ActiveEndpointOrigin = &origin
-				store.mu.Unlock()
-				return 0, &platformstate.FenceMismatchError{
-					Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
-					Fence:    "sleepState",
-					Expected: platformstate.SleepStateSleeping,
-					Actual:   platformstate.SleepStateAwake,
-				}
-			},
-			wantStatus: http.StatusOK,
-			wantTier:   "already_awake",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			inBegin := make(chan struct{})
-			releaseBegin := make(chan struct{})
-			store := &fakeSleepWakeStore{
-				precondition: &WakePreconditionState{
-					Root: platformstate.GatewayRoot{GatewayID: "gw-async-term", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
-				},
-				sleepState: &platformstate.GatewaySleepState{
-					GatewayID: "gw-async-term", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 32,
-				},
-			}
-			store.beginWakeFn = func(_ context.Context, gatewayID, _ string, _, _ int64) (int64, error) {
-				close(inBegin)
-				<-releaseBegin
-				return tc.beginFn(store, gatewayID)
-			}
-			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-				Store:  store,
-				Driver: &fakeSleepDriver{},
-			})
+	}
+	store.beginWakeFn = func(_ context.Context, _ string, _ string, _, _ int64) (int64, error) {
+		close(inBegin)
+		<-releaseBegin
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.sleepState.SleepState = platformstate.SleepStateWaking
+		store.sleepState.SleepEpoch = 6
+		return 6, nil
+	}
+	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+		Store:           store,
+		Driver:          &fakeSleepDriver{},
+		Supervisor:      &fakeSupervisorClient{},
+		MaxWaitersPerGw: 2,
+	})
 
-			initDone := make(chan struct{})
-			go func() {
-				defer close(initDone)
-				_, _, _ = orch.Wake(context.Background(), "gw-async-term", WakeRequest{Reason: "http"})
-			}()
-			<-inBegin
+	initCh := make(chan wakeOut, 1)
+	go func() {
+		r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "http"})
+		initCh <- wakeOut{r, st, err}
+	}()
+	<-inBegin
 
-			asyncCh := make(chan wakeOut, 1)
-			go func() {
-				r, st, err := orch.Wake(context.Background(), "gw-async-term", WakeRequest{Reason: "mattermost_post", Async: true})
-				asyncCh <- wakeOut{r, st, err}
-			}()
-			waitForFlightWaiters(t, orch, "gw-async-term", 2)
-			close(releaseBegin)
+	// First async joiner takes slot 2 of 2.
+	async1Ch := make(chan wakeOut, 1)
+	go func() {
+		r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
+		async1Ch <- wakeOut{r, st, err}
+	}()
 
-			out := <-asyncCh
-			<-initDone
-			if out.status != tc.wantStatus {
-				t.Fatalf("async joiner = (%+v, %d, %v), want status %d", out.resp, out.status, out.err, tc.wantStatus)
-			}
-			if tc.wantTier != "" && (out.err != nil || out.resp.CacheTier != tc.wantTier || out.resp.SleepEpoch != 33) {
-				t.Fatalf("async joiner resp = %+v err=%v, want tier=%q epoch=33", out.resp, out.err, tc.wantTier)
-			}
-			if tc.wantTier == "" && out.err == nil {
-				t.Fatalf("expected non-nil error for status %d", tc.wantStatus)
-			}
-		})
+	waitForFlightWaiters(t, orch, "gw-async-cap", 2)
+
+	// Second async joiner exceeds MaxWaitersPerGw=2 and is rejected with 429.
+	_, st2, err2 := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
+	if st2 != http.StatusTooManyRequests || err2 == nil {
+		t.Fatalf("over-cap async joiner = (%d, %v), want 429", st2, err2)
 	}
 
-	t.Run("async joiners are bounded by MaxWaitersPerGw while awaiting ready", func(t *testing.T) {
-		inBegin := make(chan struct{})
-		releaseBegin := make(chan struct{})
-		store := &fakeSleepWakeStore{
-			precondition: &WakePreconditionState{
-				Root: platformstate.GatewayRoot{GatewayID: "gw-async-cap", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
-			},
-			sleepState: &platformstate.GatewaySleepState{
-				GatewayID: "gw-async-cap", SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 5,
-			},
-		}
-		store.beginWakeFn = func(_ context.Context, _ string, _ string, _, _ int64) (int64, error) {
-			close(inBegin)
-			<-releaseBegin
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			store.sleepState.SleepState = platformstate.SleepStateWaking
-			store.sleepState.SleepEpoch = 6
-			return 6, nil
-		}
-		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-			Store:           store,
-			Driver:          &fakeSleepDriver{},
-			Supervisor:      &fakeSupervisorClient{},
-			MaxWaitersPerGw: 2,
-		})
-
-		initCh := make(chan wakeOut, 1)
-		go func() {
-			r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "http"})
-			initCh <- wakeOut{r, st, err}
-		}()
-		<-inBegin
-
-		// First async joiner takes slot 2 of 2.
-		async1Ch := make(chan wakeOut, 1)
-		go func() {
-			r, st, err := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
-			async1Ch <- wakeOut{r, st, err}
-		}()
-
-		waitForFlightWaiters(t, orch, "gw-async-cap", 2)
-
-		// Second async joiner exceeds MaxWaitersPerGw=2 and is rejected with 429.
-		_, st2, err2 := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})
-		if st2 != http.StatusTooManyRequests || err2 == nil {
-			t.Fatalf("over-cap async joiner = (%d, %v), want 429", st2, err2)
-		}
-
-		close(releaseBegin)
-		out1 := <-async1Ch
-		if out1.err != nil || (out1.status != http.StatusAccepted && out1.status != http.StatusOK) || out1.resp.SleepEpoch != 6 {
-			t.Fatalf("async1 = (%+v, %d, %v), want 202/200 epoch 6", out1.resp, out1.status, out1.err)
-		}
-		initOut := <-initCh
-		if initOut.err != nil || initOut.status != http.StatusOK {
-			t.Fatalf("initiator = (%+v, %d, %v), want 200 OK", initOut.resp, initOut.status, initOut.err)
-		}
-	})
+	close(releaseBegin)
+	out1 := <-async1Ch
+	if out1.err != nil || (out1.status != http.StatusAccepted && out1.status != http.StatusOK) || out1.resp.SleepEpoch != 6 {
+		t.Fatalf("async1 = (%+v, %d, %v), want 202/200 epoch 6", out1.resp, out1.status, out1.err)
+	}
+	initOut := <-initCh
+	if initOut.err != nil || initOut.status != http.StatusOK {
+		t.Fatalf("initiator = (%+v, %d, %v), want 200 OK", initOut.resp, initOut.status, initOut.err)
+	}
 }
 
 func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {

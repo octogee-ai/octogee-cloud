@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,24 +43,8 @@ func (p *leaseCommandPort) profile(profile placementRow) {
 
 func (p *leaseCommandPort) call(verb, query string, body placementRow, headers ...string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
 	raw, _ := json.Marshal(body)
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/users/u2/activation-lease/"+verb+query, strings.NewReader(string(raw)))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	for i := 0; i+1 < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
-	}
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", "/users/u2/activation-lease/"+verb+query, string(raw), headers...)
 }
 
 func (p *leaseCommandPort) stored() placementRow {
@@ -180,7 +163,7 @@ func TestPostgresLeaseFailTakesOnlyAnUnfinishedActivation(t *testing.T) {
 		p := newLeaseCommandPort(t, true, nil)
 		activation(p, false)
 		for _, query := range []string{"?dryRun=true", ""} {
-			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" {
+			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "source-recovery-pending" {
 				t.Fatalf("%q: %d %v", query, status, body)
 			}
 		}
