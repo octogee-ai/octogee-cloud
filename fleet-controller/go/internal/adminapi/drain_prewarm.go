@@ -40,8 +40,9 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 		// new source. Legacy unbound requests cannot establish this authority.
 		if !paired || source.SharedSurgeForwardRecovery != nil || l["sourceGatewayId"] != source.GatewayID ||
 			rollbackNumber(l["sourceAssignmentEpoch"]) != int64(source.Epoch) || root.DesiredRelease != *root.LiveRelease ||
-			root.LatestRelease <= root.DesiredRelease || root.UpdatedBy == "" || op.Attempts == nil || *op.Attempts < 1 ||
-			len(op.AttemptHistory) != *op.Attempts || op.LastProgressAt != nil || op.ResumeCount != nil {
+			root.LatestRelease < root.DesiredRelease || root.UpdatedBy == "" || op.Attempts == nil || *op.Attempts < 1 ||
+			len(op.AttemptHistory) != *op.Attempts || op.LastProgressAt != nil || op.ResumeCount != nil ||
+			!sourceSHAPattern.MatchString(asString(op.Input["sourceSha"])) {
 			return false, nil
 		}
 	case l["status"] != "parked" || root.LatestRelease != root.DesiredRelease:
@@ -58,16 +59,24 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 		return false, err
 	}
 
+	// At a settled release the untouched update has no rollback receipt. Require
+	// the same idle VM custody as for a rolled-back retry in either case.
+	if requested && (rollbackNumber(rt.VMInstance["replicas"]) != 0 || rt.VMHome["checkpointRequestedAt"] != nil ||
+		rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil) {
+		return false, nil
+	}
+
 	// Separately queued deployments or rollbacks may have advanced desiredRelease.
 	// Leave them pending and never claim the suspended guest installed a newer release.
 	ops, err := tx.Journal.ListOperationsByGateway(ctx, id, 0)
 	if err != nil {
 		return false, err
 	}
+	needsRollbackProof := requested && root.LatestRelease > root.DesiredRelease
 	rollbackConfirmed := false
 	needsRoll := root.DesiredRelease != *root.LiveRelease
 	for _, other := range ops {
-		if requested && other.ID == root.UpdatedBy {
+		if needsRollbackProof && other.ID == root.UpdatedBy {
 			rollbackConfirmed = rolledBackDrainRetry(other, op, root, rt, u, source)
 		}
 		if other.ID == op.ID || other.Status != "pending" && other.Status != "running" {
@@ -85,7 +94,7 @@ func staleDrainPrewarm(ctx context.Context, tx *platformstate.Store, u *platform
 			needsRoll = false
 		}
 	}
-	return !needsRoll && (!requested || rollbackConfirmed), nil
+	return !needsRoll && (!needsRollbackProof || rollbackConfirmed), nil
 }
 
 // A higher latest release can be history rather than a queued rollout. Accept
@@ -97,12 +106,11 @@ func rolledBackDrainRetry(prior, retry platformstate.OperationRecord, root *plat
 	return prior.Kind == "prewarm-gateway" && prior.Status == "failed" && prior.RolledBack != nil && *prior.RolledBack &&
 		prior.CompletedAt != nil && *prior.CompletedAt <= retry.CreatedAt && prior.StartedAt != nil && *prior.StartedAt <= *prior.CompletedAt &&
 		ptrStringValue(prior.GatewayID) == root.GatewayID && ptrStringValue(prior.InputUID) == owner.UID &&
-		sourceSHAPattern.MatchString(asString(retry.Input["sourceSha"])) && reflect.DeepEqual(prior.Input, retry.Input) &&
+		reflect.DeepEqual(prior.Input, retry.Input) &&
 		out["retainedVersion"] == "1" && out["prewarmState"] == "parked" && out["sourceGatewayId"] == source.GatewayID &&
 		rollbackNumber(out["sourceAssignmentEpoch"]) == int64(source.Epoch) && rollbackNumber(out["release"]) == int64(root.LatestRelease) &&
 		rollbackNumber(out["previousRelease"]) == int64(rt.Release) && out["previousInstanceId"] == rt.VM["instanceId"] &&
-		out["instanceId"] == rt.VM["instanceId"] && rollbackNumber(rt.VMInstance["replicas"]) == 0 &&
+		out["instanceId"] == rt.VM["instanceId"] &&
 		disks["homeDiskId"] == owner.Home.HomeDisk["id"] && positiveIdentity.MatchString(asString(disks["bootDiskId"])) &&
-		disks["bootDiskId"] != disks["homeDiskId"] && rt.VMHome["checkpointRequestedAt"] == nil &&
-		rt.VMHome["parkRequestedAt"] == nil && rt.VMHome["returnOperationId"] == nil
+		disks["bootDiskId"] != disks["homeDiskId"]
 }

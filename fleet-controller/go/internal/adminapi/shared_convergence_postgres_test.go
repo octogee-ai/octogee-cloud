@@ -10,15 +10,27 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
+type drainPrewarmCase int
+
+const (
+	noPrewarm drainPrewarmCase = iota
+	rolledBackRetry
+	stalledBeforeStart
+)
+
 func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
-	testRequestedLeaseDrain(t, false)
+	testRequestedLeaseDrain(t, noPrewarm)
 }
 
 func TestPostgresSharedDrainWithStalledPrewarmAfterRollback(t *testing.T) {
-	testRequestedLeaseDrain(t, true)
+	testRequestedLeaseDrain(t, rolledBackRetry)
 }
 
-func testRequestedLeaseDrain(t *testing.T, staleRetry bool) {
+func TestPostgresSharedDrainWithUnstartedPrewarm(t *testing.T) {
+	testRequestedLeaseDrain(t, stalledBeforeStart)
+}
+
+func testRequestedLeaseDrain(t *testing.T, scenario drainPrewarmCase) {
 	t.Helper()
 	ctx := t.Context()
 	f := placementFixture{t: t, db: postgresAdminFixture(t), now: 50000}
@@ -63,8 +75,8 @@ func testRequestedLeaseDrain(t *testing.T, staleRetry bool) {
 	// Targetless requested lease on draining source is admitted.
 	f.check(f.db.Users.SetActivationLease(ctx, uid, placementRow{"status": "requested", "leaseId": "wake-lease", "generation": 2, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": nil, "entitlementTier": "builder-m", "sizingTier": "m"}, platformstate.ActivationLeaseFence{}))
 	var verify func()
-	if staleRetry {
-		verify = prepareStalledPrewarm(t, f, a, &move)
+	if scenario != noPrewarm {
+		verify = prepareStalledPrewarm(t, f, a, &move, scenario == rolledBackRetry)
 	}
 	for _, dry := range []bool{true, false} {
 		if _, err := move.Enqueue(ctx, f.db, f.now, dry); err != nil {
@@ -72,7 +84,7 @@ func testRequestedLeaseDrain(t *testing.T, staleRetry bool) {
 		}
 	}
 
-	if staleRetry {
+	if verify != nil {
 		verify()
 	}
 	f.cutOver(move, a)
