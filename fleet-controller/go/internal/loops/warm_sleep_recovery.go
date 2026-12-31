@@ -3,6 +3,8 @@ package loops
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -27,8 +29,9 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	budget := r.recoveryBudget()
 	rowCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	hasHome := row.SnapshotRef != nil && strings.TrimSpace(*row.SnapshotRef) != ""
 	st, err := sleepdriver.InspectGatewayWorkload(rowCtx, r.kubeClient, r.namespace, id, r.edgePort)
-	if claim := st.InterruptedWarmClaim; err == nil && claim != nil && row.SleepState == platformstate.SleepStateWaking && row.SnapshotRef != nil && *row.SnapshotRef != "" {
+	if claim := st.InterruptedWarmClaim; err == nil && claim != nil && row.SleepState == platformstate.SleepStateWaking && hasHome {
 		// A crash after reservation can leave a Kubernetes-Ready standby.
 		// Fence the stalled waker and guard against concurrent promotion.
 		now := r.now().UnixMilli()
@@ -87,16 +90,26 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		if running && !readyForWake(st) {
 			return nil
 		}
-		if !running && preparing {
-			return r.store.AbortSleepPrep(rowCtx, id, row.SleepEpoch, now, "stopped during warm sleep preparation")
+		if preparing {
+			if !running || r.supervisor == nil {
+				return nil // This writer may still hold the only copy of the home.
+			}
+			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod); err != nil {
+				r.warn("retaining warm preparation for recovery", id, err)
+				return nil
+			}
+			res.ReapedPrep++
+			return nil
 		}
 	}
 
-	claim := r.store.ClaimExpiredWaking
-	if preparing {
-		claim = r.store.ClaimExpiredSleepPrep
+	// Never destroy the only home or manufacture a sleeping row that
+	// cannot pass wake admission, even for a legacy reference-less wake.
+	if !hasHome && (!running || st.IsFullyStopped()) {
+		r.warn("cannot roll back warm wake without an archive", id, nil)
+		return nil
 	}
-	epoch, err := claim(rowCtx, id, row.SleepEpoch, r.ownerIdentity, now, now+r.prepLeaseMs)
+	epoch, err := r.store.ClaimExpiredWaking(rowCtx, id, row.SleepEpoch, r.ownerIdentity, now, now+r.prepLeaseMs)
 	if err != nil {
 		return err
 	}
@@ -127,13 +140,39 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		return nil
 	}
 	if outcome == readyPodWakeCommitted {
-		if preparing {
-			res.ReapedPrep++
-		} else {
-			res.ReapedWake++
-		}
+		res.ReapedWake++
 	}
 	return err
+}
+
+// A live preparation is a failed freeze, not a restore. Keep its epoch
+// (and thus the upload object name) through every retry. ResumePreparation
+// locks stop intent and the transition, and rolls back on any callback error.
+func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return r.store.ResumePreparation(ctx, row.GatewayID, row.SleepEpoch, "recovered expired warm preparation", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
+		if root == nil || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name ||
+			live == nil || live.SleepDriver != platformstate.SleepDriverWarmPoolGCS || live.TransitionDeadlineAt == nil || *live.TransitionDeadlineAt > through {
+			return errors.New("warm preparation or writer changed before resume")
+		}
+		target := sleepdriver.GatewaySleepTarget{GatewayID: row.GatewayID, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, SleepEpoch: row.SleepEpoch, WakeMode: platformstate.WakeModeSnapshot, LastSeenPosts: live.LastSeenPosts}
+		resp, err := r.supervisor.PostWake(ctx, pod.Origin, target, sleepdriver.PostWakeRequest{
+			GatewayID: row.GatewayID, Epoch: row.SleepEpoch, WakeMode: target.WakeMode,
+			SleptAtMs: live.ReplayFrom(), WokeAtMs: max(through, live.ReplayFrom()), LastSeenPostByChannel: live.LastSeenPosts,
+		})
+		if err != nil {
+			return err
+		}
+		if !resp.Ready || resp.Epoch != row.SleepEpoch || resp.PodUID != pod.UID {
+			return errors.New("supervisor did not confirm warm preparation resume")
+		}
+		if origin, ok := r.confirmPodBeforeCommit(ctx, row.GatewayID, pod.UID, pod.Origin); !ok || origin != pod.Origin {
+			return errors.New("warm pod changed during preparation resume")
+		}
+		return nil
+	})
 }
 
 func (r *SleepReaper) deleteWarmSlot(ctx context.Context, name, uid, version string) error {

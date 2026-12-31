@@ -158,21 +158,37 @@ func (warmHomeSigner) SignURL(_ context.Context, method, bucket, object string, 
 }
 
 func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
+	for _, scenario := range []string{"already stopped", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
+	}
+}
+
+func testWarmPrepRecovery(t *testing.T, scenario string) {
 	p := sleepAdmissionFixture(t)
 	ctx := t.Context()
 	const id = "builder-sleeptest"
 	s := p.db.SleepState
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "octogee-warm-slot1", "podUid": "uid-1"}}, nil))
 	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.1.0.3:3001", 100)
 	p.check(err)
 	epoch, err := s.BeginSleepPrep(ctx, id, "dead-leader", 200, 300)
 	p.check(err)
 	ref := fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
-	uploaded := false
+	live := scenario != "already stopped"
+	uploaded := scenario == "exit after failed resume"
+	deletes := 0
 	rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		switch {
 		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
-			_, _ = rec.WriteString(`{"items":[]}`)
+			if live {
+				_, _ = rec.WriteString(`{"items":[{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"app":"octogee-gateway","gateway-id":"builder-sleeptest","gateway-instance":"builder-sleeptest","octogee.ai/pool-state":"claimed","octogee.ai/warm-pool":"s","octogee.ai/warm-slot":"slot1"}},"status":{"phase":"Running","podIP":"10.1.0.3","conditions":[{"type":"Ready","status":"True"}]}}]}`)
+			} else {
+				_, _ = rec.WriteString(`{"items":[]}`)
+			}
+		case req.Method == "DELETE":
+			deletes++
+			rec.WriteHeader(200)
 		case req.Method == "GET" && strings.Contains(req.URL.Path, "/deployments/"):
 			rec.WriteHeader(404)
 		case req.Method == "HEAD" && req.URL.String() == strings.Replace(ref, "gs://", "https://storage.test/", 1):
@@ -193,15 +209,55 @@ func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
 	client := kube.NewClient("test", tr)
 	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{Client: client, Bucket: "bucket", URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
 	p.check(err)
-	r := loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: client, Namespace: "test"})
-	_, err = r.RunExpiredTransitionReaperTick(ctx)
+	now := time.Now()
+	fail := true
+	sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, _ string, target sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if fail {
+			return sleepdriver.PostWakeResponse{}, errors.New("transient post-wake failure")
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
+	}}
+	newReaper := func() *loops.SleepReaper {
+		return loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: client, Namespace: "test", Supervisor: sup, Now: func() time.Time { return now }})
+	}
+	_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
 	p.check(err)
 	row, err := s.Get(ctx, id)
 	p.check(err)
-	if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch {
-		t.Fatalf("missing archive must preserve recovery epoch: %+v", row)
+	if live && sup.postWakeCalls.Load() != 1 {
+		t.Fatalf("expected one failed resume, row=%+v", row)
 	}
-	uploaded = true
+	now = now.Add(2 * time.Minute)
+	r := newReaper()
+	switch scenario {
+	case "already stopped":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch {
+			t.Fatalf("missing archive must preserve recovery epoch: %+v", row)
+		}
+		uploaded = true
+	case "stop after failed resume":
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if deletes != 0 || row.SleepState == platformstate.SleepStateSleeping || sup.postWakeCalls.Load() != 1 {
+			t.Fatalf("stopped recovery lost live home: deletes=%d row=%+v", deletes, row)
+		}
+		return
+	case "exit after failed resume":
+		live = false
+	case "retry live preparation":
+		fail = false
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateAwake || sup.postWakeCalls.Load() != 2 || deletes != 0 {
+			t.Fatalf("resume retry failed: %+v", row)
+		}
+		return
+	}
 	res, err := r.RunExpiredTransitionReaperTick(ctx)
 	p.check(err)
 	row, err = s.Get(ctx, id)

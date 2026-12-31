@@ -2419,8 +2419,15 @@ func TestWarmReaperConfirmsBarePod(t *testing.T) {
 	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
 	store.expired[0] = *row
 	store.roots["gw-a"].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
-	sup := &mockSupervisor{}
-	reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: row.SleepDriver}, Supervisor: sup, KubeClient: client, Namespace: "test", EdgePort: 3001, PrepLeaseMs: 100})
+	now := time.UnixMilli(1000)
+	fail := true
+	sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if fail {
+			return sleepdriver.PostWakeResponse{}, errors.New("transient PostWake failure")
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: "uid-2"}, nil
+	}}
+	reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: row.SleepDriver}, Supervisor: sup, KubeClient: client, Namespace: "test", EdgePort: 3001, PrepLeaseMs: 100, Now: func() time.Time { return now }})
 	st, err := sleepdriver.InspectGatewayWorkload(t.Context(), client, "test", "gw-a", 3001)
 	if err != nil || st.ReadyPod == nil || st.AmbiguousRollout || st.DeploymentExists {
 		t.Fatalf("unexpected workload %+v, err=%v", st, err)
@@ -2432,7 +2439,14 @@ func TestWarmReaperConfirmsBarePod(t *testing.T) {
 		t.Errorf("reaper rejected verified bare pod, origin=%q", origin)
 	}
 	res, err := reaper.RunExpiredTransitionReaperTick(t.Context())
-	if err != nil || res.ReapedWake != 1 || row.SleepState != stAwake || sup.postWakeCalls != 1 || store.lastCommitAwakeOrigin != "http://10.0.0.55:3001" {
+	if err != nil || res.ReapedWake != 0 || row.SleepState != stWaking || row.SleepEpoch != 5 || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt <= now.UnixMilli() || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 || sup.postWakeCalls != 1 || row.SnapshotRef == nil {
+		t.Fatalf("failed PostWake did not retain the lease: %+v err=%v", row, err)
+	}
+	fail = false
+	now = now.Add(101 * time.Millisecond)
+	store.expired[0] = *row
+	res, err = reaper.RunExpiredTransitionReaperTick(t.Context())
+	if err != nil || res.ReapedWake != 1 || row.SleepState != stAwake || sup.postWakeCalls != 2 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 1 || store.lastCommitAwakeOrigin != "http://10.0.0.55:3001" {
 		t.Fatalf("reap=%+v post=%d row=%+v err=%v", res, sup.postWakeCalls, row, err)
 	}
 }
