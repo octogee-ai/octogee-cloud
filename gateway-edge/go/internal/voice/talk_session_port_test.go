@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -236,43 +237,45 @@ func TestTalkSessionCommitEndsTheUtteranceAndListenStopAbandonsIt(t *testing.T) 
 }
 
 func TestTalkSessionReportsEachFailureAsRecoverableAndReturnsToIdle(t *testing.T) {
-	h := newTalkHarness(t, true)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTalkHarness(t, true)
 
-	h.text(`{"type":"listen.start"}`)
-	from := h.mark()
-	h.relay.last().events.OnError(errors.New("relay down"))
-	h.waitFor(t, from, recoverableError("stt_failed"))
-	h.waitState(t, from, "idle")
+		h.text(`{"type":"listen.start"}`)
+		from := h.mark()
+		h.relay.last().events.OnError(errors.New("relay down"))
+		h.waitFor(t, from, recoverableError("stt_failed"))
+		h.waitState(t, from, "idle")
 
-	h.posts.mu.Lock()
-	h.posts.fail = true
-	h.posts.mu.Unlock()
-	h.text(`{"type":"listen.start"}`)
-	from = h.mark()
-	h.relay.last().events.OnFinal("Hi")
-	h.waitFor(t, from, recoverableError("brain_failed"))
-	h.waitState(t, from, "idle")
+		h.posts.mu.Lock()
+		h.posts.fail = true
+		h.posts.mu.Unlock()
+		h.text(`{"type":"listen.start"}`)
+		from = h.mark()
+		h.relay.last().events.OnFinal("Hi")
+		h.waitFor(t, from, recoverableError("brain_failed"))
+		h.waitState(t, from, "idle")
 
-	h.posts.mu.Lock()
-	h.posts.reply = ""
-	h.posts.mu.Unlock()
-	h.text(`{"type":"listen.start"}`)
-	from = h.mark()
-	h.relay.last().events.OnFinal("Hi again")
-	h.waitFor(t, from, recoverableError("reply_timeout"))
-	h.waitState(t, from, "idle")
+		h.posts.mu.Lock()
+		h.posts.reply = ""
+		h.posts.mu.Unlock()
+		h.text(`{"type":"listen.start"}`)
+		from = h.mark()
+		h.relay.last().events.OnFinal("Hi again")
+		h.waitFor(t, from, recoverableError("reply_timeout"))
+		h.waitState(t, from, "idle")
 
-	h.posts.mu.Lock()
-	h.posts.reply = "A full sentence for you."
-	h.posts.mu.Unlock()
-	h.relay.mu.Lock()
-	h.relay.ttsFail = true
-	h.relay.mu.Unlock()
-	h.text(`{"type":"listen.start"}`)
-	from = h.mark()
-	h.relay.last().events.OnFinal("Once more")
-	h.waitFor(t, from, recoverableError("tts_failed"))
-	h.waitState(t, from, "idle")
+		h.posts.mu.Lock()
+		h.posts.reply = "A full sentence for you."
+		h.posts.mu.Unlock()
+		h.relay.mu.Lock()
+		h.relay.ttsFail = true
+		h.relay.mu.Unlock()
+		h.text(`{"type":"listen.start"}`)
+		from = h.mark()
+		h.relay.last().events.OnFinal("Once more")
+		h.waitFor(t, from, recoverableError("tts_failed"))
+		h.waitState(t, from, "idle")
+	})
 }
 
 func TestTalkSessionSkipsEmptyTranscriptsAndReplaysTheLastReply(t *testing.T) {

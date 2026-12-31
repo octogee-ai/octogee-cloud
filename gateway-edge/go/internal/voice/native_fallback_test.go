@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
@@ -142,7 +143,7 @@ func (r *fallbackRun) waitFor(t *testing.T, match func(map[string]any) bool) map
 
 func (r *fallbackRun) none(t *testing.T, match func(map[string]any) bool) {
 	t.Helper()
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(time.Second)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, ev := range r.events {
@@ -297,93 +298,107 @@ func talkEvent(conn *ws.Conn, body string) {
 }
 
 func TestNativeVoiceFallsBackToPlatformVoiceWhenOpenAIVoiceIsUnavailable(t *testing.T) {
-	run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+	synctest.Test(t, func(t *testing.T) {
+		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+			}
+		}, sessionStart(`,"settings":{"voice":"marin"}`))
+		ready := run.waitFor(t, isReadyWithEngine("platform-stt"))
+		if settings, _ := ready["settings"].(map[string]any); settings["voice"] != "" {
+			t.Fatalf("platform voice started with the OpenAI voice: %v", ready)
 		}
-	}, sessionStart(`,"settings":{"voice":"marin"}`))
-	ready := run.waitFor(t, isReadyWithEngine("platform-stt"))
-	if settings, _ := ready["settings"].(map[string]any); settings["voice"] != "" {
-		t.Fatalf("platform voice started with the OpenAI voice: %v", ready)
-	}
-	run.none(t, isFatalError)
-	run.broker.mu.Lock()
-	defer run.broker.mu.Unlock()
-	if len(run.broker.bound) != 1 || run.broker.bound[0] != ready["sessionId"] {
-		t.Fatalf("grant bound to %v, fallback session %v", run.broker.bound, ready["sessionId"])
-	}
+		run.none(t, isFatalError)
+		run.broker.mu.Lock()
+		defer run.broker.mu.Unlock()
+		if len(run.broker.bound) != 1 || run.broker.bound[0] != ready["sessionId"] {
+			t.Fatalf("grant bound to %v, fallback session %v", run.broker.bound, ready["sessionId"])
+		}
+	})
 }
 
 func TestNativeVoiceFallsBackWhenOpenAIVoiceEndsBeforeItIsReady(t *testing.T) {
-	run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			createdOK(conn, reqID)
-			go func() {
-				time.Sleep(50 * time.Millisecond)
-				talkEvent(conn, `"type":"error","message":"realtime provider failed"`)
-			}()
+	synctest.Test(t, func(t *testing.T) {
+		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				createdOK(conn, reqID)
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					talkEvent(conn, `"type":"error","message":"realtime provider failed"`)
+				}()
+			}
+		}, sessionStart(""))
+		ready := run.waitFor(t, isReadyWithEngine("platform-stt"))
+		if ready["sessionId"] != "relay-1" {
+			t.Fatalf("fallback session %v, want the native session id", ready["sessionId"])
 		}
-	}, sessionStart(""))
-	ready := run.waitFor(t, isReadyWithEngine("platform-stt"))
-	if ready["sessionId"] != "relay-1" {
-		t.Fatalf("fallback session %v, want the native session id", ready["sessionId"])
-	}
-	run.none(t, isFatalError)
+		run.none(t, isFatalError)
+	})
 }
 
 func TestNativeVoiceClientCannotSelectPlatformVoice(t *testing.T) {
-	run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			createdOK(conn, reqID)
-			go func() {
-				time.Sleep(50 * time.Millisecond)
-				talkEvent(conn, `"type":"ready"`)
-			}()
+	synctest.Test(t, func(t *testing.T) {
+		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				createdOK(conn, reqID)
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					talkEvent(conn, `"type":"ready"`)
+				}()
+				return
+			}
+			okNative(conn, reqID, method)
+		}, sessionStart(`,"provider":"octogee","engine":"platform","settings":{"voice":"alloy","endpointing":"patient"}`))
+		run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
+		for _, frame := range []string{
+			`{"type":"settings.update","settings":{"voice":"platform"}}`,
+			`{"type":"listen.start"}`,
+			`{"type":"speak.cancel"}`,
+			`{"type":"replay"}`,
+			`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + fallbackChannelID + `","threadRootPostId":"` + fallbackThreadID + `"}`,
+		} {
+			_ = run.client.WriteText(frame)
 		}
-	}, sessionStart(`,"provider":"octogee","engine":"platform","settings":{"voice":"alloy","endpointing":"patient"}`))
-	run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
-	for _, frame := range []string{
-		`{"type":"settings.update","settings":{"voice":"platform"}}`,
-		`{"type":"listen.start"}`,
-		`{"type":"speak.cancel"}`,
-		`{"type":"replay"}`,
-		`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + fallbackChannelID + `","threadRootPostId":"` + fallbackThreadID + `"}`,
-	} {
-		_ = run.client.WriteText(frame)
-	}
-	run.none(t, isReadyWithEngine("platform-stt"))
-	run.relay.mu.Lock()
-	defer run.relay.mu.Unlock()
-	if run.relay.stt != 0 || run.relay.tts != 0 {
-		t.Fatalf("platform voice used: stt %d tts %d", run.relay.stt, run.relay.tts)
-	}
+		run.none(t, isReadyWithEngine("platform-stt"))
+		run.relay.mu.Lock()
+		defer run.relay.mu.Unlock()
+		if run.relay.stt != 0 || run.relay.tts != 0 {
+			t.Fatalf("platform voice used: stt %d tts %d", run.relay.stt, run.relay.tts)
+		}
+	})
 }
 
 func TestNativeVoiceDoesNotFallBackAfterOpenAIVoiceIsReady(t *testing.T) {
-	run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			createdOK(conn, reqID)
-			go func() {
-				time.Sleep(50 * time.Millisecond)
-				talkEvent(conn, `"type":"ready"`)
-				time.Sleep(50 * time.Millisecond)
-				talkEvent(conn, `"type":"error","message":"realtime provider failed"`)
-			}()
-		}
-	}, sessionStart(""))
-	run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
-	run.waitFor(t, isFatalError)
-	run.none(t, isReadyWithEngine("platform-stt"))
+	synctest.Test(t, func(t *testing.T) {
+		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				createdOK(conn, reqID)
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					talkEvent(conn, `"type":"ready"`)
+					time.Sleep(50 * time.Millisecond)
+					talkEvent(conn, `"type":"error","message":"realtime provider failed"`)
+				}()
+				return
+			}
+			okNative(conn, reqID, method)
+		}, sessionStart(""))
+		run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
+		run.waitFor(t, isFatalError)
+		run.none(t, isReadyWithEngine("platform-stt"))
+	})
 }
 
 func TestNativeVoiceDoesNotFallBackWithoutPlatformVoice(t *testing.T) {
-	run := startFallbackRun(t, false, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
-		}
-	}, sessionStart(""))
-	run.waitFor(t, isFatalError)
-	run.none(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
+	synctest.Test(t, func(t *testing.T) {
+		run := startFallbackRun(t, false, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+			}
+		}, sessionStart(""))
+		run.waitFor(t, isFatalError)
+		run.none(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
+	})
 }
 
 func TestNativeVoiceExplicitHangupClosesClientAndEndsGrant(t *testing.T) {
@@ -439,15 +454,17 @@ func TestNativeVoiceFallbackRefusesABindingOutsideItsTicket(t *testing.T) {
 		"outlasting its grant": func(b *VoiceGrantBinding) { b.ExpiresAt = time.Now().Add(time.Hour).UnixMilli() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			broker := newFallbackBroker()
-			broker.rebind = rebind
-			run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
-				if method == "talk.session.create" {
-					_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
-				}
-			}, sessionStart(""))
-			run.waitFor(t, isFatalError)
-			run.none(t, isReadyWithEngine("platform-stt"))
+			synctest.Test(t, func(t *testing.T) {
+				broker := newFallbackBroker()
+				broker.rebind = rebind
+				run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
+					if method == "talk.session.create" {
+						_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+					}
+				}, sessionStart(""))
+				run.waitFor(t, isFatalError)
+				run.none(t, isReadyWithEngine("platform-stt"))
+			})
 		})
 	}
 }
@@ -466,28 +483,30 @@ func TestPlatformVoiceKeepsTheClientsVoiceWhenNativeVoiceIsOff(t *testing.T) {
 }
 
 func TestNativeVoiceFallbackAppliesSettingsSentWhileItStarts(t *testing.T) {
-	broker := newFallbackBroker()
-	broker.binding = make(chan struct{}, 1)
-	broker.hold = make(chan struct{})
-	run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+	synctest.Test(t, func(t *testing.T) {
+		broker := newFallbackBroker()
+		broker.binding = make(chan struct{}, 1)
+		broker.hold = make(chan struct{})
+		run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
+			if method == "talk.session.create" {
+				_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+			}
+		}, sessionStart(""))
+		select {
+		case <-broker.binding:
+		case <-time.After(3 * time.Second):
+			t.Fatal("fallback never bound its grant")
 		}
-	}, sessionStart(""))
-	select {
-	case <-broker.binding:
-	case <-time.After(3 * time.Second):
-		t.Fatal("fallback never bound its grant")
-	}
-	_ = run.client.WriteText(`{"type":"settings.update","settings":{"speed":1.25,"voice":"cedar"}}`)
-	time.Sleep(50 * time.Millisecond)
-	close(broker.hold)
-	run.waitFor(t, isReadyWithEngine("platform-stt"))
-	updated := run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "settings" })
-	if settings, _ := updated["settings"].(map[string]any); settings["speed"] != 1.25 || settings["voice"] != "" {
-		t.Fatalf("settings after fallback: %v", updated)
-	}
-	run.none(t, func(ev map[string]any) bool { return ev["code"] == "session_not_started" })
+		_ = run.client.WriteText(`{"type":"settings.update","settings":{"speed":1.25,"voice":"cedar"}}`)
+		time.Sleep(50 * time.Millisecond)
+		close(broker.hold)
+		run.waitFor(t, isReadyWithEngine("platform-stt"))
+		updated := run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "settings" })
+		if settings, _ := updated["settings"].(map[string]any); settings["speed"] != 1.25 || settings["voice"] != "" {
+			t.Fatalf("settings after fallback: %v", updated)
+		}
+		run.none(t, func(ev map[string]any) bool { return ev["code"] == "session_not_started" })
+	})
 }
 
 func refusedAtStart(t *testing.T, broker *fallbackBroker, native bool, script nativeScript) {
@@ -504,24 +523,28 @@ func TestVoiceRefusesAConversationOutsideItsTicket(t *testing.T) {
 	} {
 		for _, native := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s native=%v", name, native), func(t *testing.T) {
-				broker := newFallbackBroker()
-				broker.resolve = resolve
-				refusedAtStart(t, broker, native, func(*ws.Conn, string, string) {})
+				synctest.Test(t, func(t *testing.T) {
+					broker := newFallbackBroker()
+					broker.resolve = resolve
+					refusedAtStart(t, broker, native, func(*ws.Conn, string, string) {})
+				})
 			})
 		}
 	}
 }
 
 func TestVoiceRevokesAnUnboundSessionWhoseConversationLeavesItsTicket(t *testing.T) {
-	broker := newFallbackBroker()
-	broker.check = 30 * time.Millisecond
-	broker.resolve = func(c *VoiceConversation, call int) {
-		if call > 1 {
-			c.WorkspaceSlug = "bob"
+	synctest.Test(t, func(t *testing.T) {
+		broker := newFallbackBroker()
+		broker.check = 30 * time.Millisecond
+		broker.resolve = func(c *VoiceConversation, call int) {
+			if call > 1 {
+				c.WorkspaceSlug = "bob"
+			}
 		}
-	}
-	run := startFallbackRunWith(t, broker, true, true, func(*ws.Conn, string, string) {}, sessionStart(""))
-	run.waitFor(t, isFatalError)
+		run := startFallbackRunWith(t, broker, true, true, func(*ws.Conn, string, string) {}, sessionStart(""))
+		run.waitFor(t, isFatalError)
+	})
 }
 
 func TestNativeVoiceRefusesABindingThatChangedItsAuthority(t *testing.T) {
@@ -530,12 +553,14 @@ func TestNativeVoiceRefusesABindingThatChangedItsAuthority(t *testing.T) {
 		"another caller":           func(b *VoiceGrantBinding) { b.CallerMMUserID = strings.Repeat("q", 26) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			broker := newFallbackBroker()
-			broker.rebind = rebind
-			refusedAtStart(t, broker, true, func(conn *ws.Conn, reqID, method string) {
-				if method == "talk.session.create" {
-					createdOK(conn, reqID)
-				}
+			synctest.Test(t, func(t *testing.T) {
+				broker := newFallbackBroker()
+				broker.rebind = rebind
+				refusedAtStart(t, broker, true, func(conn *ws.Conn, reqID, method string) {
+					if method == "talk.session.create" {
+						createdOK(conn, reqID)
+					}
+				})
 			})
 		})
 	}
