@@ -407,7 +407,25 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 			t.Fatal(e)
 		}
 		terms := ResetTerms{Actor: "admin", RequestID: "once", Rail: g.Rail, Window: 0.25, Week: 1}
-		r, e := ledger.ResetAllowance(ctx, uid, terms, now)
+		clock := func() int64 { return now }
+		if sql, ok := ledger.(*PostgresUsageLedger); ok {
+			// Fail the last write, after both spend periods have been updated.
+			table := sql.tables.resets
+			if _, err := sql.pool.Exec(ctx, "ALTER TABLE "+table+" ADD CONSTRAINT fail_receipt CHECK (request_id <> 'once')"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.ResetAllowance(ctx, uid, terms, clock); err == nil || !strings.Contains(err.Error(), "fail_receipt") {
+				t.Fatalf("expected receipt failure, got %v", err)
+			}
+			unchanged, err := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+			if err != nil || unchanged.Window.ChargeUsd != 0.5 || unchanged.Week.ChargeUsd != 0.5 {
+				t.Fatalf("failed reset changed spend: %+v %v", unchanged, err)
+			}
+			if _, err := sql.pool.Exec(ctx, "ALTER TABLE "+table+" DROP CONSTRAINT fail_receipt"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, e := ledger.ResetAllowance(ctx, uid, terms, clock)
 		if e != nil || r.WeekCharge != 0.5 || r.WindowCharge != 0.5 {
 			t.Fatal(r, e)
 		}
@@ -415,7 +433,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 		if e != nil || after.Window.CostUsd != 0.5 || after.Week.ChargeUsd != 0 || after.Window.ChargeUsd != 0 || after.BalanceUsd != 4.5 {
 			t.Fatal(after, e)
 		}
-		replay, e := ledger.ResetAllowance(ctx, uid, terms, now+1)
+		replay, e := ledger.ResetAllowance(ctx, uid, terms, func() int64 { t.Fatal("replay sampled clock"); return 0 })
 		if e != nil || r != replay {
 			t.Fatal(replay, e)
 		}
@@ -424,7 +442,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 			t.Fatal(e)
 		}
 		terms = ResetTerms{Actor: "admin", RequestID: "funded", Rail: g.Rail, LedgerKey: "starter"}
-		r, e = ledger.ResetAllowance(ctx, uid, terms, now)
+		r, e = ledger.ResetAllowance(ctx, uid, terms, clock)
 		if e != nil || r.Cap != 5 || r.Spent != 0.5 {
 			t.Fatal(r, e)
 		}
@@ -433,7 +451,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 			t.Fatal(row, e)
 		}
 		terms.RequestID = "expired"
-		if _, e = ledger.ResetAllowance(ctx, uid, terms, now+10000); !errors.Is(e, ErrResetConflict) {
+		if _, e = ledger.ResetAllowance(ctx, uid, terms, func() int64 { return now + 10000 }); !errors.Is(e, ErrResetConflict) {
 			t.Fatal("reset expired budget", e)
 		}
 	})

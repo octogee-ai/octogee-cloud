@@ -64,7 +64,7 @@ func planReset(uid string, t ResetTerms, grant model.OwnerModelBrokerGrant, ledg
 	return r, nil
 }
 
-func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t ResetTerms, now int64) (Receipt, error) {
+func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t ResetTerms, clock func() int64) (Receipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := [2]string{uid, t.RequestID}
@@ -75,6 +75,7 @@ func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t Re
 	if t.LedgerKey != "" && !ok {
 		return Receipt{}, ErrResetConflict
 	}
+	now := clock()
 	r, e := planReset(uid, t, m.ownerGrants[uid].Grant, &fb, now)
 	if e != nil {
 		return Receipt{}, e
@@ -103,7 +104,7 @@ func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t Re
 
 // The grant lock serializes retries and plan changes. Lock spend in metering
 // order, retaining request counts, actual provider costs and usage events.
-func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t ResetTerms, now int64) (Receipt, error) {
+func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t ResetTerms, clock func() int64) (Receipt, error) {
 	db, ok := l.pool.(interface {
 		Begin(context.Context) (pgx.Tx, error)
 	})
@@ -131,6 +132,15 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 	if !errors.Is(e, pgx.ErrNoRows) {
 		return Receipt{}, e
 	}
+	// Share Record's lock even when a new window has no spend row yet.
+	// Choose both periods only after waiting for charges and prior resets.
+	key := "spend:" + uid
+	if t.LedgerKey != "" {
+		key = "funded:" + t.LedgerKey
+	}
+	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key); e != nil {
+		return Receipt{}, e
+	}
 	locked := *l
 	locked.pool = tx
 	locked.forUpdate = true
@@ -141,6 +151,7 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 			return Receipt{}, e
 		}
 	}
+	now := clock()
 	r, e := planReset(uid, t, grant, ledger, now)
 	if e != nil {
 		return Receipt{}, e

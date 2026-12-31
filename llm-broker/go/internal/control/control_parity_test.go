@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -288,5 +289,44 @@ func TestAllowanceResetReopensOnlyIncludedUsage(t *testing.T) {
 		if s.Lifetime.RequestCount != 2 || s.BalanceUsd != 0 || funded && (len(s.ActiveFundedBudgets) != 1 || s.ActiveFundedBudgets[0].ChargeUsd != 6) {
 			t.Fatalf("reset altered charge history or balance %+v", s)
 		}
+	}
+}
+
+type delayedReset struct {
+	pgstore.UsageLedger
+	beforeLock func()
+}
+
+func (d delayedReset) ResetAllowance(ctx context.Context, uid string, terms pgstore.ResetTerms, now func() int64) (pgstore.Receipt, error) {
+	d.beforeLock()
+	return d.UsageLedger.ResetAllowance(ctx, uid, terms, now)
+}
+
+func TestDelayedAllowanceReset(t *testing.T) {
+	f := newControlFlow(t, true)
+	f.now = model.WeekWindowStartMs(baseMs) + model.ModelBrokerUsageWindowMs
+	boundary := model.UsageWindowStartMs(f.now)
+	f.now = boundary - 1
+	f.request("PUT", grantPath, `{"rail":"spend_window","limits":{"spendWindowUsd":3,"spendWeekUsd":3},"policy":{"houseFallback":false}}`, 200)
+	f.call(200)
+	reset := ownerPath + "/usage/reset"
+	body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin","rail":"spend_window","windowUsd":3,"weekUsd":3}`
+	// Another reset and charge complete while the original request waits.
+	delayed := delayedReset{f.ledger, func() {
+		f.now = boundary
+		f.request("POST", reset, strings.Replace(body, "c712", "d712", 1), 200)
+		f.call(200)
+	}}
+	first := &controlFlow{t: t, handler: NewHandler(RouterDeps{Ledger: delayed, Now: func() int64 { return f.now },
+		Getenv: func(k string) string {
+			if k == "LLM_BROKER_CONTROL_BEARER_TOKEN" {
+				return "fixture"
+			}
+			return ""
+		}})}
+	first.request("POST", reset, body, 200)
+	s, err := f.ledger.ReadOwnerUsageSummary(t.Context(), "u1", f.now)
+	if err != nil || s.Window.ChargeUsd != 0 || s.Week.ChargeUsd != 0 {
+		t.Fatalf("delayed reset split current spend: window=%v week=%v err=%v", s.Window.ChargeUsd, s.Week.ChargeUsd, err)
 	}
 }

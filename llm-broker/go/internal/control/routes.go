@@ -658,7 +658,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, 400, "invalid allowance reset")
 			return
 		}
-		receipt, err := h.deps.Ledger.ResetAllowance(r.Context(), uid, terms, h.deps.Now())
+		receipt, err := h.deps.Ledger.ResetAllowance(r.Context(), uid, terms, h.deps.Now)
 		if errors.Is(err, pgstore.ErrResetConflict) {
 			writeJSONError(w, 409, err.Error())
 			return
