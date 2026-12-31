@@ -1259,10 +1259,70 @@ func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, 
 		!sameUpgradedParkedOpenClaw(sharedPayload, isolated.Payload) {
 		return false, nil
 	}
+	if op.StallPark != nil && op.StallPark["claimStartedAt"] == nil {
+		return d.verifiedPreclaimUpgrade(ctx, s, sharedPayload, isolated)
+	}
 	if op.CutoverCommittedAt != nil && number(op.Output["reboundTargetRelease"]) != int64(isolated.Release) {
 		return false, nil
 	}
 	return s.HasBuilderAncestor(ctx, d.store, func(rel *platformstate.GatewayRelease) bool {
 		return adminapi.SameGuestImages(sharedPayload, rel.Payload)
 	})
+}
+
+// A repair before the first claim is already part of the identity pinned by
+// that claim. It cannot rebind an endpoint. Require a single operator deploy
+// from the Shared family, entirely inside the audited park, with no OpenClaw change.
+func (d *deploymentReconciler) verifiedPreclaimUpgrade(ctx context.Context, s migration.MoveState, shared map[string]any, target *platformstate.GatewayRelease) (bool, error) {
+	op, in := s.Operation, s.Request
+	park, resume := number(op.StallPark["parkedAt"]), number(op.StallPark["resumedAt"])
+	a := s.Target.Allocation
+	if a == nil || a.EphemeralHomeGiB != nil || a.ClaimedByUID != in.UID || a.LeaseID != in.BuilderLease || strings.HasPrefix(a.LeaseID, "operator-") ||
+		value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" ||
+		op.ID != fmt.Sprintf("builder-activate-%s-g%d", in.To, a.Generation) || value(op.GatewayID) != in.To || value(op.InputUID) != in.UID ||
+		!strings.HasPrefix(in.From, "shared-") || op.CancellationRequestedAt != nil || op.SupersededBy != nil {
+		return false, nil
+	}
+	if park < op.CreatedAt || park <= 0 || resume < park || textField(op.StallPark, "auditId") == "" || textField(op.StallPark, "resumeAuditId") == "" ||
+		shared["openclawSourceSha"] != target.Payload["openclawSourceSha"] ||
+		target.GatewayID != in.To || target.Release != in.ToRelease || target.SourceRelease == nil || *target.SourceRelease < 1 || *target.SourceRelease != target.Release-1 ||
+		target.CreatedAt < park || target.CreatedAt > resume || target.PayloadHash != helm.CanonicalFingerprint(target.Payload) {
+		return false, nil
+	}
+	switch op.Status {
+	case "pending":
+		// Queued retries require two Shared peers (migration.sharedHandoffScope).
+		// A Builder retries its first claim in running state.
+		if op.FirstStartedAt != nil || op.StartedAt != nil || s.QueuedRetry || op.CutoverCommittedAt != nil {
+			return false, nil
+		}
+	case "running":
+		if op.FirstStartedAt == nil || *op.FirstStartedAt != in.ClaimStartedAt || in.ClaimStartedAt < resume || op.Output["reboundTargetRelease"] != nil {
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
+	parent, err := d.store.Gateways.GetRelease(ctx, in.To, *target.SourceRelease)
+	if err != nil || parent == nil || parent.PayloadHash != helm.CanonicalFingerprint(parent.Payload) || !adminapi.SameGuestImages(shared, parent.Payload) {
+		return false, err
+	}
+	ops, err := d.store.Journal.ListReleaseRollouts(ctx, *target)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(ops, func(roll platformstate.OperationRecord) bool {
+		return completedPreclaimDeploy(roll, target, resume)
+	}), nil
+}
+
+func completedPreclaimDeploy(roll platformstate.OperationRecord, target *platformstate.GatewayRelease, resume int64) bool {
+	return roll.Kind == "rollout" && roll.Status == "succeeded" && value(roll.Origin) == "operator" &&
+		value(roll.GatewayID) == target.GatewayID && roll.Input["gatewayId"] == target.GatewayID && number(roll.Input["targetRelease"]) == int64(target.Release) &&
+		textField(roll.Input, "sourceSha") != "" && value(target.Note) == "operator deployment of "+textField(roll.Input, "sourceSha") &&
+		value(roll.CreatedBy) == target.CreatedBy && roll.CreatedAt == target.CreatedAt &&
+		roll.StartedAt != nil && *roll.StartedAt >= roll.CreatedAt && roll.CompletedAt != nil && *roll.CompletedAt >= *roll.StartedAt && *roll.CompletedAt <= resume &&
+		roll.CancellationRequestedAt == nil && roll.SupersededBy == nil &&
+		roll.Output["gatewayId"] == target.GatewayID && number(roll.Output["release"]) == int64(target.Release) &&
+		roll.Output["imageTag"] == isolatedReleaseImage(target.Payload)["imageTag"]
 }

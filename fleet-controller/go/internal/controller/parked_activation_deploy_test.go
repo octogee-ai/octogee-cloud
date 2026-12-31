@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -224,7 +225,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-parked-activation-deploy-test")
 	check(err)
 	defer pool.Close()
-	schema := fmt.Sprintf("go_parked_deploy_%d", time.Now().UnixNano())
+	schema := fmt.Sprintf("go_parked_deploy_%t_%d", unclaimed, time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
@@ -909,6 +910,147 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		}
 		if rCode, body := resumeParked("resume-unclaimed"); rCode != 202 {
 			t.Fatalf("expected resume after convergence, got %d: %s", rCode, body)
+		}
+		op, e = db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		state, e := migration.ReadMove(ctx, db, *op)
+		check(e)
+		rel, e := db.Gateways.GetRelease(ctx, id, 2)
+		check(e)
+		for name, mutate := range map[string]func(*migration.MoveState, *platformstate.GatewayRelease, rec){
+			"wrong parent family": func(_ *migration.MoveState, _ *platformstate.GatewayRelease, p rec) {
+				p["profileImages"] = payload3["profileImages"]
+			},
+			"changed OpenClaw": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				r.Payload["openclawSourceSha"] = openclawSHA3
+				r.PayloadHash = helm.CanonicalFingerprint(r.Payload)
+			},
+			"missing predecessor": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.SourceRelease = nil },
+			"bad hash":            func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.PayloadHash = "stale" },
+			"late park": func(s *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["parkedAt"] = r.CreatedAt + 1
+			},
+			"premature resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["resumedAt"] = *roll2.CompletedAt - 1
+			},
+			"missing resume receipt": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				delete(s.Operation.StallPark, "resumeAuditId")
+			},
+			"running before resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				start := number(s.Operation.StallPark["resumedAt"]) - 1
+				s.Operation.Status = "running"
+				s.Operation.FirstStartedAt, s.Operation.StartedAt, s.Request.ClaimStartedAt = &start, &start, start
+			},
+			"earlier claim": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.FirstStartedAt = &now
+			},
+		} {
+			bad, r, shared := state, *rel, maps.Clone(payload1)
+			bad.Operation.StallPark = maps.Clone(state.Operation.StallPark)
+			r.Payload = maps.Clone(rel.Payload)
+			mutate(&bad, &r, shared)
+			ok, e := d.upgradedParkedBuilderFamily(ctx, bad, shared, &r)
+			check(e)
+			if ok {
+				t.Fatalf("accepted %s", name)
+			}
+		}
+		for name, mutate := range map[string]func(*platformstate.OperationRecord){
+			"failed":       func(r *platformstate.OperationRecord) { r.Status = "failed" },
+			"unrelated":    func(r *platformstate.OperationRecord) { r.Input["gatewayId"] = source },
+			"automatic":    func(r *platformstate.OperationRecord) { r.Origin = new("automatic") },
+			"wrong source": func(r *platformstate.OperationRecord) { r.Input["sourceSha"] = buildSHA3 },
+			"wrong image":  func(r *platformstate.OperationRecord) { r.Output["imageTag"] = "stale" },
+			"superseded":   func(r *platformstate.OperationRecord) { r.SupersededBy = rec{} },
+		} {
+			bad := *roll2
+			bad.Input, bad.Output = maps.Clone(roll2.Input), maps.Clone(roll2.Output)
+			mutate(&bad)
+			if completedPreclaimDeploy(bad, rel, now) {
+				t.Fatalf("accepted %s rollout", name)
+			}
+		}
+		// A release pin is part of the durable handoff identity. Reconstruct
+		// that identity with release 2 at both sides of the scheduler retry.
+		assertPinned := func(op *platformstate.OperationRecord) {
+			t.Helper()
+			if op.StartedAt == nil || op.Output["reboundTargetRelease"] != nil {
+				t.Fatal("expected first claim without a rebind")
+			}
+			var src, dst surge.SurgePod
+			for key, pod := range map[string]*surge.SurgePod{"sourceEndpoint": &src, "targetEndpoint": &dst} {
+				raw, e := json.Marshal(op.Output[key])
+				check(e)
+				check(json.Unmarshal(raw, pod))
+			}
+			req := state.Request
+			req.ClaimStartedAt, req.ToRelease = *op.StartedAt, 2
+			dst.Ready = true
+			raw, e := json.Marshal([]any{req, src, dst})
+			check(e)
+			if op.Output["identity"] != fmt.Sprintf("%x", sha256.Sum256(raw)) || !strings.Contains(dst.ObservedGatewayImage, digest2) || !strings.Contains(dst.ObservedEdgeImage, digest2) {
+				t.Fatal("durable claim is not bound to release 2")
+			}
+		}
+		// The audited deployment must be found even outside the recent activity window.
+		for i := range 51 {
+			check(db.Journal.CreateOperation(ctx, rec{
+				"id": fmt.Sprintf("later-%d", i), "kind": "restart-gateway", "origin": "operator", "status": "succeeded",
+				"createdAt": now + 1, "createdBy": "fixture", "gatewayId": id, "input": rec{"gatewayId": id}, "steps": []any{},
+			}))
+		}
+		// A first claim pins release 2 directly. It never rebinds a prior
+		// endpoint. Keep the target on this same build through the retry.
+		openclawSHA3 = openclawSHA
+		failFinalImport = false
+		now += 10
+		tickErr := d.operationTick(ctx)
+		moved, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		if moved.Status != "running" || moved.Output["reboundTargetRelease"] != nil || moved.CutoverCommittedAt == nil || moved.SchedulerHandoff["builderAcknowledgment"] == nil {
+			t.Fatalf("expected first claim and cutover on upgraded target, got %s cutover=%v ack=%v: %v", moved.Status, moved.CutoverCommittedAt, moved.SchedulerHandoff["builderAcknowledgment"] != nil, tickErr)
+		}
+		assertPinned(moved)
+		// A different release with identical images must not inherit the claim.
+		next, e := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: id, ExpectedLatestRelease: 2, SourceRelease: new(2), Payload: rel.Payload, PayloadHash: rel.PayloadHash,
+			CreatedAt: now + 1, CreatedBy: "fixture", UpdatedBy: "fixture", Activate: true,
+		})
+		check(e)
+		setLive := func(n int) {
+			check(db.Gateways.PatchRoot(ctx, id, rec{"desiredRelease": n, "liveRelease": n}, nil))
+			check(db.FleetRegistry.Patch(ctx, id, rec{"release": n}, nil))
+		}
+		setLive(next)
+		now += 60_000
+		if err := d.operationTick(ctx); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+			t.Fatalf("expected refusal of release %d during recovery, got %v", next, err)
+		}
+		blocked, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		assertPinned(blocked)
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		assignment, e := db.Gateways.GetAssignment(ctx, id, uid)
+		check(e)
+		if blocked.Status != "running" || blocked.Output["identity"] != moved.Output["identity"] || blocked.CutoverCommittedAt == nil || *blocked.CutoverCommittedAt != *moved.CutoverCommittedAt ||
+			owner.Gateway.GatewayID != id || assignment == nil || assignment.State != "serving" || assignment.Epoch != epoch+1 ||
+			sends["schedules-restore"] != 1 || sends["unmount"] != 0 || sends["resume"] != 1 {
+			t.Fatalf("unexpected effects while release changed: status=%s sends=%v", blocked.Status, sends)
+		}
+		setLive(2)
+		now += 60_000
+		check(d.operationTick(ctx))
+		done, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		assertPinned(done)
+		if done.Output["identity"] != moved.Output["identity"] {
+			t.Fatal("claim changed across retry")
+		}
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		if done.Status != "succeeded" || done.SchedulerHandoffReleased == nil || !*done.SchedulerHandoffReleased || owner.Gateway.GatewayID != id || owner.ActivationLease["status"] != "active" || sends["schedules-restore"] != 2 || sends["unmount"] != 1 {
+			t.Fatalf("expected serving Builder after schedule retry, got %s sends=%v", done.Status, sends)
 		}
 		return
 	}
