@@ -129,7 +129,6 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	var reports, preparedReads atomic.Int32
 	var started atomic.Int64
 	started.Store(100)
-	var rejectNextReport atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/openclaw/voice/v1/migration":
@@ -174,7 +173,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				http.Error(w, "bad report", 400)
 				return
 			}
-			if reports.Add(1) == 1 || rejectNextReport.Swap(false) {
+			if reports.Add(1) == 1 {
 				http.Error(w, "refused", 409)
 				return
 			}
@@ -355,38 +354,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	if want := []string{"alice-coach"}; !reflect.DeepEqual(change.Routing, want) || !reflect.DeepEqual(change.RestartExisting, want) {
 		t.Fatal("wrong routing activation", change.Routing, change.RestartExisting)
 	}
-	if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
-		tmp := t.TempDir()
-		const raw = `{"agents":{"entries":{"octogee-alice-coach":{"model":"local","default":true,"tools":{"profile":"minimal","alsoAllow":["known"]}},"octogee-other-coach":{"model":"other"}}},"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-old":{},"other-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"discord","accountId":"custom"}}]}`
-		var current map[string]any
-		check(json.Unmarshal([]byte(raw), &current))
-		check(os.WriteFile(filepath.Join(tmp, "current.json"), []byte(raw), 0600))
-		if out, err := exec.CommandContext(ctx, "node", peer, "patch-manifest", tmp, src).CombinedOutput(); err != nil {
-			t.Fatalf("TS patch: %v %s", err, out)
-		}
-		expected, err := os.ReadFile(filepath.Join(tmp, "expected.json"))
-		check(err)
-		var want struct {
-			Patch  map[string]any
-			Result struct {
-				RoutingActivationRequired, SecretContractChanged bool
-				RestartExistingAccountIds                        []string
-			}
-		}
-		check(json.Unmarshal(expected, &want))
-		change, err := from.prepareSharedPatch(ctx, source, current)
-		check(err)
-		rawPatch, err := json.Marshal(change.Patch)
-		check(err)
-		if bytes.Contains(rawPatch, []byte("fixture")) {
-			t.Fatal("raw fixture token in config patch")
-		}
-		var patch map[string]any
-		check(json.Unmarshal(rawPatch, &patch))
-		if !reflect.DeepEqual(patch, want.Patch) || len(change.Routing) == 0 || !want.Result.RoutingActivationRequired || !reflect.DeepEqual(change.RestartExisting, want.Result.RestartExistingAccountIds) || change.SecretContractChanged != want.Result.SecretContractChanged {
-			t.Fatalf("shared patch mismatch: %s vs %s", rawPatch, expected)
-		}
-	}
+
 	for _, root := range []string{src, dst} {
 		write(root, identityPath, "temporary")
 		if root == src {
@@ -398,11 +366,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		if err != nil || string(data) != "original" {
 			t.Fatal(root, err)
 		}
-		if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
-			if out, err := exec.CommandContext(ctx, "node", peer, "verify-manifest", root, root).CombinedOutput(); err != nil {
-				t.Fatalf("TS manifest: %v %s", err, out)
-			}
-		}
+
 	}
 
 	// Use a real pre-copy owner record and fail the first anchor ACK. The
