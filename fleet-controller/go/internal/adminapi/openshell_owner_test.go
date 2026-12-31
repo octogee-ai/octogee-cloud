@@ -288,7 +288,7 @@ func TestOwnerOpenShellErrorMappingAndRuleUpsert(t *testing.T) {
 	}
 }
 
-func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
+func TestPostgresOwnerOpenShellRoutes(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
@@ -548,5 +548,4 @@ func TestOwnerOpenShellRoutesPostgres(t *testing.T) {
 	if len(woke) == 0 {
 		t.Fatal("expected convergence-reconcile wakeups on OpenShell writes")
 	}
-	_ = helm.OpenShellBackend
 }
