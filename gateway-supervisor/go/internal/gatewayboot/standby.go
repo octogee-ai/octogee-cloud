@@ -23,6 +23,8 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/fleethttpauth"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/homearchive"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
 const (
@@ -623,6 +625,37 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 		}
 
 		nextEnv := buildClaimedEnv(deps.Env, req)
+		// Direct warm claims and warm-pool GCS wakes have no migrate-user cutover
+		// to write the isolated readiness marker, and wakes run under a new Pod UID.
+		// Release the surge-openclaw readiness gate for this Pod UID before boot.
+		if podUID := identity.CurrentPodUID(func(k string) string { return nextEnv[k] }); podUID != "" {
+			ocDir := strings.TrimSpace(nextEnv["OPENCLAW_DIR"])
+			if ocDir == "" {
+				ocDir = strings.TrimSpace(deps.Paths.OpenClawDir)
+			}
+			if ocDir == "" {
+				homeDir := deps.Paths.HomeDir
+				if homeDir == "" {
+					homeDir = "/home/node"
+				}
+				ocDir = filepath.Join(homeDir, ".openclaw")
+			}
+			if relErr := surgeopenclaw.NewReadinessGate(ocDir, podUID).Release(podUID); relErr != nil {
+				deps.Log(fmt.Sprintf("standby: readiness release failed for gatewayId=%s podUid=%s: %v", req.GatewayID, podUID, relErr))
+				mu.Lock()
+				poisoned = true
+				poisonErr = fmt.Errorf("standby readiness release failed: %w", relErr)
+				att.ok = false
+				att.status = http.StatusServiceUnavailable
+				att.errMsg = "standby pod failed to release readiness gate"
+				activeAttempt = nil
+				close(att.done)
+				mu.Unlock()
+				writeStandbyJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": att.errMsg})
+				triggerShutdown()
+				return
+			}
+		}
 		mu.Lock()
 		if shuttingDown {
 			att.ok = false
