@@ -1244,13 +1244,14 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 }
 
-func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
-	ctx := t.Context()
+// heldRetainedTarget is a Builder that kept alice's files, held and reserved for
+// the migration, behind a supervisor that can only give the reservation back.
+func heldRetainedTarget(t *testing.T, gen int64, migration string) (*MigrationHTTPState, string, func(base, rel, body string)) {
+	t.Helper()
 	check := retainedCheck(t)
-	const migration = "mig-builder-activate-builder-g26"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-cancel-")
+	rawRoot, err := os.MkdirTemp("/tmp", "held-tgt-")
 	check(err)
-	defer os.RemoveAll(rawRoot)
+	t.Cleanup(func() { os.RemoveAll(rawRoot) })
 	root, err := filepath.EvalSymlinks(rawRoot)
 	check(err)
 	write := func(base, rel, body string) {
@@ -1261,13 +1262,12 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 	}
 
 	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 26, "lease-26", migration, plan.Anchors)
+	m, _ := retainedBuilderTarget(t, root, gen, fmt.Sprintf("lease-%d", gen), migration, plan.Anchors)
 	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
 	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
 	write(root, "customers/alice/local", "retained-workspace")
 	write(root, "git-metadata/alice/head", "retained-git")
 
-	// Transition target to held pre-cutover migration target ("pod").
 	check(m.ReadinessGate.Hold())
 	_, err = m.ProcessGate.HoldPrelaunch("pod")
 	check(err)
@@ -1292,7 +1292,31 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(st)
 	})}
 	go server.Serve(sock)
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
+	return m, root, write
+}
+
+func installRetainedPreCopy(t *testing.T, m *MigrationHTTPState, migration string) {
+	t.Helper()
+	ctx, check := t.Context(), retainedCheck(t)
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	for _, rel := range []string{"customers/alice/local", "git-metadata/alice/head"} {
+		path := filepath.Join(preSession.stage, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte("incoming"), 0600))
+	}
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	check(m.installReceived(ctx, preSession))
+}
+
+func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
+	ctx := t.Context()
+	check := retainedCheck(t)
+	const migration = "mig-builder-activate-builder-g26"
+	m, root, write := heldRetainedTarget(t, 26, migration)
 
 	// Stage keys + retained pre + final prepare (all before publishing/).
 	keysScope := transferScope{migration, "alice", "keys"}
@@ -1303,14 +1327,7 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 	check(m.noteIncoming(ctx, keysSession, "", nil, nil))
 	check(m.installReceived(ctx, keysSession))
 
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	finalScope := transferScope{migration, "alice", "final"}
 	finalClaim, err := m.transferClaim(ctx, finalScope, false)
@@ -1354,66 +1371,11 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 
 func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
 	ctx := t.Context()
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	check := retainedCheck(t)
 	const migration = "mig-builder-activate-builder-g27"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-src-")
-	check(err)
-	defer os.RemoveAll(rawRoot)
-	root, err := filepath.EvalSymlinks(rawRoot)
-	check(err)
-	write := func(base, rel, body string) {
-		t.Helper()
-		path := filepath.Join(base, rel)
-		check(os.MkdirAll(filepath.Dir(path), 0700))
-		check(os.WriteFile(path, []byte(body), 0600))
-	}
+	m, root, _ := heldRetainedTarget(t, 27, migration)
 
-	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 27, "lease-27", migration, plan.Anchors)
-	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
-	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
-	write(root, "customers/alice/local", "retained-workspace")
-	write(root, "git-metadata/alice/head", "retained-git")
-
-	check(m.ReadinessGate.Hold())
-	_, err = m.ProcessGate.HoldPrelaunch("pod")
-	check(err)
-	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
-	check(err)
-
-	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
-	check(err)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var action surgeopenclaw.SupervisorRequest
-		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
-			w.WriteHeader(400)
-			return
-		}
-		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
-			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
-		})
-		if e != nil {
-			w.WriteHeader(409)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(st)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
 	writeSource := func(migID string) {
@@ -1478,66 +1440,11 @@ func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
 
 func TestRetainedBuilderRollbackTargetCapture(t *testing.T) {
 	ctx := t.Context()
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	check := retainedCheck(t)
 	const migration = "mig-builder-activate-builder-g28"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-tgt-")
-	check(err)
-	defer os.RemoveAll(rawRoot)
-	root, err := filepath.EvalSymlinks(rawRoot)
-	check(err)
-	write := func(base, rel, body string) {
-		t.Helper()
-		path := filepath.Join(base, rel)
-		check(os.MkdirAll(filepath.Dir(path), 0700))
-		check(os.WriteFile(path, []byte(body), 0600))
-	}
+	m, root, _ := heldRetainedTarget(t, 28, migration)
 
-	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 28, "lease-28", migration, plan.Anchors)
-	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
-	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
-	write(root, "customers/alice/local", "retained-workspace")
-	write(root, "git-metadata/alice/head", "retained-git")
-
-	check(m.ReadinessGate.Hold())
-	_, err = m.ProcessGate.HoldPrelaunch("pod")
-	check(err)
-	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
-	check(err)
-
-	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
-	check(err)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var action surgeopenclaw.SupervisorRequest
-		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
-			w.WriteHeader(400)
-			return
-		}
-		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
-			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
-		})
-		if e != nil {
-			w.WriteHeader(409)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(st)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
 	writeEnvelope := func(srcGW, srcPod, tgtGW, tgtPod, tgtUID string, includeTarget bool) {

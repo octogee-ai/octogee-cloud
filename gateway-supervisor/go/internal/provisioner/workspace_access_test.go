@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
@@ -213,6 +214,10 @@ func TestWorkspaceAccessReconcilerChangesOnlyPlatformGrants(t *testing.T) {
 	}
 }
 
+func inBubble(body func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { synctest.Test(t, body) }
+}
+
 func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -223,13 +228,13 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 		{"shared-operator isolated", true, "shared-operator"},
 		{"shared", false, ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
 			root := t.TempDir()
 			frames := make(chan string, 8)
 			var mu sync.Mutex
 			hits := map[string]int{}
 			var watchBodies []map[string]any
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				mu.Lock()
 				hits[r.URL.Path]++
@@ -259,7 +264,7 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 					http.Error(w, "unavailable", 503)
 				}
 			}))
-			defer srv.Close()
+			client := srv.Client()
 			fixture := filepath.Join(root, "token")
 			if err := os.WriteFile(fixture, []byte("token"), 0o600); err != nil {
 				t.Fatal(err)
@@ -275,7 +280,7 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 				class = "isolated"
 			}
 			oc := &fakeOpenClawSharing{sessions: map[string][]fakeSessionMember{}}
-			l := NewLifecycleService("gw", class, root, tc.isolated, "alice", NewProvisionerBroker("gw", "gw", lookup, srv.Client()), nil, NewRuntimeTracker(), lookup, func(string) {})
+			l := NewLifecycleService("gw", class, root, tc.isolated, "alice", NewProvisionerBroker("gw", "gw", lookup, client), nil, NewRuntimeTracker(), lookup, func(string) {})
 			l.dialOpenClawIdentity = oc.dial
 			l.ProcessGate = nil
 			stop := l.StartReconcileLoop(t.Context(), gate, true)
@@ -296,20 +301,15 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 				}
 				return n
 			}
-			settle := func() { time.Sleep(300 * time.Millisecond) }
-			waitFor := func(what string, ok func() bool) {
-				t.Helper()
-				deadline := time.Now().Add(5 * time.Second)
-				for !ok() {
-					if time.Now().After(deadline) {
-						t.Fatalf("timed out waiting for %s", what)
-					}
-					time.Sleep(20 * time.Millisecond)
-				}
+			// Every loop is idle after this, including one that would act a moment later.
+			settle := func() {
+				time.Sleep(300 * time.Millisecond)
+				synctest.Wait()
 			}
-			waitFor("watch", func() bool { return count("/internal/fleet/assignment-watch") > 0 })
-			waitFor("initial reconcile", func() bool { return assignmentReads() > 0 })
 			settle()
+			if count("/internal/fleet/assignment-watch") != 1 || assignmentReads() == 0 {
+				t.Fatalf("%d watches and %d assignment reads at the start", count("/internal/fleet/assignment-watch"), assignmentReads())
+			}
 			baseline := assignmentReads()
 
 			frames <- "workspace"
@@ -331,26 +331,34 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 				t.Fatalf("workspace frame woke the assignment reconcile: %d -> %d", baseline, got)
 			}
 			frames <- "changed"
-			waitFor("assignment reconcile", func() bool { return assignmentReads() > baseline })
 			settle()
+			if got := assignmentReads(); got <= baseline {
+				t.Fatalf("assignment frame did not wake the assignment reconcile: %d -> %d", baseline, got)
+			}
 			if got := count("/internal/fleet/workspace-access"); got != 1 {
 				t.Fatalf("assignment frame woke the workspace reconcile: %d reads", got)
 			}
 			frames <- "workspace"
-			waitFor("second workspace read", func() bool { return count("/internal/fleet/workspace-access") == 2 })
 			settle()
+			if got := count("/internal/fleet/workspace-access"); got != 2 {
+				t.Fatalf("second workspace frame: %d reads", got)
+			}
 			if dials, _, _ := oc.take(); len(dials) != 0 {
 				t.Fatalf("unchanged revision dialed OpenClaw: %v", dials)
 			}
-		})
+		}))
 	}
 }
 
 func TestAssignmentWatchKeepsAssignmentFramesWhenWorkspaceAccessIsRefused(t *testing.T) {
+	synctest.Test(t, assignmentWatchAfterRefusal)
+}
+
+func assignmentWatchAfterRefusal(t *testing.T) {
 	root := t.TempDir()
 	var mu sync.Mutex
 	var requested []bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
@@ -365,14 +373,14 @@ func TestAssignmentWatchKeepsAssignmentFramesWhenWorkspaceAccessIsRefused(t *tes
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
-	defer srv.Close()
+	client := srv.Client()
 	fixture := filepath.Join(root, "token")
 	if err := os.WriteFile(fixture, []byte("token"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := map[string]string{"OCTOGEE_API_SA_TOKEN_PATH": fixture, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": fixture, "FLEET_BROKER_URL": srv.URL, "OCTOGEE_API_URL": srv.URL}
 	woke := make(chan struct{}, 1)
-	stop := NewProvisionerBroker("gw", "gw", func(k string) string { return env[k] }, srv.Client()).WatchAssignments(t.Context(), func() {
+	stop := NewProvisionerBroker("gw", "gw", func(k string) string { return env[k] }, client).WatchAssignments(t.Context(), func() {
 		select {
 		case woke <- struct{}{}:
 		default:

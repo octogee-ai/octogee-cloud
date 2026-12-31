@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -110,6 +111,22 @@ type controlHarness struct {
 	voice   []map[string]string
 	onVoice func()
 	logs    []string
+	servers []*httptest.Server
+}
+
+// inBubble runs body on a fake clock. The servers started outside the bubble, and
+// a connection kept open to one would hold the clock still.
+func (h *controlHarness) inBubble(body func()) {
+	h.t.Helper()
+	for _, srv := range h.servers {
+		srv.Config.SetKeepAlivesEnabled(false)
+	}
+	outer := h.t
+	defer func() { h.t = outer }()
+	synctest.Test(outer, func(t *testing.T) {
+		h.t = t
+		body()
+	})
 }
 
 func newControlHarness(t *testing.T) *controlHarness {
@@ -129,6 +146,7 @@ func newControlHarness(t *testing.T) *controlHarness {
 		_, _ = w.Write([]byte(`{"activeCalls":0}`))
 	}))
 	t.Cleanup(voice.Close)
+	h.servers = append(h.servers, voice)
 	h.env = map[string]string{"GATEWAY_EDGE_INTERNAL_URL": voice.URL, "OPENCLAW_GATEWAY_TOKEN": "gateway-token"}
 	lookup := func(k string) string { return h.env[k] }
 	logFn := func(line string) {
@@ -144,6 +162,7 @@ func newControlHarness(t *testing.T) *controlHarness {
 func (h *controlHarness) withSharedLifecycle(broker http.HandlerFunc) {
 	srv := httptest.NewServer(broker)
 	h.t.Cleanup(srv.Close)
+	h.servers = append(h.servers, srv)
 	h.env["GITEA_ADMIN_BROKER_URL"] = srv.URL
 	h.env["OCTOGEE_API_SA_TOKEN_PATH"] = filepath.Join(h.dir, "no-projected-token")
 	h.state.Lifecycle = NewLifecycleService("gw-a", "shared", h.dir, false, "", nil, h.rpc, h.state.Runtime, h.state.LookupEnv, h.state.Log)
@@ -357,13 +376,15 @@ func TestQuiesceWaitsForALiveReplyBeforeStoppingChannels(t *testing.T) {
 	t.Run("a reply that finishes inside the window drains", func(t *testing.T) {
 		h := setup(t)
 		h.rpc.activePolls = map[string]int{project: 1}
-		status, body := h.signed("quiesce", map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 5000})
-		if status != http.StatusOK || body["drained"] != true || h.rpc.activePolls[project] != 0 {
-			t.Fatalf("%d %v %v", status, body, h.rpc.activePolls)
-		}
-		if stops(h) != 2 {
-			t.Fatalf("events %v", h.rpc.recorded())
-		}
+		h.inBubble(func() {
+			status, body := h.signed("quiesce", map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 5000})
+			if status != http.StatusOK || body["drained"] != true || h.rpc.activePolls[project] != 0 {
+				h.t.Fatalf("%d %v %v", status, body, h.rpc.activePolls)
+			}
+			if stops(h) != 2 {
+				h.t.Fatalf("events %v", h.rpc.recorded())
+			}
+		})
 	})
 
 	t.Run("an unreadable gateway is not idle", func(t *testing.T) {

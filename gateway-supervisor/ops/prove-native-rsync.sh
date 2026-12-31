@@ -3,19 +3,10 @@
 # The transfer cases use only disposable directories and loopback sockets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-suite() (
-  cd go
-  go test -race -count=1 -tags kind_native_provisioner -timeout 120s . ./internal/provisioner
-  go test -race -count=1 -run '^TestResolveDispatch$' -timeout 60s .
-)
-case "${1:-}" in
-  --suite)
-    suite
-    exit
-    ;;
-  "") ;;
-  *) echo "Usage: $0 [--suite]" >&2; exit 2 ;;
-esac
+if (($#)); then
+  echo "Usage: $0" >&2
+  exit 2
+fi
 if [[ "$(uname -s)" != Linux || "$EUID" == 0 || ! -x /usr/bin/rsync || ! -x /usr/bin/openssl ]] || ! command -v git >/dev/null; then
   echo 'Use a non-root Linux fixture with Git, rsync and OpenSSL installed.' >&2
   exit 1

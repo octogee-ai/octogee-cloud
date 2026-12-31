@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,40 +10,87 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 )
 
+const checkoutProjectID = "0123456789abcdef0123456789abcdef"
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v %s", args[0], err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+var checkoutTemplate struct {
+	sync.Mutex
+	files fstest.MapFS
+}
+
+// checkoutRepositories copies one repository and its two bare clones into root.
+// They are built once: every test gets files of its own to change.
+func checkoutRepositories(t *testing.T, root string) {
+	t.Helper()
+	checkoutTemplate.Lock()
+	defer checkoutTemplate.Unlock()
+	if checkoutTemplate.files == nil {
+		dir := t.TempDir()
+		fixture := filepath.Join(dir, "fixture")
+		gitIn(t, dir, "init", "-b", "main", fixture)
+		if err := os.WriteFile(filepath.Join(fixture, "content"), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, fixture, "add", "content")
+		gitIn(t, fixture, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-m", "fixture")
+		gitIn(t, fixture, "branch", "octogee-"+checkoutProjectID)
+		for _, repo := range []string{"workspace", "github_checkpoint_" + checkoutProjectID} {
+			bare := filepath.Join(dir, "alice", repo+".git")
+			gitIn(t, dir, "clone", "--bare", fixture, bare)
+			gitIn(t, bare, "update-server-info")
+		}
+		files := fstest.MapFS{}
+		if err := fs.WalkDir(os.DirFS(dir), ".", func(name string, d fs.DirEntry, err error) error {
+			if err != nil || name == "." {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			file := &fstest.MapFile{Mode: info.Mode()}
+			if !d.IsDir() {
+				file.Data, err = os.ReadFile(filepath.Join(dir, name))
+			}
+			files[name] = file
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		checkoutTemplate.files = files
+	}
+	if err := os.CopyFS(root, checkoutTemplate.files); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func checkoutFixture(t *testing.T) (*httptest.Server, func(string, ...string) string, string, string) {
 	t.Helper()
 	root := t.TempDir()
+	checkoutRepositories(t, root)
 	git := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %s: %v %s", args[0], err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	fixture := filepath.Join(root, "fixture")
-	git(root, "init", "-b", "main", fixture)
-	if err := os.WriteFile(filepath.Join(fixture, "content"), []byte("test"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	git(fixture, "add", "content")
-	git(fixture, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-m", "fixture")
-	const id = "0123456789abcdef0123456789abcdef"
-	git(fixture, "branch", "octogee-"+id)
-	for _, repo := range []string{"workspace", "github_checkpoint_" + id} {
-		dir := filepath.Join(root, "alice", repo+".git")
-		git(root, "clone", "--bare", fixture, dir)
-		git(dir, "update-server-info")
+		return gitIn(t, dir, args...)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Basic fixture" {
@@ -53,7 +101,7 @@ func checkoutFixture(t *testing.T) (*httptest.Server, func(string, ...string) st
 		http.FileServer(http.Dir(root)).ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, git, fixture, id
+	return srv, git, filepath.Join(root, "fixture"), checkoutProjectID
 }
 
 func checkoutService(t *testing.T, srv *httptest.Server) *LifecycleService {

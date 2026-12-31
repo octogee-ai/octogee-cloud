@@ -26,14 +26,16 @@ import (
 )
 
 func TestRsyncAuthDigestAndNegotiation(t *testing.T) {
-	gotMD4, ok := rsyncAuthDigest("md4", "secretkey", "testchallenge123456789")
-	if !ok || gotMD4 != "Kx6IoYPnEaSxt99n7ax89g" {
-		t.Fatalf("md4 digest = (%q, %v), want (%q, true)", gotMD4, ok, "Kx6IoYPnEaSxt99n7ax89g")
-	}
-	for _, algo := range []string{"sha512", "sha256", "sha1", "md5", "md4"} {
-		d, ok := rsyncAuthDigest(algo, "k", "c")
-		if !ok || d == "" || strings.Contains(d, "=") {
-			t.Fatalf("algo %s produced invalid digest (%q, %v)", algo, d, ok)
+	// Computed with openssl: the key, then the challenge, in unpadded base64.
+	for algo, want := range map[string]string{
+		"sha512": "3fKpSRO0/NPMB8p1xOGVae3J7yPLOWa9qb0hVqy8+U5kePozMZqx9jR3Gm4HFM1EBdlm2eY2wzRuDBJ8nHfVuA",
+		"sha256": "1ANUf7XYShd2Nx4rf/9kEsqk1jphg9/sxajfqT//THQ",
+		"sha1":   "E7Um8SaDSV4OJNcmJGsBbG/Es+4",
+		"md5":    "OC0mwVRatrKaBdWkrafwSQ",
+		"md4":    "Kx6IoYPnEaSxt99n7ax89g",
+	} {
+		if got, ok := rsyncAuthDigest(algo, "secretkey", "testchallenge123456789"); !ok || got != want {
+			t.Errorf("%s digest = (%q, %v), want %q", algo, got, ok, want)
 		}
 	}
 	if _, ok := rsyncAuthDigest("bogus", "k", "c"); ok {

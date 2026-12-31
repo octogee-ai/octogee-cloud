@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -257,9 +258,8 @@ func TestScheduleSnapshotReadsScratchOnlyAfterARunThatStartedBeforeTheFenceFinis
 	gw := newCronGateway(agentTurn("a1", nil))
 	gw.scratch["a1"] = scheduleRow{"content": "after-run", "revision": 2}
 	gw.running = func(lists int) bool { return lists == 2 }
-	h := newScheduleHarness(t, gw)
-
-	records := h.snapshot()
+	var records []any
+	synctest.Test(t, func(t *testing.T) { records = newScheduleHarness(t, gw).snapshot() })
 	if len(records) != 1 || asMap(records[0])["scratch"] != "after-run" {
 		t.Fatalf("records %v", records)
 	}

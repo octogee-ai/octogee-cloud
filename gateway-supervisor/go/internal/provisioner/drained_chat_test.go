@@ -1,10 +1,12 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"slices"
@@ -127,10 +129,6 @@ func newChatSource(t *testing.T) *chatSource {
 		case "/internal/gitea/http-token":
 			fmt.Fprint(w, `{"username":"chris","token":"t","authorizationHeader":"Bearer t","remoteBaseUrl":"https://git.example.test","expiresAt":4102444800000}`)
 		case "/internal/fleet/uid-for-slug":
-			if body.Slug == s.hangFor.Load() {
-				<-r.Context().Done()
-				return
-			}
 			switch state {
 			case "unavailable":
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -159,7 +157,20 @@ func newChatSource(t *testing.T) *chatSource {
 	s.env["OCTOGEE_API_URL"] = s.env["GITEA_ADMIN_BROKER_URL"]
 	s.env["OCTOGEE_API_SA_TOKEN_PATH"] = s.dir + "/token"
 	s.env["OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH"] = s.dir + "/token"
-	s.state.Lifecycle.Broker = NewProvisionerBroker("gw-a", "gw-a", s.state.LookupEnv, http.DefaultClient)
+	s.state.Lifecycle.Broker = NewProvisionerBroker("gw-a", "gw-a", s.state.LookupEnv, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/fleet/uid-for-slug" {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			if strings.Contains(string(raw), fmt.Sprintf("%q", s.hangFor.Load())) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})})
 	for _, slug := range []string{"chris", "dana"} {
 		s.write("customers/"+slug+"/keep", "")
 		if err := WriteMountedMarker(s.state.Lifecycle.CustomersDir, slug); err != nil {
@@ -374,9 +385,11 @@ func TestDrainedUsersChatComesBack(t *testing.T) {
 		s.request("resume", "mig-a", "chris", http.StatusOK)
 		old := s.state
 		s.state = NewMigrationHTTPState("gw-a", old.PublicKey, s.dir, old.Lifecycle, s.rpc, old.Runtime, nil, nil, nil, nil, nil, old.LookupEnv, old.Log)
-		ctx, cancel := context.WithTimeout(t.Context(), drainedChatInterval+time.Second)
-		defer cancel()
-		s.state.runDrainedChat(ctx)
+		s.inBubble(func() {
+			ctx, cancel := context.WithTimeout(s.t.Context(), drainedChatInterval+time.Second)
+			defer cancel()
+			s.state.runDrainedChat(ctx)
+		})
 		s.wantOn(chatAccounts...)
 	})
 	t.Run("a check during a resume does not turn chat off again", func(t *testing.T) {
@@ -451,11 +464,13 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 		for _, account := range chatAccounts[:2] {
 			t.Run(fmt.Sprintf("%s that does not stop leaves no other account on, hanging %v", account, hangs), func(t *testing.T) {
 				s := newChatSource(t)
-				s.drain("mig-a", "chris")
-				s.restartOpenClaw()
-				s.rpc.chat.stuck, s.rpc.chat.hangs = account, hangs
-				s.check()
-				s.wantOn(account, "dana-coach")
+				s.inBubble(func() {
+					s.drain("mig-a", "chris")
+					s.restartOpenClaw()
+					s.rpc.chat.stuck, s.rpc.chat.hangs = account, hangs
+					s.check()
+					s.wantOn(account, "dana-coach")
+				})
 			})
 		}
 	}
@@ -547,28 +562,36 @@ func TestDrainedUsersDoNotHoldUpOthers(t *testing.T) {
 	})
 	t.Run("a hanging assignment lookup delays only its own user", func(t *testing.T) {
 		s := newChatSource(t)
-		s.drain("mig-a", "chris")
-		s.assignment.Store("moved")
-		s.drain("mig-b", "dana")
-		s.restartOpenClaw()
-		s.hangFor.Store("chris")
-		s.check()
-		s.wantOn("chris-coach", "chris-proj-web")
+		s.inBubble(func() {
+			s.drain("mig-a", "chris")
+			s.assignment.Store("moved")
+			s.drain("mig-b", "dana")
+			s.restartOpenClaw()
+			s.hangFor.Store("chris")
+			s.check()
+			s.wantOn("chris-coach", "chris-proj-web")
+		})
 	})
 	t.Run("a resume waits for a running check and wins", func(t *testing.T) {
 		s := newChatSource(t)
-		s.drain("mig-a", "chris")
-		s.restartOpenClaw()
-		s.rpc.chat.stuck, s.rpc.chat.hangs = "chris-coach", true
-		done := make(chan struct{})
-		go func() { defer close(done); s.check() }()
-		deadline := time.Now().Add(10 * time.Second)
-		for slices.Contains(s.rpc.chat.on(), "chris-proj-web") && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		s.request("resume", "mig-a", "chris", http.StatusOK)
-		<-done
-		s.check()
-		s.wantOn(chatAccounts...)
+		s.inBubble(func() {
+			s.drain("mig-a", "chris")
+			s.restartOpenClaw()
+			s.rpc.chat.stuck, s.rpc.chat.hangs = "chris-coach", true
+			var requests sync.WaitGroup
+			requests.Go(s.check)
+			synctest.Wait()
+			s.wantOn("chris-coach", "dana-coach")
+			requests.Go(func() {
+				if status, body := s.signed("resume", map[string]any{"migrationId": "mig-a", "slug": "chris", "timeoutMs": 5000}); status != http.StatusOK {
+					s.t.Errorf("resume: %d %v", status, body)
+				}
+			})
+			synctest.Wait()
+			s.wantOn("chris-coach", "dana-coach")
+			requests.Wait()
+			s.check()
+			s.wantOn(chatAccounts...)
+		})
 	})
 }
