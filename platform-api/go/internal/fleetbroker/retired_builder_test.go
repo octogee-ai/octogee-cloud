@@ -341,7 +341,7 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 func TestCompletedRebuiltTarget(t *testing.T) {
 	type row = map[string]any
 	terminal := "mig-rebuild-" + strings.Repeat("a", 64)
-	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
+	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "other pod", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
 		t.Run(change, func(t *testing.T) {
 			s, b := retainedFixture(false)
 			a, ret := &s.ops[0], &s.ops[1]
@@ -376,6 +376,8 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 				ret.ID = "builder-return-gw1-g3"
 				ret.SchedulerHandoff["migrationId"] = "mig-" + ret.ID + ":scheduler:1:claim:20"
 			case "other VM":
+				ret.Output["returnInstance"] = "999"
+			case "other pod":
 				ret.Output["sourcePodUid"] = "other"
 			case "changed disk":
 				u.Home.HomeDisk = row{"id": "99", "source": "other"}
@@ -396,8 +398,16 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 			case "pending started":
 				s.ops[4].StartedAt = new(int64(50))
 			case "extra cutover":
-				extra := s.ops[3]
-				extra.CutoverCommittedAt = new(int64(15))
+				// A conflicting return committed between promotion and the recorded return.
+				extra := platformstate.OperationRecord{
+					ID: "intervening", Kind: "migrate-user", Status: "succeeded", InputUID: &u.UID, GatewayID: new("shared-other"),
+					Input:     row{"source": builderLeaseSource, "uid": u.UID, "userSlug": *u.Slug, "fromGatewayId": "gw1", "toGatewayId": "shared-other"},
+					StartedAt: new(int64(14)), CutoverCommittedAt: new(int64(15)), CompletedAt: new(int64(16)),
+					SchedulerHandoff: row{"migrationId": "mig-intervening:scheduler:1:claim:14", "uid": u.UID, "slug": *u.Slug,
+						"fromGatewayId": "gw1", "toGatewayId": "shared-other", "forwardRecovery": row{"phase": "source-flushed", "sourceEpoch": 6}},
+					SchedulerHandoffReleased: new(true), SchedulerHandoffReleasedAt: new(int64(16)),
+					Output: row{"sharedMoveVersion": "1", "sourcePodUid": b.PodName, "returnInstance": b.PodUID, "nativeSourcePark": row{"parked": "suspended"}},
+				}
 				s.ops = append(s.ops, extra)
 			case "changed scope":
 				asObject(a.RestoreAttempt["rebuildActivationScope"])["targetGatewayId"] = "elsewhere"
