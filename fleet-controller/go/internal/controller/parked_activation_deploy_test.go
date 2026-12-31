@@ -910,6 +910,80 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		if rCode, body := resumeParked("resume-unclaimed"); rCode != 202 {
 			t.Fatalf("expected resume after convergence, got %d: %s", rCode, body)
 		}
+		op, e = db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		state, e := migration.ReadMove(ctx, db, *op)
+		check(e)
+		rel, e := db.Gateways.GetRelease(ctx, id, 2)
+		check(e)
+		for name, mutate := range map[string]func(*migration.MoveState, *platformstate.GatewayRelease, rec){
+			"wrong parent family": func(_ *migration.MoveState, _ *platformstate.GatewayRelease, p rec) {
+				p["profileImages"] = payload3["profileImages"]
+			},
+			"changed OpenClaw": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				r.Payload["openclawSourceSha"] = openclawSHA3
+				r.PayloadHash = helm.CanonicalFingerprint(r.Payload)
+			},
+			"missing predecessor": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.SourceRelease = nil },
+			"bad hash":            func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.PayloadHash = "stale" },
+			"late park": func(s *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["parkedAt"] = r.CreatedAt + 1
+			},
+			"premature resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["resumedAt"] = *roll2.CompletedAt - 1
+			},
+			"missing resume receipt": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				delete(s.Operation.StallPark, "resumeAuditId")
+			},
+			"earlier claim": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.FirstStartedAt = &now
+			},
+		} {
+			bad, r, shared := state, *rel, maps.Clone(payload1)
+			bad.Operation.StallPark = maps.Clone(state.Operation.StallPark)
+			r.Payload = maps.Clone(rel.Payload)
+			mutate(&bad, &r, shared)
+			ok, e := d.upgradedParkedBuilderFamily(ctx, bad, shared, &r)
+			check(e)
+			if ok {
+				t.Fatalf("accepted %s", name)
+			}
+		}
+		for name, mutate := range map[string]func(*platformstate.OperationRecord){
+			"failed":       func(r *platformstate.OperationRecord) { r.Status = "failed" },
+			"unrelated":    func(r *platformstate.OperationRecord) { r.Input["gatewayId"] = source },
+			"automatic":    func(r *platformstate.OperationRecord) { r.Origin = new("automatic") },
+			"wrong source": func(r *platformstate.OperationRecord) { r.Input["sourceSha"] = buildSHA3 },
+			"wrong image":  func(r *platformstate.OperationRecord) { r.Output["imageTag"] = "stale" },
+			"superseded":   func(r *platformstate.OperationRecord) { r.SupersededBy = rec{} },
+		} {
+			bad := *roll2
+			bad.Input, bad.Output = maps.Clone(roll2.Input), maps.Clone(roll2.Output)
+			mutate(&bad)
+			if completedPreclaimDeploy(bad, rel, now) {
+				t.Fatalf("accepted %s rollout", name)
+			}
+		}
+		// A first claim pins release 2 directly. It never rebinds a prior
+		// endpoint. Keep the target on this same build through the retry.
+		openclawSHA3 = openclawSHA
+		failFinalImport = false
+		now += 10
+		tickErr := d.operationTick(ctx)
+		moved, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		if moved.Status != "running" || moved.Output["reboundTargetRelease"] != nil || moved.CutoverCommittedAt == nil || moved.SchedulerHandoff["builderAcknowledgment"] == nil {
+			t.Fatalf("expected first claim and cutover on upgraded target, got %s cutover=%v ack=%v: %v", moved.Status, moved.CutoverCommittedAt, moved.SchedulerHandoff["builderAcknowledgment"] != nil, tickErr)
+		}
+		now += 60_000
+		check(d.operationTick(ctx))
+		done, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		if done.Status != "succeeded" || done.SchedulerHandoffReleased == nil || !*done.SchedulerHandoffReleased || owner.Gateway.GatewayID != id || owner.ActivationLease["status"] != "active" || sends["schedules-restore"] != 2 || sends["unmount"] != 1 {
+			t.Fatalf("expected serving Builder after schedule retry, got %s sends=%v", done.Status, sends)
+		}
 		return
 	}
 
