@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1519,35 +1518,44 @@ func resolveCurrentWarmPoolImages(ctx context.Context, store *platformstate.Stor
 		}
 		return gwImg, edgeImg
 	}
+	var listErr error
 	if store != nil && store.Pool() != nil {
 		roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
 		if err != nil {
-			return "", "", err
-		}
-		slices.SortFunc(roots, func(a, b platformstate.GatewayRoot) int {
-			if a.CreatedAt != b.CreatedAt {
-				if a.CreatedAt > b.CreatedAt {
-					return -1
+			listErr = err
+		} else {
+			var bestGW, bestEdge string
+			var bestRelCreatedAt, bestRootCreatedAt int64
+			var bestGatewayID string
+			for _, r := range roots {
+				if r.DesiredStatus != "running" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease {
+					continue
 				}
-				return 1
+				rel, err := store.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
+				if err != nil || rel == nil {
+					continue
+				}
+				gw, edge := extract(rel.Payload)
+				if gw == "" || edge == "" {
+					continue
+				}
+				better := bestGW == "" ||
+					rel.CreatedAt > bestRelCreatedAt ||
+					(rel.CreatedAt == bestRelCreatedAt && r.CreatedAt > bestRootCreatedAt) ||
+					(rel.CreatedAt == bestRelCreatedAt && r.CreatedAt == bestRootCreatedAt && r.GatewayID > bestGatewayID)
+				if better {
+					bestGW, bestEdge = gw, edge
+					bestRelCreatedAt, bestRootCreatedAt = rel.CreatedAt, r.CreatedAt
+					bestGatewayID = r.GatewayID
+				}
 			}
-			return strings.Compare(b.GatewayID, a.GatewayID)
-		})
-		for _, r := range roots {
-			if r.DesiredStatus != "running" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease {
-				continue
-			}
-			rel, err := store.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
-			if err != nil || rel == nil {
-				continue
-			}
-			if gw, edge := extract(rel.Payload); gw != "" && edge != "" {
-				return gw, edge, nil
+			if bestGW != "" && bestEdge != "" {
+				return bestGW, bestEdge, nil
 			}
 		}
 	}
 	if gw, edge := extract(platformArtifact); gw != "" && edge != "" {
 		return gw, edge, nil
 	}
-	return "", "", nil
+	return "", "", listErr
 }
