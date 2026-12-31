@@ -600,6 +600,7 @@ func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 }
 
 type fakeGiteaServer struct {
+	teamExists   int
 	mu           sync.Mutex
 	nextID       int64
 	accounts     map[string]map[string]any
@@ -616,6 +617,7 @@ type fakeGiteaServer struct {
 
 func newFakeGiteaServer() *fakeGiteaServer {
 	return &fakeGiteaServer{
+		teamExists:  http.StatusUnprocessableEntity,
 		accounts:    make(map[string]map[string]any),
 		orgs:        make(map[string]struct{}),
 		teams:       make(map[int64]map[string]any),
@@ -692,7 +694,7 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, tm := range s.teams {
 			if tm["org"] == org && tm["name"] == body["name"] {
-				writeJSONResp(w, 422, map[string]any{"message": "exists"})
+				writeJSONResp(w, s.teamExists, map[string]any{"message": "exists"})
 				return
 			}
 		}
@@ -838,6 +840,30 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	default:
 		writeJSONResp(w, 501, map[string]any{"message": "unrouted"})
+	}
+}
+
+func TestGiteaReusesExistingBuildersTeam(t *testing.T) {
+	for _, status := range []int{http.StatusConflict, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			gt := newFakeGiteaServer()
+			gt.teamExists = status
+			gt.orgs["lin"] = struct{}{}
+			gt.teams[42] = map[string]any{"id": 42, "org": "lin", "name": "builders"}
+			gt.teamMembers[42] = make(map[string]struct{})
+			client, cleanup := newPipeServer(gt)
+			defer cleanup()
+			host := NewGiteaGitHost(GiteaConfig{APIBaseURL: "http://git.invalid/api/v1", HTTPClient: client})
+			owner, err := host.EnsureOwner(t.Context(), "lin", "lin")
+			if err != nil || owner != "lin" {
+				t.Fatalf("EnsureOwner = %q, %v", owner, err)
+			}
+			for _, member := range []string{"ws-lin", "gw-lin"} {
+				if _, ok := gt.teamMembers[42][member]; !ok {
+					t.Errorf("missing %s in existing builders team", member)
+				}
+			}
+		})
 	}
 }
 
