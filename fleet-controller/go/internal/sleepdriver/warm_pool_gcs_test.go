@@ -1037,3 +1037,35 @@ func TestWarmPoolGCSDriverRollbackAbortsCredentialDeleteOnPodConflict(t *testing
 		t.Fatalf("must preserve KSA and Secret when pod delete returns 409 Conflict, got sa=%d sec=%d", len(k8s.serviceAccts), len(k8s.secrets))
 	}
 }
+
+func TestWarmPoolGCSDriverHasWarmHome(t *testing.T) {
+	const ref = "gs://homes/homes/gw-a/sleep-e4.tar.zst"
+	status, size := http.StatusOK, "641"
+	client := &http.Client{Transport: warmRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodHead {
+			t.Fatalf("unexpected request: %s", req.Method)
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Length", size)
+		rec.WriteHeader(status)
+		return rec.Result(), nil
+	})}
+	drv, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{Client: newFakeWarmKubeClient(), Bucket: "homes", URLMinter: &stubSignedURLMinter{}, HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); err != nil || !ok {
+		t.Fatalf("verified home unavailable: %v", err)
+	}
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-b", ref); err == nil || ok {
+		t.Fatal("accepted foreign archive")
+	}
+	size = "0"
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); ok || err != nil {
+		t.Fatalf("empty archive: %v %v", ok, err)
+	}
+	status = http.StatusServiceUnavailable
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); ok || err == nil {
+		t.Fatal("ignored transient HEAD failure")
+	}
+}

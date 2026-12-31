@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -158,7 +159,7 @@ func (warmHomeSigner) SignURL(_ context.Context, method, bucket, object string, 
 }
 
 func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
-	for _, scenario := range []string{"already stopped", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+	for _, scenario := range []string{"already stopped", "missing archive", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
 		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
 	}
 }
@@ -174,9 +175,10 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	epoch, err := s.BeginSleepPrep(ctx, id, "dead-leader", 200, 300)
 	p.check(err)
 	ref := fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
-	live := scenario != "already stopped"
+	live := scenario != "already stopped" && scenario != "missing archive"
 	uploaded := scenario == "exit after failed resume"
 	deletes := 0
+	archives := 0
 	rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		switch {
@@ -186,9 +188,32 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			} else {
 				_, _ = rec.WriteString(`{"items":[]}`)
 			}
-		case req.Method == "DELETE":
+		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"octogee.ai/warm-slot":"slot1"}}}`)
+		case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
+			archives++
+			var body struct {
+				PutURL string
+				Epoch  int64
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Epoch != epoch || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
+				t.Fatalf("wrong archive target: %+v err=%v", body, err)
+			}
+			if archives == 1 {
+				rec.WriteHeader(503)
+				break
+			}
+			uploaded = true
+			_, _ = rec.WriteString(`{"ok":true,"sizeBytes":640}`)
+		case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			if !uploaded {
+				t.Fatal("deleted before archive")
+			}
+			live = false
 			deletes++
 			rec.WriteHeader(200)
+		case strings.Contains(req.URL.Path, "/serviceaccounts/") || strings.Contains(req.URL.Path, "/secrets/"):
+			rec.WriteHeader(404)
 		case req.Method == "GET" && strings.Contains(req.URL.Path, "/deployments/"):
 			rec.WriteHeader(404)
 		case req.Method == "HEAD" && req.URL.String() == strings.Replace(ref, "gs://", "https://storage.test/", 1):
@@ -207,9 +232,13 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", rt, nil)
 	p.check(err)
 	client := kube.NewClient("test", tr)
-	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{Client: client, Bucket: "bucket", URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
+	priv, _ := generateTestOperatorKeys(t)
+	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
 	p.check(err)
 	now := time.Now()
+	if scenario == "already stopped" {
+		now = time.UnixMilli(301)
+	}
 	fail := true
 	sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, _ string, target sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 		if fail {
@@ -217,6 +246,12 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		}
 		return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
 	}}
+	sup.prepareSleepFn = func(_ context.Context, target sleepdriver.GatewaySleepTarget, req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+		if req.Epoch <= epoch || target.SleepEpoch != req.Epoch || target.PreviousOrigin != "http://10.1.0.3:3001" || target.PodUID != "uid-1" {
+			t.Fatalf("invalid preparation retry: %+v", target)
+		}
+		return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: req.Epoch}, nil
+	}
 	newReaper := func() *loops.SleepReaper {
 		return loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: client, Namespace: "test", Supervisor: sup, Now: func() time.Time { return now }})
 	}
@@ -230,8 +265,13 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	now = now.Add(2 * time.Minute)
 	r := newReaper()
 	switch scenario {
+	case "missing archive":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.LastSleepError == nil || !strings.Contains(*row.LastSleepError, "missing") || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt <= now.Add(-2*time.Minute).UnixMilli() || row.SnapshotRef != nil || row.SleepEpoch != epoch {
+			t.Fatalf("missing archive not flagged for recovery: %+v", row)
+		}
+		return
 	case "already stopped":
-		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch {
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch || row.LastSleepError != nil {
 			t.Fatalf("missing archive must preserve recovery epoch: %+v", row)
 		}
 		uploaded = true
@@ -241,8 +281,18 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		p.check(err)
 		row, err = s.Get(ctx, id)
 		p.check(err)
-		if deletes != 0 || row.SleepState == platformstate.SleepStateSleeping || sup.postWakeCalls.Load() != 1 {
+		if deletes != 0 || row.SleepState == platformstate.SleepStateSleeping || sup.postWakeCalls.Load() != 1 || archives != 1 || row.SleepEpoch <= epoch || sup.prepareSleepCalls.Load() != 1 {
 			t.Fatalf("stopped recovery lost live home: deletes=%d row=%+v", deletes, row)
+		}
+		for range 2 {
+			now = now.Add(2 * time.Minute)
+			_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+			p.check(err)
+		}
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if deletes != 1 || archives != 2 || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.NextScheduledWakeAt != nil || row.LastSleepError != nil {
+			t.Fatalf("paused retry: deletes=%d archives=%d row=%+v", deletes, archives, row)
 		}
 		return
 	case "exit after failed resume":
@@ -264,5 +314,37 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	p.check(err)
 	if res.ReapedPrep != 1 || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.WakeMode != platformstate.WakeModeSnapshot || row.NextScheduledWakeAt == nil || *row.NextScheduledWakeAt > time.Now().UnixMilli() {
 		t.Fatalf("lost recovered archive or scheduled retry: %+v", row)
+	}
+}
+
+func TestPostgresWarmPreparationLease(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "peer", 200, 300)
+	p.check(err)
+	old, err := s.Get(ctx, id)
+	p.check(err)
+	var fence *platformstate.FenceMismatchError
+	if err := s.RecoverWarmPreparation(ctx, *old, 299, 400, false); !errors.As(err, &fence) {
+		t.Fatalf("claimed unexpired preparation: %v", err)
+	}
+	p.check(s.RecoverWarmPreparation(ctx, *old, 301, 400, true))
+	if err := s.RecoverWarmPreparation(ctx, *old, 401, 500, false); !errors.As(err, &fence) {
+		t.Fatalf("claimed stale deadline: %v", err)
+	}
+	live, err := s.Get(ctx, id)
+	p.check(err)
+	p.check(s.RecoverWarmPreparation(ctx, *live, 401, 500, false))
+	if err := s.CommitSleeping(ctx, id, epoch, "obsolete", "", 1, nil, nil, 402); !errors.As(err, &fence) {
+		t.Fatalf("old leader committed: %v", err)
+	}
+	retry, err := s.Get(ctx, id)
+	p.check(err)
+	if retry.SleepEpoch != epoch+1 || retry.WarmArchiveEpoch() != epoch || retry.ReplayFrom() != old.ReplayFrom() {
+		t.Fatalf("lost preparation identity: %+v", retry)
 	}
 }

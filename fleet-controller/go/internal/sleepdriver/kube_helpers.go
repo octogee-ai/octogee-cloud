@@ -47,6 +47,7 @@ type GatewayPodInfo struct {
 	NodeName          string
 	Phase             string
 	Origin            string
+	ResourceVersion   string
 	CreationTimestamp string
 	Terminating       bool
 }
@@ -455,6 +456,7 @@ func extractPodInfo(obj kube.K8sObject) GatewayPodInfo {
 		PodIP:             strings.TrimSpace(podIP),
 		NodeName:          strings.TrimSpace(nodeName),
 		Phase:             strings.TrimSpace(phase),
+		ResourceVersion:   obj.Metadata.ResourceVersion,
 		CreationTimestamp: strings.TrimSpace(obj.Metadata.CreationTimestamp),
 		Terminating:       strings.TrimSpace(obj.Metadata.DeletionTimestamp) != "",
 	}

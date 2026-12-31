@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -551,6 +552,57 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			return nil
 		}
 		return failSleepStateFence(ctx, fenced, key, SleepStateSleepingPrep, &expectedEpoch)
+	})
+}
+
+const warmPreparationOwner = "reaper:warm-prep:"
+
+// WarmArchiveEpoch stays fixed through preparation retries. The supervisor
+// requires a newer epoch after PostWake, but a late upload or a crashed
+// refreeze must remain discoverable at the original object name.
+func (s GatewaySleepState) WarmArchiveEpoch() int64 {
+	if s.TransitionOwner != nil {
+		if raw, ok := strings.CutPrefix(*s.TransitionOwner, warmPreparationOwner); ok {
+			if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 && epoch <= s.SleepEpoch {
+				return epoch
+			}
+		}
+	}
+	return s.SleepEpoch
+}
+
+// RecoverWarmPreparation either claims a fresh supervisor epoch for a live
+// writer or records a missing archive and backs off before checking again.
+// Neither case may expose an empty home as awake or ready to restore.
+func (r *SleepStateRepo) RecoverWarmPreparation(ctx context.Context, row GatewaySleepState, nowMs, deadlineMs int64, missing bool) error {
+	key := sleepStateKey(row.GatewayID)
+	if row.TransitionDeadlineAt == nil || deadlineMs <= nowMs || row.SleepEpoch < 1 || row.GatewayID == "" {
+		return &MalformedRecordError{Record: key, Detail: "invalid warm preparation lease"}
+	}
+	archiveEpoch := row.WarmArchiveEpoch()
+	owner := warmPreparationOwner + strconv.FormatInt(archiveEpoch, 10)
+	next := row.SleepEpoch + 1
+	reason := "retrying paused warm preparation"
+	if missing {
+		next = row.SleepEpoch
+		reason = fmt.Sprintf("warm home missing after pod exit: restore homes/%s/sleep-e%d.tar.zst to resume recovery", row.GatewayID, archiveEpoch)
+	}
+	return r.session.Atomically(ctx, "sleepState.recoverWarmPreparation", func(fenced Session) error {
+		tag, err := fenced.Exec(ctx, "sleepState.recoverWarmPreparation", key,
+			`UPDATE $schema.gateway_sleep_state
+             SET sleep_epoch=$3, transition_owner=$4, transition_started_at=$5,
+                 transition_deadline_at=$6, last_sleep_error=$7
+             WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state='sleeping_prep'
+               AND sleep_driver='warm-pool-gcs' AND transition_deadline_at=$8
+               AND transition_deadline_at <= $5
+             RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return failSleepStateFence(ctx, fenced, key, SleepStateSleepingPrep, &row.SleepEpoch)
+		}
+		return nil
 	})
 }
 

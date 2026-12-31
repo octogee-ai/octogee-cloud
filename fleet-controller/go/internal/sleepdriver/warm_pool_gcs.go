@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
@@ -665,12 +666,35 @@ func (d *WarmPoolGCSDriver) objectUID(ctx context.Context, path string) (uid str
 	return strings.TrimSpace(obj.Metadata.UID), true, nil
 }
 
+// WarmWakeMode applies the same release policy during admission and recovery.
+func WarmWakeMode(mode string, snapshotRelease, desiredRelease int64) string {
+	if mode == platformstate.WakeModeColdUpgrade || (snapshotRelease > 0 && snapshotRelease != desiredRelease) {
+		return platformstate.WakeModeColdUpgrade
+	}
+	return platformstate.WakeModeSnapshot
+}
+
+// WarmHomeUploadWindow bounds how long recovery waits before reporting
+// a missing archive. An upload can still be recovered after this window.
+func (d *WarmPoolGCSDriver) WarmHomeUploadWindow() time.Duration { return d.signedURLTTL }
+
+// HasWarmHome verifies the retained archive before discarding a promoted
+// writer. A stale reference or a failed HEAD cannot authorize deletion.
+func (d *WarmPoolGCSDriver) HasWarmHome(ctx context.Context, gatewayID, ref string) (bool, error) {
+	bucket, object, ok := parseGCSURI(ref, d.bucket)
+	if !ok || bucket != d.bucket || !validHomeObject(gatewayID, object) {
+		return false, errors.New("invalid retained warm home")
+	}
+	exists, size, err := d.headArchiveObject(ctx, object)
+	return exists && size > 0, err
+}
+
 // UploadedHome looks up the original preparation epoch without creating
 // another archive or touching a Pod that may now belong to a later epoch.
 func (d *WarmPoolGCSDriver) UploadedHome(ctx context.Context, gatewayID string, epoch int64) (string, error) {
 	object := warmHomeArchiveObject(gatewayID, epoch)
-	exists, _, err := d.headArchiveObject(ctx, object)
-	if err != nil || !exists {
+	exists, size, err := d.headArchiveObject(ctx, object)
+	if err != nil || !exists || size == 0 {
 		return "", err
 	}
 	return "gs://" + d.bucket + "/" + object, nil
@@ -793,21 +817,12 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 	if err != nil {
 		return SnapshotRef{}, fmt.Errorf("read active pod %s/%s: %w", ns, podInfo.Name, err)
 	}
-	slotID := ""
 	podUID := strings.TrimSpace(podInfo.UID)
-	deploymentOwned := false
-	if found {
-		slotID = slotIDFromPod(fullPod)
-		if uid := strings.TrimSpace(fullPod.Metadata.UID); uid != "" {
-			podUID = uid
-		}
-		deploymentOwned = podHasControllerOwner(fullPod)
-	} else {
-		slotID = strings.TrimPrefix(podInfo.Name, WarmSlotPodPrefix)
-		if slotID == podInfo.Name {
-			slotID = ""
-		}
+	if !found || podUID == "" || fullPod.Metadata.UID != podUID || fullPod.Metadata.DeletionTimestamp != "" {
+		return SnapshotRef{}, fmt.Errorf("active pod %s/%s changed before freeze", ns, podInfo.Name)
 	}
+	slotID := slotIDFromPod(fullPod)
+	deploymentOwned := podHasControllerOwner(fullPod)
 
 	putURL, err := d.urlMinter.SignURL(ctx, http.MethodPut, d.bucket, object, d.signedURLTTL)
 	if err != nil {

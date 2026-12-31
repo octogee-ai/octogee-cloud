@@ -46,6 +46,7 @@ type SleepReaperStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, missing bool) error
 	ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimOwnedCleanup(ctx context.Context, gatewayID string, expectedEpoch int64, expectedOwner, cleanupOwner string, nowMs, deadlineMs int64) (int64, error)
@@ -197,6 +198,10 @@ func (s *PlatformSleepReaperStore) CommitSleeping(ctx context.Context, gatewayID
 
 func (s *PlatformSleepReaperStore) AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error {
 	return s.Store.SleepState.AbortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason)
+}
+
+func (s *PlatformSleepReaperStore) RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, missing bool) error {
+	return s.Store.SleepState.RecoverWarmPreparation(ctx, row, nowMs, deadlineMs, missing)
 }
 
 func (s *PlatformSleepReaperStore) ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
@@ -660,7 +665,7 @@ func readyForWake(st sleepdriver.GatewayWorkloadStatus) bool {
 	if st.DeploymentExists {
 		return st.Replicas > 0
 	}
-	return st.ActivePods == 1 && st.ActivePod != nil && st.ActivePod.UID == st.ReadyPod.UID
+	return st.ActivePods == 1 && st.ActivePod != nil && !st.ActivePod.Terminating && st.ActivePod.UID == st.ReadyPod.UID
 }
 
 // captureRestoredPodIdentity returns the pod UID and origin to target with

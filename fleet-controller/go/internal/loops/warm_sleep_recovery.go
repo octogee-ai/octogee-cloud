@@ -58,9 +58,18 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		if !ok {
 			return errors.New("warm home lookup unavailable")
 		}
-		ref, err := driver.UploadedHome(rowCtx, id, row.SleepEpoch)
-		if err != nil || ref == "" {
-			r.warn("waiting for uploaded warm home", id, err)
+		ref, err := driver.UploadedHome(rowCtx, id, row.WarmArchiveEpoch())
+		if err != nil {
+			r.warn("cannot verify uploaded warm home", id, err)
+			return nil
+		}
+		if ref == "" {
+			// Allow a late PUT. After the upload window, surface a durable
+			// error and move this row out of the hot expired-transition queue.
+			reported := row.LastSleepError != nil && strings.HasPrefix(*row.LastSleepError, "warm home missing")
+			if row.TransitionDeadlineAt != nil && (reported || now-*row.TransitionDeadlineAt >= driver.WarmHomeUploadWindow().Milliseconds()) {
+				return r.store.RecoverWarmPreparation(rowCtx, row, now, now+r.prepLeaseMs, true)
+			}
 			return nil
 		}
 		release := int64(root.DesiredRelease)
@@ -79,6 +88,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	}
 
 	running := root.DesiredStatus == "running" && root.RetirementClaim == nil
+	discardUnready := false
 	if !st.IsFullyStopped() {
 		// A replacement slot may have appeared during inspection. Only the
 		// current pre-bound writer can receive PostWake or be retired.
@@ -87,12 +97,18 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			root.EphemeralWriter["podName"] != st.ActivePod.Name {
 			return nil
 		}
-		if running && !readyForWake(st) {
-			return nil
-		}
 		if preparing {
-			if !running || r.supervisor == nil {
-				return nil // This writer may still hold the only copy of the home.
+			if r.supervisor == nil {
+				return nil
+			}
+			if !running {
+				if root.DesiredStatus != "paused" || root.RetirementClaim != nil || st.ActivePod.Origin == "" {
+					return nil
+				}
+				return r.refreezePausedWarmPod(rowCtx, row, *st.ActivePod, now)
+			}
+			if !readyForWake(st) {
+				return nil
 			}
 			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod); err != nil {
 				r.warn("retaining warm preparation for recovery", id, err)
@@ -100,6 +116,15 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			}
 			res.ReapedPrep++
 			return nil
+		}
+		if running && !readyForWake(st) {
+			// Give a promoted slot one additional lease to finish starting.
+			// The Pod resourceVersion prevents deletion if it turned Ready.
+			if !hasHome || st.DeploymentExists || st.ActivePod.ResourceVersion == "" ||
+				row.TransitionDeadlineAt == nil || now-*row.TransitionDeadlineAt < r.prepLeaseMs {
+				return nil
+			}
+			discardUnready = true
 		}
 	}
 
@@ -109,14 +134,28 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		r.warn("cannot roll back warm wake without an archive", id, nil)
 		return nil
 	}
+	if !st.IsFullyStopped() && (!running || discardUnready) {
+		verifier, ok := r.driver.(interface {
+			HasWarmHome(context.Context, string, string) (bool, error)
+		})
+		if !ok {
+			return errors.New("warm home verification unavailable")
+		}
+		if exists, err := verifier.HasWarmHome(rowCtx, id, *row.SnapshotRef); err != nil || !exists {
+			r.warn("retaining warm writer without verified archive", id, err)
+			return nil
+		}
+	}
+	now = r.now().UnixMilli()
 	epoch, err := r.store.ClaimExpiredWaking(rowCtx, id, row.SleepEpoch, r.ownerIdentity, now, now+r.prepLeaseMs)
 	if err != nil {
 		return err
 	}
-	mode := platformstate.WakeModeSnapshot
-	if row.WakeMode == platformstate.WakeModeColdUpgrade {
-		mode = row.WakeMode
+	var release int64
+	if row.SnapshotRelease != nil {
+		release = *row.SnapshotRelease
 	}
+	mode := sleepdriver.WarmWakeMode(row.WakeMode, release, int64(root.DesiredRelease))
 	if st.IsFullyStopped() {
 		if err := r.store.AbortWake(rowCtx, id, epoch, now, mode, "warm wake expired without an active pod"); err != nil {
 			return err
@@ -124,13 +163,16 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		res.ReapedWake++
 		return nil
 	}
-	if !running {
-		// Recheck stop intent under the claimed lease. Commit sleeping only
-		// after a subsequent inspection observes that the Pod has exited.
-		if running, err := r.isGatewayDesiredRunning(rowCtx, id); err != nil || running || st.DeploymentExists {
+	if !running || discardUnready {
+		// Recheck intent and writer under the claimed lease. Only a later
+		// inspection proving the Pod has exited may return to sleeping.
+		live, err := r.store.GetGatewayRoot(rowCtx, id)
+		if err != nil || live == nil || st.DeploymentExists || live.EphemeralWriter["podUid"] != st.ActivePod.UID ||
+			live.EphemeralWriter["podName"] != st.ActivePod.Name ||
+			(!discardUnready && live.DesiredStatus == "running" && live.RetirementClaim == nil) {
 			return err
 		}
-		return r.deleteWarmSlot(rowCtx, st.ActivePod.Name, st.ActivePod.UID, "")
+		return r.deleteWarmSlot(rowCtx, st.ActivePod.Name, st.ActivePod.UID, st.ActivePod.ResourceVersion)
 	}
 
 	pod := st.ReadyPod
@@ -145,9 +187,36 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	return err
 }
 
-// A live preparation is a failed freeze, not a restore. Keep its epoch
-// (and thus the upload object name) through every retry. ResumePreparation
-// locks stop intent and the transition, and rolls back on any callback error.
+// A paused writer still owns the only live home. Re-quiesce it under a
+// fresh lease before retrying Freeze. PostWake may already have reached
+// the supervisor, which rejects another PrepareSleep at the same epoch.
+func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo, now int64) error {
+	if err := r.store.RecoverWarmPreparation(ctx, row, now, now+r.prepLeaseMs, false); err != nil {
+		return err
+	}
+	id := row.GatewayID
+	root, err := r.store.GetGatewayRoot(ctx, id)
+	if err != nil || root == nil || root.DesiredStatus != "paused" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+		root.EphemeralWriter["podName"] != pod.Name || root.EphemeralWriter["podUid"] != pod.UID {
+		return err
+	}
+	target := sleepdriver.GatewaySleepTarget{GatewayID: id, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, PreviousOrigin: pod.Origin, SleepEpoch: row.SleepEpoch + 1, LastSeenPosts: row.LastSeenPosts}
+	prep, err := r.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{GatewayID: id, Epoch: target.SleepEpoch, IdleSinceMs: row.LastActivityAt, Force: true})
+	if err != nil || !prep.Ready || prep.Epoch != target.SleepEpoch {
+		r.warn("cannot prepare paused warm pod for archive", id, err)
+		return nil
+	}
+	// Use the original object key through process crashes and retries.
+	// Commit only after the next inspection confirms exit and the upload.
+	target.SleepEpoch = row.WarmArchiveEpoch()
+	if _, err := r.driver.Freeze(ctx, target); err != nil {
+		r.warn("retaining paused warm preparation after archive failure", id, err)
+	}
+	return nil
+}
+
+// A running writer can resume a failed freeze at its current epoch.
+// ResumePreparation locks stop intent and the transition, and rolls back on any callback error.
 func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

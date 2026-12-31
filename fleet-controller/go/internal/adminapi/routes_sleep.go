@@ -1750,11 +1750,7 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS
 	if isWarmPoolGCS {
 		// A failed older wake may have left cold_boot alongside a valid home.
-		if snapRelease > 0 && snapRelease != int64(pre.Root.DesiredRelease) {
-			wakeMode = platformstate.WakeModeColdUpgrade
-		} else if wakeMode == platformstate.WakeModeColdBoot {
-			wakeMode = platformstate.WakeModeSnapshot
-		}
+		wakeMode = sleepdriver.WarmWakeMode(wakeMode, snapRelease, int64(pre.Root.DesiredRelease))
 	} else if wakeMode == platformstate.WakeModeColdBoot || wakeMode == platformstate.WakeModeColdUpgrade {
 		snapID = ""
 	}
