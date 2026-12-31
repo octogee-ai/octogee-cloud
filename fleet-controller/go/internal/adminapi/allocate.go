@@ -680,16 +680,16 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var parked *platformstate.GatewayRoot
+	matches := map[string]*platformstate.GatewayRoot{}
 	for i := range roots {
 		r := &roots[i]
-		if r.DesiredStatus != "paused" || r.Allocation == nil || ptrStringValue(r.SizingProfile) != q.key {
-			continue
+		if r.DesiredStatus == "paused" && r.Allocation != nil && ptrStringValue(r.SizingProfile) == q.key {
+			matches[r.GatewayID] = r
 		}
-		if parked != nil {
-			return nil, nil, nil, leaseConflict("more than one parked computer matches this request")
-		}
-		parked = r
+	}
+	parked, err := uniqueParkedComputer(ctx, tx, u, matches)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	if parked == nil {
 		if q.parkedID != "" {
