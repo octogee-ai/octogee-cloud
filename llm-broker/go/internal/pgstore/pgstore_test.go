@@ -29,6 +29,44 @@ import (
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 )
 
+func TestEncryptorReadsStoredCredentials(t *testing.T) {
+	const (
+		key         = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+		laterKey    = "HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI="
+		context     = "user_secrets:u1:mattermost"
+		legacy      = "aes256gcm:v1:oKGio6SlpqeoqaqriRFJ3h4rDnTIEZH20J8rh506EkworiCFQAHl/ncbs61SgHtm98UxBfNgBLxOh1d3sxoymo0YcU5s/3b7fVf1yGVm"
+		contextual  = "aes256gcm:v2:oKGio6SlpqeoqaqrAqkEaS9QhJm3YH07tJBs/5Z9Dl4qpWPTTxHouGIU7aYJ1g=="
+		legacyPlain = `{"name":"db-pass","version":1,"value":"s3cr3t-v1"}`
+	)
+	current, err := NewRootKeyEncryptor(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := NewRootKeyEncryptor(laterKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		enc     *Encryptor
+		stored  string
+		context []string
+		want    DecryptedSecret
+	}{
+		{"legacy", current, legacy, nil, DecryptedSecret{Plaintext: legacyPlain}},
+		{"legacy where a context is known", current, legacy, []string{context}, DecryptedSecret{Plaintext: legacyPlain, Stale: true}},
+		{"contextual", current, contextual, []string{context}, DecryptedSecret{Plaintext: "personal-token-xyz"}},
+		{"contextual after key rotation", rotated, contextual, []string{context}, DecryptedSecret{Plaintext: "personal-token-xyz", Stale: true}},
+	} {
+		if got, err := tc.enc.Open(tc.stored, tc.context...); err != nil || got != tc.want {
+			t.Errorf("%s: %+v, %v; want %+v", tc.name, got, err, tc.want)
+		}
+	}
+	if got, err := current.Open(contextual, "user_secrets:u2:mattermost"); err == nil {
+		t.Errorf("another owner's context opened %+v", got)
+	}
+}
+
 func TestEncryptorNodeCompatibilityAndKeyRotation(t *testing.T) {
 	rawKey1 := make([]byte, 32)
 	rawKey2 := make([]byte, 32)
