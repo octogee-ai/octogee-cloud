@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -24,23 +23,7 @@ func newUserPlacementPort(t *testing.T) *userPlacementPort {
 
 func (p *userPlacementPort) call(method, path, body string, headers ...string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }, ListGatewayBuilds: p.builds,
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	for i := 0; i+1 < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
-	}
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }, ListGatewayBuilds: p.builds}, method, path, body, headers...)
 }
 
 func (p *userPlacementPort) placeable(id string) {

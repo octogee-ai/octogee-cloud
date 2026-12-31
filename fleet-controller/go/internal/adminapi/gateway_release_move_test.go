@@ -2,8 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -28,19 +26,13 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 		}
 	}
 	build := fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }}
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
-		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("%s %s: status %d want %d: %s", method, path, w.Code, want, w.Body.String())
+		code, out := adminCall(t, deps, method, path, body)
+		if code != want {
+			t.Fatalf("%s %s: status %d want %d: %v", method, path, code, want, out)
 		}
-		var out map[string]any
-		check(json.Unmarshal(w.Body.Bytes(), &out))
 		return out
 	}
 	payload := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}

@@ -1,11 +1,9 @@
 package adminapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"maps"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -100,20 +98,7 @@ func (f sharedDrainFixture) request(uid, source string, drain bool) (int, placem
 	}
 	body, err := json.Marshal(fields)
 	f.check(err)
-	server := NewServer(ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(f.t.Context())
-	req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/placement-migrations", strings.NewReader(string(body)))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	server.Handler().ServeHTTP(w, req)
-	var out placementRow
-	f.check(json.Unmarshal(w.Body.Bytes(), &out))
-	return w.Code, out
+	return adminCall(f.t, ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) }}, "POST", "/users/"+uid+"/placement-migrations", string(body))
 }
 
 // pass offers every user of the draining gateway once, as the placement client

@@ -1,10 +1,7 @@
 package adminapi
 
 import (
-	"context"
-	"encoding/json"
 	"maps"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,20 +21,7 @@ func newVMAdmissionPort(t *testing.T) *vmAdmissionPort {
 
 func (p *vmAdmissionPort) call(path, body string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", path, body)
 }
 
 func (p *vmAdmissionPort) computerRuntime(id string, vm placementRow, runtime string) {

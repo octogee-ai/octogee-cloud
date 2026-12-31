@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,23 +17,14 @@ func TestPostgresHomePreparationProvesTheHomeForOneLease(t *testing.T) {
 	checks, homeErr := 0, error(nil)
 	prepare := func(query string, change placementRow) (int, map[string]any) {
 		t.Helper()
-		server := NewServer(ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
-			VerifyHome: func(context.Context, platformstate.PlatformUserRecord, map[string]any) error {
-				checks++
-				return homeErr
-			}})
-		defer server.Shutdown(context.Background())
 		body := placementRow{"leaseId": "lease-one", "generation": 1, "sourceGatewayId": "shared-blue", "sourceAssignmentEpoch": 4, "sizingKey": "default", "sizingTier": "s"}
 		maps.Copy(body, change)
 		raw, _ := json.Marshal(body)
-		req := httptest.NewRequest("POST", "/api/admin/users/u2/home/prepare"+query, strings.NewReader(string(raw)))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
-		w := httptest.NewRecorder()
-		server.Handler().ServeHTTP(w, req)
-		var out map[string]any
-		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return w.Code, out
+		return adminCall(t, ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
+			VerifyHome: func(context.Context, platformstate.PlatformUserRecord, map[string]any) error {
+				checks++
+				return homeErr
+			}}, "POST", "/users/u2/home/prepare"+query, string(raw))
 	}
 	record := func() map[string]any {
 		t.Helper()

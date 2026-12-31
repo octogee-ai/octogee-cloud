@@ -1,11 +1,7 @@
 package adminapi
 
 import (
-	"context"
-	"encoding/json"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -22,12 +18,7 @@ func TestPostgresUserDeletionConflictBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	server := NewServer(ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(ctx)
+	deps := ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) }}
 	user := func(uid string, lifecycle row) {
 		t.Helper()
 		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
@@ -37,16 +28,10 @@ func TestPostgresUserDeletionConflictBody(t *testing.T) {
 	}
 	remove := func(uid, body string) row {
 		t.Helper()
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/delete", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer operator")
-		req.Header.Set("Content-Type", "application/json")
-		server.Handler().ServeHTTP(w, req)
-		if w.Code != 409 {
-			t.Fatalf("%s: %d %s", uid, w.Code, w.Body.String())
+		code, got := adminCall(t, deps, "POST", "/users/"+uid+"/delete", body)
+		if code != 409 {
+			t.Fatalf("%s: %d %v", uid, code, got)
 		}
-		var got row
-		check(json.Unmarshal(w.Body.Bytes(), &got))
 		return got
 	}
 	expect := func(got, want row) {

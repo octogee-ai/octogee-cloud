@@ -2,9 +2,7 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -38,31 +36,14 @@ func newGatewayPortHarness(t *testing.T) *gatewayPortHarness {
 
 func (h *gatewayPortHarness) call(method, path, body string) (int, map[string]any) {
 	h.t.Helper()
-	server := NewServer(ServerDeps{Store: h.db, Now: func() time.Time { return time.UnixMilli(h.now) },
+	return adminCall(h.t, ServerDeps{Store: h.db, Now: func() time.Time { return time.UnixMilli(h.now) },
 		GatewayServiceAccount: h.account,
 		ReleaseAuthority:      h.builds,
 		PlatformArtifact:      map[string]any{"imageRepository": "registry.example/gateway", "imageTag": "platform-build"},
 		ProvisionGatewayAuthSecret: func(_ context.Context, id, account string) error {
 			h.provisioned = append(h.provisioned, id+"|"+account)
 			return h.provisionErr
-		},
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	if w.Body.Len() > 0 {
-		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-			h.t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
-		}
-	}
-	return w.Code, out
+		}}, method, path, body)
 }
 
 func (h *gatewayPortHarness) gateway(id string) *platformstate.GatewayRoot {

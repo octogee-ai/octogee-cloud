@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -38,30 +36,14 @@ func newMissingSharedPort(t *testing.T) *missingSharedPort {
 
 func (p *missingSharedPort) recover(query, body string, headers ...string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
+	return adminCall(p.t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
 		ObserveGatewayPods: func(_ context.Context, id string) (kube.GatewayPodDiagnostics, error) {
 			p.observations++
 			if id != "shared-src" {
 				p.t.Errorf("observed %s", id)
 			}
 			return p.observed, p.observeErr
-		},
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/shared-gateways/shared-src/users/u2/recover"+query, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	for i := 0; i+1 < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
-	}
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+		}}, "POST", "/shared-gateways/shared-src/users/u2/recover"+query, body, headers...)
 }
 
 func missingSharedBody(overrides placementRow) string {

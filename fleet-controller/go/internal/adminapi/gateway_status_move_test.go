@@ -1,10 +1,7 @@
 package adminapi
 
 import (
-	"encoding/json"
 	"fmt"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -21,19 +18,13 @@ func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
-		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("%s %s %s: status %d want %d: %s", method, path, body, w.Code, want, w.Body.String())
+		code, out := adminCall(t, deps, method, path, body)
+		if code != want {
+			t.Fatalf("%s %s %s: status %d want %d: %v", method, path, body, code, want, out)
 		}
-		var out map[string]any
-		check(json.Unmarshal(w.Body.Bytes(), &out))
 		return out
 	}
 	status := func(id string) (string, int64) {

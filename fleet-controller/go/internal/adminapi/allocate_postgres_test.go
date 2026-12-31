@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -60,19 +58,10 @@ func (p allocationPort) isolatedGateways() []platformstate.GatewayRoot {
 
 func (p allocationPort) allocate(query string, change placementRow) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }})
-	defer server.Shutdown(context.Background())
 	body := placementRow{"leaseId": "lease-one", "generation": 2, "sourceGatewayId": "shared-one", "sourceAssignmentEpoch": 4, "sizingKey": "starter", "sizingTier": "s"}
 	maps.Copy(body, change)
 	raw, _ := json.Marshal(body)
-	req := httptest.NewRequest("POST", "/api/admin/users/u2/isolated-gateway/allocate"+query, strings.NewReader(string(raw)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "fixture")
-	w := httptest.NewRecorder()
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", "/users/u2/isolated-gateway/allocate"+query, string(raw))
 }
 
 func moveTo(gateway string, epoch int) func(allocationPort) {
