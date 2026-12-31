@@ -104,7 +104,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, ms
 	t.Fatal(msg)
 }
 
-func TestGatewayEventWake(t *testing.T) {
+func TestPostgresGatewayEventWake(t *testing.T) {
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
@@ -326,7 +326,7 @@ func TestGatewayEventWake(t *testing.T) {
 	})
 }
 
-func TestDependencyWaitBackoffAndStallPark(t *testing.T) {
+func TestPostgresDependencyWaitBackoffAndStallPark(t *testing.T) {
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
 

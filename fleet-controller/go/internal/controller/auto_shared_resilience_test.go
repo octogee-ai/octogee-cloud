@@ -370,7 +370,7 @@ func (f *autoSharedFixture) updateRegistryPod(t *testing.T, id string, pod surge
 	}
 }
 
-func TestAutoSharedPreflightTransientRetry(t *testing.T) {
+func TestPostgresAutoSharedPreflightTransientRetry(t *testing.T) {
 	f := newAutoSharedFixture(t, "saved")
 	attempts := 0
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -464,7 +464,7 @@ func TestAutoSharedPreflightTransientRetry(t *testing.T) {
 	}
 }
 
-func TestAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
+func TestPostgresAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
 	f := newAutoSharedFixture(t, "saved")
 	preflightCalls := 0
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -491,7 +491,7 @@ func TestAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
 	}
 }
 
-func TestAutoSharedTargetPodReplacementRebind(t *testing.T) {
+func TestPostgresAutoSharedTargetPodReplacementRebind(t *testing.T) {
 	t.Run("saved phase rebinds to healthy replacement pod", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		replacement := f.pods[1]
@@ -662,7 +662,7 @@ func TestAutoSharedTargetPodReplacementRebind(t *testing.T) {
 	}
 }
 
-func TestAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
+func TestPostgresAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
 	t.Run("pre-exclusion source pod replacement rebinds and compensates", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		replacement := f.pods[0]
@@ -700,7 +700,7 @@ func TestAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
 	})
 }
 
-func TestAutoSharedUncompensableFailureFallsThroughToStall(t *testing.T) {
+func TestPostgresAutoSharedUncompensableFailureFallsThroughToStall(t *testing.T) {
 	t.Run("saved phase falls through when compensateAutomatic errors", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {

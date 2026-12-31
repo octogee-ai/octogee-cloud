@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -168,21 +167,14 @@ func TestControllerGCEVmClientWiresWithVMClaim(t *testing.T) {
 	if httpCalls != 0 {
 		t.Fatalf("VM mutation bypassed store.WithVMClaim and issued %d GCE HTTP request(s)", httpCalls)
 	}
+}
 
-	dsn := strings.TrimSpace(os.Getenv("OCTOGEE_TEST_POSTGRES_DSN"))
-	if dsn == "" {
-		return
-	}
+func TestPostgresVMClaimRefusesASecondWriter(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
 	ctx := t.Context()
-	db, err := openStoreFromEnv(ctx, map[string]string{
-		"PLATFORM_STATE_POSTGRES_DSN": dsn,
-		"PLATFORM_STATE_SCHEMA":       "platform",
-	}, "test-vm-claim")
-	if err != nil {
-		t.Fatalf("openStoreFromEnv: %v", err)
-	}
-	defer db.Close()
 
+	httpCalls := 0
 	pgClient := newControllerGCEVmClient("proj-fixture", db)
 	pgClient.HTTP = compute.NewComputeHTTPClient("proj-fixture", compute.StaticTokenProvider{Token: "tok"}, registryTransport(func(*http.Request) (*http.Response, error) {
 		httpCalls++
@@ -199,8 +191,12 @@ func TestControllerGCEVmClientWiresWithVMClaim(t *testing.T) {
 			return nil
 		})
 	}()
-	<-locked
-	err = pgClient.Start(ctx, "us-central1-a", "vm-serial-1")
+	select {
+	case <-locked:
+	case holdErr := <-holderDone:
+		t.Fatalf("claim holder ended before it held the claim: %v", holdErr)
+	}
+	err := pgClient.Start(ctx, "us-central1-a", "vm-serial-1")
 	close(release)
 	if holdErr := <-holderDone; holdErr != nil {
 		t.Fatalf("claim holder failed: %v", holdErr)
