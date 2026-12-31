@@ -88,27 +88,34 @@ func (p *missingSharedPort) unmoved() {
 
 func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *testing.T) {
 	for _, tc := range []struct {
-		name, code string
-		body       placementRow
-		setup      func(*missingSharedPort)
+		name, code, reasonCode string
+		body                   placementRow
+		setup                  func(*missingSharedPort)
 	}{
-		{"source still has pods", "precondition-failed", nil, func(p *missingSharedPort) {
+		{"source still has pods", "precondition-failed", "source-not-proven-unavailable", nil, func(p *missingSharedPort) {
 			p.observed = kube.GatewayPodDiagnostics{Status: kube.PodStatusNotReady, TotalPods: 1}
 		}},
-		{"source observed ready", "precondition-failed", nil, func(p *missingSharedPort) {
+		{"source observed ready", "precondition-failed", "source-not-proven-unavailable", nil, func(p *missingSharedPort) {
 			p.observed = kube.GatewayPodDiagnostics{Status: kube.PodStatusReady, TotalPods: 1, ReadyPods: 1}
 		}},
-		{"source observation unknown", "observation-unknown", nil, func(p *missingSharedPort) {
+		{"source observation unknown", "observation-unknown", "", nil, func(p *missingSharedPort) {
 			p.observed = kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}
 		}},
-		{"kubernetes read fails", "observation-unknown", nil, func(p *missingSharedPort) { p.observeErr = errors.New("kubernetes unavailable") }},
-		{"source heartbeat still fresh", "precondition-failed", nil, func(p *missingSharedPort) {
+		{"kubernetes read fails", "observation-unknown", "", nil, func(p *missingSharedPort) { p.observeErr = errors.New("kubernetes unavailable") }},
+		{"source heartbeat still fresh", "precondition-failed", "source-not-proven-unavailable", nil, func(p *missingSharedPort) {
 			p.check(p.db.FleetRegistry.Patch(p.t.Context(), "shared-src", placementRow{"heartbeat": placementRow{"status": "ready", "lastHeartbeatAt": missingSharedNow - 1000, "mountedCustomers": []any{"bob"}}}, nil))
 		}},
-		{"source changed within the caller's grace", "precondition-failed", placementRow{"sourceUnchangedForAtLeastMs": missingSharedNow}, func(*missingSharedPort) {}},
-		{"source epoch moved", "precondition-failed", placementRow{"expectedSourceEpoch": 2}, func(*missingSharedPort) {}},
-		{"target outside the shared pool", "precondition-failed", placementRow{"toGatewayId": "builder-bob"}, func(p *missingSharedPort) {
+		{"source changed within the caller's grace", "precondition-failed", "source-not-proven-unavailable", placementRow{"sourceUnchangedForAtLeastMs": missingSharedNow}, func(*missingSharedPort) {}},
+		{"source epoch moved", "precondition-failed", "source-not-proven-unavailable", placementRow{"expectedSourceEpoch": 2}, func(*missingSharedPort) {}},
+		{"target outside the shared pool", "precondition-failed", "target-not-shared", placementRow{"toGatewayId": "builder-bob"}, func(p *missingSharedPort) {
 			p.isolated("builder-bob", "u2", "bob", nil)
+		}},
+		{"target holds more users than the caller saw", "precondition-failed", "gateway-load-changed", placementRow{"expectedTargetUsersAtMost": 0}, func(p *missingSharedPort) {
+			p.user("uid-carol", "carol", "shared-dst", nil)
+		}},
+		{"a user arriving counts against the caller's view", "precondition-failed", "gateway-load-changed", placementRow{"expectedTargetUsersAtMost": 0}, func(p *missingSharedPort) {
+			p.user("uid-carol", "carol", "", nil)
+			p.operation("arriving", placementRow{"kind": "migrate-user", "status": "pending", "inputUid": "uid-carol", "createdAt": 1, "input": placementRow{"uid": "uid-carol", "fromGatewayId": "shared-x", "toGatewayId": "shared-dst"}})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,7 +123,7 @@ func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *test
 			tc.setup(p)
 			for _, query := range []string{"?dryRun=true", ""} {
 				status, body := p.recover(query, missingSharedBody(tc.body))
-				if status != 409 || body["code"] != tc.code {
+				if status != 409 || body["code"] != tc.code || asString(body["reasonCode"]) != tc.reasonCode {
 					t.Fatalf("%q: %d %v", query, status, body)
 				}
 			}

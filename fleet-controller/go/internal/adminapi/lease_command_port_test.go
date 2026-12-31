@@ -180,7 +180,7 @@ func TestPostgresLeaseFailTakesOnlyAnUnfinishedActivation(t *testing.T) {
 		p := newLeaseCommandPort(t, true, nil)
 		activation(p, false)
 		for _, query := range []string{"?dryRun=true", ""} {
-			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" {
+			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "source-recovery-pending" {
 				t.Fatalf("%q: %d %v", query, status, body)
 			}
 		}
