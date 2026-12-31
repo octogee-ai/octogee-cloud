@@ -20,6 +20,12 @@ commit ID and hidden marker for that exact SHA. Issue comments and approvals
 do not count. GitHub checks are shared by identical commits. Each ready PR
 by the operator at that SHA needs a receipt.
 
+After a merge to main, the verifier preserves a successful check only when
+every PR listed in the check merged at that exact head and still has its
+original review. A closed PR cannot create a success. Closing without
+merging or reusing the commit in a new PR can retire the shared check.
+Checks issued before PR numbers were recorded retire on closure.
+
 If the check waits, run `cuttlecouncil result octogee-cloud NUMBER` on the
 supervisor host and compare `head` with GitHub. Allow delivery to finish for
 `pending-post`. For `inspection_required`, inspect the flagged paths locally.

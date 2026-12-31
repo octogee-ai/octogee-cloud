@@ -69,6 +69,7 @@ def reconcile(api, title=None):
     # Event titles select work, never supply proof. Periodic/manual runs also
     # replay recent events so missed departures can retire orphaned checks.
     groups = {}
+    drafts = set()
     history_error = None
     if title is None:
         try:
@@ -101,8 +102,13 @@ def reconcile(api, title=None):
         for page in api("pulls?base=main&state=open&per_page=100"):
             for pr in page:
                 sha = pr["head"]["sha"]
-                if not pr.get("draft") and (title is None or sha in groups):
-                    groups.setdefault(sha, []).append(pr)
+                if title is not None and sha not in groups:
+                    continue
+                groups.setdefault(sha, [])
+                if pr.get("draft"):
+                    drafts.add(sha)
+                else:
+                    groups[sha].append(pr)
     except API_ERRORS:
         for sha in groups:
             try:
@@ -116,7 +122,7 @@ def reconcile(api, title=None):
     failures = []
     for sha, prs in sorted(groups.items(), key=lambda item: not item[1]):
         try:
-            update_check(api, sha, prs)
+            update_check(api, sha, prs, sha in drafts)
         except API_ERRORS as exc:
             print(f"Could not reconcile {sha}: {type(exc).__name__}")
             failures.append(sha)
@@ -126,7 +132,66 @@ def reconcile(api, title=None):
         raise RuntimeError("Receipt checks failed for " + ", ".join(failures))
 
 
-def update_check(api, sha, prs):
+def success_summary(prs):
+    numbers = ", ".join(f"#{n}" for n in sorted(pr["number"] for pr in prs))
+    return f"Review complete for {numbers}. Check findings, CI and approvals separately."
+
+
+def reviewed_prs(check, associated):
+    # This lookup is newer than the open-PR scan. A new main PR may
+    # already be reusing this SHA and must be reconciled in its own right.
+    if any(
+        pr["state"] == "open" and pr["base"]["ref"] == "main"
+        for pr in associated.values()
+    ):
+        return []
+    summary = check["output"]["summary"]
+    # A commit lookup can omit closed siblings. Never infer the reviewed
+    # PR set for a legacy check with no recorded numbers.
+    numbers = {int(n) for n in re.findall(r"#([0-9]+)", summary)}
+    prs = [pr for n, pr in associated.items() if n in numbers]
+    return prs if prs and summary == success_summary(prs) else []
+
+
+def retire(api, sha, checks, has_draft):
+    # Checks are commit-scoped. Preserve only an existing success for the
+    # particular PRs reviewed, never issue a new success from closed PRs.
+    keep = set()
+    successes = [c for c in checks if c.get("conclusion") == "success"]
+    if successes and not has_draft:
+        try:
+            associated = {
+                pr["number"]: pr
+                for page in api(f"commits/{sha}/pulls?per_page=100")
+                for pr in page
+                if pr["head"]["sha"] == sha
+            }
+            verified = {}
+            for check in successes:
+                prs = reviewed_prs(check, associated)
+                for pr in prs:
+                    number = pr["number"]
+                    if number not in verified:
+                        verified[number] = (
+                            pr["state"] == "closed"
+                            and pr.get("merged_at")
+                            and pr["base"]["ref"] == "main"
+                            and received(api, pr)
+                        )
+                if prs and all(verified[pr["number"]] for pr in prs):
+                    keep.add(check["id"])
+        except API_ERRORS:
+            invalidate(api, checks, "Unable to verify merged pull requests.")
+            raise
+    invalidate(
+        api,
+        [c for c in checks if c["id"] not in keep],
+        "Archived because this commit has no ready PR on main.",
+        "cancelled",
+    )
+
+
+def update_check(api, sha, prs, has_draft):
     # GitHub checks belong to commits. An outsider copying a reviewed head
     # cannot issue a receipt or veto the operator's review of that commit.
     # Policy: the local service only publishes reviews on its operator's own
@@ -144,12 +209,7 @@ def update_check(api, sha, prs):
             return
         raise
     if not prs:
-        invalidate(
-            api,
-            checks,
-            "Archived because this commit has no ready PR on main.",
-            "cancelled",
-        )
+        retire(api, sha, checks, has_draft)
         return
     try:
         missing = [
@@ -164,7 +224,7 @@ def update_check(api, sha, prs):
         raise
     result = {"status": "completed", "conclusion": "success"}
     title = "Receipt verified for this commit"
-    summary = "Review complete. Check findings, CI and approvals separately."
+    summary = success_summary(owned)
     if missing:
         title = "Waiting for CuttleCouncil on this commit"
         summary = (
