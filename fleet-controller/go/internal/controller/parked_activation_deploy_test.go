@@ -936,6 +936,11 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 			"missing resume receipt": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
 				delete(s.Operation.StallPark, "resumeAuditId")
 			},
+			"running before resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				start := number(s.Operation.StallPark["resumedAt"]) - 1
+				s.Operation.Status = "running"
+				s.Operation.FirstStartedAt, s.Operation.StartedAt, s.Request.ClaimStartedAt = &start, &start, start
+			},
 			"earlier claim": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
 				s.Operation.FirstStartedAt = &now
 			},
@@ -1006,6 +1011,34 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 			t.Fatalf("expected first claim and cutover on upgraded target, got %s cutover=%v ack=%v: %v", moved.Status, moved.CutoverCommittedAt, moved.SchedulerHandoff["builderAcknowledgment"] != nil, tickErr)
 		}
 		assertPinned(moved)
+		// A different release with identical images must not inherit the claim.
+		next, e := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: id, ExpectedLatestRelease: 2, SourceRelease: new(2), Payload: rel.Payload, PayloadHash: rel.PayloadHash,
+			CreatedAt: now + 1, CreatedBy: "fixture", UpdatedBy: "fixture", Activate: true,
+		})
+		check(e)
+		setLive := func(n int) {
+			check(db.Gateways.PatchRoot(ctx, id, rec{"desiredRelease": n, "liveRelease": n}, nil))
+			check(db.FleetRegistry.Patch(ctx, id, rec{"release": n}, nil))
+		}
+		setLive(next)
+		now += 60_000
+		if err := d.operationTick(ctx); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+			t.Fatalf("expected refusal of release %d during recovery, got %v", next, err)
+		}
+		blocked, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		assertPinned(blocked)
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		assignment, e := db.Gateways.GetAssignment(ctx, id, uid)
+		check(e)
+		if blocked.Status != "running" || blocked.Output["identity"] != moved.Output["identity"] || blocked.CutoverCommittedAt == nil || *blocked.CutoverCommittedAt != *moved.CutoverCommittedAt ||
+			owner.Gateway.GatewayID != id || assignment == nil || assignment.State != "serving" || assignment.Epoch != epoch+1 ||
+			sends["schedules-restore"] != 1 || sends["unmount"] != 0 || sends["resume"] != 1 {
+			t.Fatalf("unexpected effects while release changed: status=%s sends=%v", blocked.Status, sends)
+		}
+		setLive(2)
 		now += 60_000
 		check(d.operationTick(ctx))
 		done, e := db.Journal.GetOperation(ctx, moveID)
@@ -1454,7 +1487,7 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel2},
 		"steps": []any{},
 	}))
-	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "isolated release differs from shared guest family") {
+	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
 		t.Fatalf("expected mismatched -oc version with different openclawSourceSha to fail closed, got %v", err)
 	}
 	if a.load().Output["reboundTargetRelease"] != nil {
