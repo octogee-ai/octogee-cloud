@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -329,5 +330,53 @@ func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 	reused.Succeeded(t).Never(t, "corepack")
 	if len(reused.Matching("emit-ddl "+filepath.Join(cache, pin.SourceSha))) != 1 {
 		t.Error("the cached checkout was not used")
+	}
+}
+
+func TestControllerJobsPartitionThePostgresSuite(t *testing.T) {
+	type matrix struct{ Include []struct{ Name, Run string } }
+	jobs := nodetest.Decode[matrix](t, nodetest.Read(t, scripttest.Path(".github/check-packages.json")))
+	counts := map[string]int{"TestPostgres": 0, "TestPostgres_new": 0, "TestPostgres123": 0, "TestPostgresΩ": 0}
+	for letter := 'A'; letter <= 'Z'; letter++ {
+		counts["TestPostgres"+string(letter)+"Case"] = 0
+	}
+	shards := 0
+	for _, job := range jobs.Include {
+		if !strings.HasPrefix(job.Name, "go-postgres-fleet-controller") {
+			continue
+		}
+		shards++
+		args, ok := strings.CutPrefix(job.Run, "node scripts/ci/core-postgres.mjs ")
+		if !ok {
+			t.Fatalf("unexpected command %q", job.Run)
+		}
+		run := checkDatabase(t, func(d *database) { d.args = strings.Fields(args) })
+		run.Succeeded(t)
+		calls := run.Matching("go test -race", "./internal/controller")
+		if len(calls) != 1 || !calls[0].Has("-count=1") || calls[0].Getenv("OCTOGEE_TEST_RESET_HOST") != filepath.Join(run.directory, "socket") {
+			t.Fatalf("%s did not run the controller on its private database: %v", job.Name, calls)
+		}
+		include := regexp.MustCompile(calls[0].Flag("-run"))
+		if include.MatchString("TestOther") {
+			t.Errorf("%s also runs unrelated tests", job.Name)
+		}
+		selected := 0
+		for name := range counts {
+			if include.MatchString(name) {
+				counts[name]++
+				selected++
+			}
+		}
+		if selected == 0 {
+			t.Errorf("%s selected no tests", job.Name)
+		}
+	}
+	if shards != 3 {
+		t.Errorf("got %d controller jobs, want 3", shards)
+	}
+	for name, count := range counts {
+		if count != 1 {
+			t.Errorf("%s ran %d times, want one", name, count)
+		}
 	}
 }
