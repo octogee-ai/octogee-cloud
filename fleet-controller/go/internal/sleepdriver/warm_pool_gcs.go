@@ -410,7 +410,7 @@ func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
 		pollInterval = DefaultPollInterval
 	}
 	policySettleDelay := cfg.PolicySettleDelay
-	if policySettleDelay == 0 && pollInterval >= 500*time.Millisecond {
+	if policySettleDelay == 0 {
 		policySettleDelay = 2500 * time.Millisecond
 	}
 	if policySettleDelay < 0 {
@@ -1004,7 +1004,6 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	var claimedPod *kube.K8sObject
 	var claimedInfo GatewayPodInfo
 	alreadyPromoted := false
-	var policyPatchedAt time.Time
 
 	// Check if a prior interrupted Restore already reserved or claimed a ready
 	// pod for this exact (gateway-id, gateway-instance) so retries reuse it
@@ -1113,7 +1112,6 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 			if updated.Metadata.Name == "" {
 				updated = cand
 			}
-			policyPatchedAt = time.Now()
 			claimedPod = &updated
 			claimedInfo = extractPodInfo(updated)
 			if claimedInfo.PodIP == "" {
@@ -1126,6 +1124,10 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		}
 	}
 
+	// A retry may have found a pod reserved just before the previous controller
+	// stopped. Allow the same policy propagation window for both paths, with
+	// pre-bind and secret reads counting towards the delay.
+	policyReadyAt := time.Now().Add(d.policySettleDelay)
 	slotID := slotIDFromPod(*claimedPod)
 	var slotSAUID, slotSecUID string
 	if slotID != "" {
@@ -1223,18 +1225,10 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	edgeOrigin := edgeOriginForPodIP(claimedInfo.PodIP, d.edgePort)
 	supOrigin := "http://" + net.JoinHostPort(claimedInfo.PodIP, strconv.Itoa(d.supervisorPort))
 
-	// Allow GKE Datapath v2 / Cilium eBPF NetworkPolicy identity update for
-	// app=octogee-gateway to propagate before the pod dials octogee-api/Postgres.
-	if d.policySettleDelay > 0 && !policyPatchedAt.IsZero() {
-		if remaining := d.policySettleDelay - time.Since(policyPatchedAt); remaining > 0 {
-			timer := time.NewTimer(remaining)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				rollbackClaim(true)
-				return WakeResult{}, ctx.Err()
-			case <-timer.C:
-			}
+	if remaining := time.Until(policyReadyAt); remaining > 0 {
+		if err := sleepContext(ctx, remaining); err != nil {
+			rollbackClaim(true)
+			return WakeResult{}, err
 		}
 	}
 
