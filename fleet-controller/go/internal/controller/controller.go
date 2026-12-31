@@ -1437,7 +1437,7 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	if err := store.Transaction(ctx, platformstate.TransactionOptions{Label: "warm-pool.pre-bind"}, func(tx *platformstate.Store) error {
+	return store.Transaction(ctx, platformstate.TransactionOptions{Label: "warm-pool.pre-bind"}, func(tx *platformstate.Store) error {
 		root, err := tx.Gateways.GetRoot(ctx, info.GatewayID)
 		if err != nil {
 			return err
@@ -1447,6 +1447,11 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 		}
 		if root.DesiredStatus == "retired" || root.RetirementClaim != nil {
 			return fmt.Errorf("gateway %s is retiring and cannot bind warm slot %s", info.GatewayID, info.SlotID)
+		}
+		if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
+			if err := tx.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), root.Revision); err != nil {
+				return err
+			}
 		}
 		nextWriter := map[string]any{}
 		if root.EphemeralWriter != nil {
@@ -1464,25 +1469,7 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 			patch["serviceAccountName"] = strings.TrimSpace(info.ServiceAccountName)
 		}
 		return tx.Gateways.PatchRoot(ctx, info.GatewayID, patch, &platformstate.GatewayRootFence{Revision: root.Revision})
-	}); err != nil {
-		return err
-	}
-	if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
-		updated, err := store.Gateways.GetRoot(ctx, info.GatewayID)
-		if err != nil {
-			return err
-		}
-		if updated == nil {
-			return &platformstate.MissingRecordError{Record: platformstate.RecordKey{Aggregate: "gateway", Key: info.GatewayID}}
-		}
-		if updated.DesiredStatus == "retired" || updated.RetirementClaim != nil {
-			return fmt.Errorf("gateway %s is retiring and cannot bind warm slot %s", info.GatewayID, info.SlotID)
-		}
-		if err := store.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), updated.Revision); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, gatewayID string) error {
