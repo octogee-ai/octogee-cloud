@@ -368,20 +368,25 @@ func TestReconcileTickCancelsWithoutSemaphoreDeadlock(t *testing.T) {
 	}
 }
 
-func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
+func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	store, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
 	ctx := t.Context()
 	gwID := "alice-s-prebind1"
 	if err := store.Gateways.CreateRoot(ctx, map[string]any{
-		"gatewayId":      gwID,
-		"gatewayClass":   "isolated",
-		"desiredStatus":  "running",
-		"desiredRelease": 1,
-		"sizingTier":     "s",
-		"createdAt":      1000,
-		"createdBy":      "test",
+		"gatewayId":           gwID,
+		"gatewayClass":        "isolated",
+		"imageProfile":        "isolated",
+		"desiredStatus":       "running",
+		"latestRelease":       1,
+		"desiredRelease":      1,
+		"configSchemaVersion": 1,
+		"sizingTier":          "s",
+		"createdAt":           1000,
+		"createdBy":           "test",
+		"updatedAt":           1000,
+		"updatedBy":           "test",
 	}); err != nil {
 		t.Fatalf("CreateRoot: %v", err)
 	}
@@ -426,7 +431,7 @@ func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
 	}
 }
 
-func TestResolveCurrentWarmPoolImagesPrefersNewestLiveSharedReleasePostgres(t *testing.T) {
+func TestPostgresResolveCurrentWarmPoolImagesPrefersNewestLiveSharedRelease(t *testing.T) {
 	store, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
@@ -434,13 +439,17 @@ func TestResolveCurrentWarmPoolImagesPrefersNewestLiveSharedReleasePostgres(t *t
 	createShared := func(gwID string, createdAt int64, isoTag, edgeTag string) {
 		t.Helper()
 		if err := store.Gateways.CreateRoot(ctx, map[string]any{
-			"gatewayId":      gwID,
-			"gatewayClass":   "shared",
-			"desiredStatus":  "running",
-			"desiredRelease": 1,
-			"liveRelease":    1,
-			"createdAt":      createdAt,
-			"createdBy":      "test",
+			"gatewayId":           gwID,
+			"gatewayClass":        "shared",
+			"imageProfile":        "standard",
+			"desiredStatus":       "running",
+			"latestRelease":       0,
+			"desiredRelease":      0,
+			"configSchemaVersion": 1,
+			"createdAt":           createdAt,
+			"createdBy":           "test",
+			"updatedAt":           createdAt,
+			"updatedBy":           "test",
 		}); err != nil {
 			t.Fatalf("CreateRoot(%s): %v", gwID, err)
 		}
