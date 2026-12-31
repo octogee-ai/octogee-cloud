@@ -251,9 +251,9 @@ func (l *PostgresUsageLedger) EnsureSchema(ctx context.Context) error {
 			request_count bigint NOT NULL DEFAULT 0 CHECK (request_count >= 0),
 			total_tokens bigint NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
 			updated_at bigint NOT NULL,
-			expires_at bigint NOT NULL,
-			reset_floor_usd double precision NOT NULL DEFAULT 0
+			expires_at bigint NOT NULL
 		)`, l.tables.fundedBudgets),
+		fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS reset_floor_usd double precision NOT NULL DEFAULT 0 CHECK (reset_floor_usd >= 0)", l.tables.fundedBudgets),
 		fmt.Sprintf("CREATE INDEX IF NOT EXISTS model_broker_funded_budgets_owner_idx ON %s (owner_uid)", l.tables.fundedBudgets),
 	}
 	for _, stmt := range stmts {

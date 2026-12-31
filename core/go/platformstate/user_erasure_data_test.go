@@ -449,6 +449,11 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		erasedInOrder[rec.table] = idx
 	}
 
+	// A reset holds the owner grant until its receipt commits.
+	if erasedInOrder["model_broker_owner_grants"] >= erasedInOrder["model_broker_allowance_resets"] {
+		t.Fatal("erasure must wait for in-flight resets before removing receipts")
+	}
+
 	// Compute transitive ON DELETE CASCADE closure rooted at users and workspaces
 	// (only for tables that have no RESTRICT / NO ACTION incoming or outgoing blocking erasure).
 	cascaded := map[string]bool{

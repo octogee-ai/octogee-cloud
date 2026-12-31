@@ -58,8 +58,12 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 		check(err)
 		tx, err := writer.Begin(ctx)
 		check(err)
-		_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
+		// Record acquires the metering lock until its transaction commits.
+		applied, err := NewPostgresUsageLedger(tx, schema).Record(ctx, ev)
 		check(err)
+		if !applied {
+			t.Fatal("charge not applied")
+		}
 		pid := int32(reader.PgConn().PID())
 		var clock atomic.Int64
 		clock.Store(now - model.ModelBrokerUsageWindowMs)
@@ -73,7 +77,7 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 			done <- e
 		}()
 		defer func() { cancel(); <-finished }()
-		// Confirm the waiter before creating the first charge of the new window.
+		// Observe the actual advisory wait before committing the first charge.
 		for {
 			select {
 			case e := <-done:
@@ -81,17 +85,12 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 			case <-time.After(10 * time.Millisecond):
 			}
 			var blocked bool
-			check(tx.QueryRow(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))", pid).Scan(&blocked))
+			check(tx.QueryRow(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AND EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND NOT granted)", pid).Scan(&blocked))
 			if blocked {
 				break
 			}
 		}
 		clock.Store(now)
-		applied, err := NewPostgresUsageLedger(tx, schema).Record(ctx, ev)
-		check(err)
-		if !applied {
-			t.Fatal("charge not applied")
-		}
 		check(tx.Commit(ctx))
 		check(<-done)
 		if receipt.ResetAt != now {
