@@ -47,7 +47,8 @@ type SleepReaperStore interface {
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
 	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error
-	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, missing bool) error
+	CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
+	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error
 	ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimOwnedCleanup(ctx context.Context, gatewayID string, expectedEpoch int64, expectedOwner, cleanupOwner string, nowMs, deadlineMs int64) (int64, error)
@@ -205,8 +206,12 @@ func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayI
 	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, stop)
 }
 
-func (s *PlatformSleepReaperStore) RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, missing bool) error {
-	return s.Store.SleepState.RecoverWarmPreparation(ctx, row, nowMs, deadlineMs, missing)
+func (s *PlatformSleepReaperStore) CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
+	return s.Store.CommitRecoveredWarmHome(ctx, row, ref)
+}
+
+func (s *PlatformSleepReaperStore) RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error {
+	return s.Store.RecoverWarmPreparation(ctx, row, nowMs, deadlineMs, podName, podUID)
 }
 
 func (s *PlatformSleepReaperStore) ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {

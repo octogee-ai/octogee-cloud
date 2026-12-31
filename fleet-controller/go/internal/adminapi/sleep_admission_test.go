@@ -180,8 +180,21 @@ func (warmHomeSigner) SignURL(_ context.Context, method, bucket, object string, 
 	return "https://storage.test/" + bucket + "/" + object, nil
 }
 
+type restartOnWarmRead struct {
+	loops.SleepReaperStore
+	db *platformstate.Store
+}
+
+func (s *restartOnWarmRead) GetGatewayRoot(ctx context.Context, id string) (*platformstate.GatewayRoot, error) {
+	root, err := s.SleepReaperStore.GetGatewayRoot(ctx, id)
+	if err != nil || root == nil || root.DesiredStatus != "paused" {
+		return root, err
+	}
+	return root, s.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil)
+}
+
 func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
-	for _, scenario := range []string{"already stopped", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+	for _, scenario := range []string{"already stopped", "restart during verification", "pause promoted", "restart promoted", "resume confirmation lost", "restart before lease", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
 		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
 	}
 }
@@ -197,14 +210,33 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	epoch, err := s.BeginSleepPrep(ctx, id, "dead-leader", 200, 300)
 	p.check(err)
 	ref := fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
-	live := scenario != "already stopped" && scenario != "missing archive"
-	uploaded := scenario == "exit after failed resume"
+	promoted := scenario == "pause promoted" || scenario == "restart promoted"
+	oldRef := ref
+	if promoted {
+		p.check(s.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
+		wake, err := s.BeginWake(ctx, id, "peer", 400, 500)
+		p.check(err)
+		epoch = wake + 1
+		ref = fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
+	}
+	if promoted || scenario == "restart during verification" || scenario == "restart before lease" {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+	}
+	live := scenario != "already stopped" && scenario != "missing archive" && scenario != "restart during verification"
+	uploaded := scenario == "exit after failed resume" || scenario == "restart during verification"
+	failConfirm := false
+	replays := map[int64]int{}
 	deletes := 0
 	archives := 0
 	rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		switch {
 		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
+			if failConfirm {
+				failConfirm = false
+				rec.WriteHeader(503)
+				break
+			}
 			if live {
 				_, _ = rec.WriteString(`{"items":[{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"app":"octogee-gateway","gateway-id":"builder-sleeptest","gateway-instance":"builder-sleeptest","octogee.ai/pool-state":"claimed","octogee.ai/warm-pool":"s","octogee.ai/warm-slot":"slot1"}},"status":{"phase":"Running","podIP":"10.1.0.3","conditions":[{"type":"Ready","status":"True"}]}}]}`)
 			} else {
@@ -214,7 +246,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"octogee.ai/warm-slot":"slot1"}}}`)
 		case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 			archives++
-			if scenario == "restart during upload" {
+			if scenario == "restart during upload" || scenario == "restart promoted" {
 				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
 			}
 			var body struct {
@@ -224,7 +256,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Epoch != epoch || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
 				t.Fatalf("wrong archive target: %+v err=%v", body, err)
 			}
-			if archives == 1 && scenario != "restart during upload" {
+			if archives == 1 && scenario != "restart during upload" && !promoted {
 				rec.WriteHeader(503)
 				break
 			}
@@ -232,7 +264,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			_, _ = rec.WriteString(`{"ok":true,"sizeBytes":640}`)
 		case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
 			if !uploaded {
-				t.Fatal("deleted before archive")
+				t.Error("deleted before archive")
 			}
 			live = false
 			deletes++
@@ -241,7 +273,12 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			rec.WriteHeader(404)
 		case req.Method == "GET" && strings.Contains(req.URL.Path, "/deployments/"):
 			rec.WriteHeader(404)
+		case promoted && req.Method == "HEAD" && req.URL.String() == strings.Replace(oldRef, "gs://", "https://storage.test/", 1):
+			rec.Header().Set("Content-Length", "500")
 		case req.Method == "HEAD" && req.URL.String() == strings.Replace(ref, "gs://", "https://storage.test/", 1):
+			if scenario == "restart during verification" {
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+			}
 			if !uploaded {
 				rec.WriteHeader(404)
 			} else {
@@ -266,13 +303,20 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	}
 	fail := true
 	sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, _ string, target sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if scenario == "resume confirmation lost" {
+			if replays[req.Epoch] == 0 {
+				replays[req.Epoch]++
+				failConfirm = true
+			}
+			return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
+		}
 		if fail {
 			return sleepdriver.PostWakeResponse{}, errors.New("transient post-wake failure")
 		}
 		return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
 	}}
 	sup.prepareSleepFn = func(_ context.Context, target sleepdriver.GatewaySleepTarget, req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
-		if req.Epoch <= epoch || target.SleepEpoch != req.Epoch || target.PreviousOrigin != "http://10.1.0.3:3001" || target.PodUID != "uid-1" {
+		if ((!promoted && req.Epoch <= epoch) || (promoted && req.Epoch != epoch)) || target.SleepEpoch != req.Epoch || target.PreviousOrigin != "http://10.1.0.3:3001" || target.PodUID != "uid-1" {
 			t.Fatalf("invalid preparation retry: %+v", target)
 		}
 		if scenario == "restart during prepare" {
@@ -281,12 +325,59 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: req.Epoch}, nil
 	}
 	newReaper := func() *loops.SleepReaper {
-		return loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: client, Namespace: "test", Supervisor: sup, Now: func() time.Time { return now }})
+		var store loops.SleepReaperStore = &loops.PlatformSleepReaperStore{Store: p.db}
+		if scenario == "restart before lease" {
+			store = &restartOnWarmRead{SleepReaperStore: store, db: p.db}
+		}
+		return loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: store, KubeClient: client, Namespace: "test", Supervisor: sup, Now: func() time.Time { return now }})
 	}
 	_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
 	p.check(err)
 	row, err := s.Get(ctx, id)
 	p.check(err)
+	switch scenario {
+	case "restart before lease":
+		if row.SleepEpoch != epoch || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt != 300 || sup.prepareSleepCalls.Load() != 0 {
+			t.Fatalf("extended lease after restart: %+v", row)
+		}
+		return
+	case "restart during verification":
+		if row.SleepState != platformstate.SleepStateSleeping || row.NextScheduledWakeAt == nil || *row.NextScheduledWakeAt > now.UnixMilli() {
+			t.Fatalf("missed restart during verification: %+v", row)
+		}
+		return
+	case "restart promoted":
+		if deletes != 0 || !live || archives != 1 {
+			t.Fatalf("promoted restart: deletes=%d archives=%d", deletes, archives)
+		}
+		return
+	case "pause promoted":
+		if deletes != 1 || archives != 1 || live {
+			t.Fatalf("promoted home lost: deletes=%d archives=%d", deletes, archives)
+		}
+		now = now.Add(2 * time.Minute)
+		_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.NextScheduledWakeAt != nil {
+			t.Fatalf("did not persist fresh promoted home: %+v", row)
+		}
+		return
+	case "resume confirmation lost":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch || sup.postWakeCalls.Load() != 1 {
+			t.Fatalf("unexpected first resume: %+v", row)
+		}
+		now = now.Add(2 * time.Minute)
+		_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateAwake || sup.postWakeCalls.Load() != 2 || replays[epoch] != 1 || len(replays) != 1 {
+			t.Fatalf("resume replay: %v row=%+v", replays, row)
+		}
+		return
+	}
 	if live && sup.postWakeCalls.Load() != 1 {
 		t.Fatalf("expected one failed resume, row=%+v", row)
 	}
@@ -366,19 +457,20 @@ func TestPostgresWarmPreparationLease(t *testing.T) {
 	p.check(err)
 	epoch, err := s.BeginSleepPrep(ctx, id, "peer", 200, 300)
 	p.check(err)
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "ephemeralWriter": map[string]any{"podName": "pod", "podUid": "uid"}}, nil))
 	old, err := s.Get(ctx, id)
 	p.check(err)
 	var fence *platformstate.FenceMismatchError
-	if err := s.RecoverWarmPreparation(ctx, *old, 299, 400, false); !errors.As(err, &fence) {
+	if err := p.db.RecoverWarmPreparation(ctx, *old, 299, 400, "pod", "uid"); !errors.As(err, &fence) {
 		t.Fatalf("claimed unexpired preparation: %v", err)
 	}
-	p.check(s.RecoverWarmPreparation(ctx, *old, 301, 400, true))
-	if err := s.RecoverWarmPreparation(ctx, *old, 401, 500, false); !errors.As(err, &fence) {
+	p.check(p.db.RecoverWarmPreparation(ctx, *old, 301, 400, "", ""))
+	if err := p.db.RecoverWarmPreparation(ctx, *old, 401, 500, "pod", "uid"); !errors.As(err, &fence) {
 		t.Fatalf("claimed stale deadline: %v", err)
 	}
 	live, err := s.Get(ctx, id)
 	p.check(err)
-	p.check(s.RecoverWarmPreparation(ctx, *live, 401, 500, false))
+	p.check(p.db.RecoverWarmPreparation(ctx, *live, 401, 500, "pod", "uid"))
 	if err := s.CommitSleeping(ctx, id, epoch, "obsolete", "", 1, nil, nil, 402); !errors.As(err, &fence) {
 		t.Fatalf("old leader committed: %v", err)
 	}

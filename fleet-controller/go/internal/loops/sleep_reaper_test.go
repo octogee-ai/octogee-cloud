@@ -191,7 +191,11 @@ func (s *fakeReaperStore) GuardWarmFreeze(context.Context, string, int64, string
 	return errors.New("unexpected paused warm freeze")
 }
 
-func (s *fakeReaperStore) RecoverWarmPreparation(context.Context, platformstate.GatewaySleepState, int64, int64, bool) error {
+func (s *fakeReaperStore) CommitRecoveredWarmHome(context.Context, platformstate.GatewaySleepState, string) error {
+	return errors.New("unexpected warm home commit")
+}
+
+func (s *fakeReaperStore) RecoverWarmPreparation(context.Context, platformstate.GatewaySleepState, int64, int64, string, string) error {
 	return errors.New("unexpected warm preparation recovery")
 }
 

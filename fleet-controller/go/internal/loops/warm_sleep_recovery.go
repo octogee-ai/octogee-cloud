@@ -68,19 +68,11 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			// error and move this row out of the hot expired-transition queue.
 			reported := row.LastSleepError != nil && strings.HasPrefix(*row.LastSleepError, "warm home missing")
 			if row.TransitionDeadlineAt != nil && (reported || now-*row.TransitionDeadlineAt >= driver.WarmHomeUploadWindow().Milliseconds()) {
-				return r.store.RecoverWarmPreparation(rowCtx, row, now, now+r.prepLeaseMs, true)
+				return r.store.RecoverWarmPreparation(rowCtx, row, now, now+r.prepLeaseMs, "", "")
 			}
 			return nil
 		}
-		release := int64(root.DesiredRelease)
-		if root.LiveRelease != nil {
-			release = int64(*root.LiveRelease)
-		}
-		var due *int64
-		if root.DesiredStatus == "running" && root.RetirementClaim == nil {
-			due = new(int64(1))
-		}
-		if err := r.store.CommitSleeping(rowCtx, id, row.SleepEpoch, ref, "", release, due, row.LastSeenPosts, now); err != nil {
+		if err := r.store.CommitRecoveredWarmHome(rowCtx, row, ref); err != nil {
 			return err
 		}
 		res.ReapedPrep++
@@ -97,15 +89,17 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			root.EphemeralWriter["podName"] != st.ActivePod.Name {
 			return nil
 		}
+		// Even a waking writer may already have replayed or changed its
+		// home. A pause always requires a new archive of the live writer.
+		if !running {
+			if root.DesiredStatus != "paused" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || st.ActivePod.Origin == "" || r.supervisor == nil {
+				return nil
+			}
+			return r.refreezePausedWarmPod(rowCtx, row, *st.ActivePod, now)
+		}
 		if preparing {
 			if r.supervisor == nil {
 				return nil
-			}
-			if !running {
-				if root.DesiredStatus != "paused" || root.RetirementClaim != nil || st.ActivePod.Origin == "" {
-					return nil
-				}
-				return r.refreezePausedWarmPod(rowCtx, row, *st.ActivePod, now)
 			}
 			if !readyForWake(st) {
 				return nil
@@ -117,7 +111,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			res.ReapedPrep++
 			return nil
 		}
-		if running && !readyForWake(st) {
+		if !readyForWake(st) {
 			// Give a promoted slot one additional lease to finish starting.
 			// The Pod resourceVersion prevents deletion if it turned Ready.
 			if !hasHome || st.DeploymentExists || st.ActivePod.ResourceVersion == "" ||
@@ -134,7 +128,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		r.warn("cannot roll back warm wake without an archive", id, nil)
 		return nil
 	}
-	if !st.IsFullyStopped() && (!running || discardUnready) {
+	if discardUnready {
 		verifier, ok := r.driver.(interface {
 			HasWarmHome(context.Context, string, string) (bool, error)
 		})
@@ -170,13 +164,13 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		res.ReapedWake++
 		return nil
 	}
-	if !running || discardUnready {
+	if discardUnready {
 		// Recheck intent and writer under the claimed lease. Only a later
 		// inspection proving the Pod has exited may return to sleeping.
 		live, err := r.store.GetGatewayRoot(rowCtx, id)
 		if err != nil || live == nil || st.DeploymentExists || live.EphemeralWriter["podUid"] != st.ActivePod.UID ||
 			live.EphemeralWriter["podName"] != st.ActivePod.Name ||
-			(!discardUnready && live.DesiredStatus == "running" && live.RetirementClaim == nil) {
+			live.DesiredStatus != "running" || live.RetirementClaim != nil || live.RuntimeRestartFence != nil {
 			return err
 		}
 		return r.deleteWarmSlot(rowCtx, st.ActivePod.Name, st.ActivePod.UID, st.ActivePod.ResourceVersion)
@@ -198,15 +192,10 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 // fresh lease before retrying Freeze. PostWake may already have reached
 // the supervisor, which rejects another PrepareSleep at the same epoch.
 func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo, now int64) error {
-	if err := r.store.RecoverWarmPreparation(ctx, row, now, now+r.prepLeaseMs, false); err != nil {
+	if err := r.store.RecoverWarmPreparation(ctx, row, now, now+r.prepLeaseMs, pod.Name, pod.UID); err != nil {
 		return err
 	}
 	id := row.GatewayID
-	root, err := r.store.GetGatewayRoot(ctx, id)
-	if err != nil || root == nil || root.DesiredStatus != "paused" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-		root.EphemeralWriter["podName"] != pod.Name || root.EphemeralWriter["podUid"] != pod.UID {
-		return err
-	}
 	target := sleepdriver.GatewaySleepTarget{GatewayID: id, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, PreviousOrigin: pod.Origin, SleepEpoch: row.SleepEpoch + 1, LastSeenPosts: row.LastSeenPosts}
 	prep, err := r.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{GatewayID: id, Epoch: target.SleepEpoch, IdleSinceMs: row.LastActivityAt, Force: true})
 	if err != nil || !prep.Ready || prep.Epoch != target.SleepEpoch {

@@ -270,7 +270,7 @@ func sleepStateKey(gatewayID string) RecordKey {
 // and pod replacement. A supervisor call cannot be retried by the transaction.
 // Leave the sleep row writable for incoming posts during the bounded RPC.
 func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
-	return s.withPreparationFence(ctx, gatewayID, epoch, func(tx *Store, root *GatewayRoot, state *GatewaySleepState, through int64) error {
+	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(tx *Store, root *GatewayRoot, state *GatewaySleepState, through int64) error {
 		// through caps cron catch-up only. Mattermost reconnects first,
 		// then scans from ReplayFrom with no upper cutoff. A successful
 		// resume covers posts made during this call, including ones that
@@ -286,14 +286,18 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 	})
 }
 
+func pausedWarmWriter(root *GatewayRoot, name, uid string) bool {
+	return root.DesiredStatus == "paused" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil &&
+		name != "" && uid != "" && root.EphemeralWriter["podName"] == name && root.EphemeralWriter["podUid"] == uid
+}
+
 // GuardWarmFreeze serializes a paused slot's retirement with resume, owner
 // changes and lease takeover. No database locks are held while uploading.
 func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s.withPreparationFence(ctx, gatewayID, epoch, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
-		if root.DesiredStatus != "paused" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-			root.EphemeralWriter["podName"] != podName || root.EphemeralWriter["podUid"] != podUID ||
+	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
+		if !pausedWarmWriter(root, podName, podUID) ||
 			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now {
 			return errors.New("paused warm preparation or writer changed")
 		}
@@ -304,7 +308,7 @@ func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int
 	})
 }
 
-func (s *Store) withPreparationFence(ctx context.Context, gatewayID string, epoch int64, apply func(*Store, *GatewayRoot, *GatewaySleepState, int64) error) error {
+func (s *Store) withPreparationFence(ctx context.Context, gatewayID string, epoch int64, expectedState string, apply func(*Store, *GatewayRoot, *GatewaySleepState, int64) error) error {
 	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
 		// A webhook insert takes KEY SHARE on the gateway. Only serialize
 		// changes to the root itself. The final epoch CAS fences the sleep row.
@@ -330,8 +334,8 @@ func (s *Store) withPreparationFence(ctx context.Context, gatewayID string, epoc
 		if err != nil {
 			return err
 		}
-		if state == nil || state.SleepEpoch != epoch || state.SleepState != SleepStateSleepingPrep {
-			return fmt.Errorf("preparation changed before recovery")
+		if state == nil || state.SleepEpoch != epoch || state.SleepState != expectedState {
+			return &FenceMismatchError{Record: sleepStateKey(gatewayID), Fence: "sleepTransition", Expected: fmt.Sprintf("%s/%d", expectedState, epoch), Actual: "changed"}
 		}
 		through, err := tx.SleepState.DatabaseTime(ctx)
 		if err != nil {
@@ -586,6 +590,11 @@ const warmPreparationOwner = "reaper:warm-prep:"
 // requires a newer epoch after PostWake, but a late upload or a crashed
 // refreeze must remain discoverable at the original object name.
 func (s GatewaySleepState) WarmArchiveEpoch() int64 {
+	// A promoted writer may have already resumed. Keep its pre-wake
+	// snapshot separate from the new home while freezing it again.
+	if s.SleepState == SleepStateWaking {
+		return s.SleepEpoch + 1
+	}
 	if s.TransitionOwner != nil {
 		if raw, ok := strings.CutPrefix(*s.TransitionOwner, warmPreparationOwner); ok {
 			if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 && epoch <= s.SleepEpoch {
@@ -599,9 +608,10 @@ func (s GatewaySleepState) WarmArchiveEpoch() int64 {
 // RecoverWarmPreparation either claims a fresh supervisor epoch for a live
 // writer or records a missing archive and backs off before checking again.
 // Neither case may expose an empty home as awake or ready to restore.
-func (r *SleepStateRepo) RecoverWarmPreparation(ctx context.Context, row GatewaySleepState, nowMs, deadlineMs int64, missing bool) error {
+func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error {
+	missing := podName == "" && podUID == ""
 	key := sleepStateKey(row.GatewayID)
-	if row.TransitionDeadlineAt == nil || deadlineMs <= nowMs || row.SleepEpoch < 1 || row.GatewayID == "" {
+	if (row.SleepState != SleepStateSleepingPrep && (missing || row.SleepState != SleepStateWaking)) || row.TransitionDeadlineAt == nil || deadlineMs <= nowMs || row.SleepEpoch < 1 || row.GatewayID == "" {
 		return &MalformedRecordError{Record: key, Detail: "invalid warm preparation lease"}
 	}
 	archiveEpoch := row.WarmArchiveEpoch()
@@ -612,22 +622,46 @@ func (r *SleepStateRepo) RecoverWarmPreparation(ctx context.Context, row Gateway
 		next = row.SleepEpoch
 		reason = fmt.Sprintf("warm home missing after pod exit: restore homes/%s/sleep-e%d.tar.zst to resume recovery", row.GatewayID, archiveEpoch)
 	}
-	return r.session.Atomically(ctx, "sleepState.recoverWarmPreparation", func(fenced Session) error {
+	return s.withPreparationFence(ctx, row.GatewayID, row.SleepEpoch, row.SleepState, func(tx *Store, root *GatewayRoot, live *GatewaySleepState, _ int64) error {
+		if !missing && !pausedWarmWriter(root, podName, podUID) {
+			return &FenceMismatchError{Record: key, Fence: "pausedWriter", Expected: podUID, Actual: "changed"}
+		}
+		fenced := tx.SleepState.session
 		tag, err := fenced.Exec(ctx, "sleepState.recoverWarmPreparation", key,
 			`UPDATE $schema.gateway_sleep_state
-             SET sleep_epoch=$3, transition_owner=$4, transition_started_at=$5,
-                 transition_deadline_at=$6, last_sleep_error=$7
-             WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state='sleeping_prep'
-               AND sleep_driver='warm-pool-gcs' AND transition_deadline_at=$8
-               AND transition_deadline_at <= $5
-             RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt)
+			 SET sleep_state='sleeping_prep', sleep_epoch=$3, transition_owner=$4,
+			     transition_started_at=$5, transition_deadline_at=$6, last_sleep_error=$7
+			 WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state=$9
+			   AND sleep_driver='warm-pool-gcs' AND transition_deadline_at=$8
+			   AND transition_deadline_at <= $5
+			 RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt, row.SleepState)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return failSleepStateFence(ctx, fenced, key, SleepStateSleepingPrep, &row.SleepEpoch)
+			return failSleepStateFence(ctx, fenced, key, row.SleepState, &row.SleepEpoch)
 		}
 		return nil
+	})
+}
+
+// CommitRecoveredWarmHome samples intent after storage verification.
+// Hold the same gateway lock through scheduling so a restart cannot be
+// lost between reading the gateway and publishing the recovered home.
+func (s *Store) CommitRecoveredWarmHome(ctx context.Context, row GatewaySleepState, ref string) error {
+	return s.withPreparationFence(ctx, row.GatewayID, row.SleepEpoch, SleepStateSleepingPrep, func(tx *Store, root *GatewayRoot, live *GatewaySleepState, now int64) error {
+		if live.SleepDriver != SleepDriverWarmPoolGCS || live.WarmArchiveEpoch() != row.WarmArchiveEpoch() || strings.TrimSpace(ref) == "" {
+			return errors.New("invalid recovered warm home")
+		}
+		release := int64(root.DesiredRelease)
+		if root.LiveRelease != nil {
+			release = int64(*root.LiveRelease)
+		}
+		var due *int64
+		if root.DesiredStatus == "running" && root.RetirementClaim == nil {
+			due = new(int64(1))
+		}
+		return tx.SleepState.CommitSleeping(ctx, row.GatewayID, row.SleepEpoch, ref, "", release, due, live.LastSeenPosts, now)
 	})
 }
 
