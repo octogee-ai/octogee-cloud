@@ -6,6 +6,9 @@ from receipt import reconcile
 HEAD = "a1b2" * 10
 OLD = "d4e5" * 10
 PR = {"number": 7, "user": {"id": 779559}, "head": {"sha": HEAD}}
+MERGED = dict(
+    PR, state="closed", base={"ref": "main"}, merged_at="2026-12-01T12:00:00Z"
+)
 REVIEW = {
     "user": {"id": 779559},
     "author_association": "MEMBER",
@@ -19,11 +22,17 @@ class GitHub:
     def __init__(self):
         self.pulls = [PR]
         self.reviews = {7: []}
+        self.associated = []
+        self.events = []
         self.checks = []
         self.writes = []
 
     def __call__(self, path, method="GET", data=None):
         if method == "GET":
+            if path.startswith(f"commits/{HEAD}/pulls?"):
+                return self.associated
+            if path.startswith("actions/workflows/cuttlecouncil-events.yml/runs?"):
+                return [{"workflow_runs": self.events}]
             if path.startswith("actions/workflows/"):
                 return [{"workflow_runs": []}]
             if path.startswith("pulls?"):
@@ -169,6 +178,211 @@ class Receipts(unittest.TestCase):
         api.reviews[7] = [[REVIEW]]
         reconcile(api)
         self.assertEqual(api.checks[0]["conclusion"], "success")
+
+    def test_merge_preserves_success_on_close_and_sweep_but_reuse_needs_review(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[dict(MERGED, head={"sha": OLD})], [MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        api.events = [{"display_title": f"Recheck {HEAD} {HEAD}"}]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+        self.assertEqual(len(api.writes), 1)
+
+        api.pulls = [dict(PR, number=8)]
+        api.reviews[8] = [[]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "failure")
+        api.reviews[8] = [[REVIEW]]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+        # Closing #8 without merging must not fall back to #7's merge.
+        api.pulls = []
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_event_replay_revokes_a_merged_receipt_after_dismissal(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "success")
+
+        api.reviews[7] = [[dict(REVIEW, state="DISMISSED")]]
+        api.events = [{"display_title": "Recheck " + HEAD}]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_unbound_legacy_success_cannot_prove_a_missing_sibling_merged(self):
+        api = GitHub()
+        api.pulls.append(dict(PR, number=8))
+        api.reviews[7] = api.reviews[8] = [[REVIEW]]
+        reconcile(api)
+        api.checks[0]["output"]["summary"] = (
+            "Review complete. Check findings, CI and approvals separately."
+        )
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_sweep_retires_a_reused_draft_without_event_history(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(len(api.writes), 1)
+        api.pulls = [dict(PR, number=8, draft=True)]
+        reconcile(api)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_merge_evidence_is_specific_to_the_head_main_and_live_receipt(self):
+        for change in [
+            dict(merged_at=None), dict(base={"ref": "release"}),
+            dict(head={"sha": OLD}), dict(user={"id": 123}), dict(state="open"),
+            dict(number=8), {},
+        ]:
+            with self.subTest(change=change):
+                api = GitHub()
+                api.reviews[7] = api.reviews[8] = [[REVIEW]]
+                reconcile(api)
+                api.pulls = []
+                api.associated = [[dict(MERGED, **change)]]
+                if not change:
+                    api.reviews[7] = [[dict(REVIEW, state="DISMISSED")]]
+                reconcile(api, "Recheck " + HEAD)
+                self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_all_reviewed_siblings_must_have_merged_and_drafts_retire_success(self):
+        api = GitHub()
+        api.pulls.append(dict(PR, number=8))
+        api.reviews[7] = api.reviews[8] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[dict(MERGED, number=8), MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(len(api.writes), 1)
+        api.pulls = [dict(PR, number=9, draft=True)]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_reuse_seen_only_in_the_later_commit_lookup_retires_success(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED], [dict(MERGED, number=8, state="open", merged_at=None)]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_both_merged_siblings_need_live_receipts(self):
+        api = GitHub()
+        api.pulls.append(dict(PR, number=8))
+        api.reviews[7] = api.reviews[8] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED, dict(MERGED, number=8)]]
+        api.reviews[8] = [[dict(REVIEW, state="DISMISSED")]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_partial_merge_cannot_preserve_a_shared_success(self):
+        api = GitHub()
+        api.pulls.append(dict(PR, number=8))
+        api.reviews[7] = api.reviews[8] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_merge_cannot_promote_or_resurrect_a_receipt(self):
+        api = GitHub()
+        reconcile(api)
+        api.reviews[7] = [[REVIEW]]
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reconcile(api, "Recheck " + HEAD)
+        reconcile(api, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+        self.assertEqual(len(api.writes), 2)
+
+    def test_reuse_during_review_lookup_retires_the_shared_success(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+
+        def concurrent_open(path, *args):
+            if path.startswith("pulls/7/reviews?"):
+                api.pulls = [dict(PR, number=8)]
+            return api(path, *args)
+
+        reconcile(concurrent_open, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_transient_merge_lookup_failure_does_not_rewrite_success(self):
+        for endpoint in ("pulls?", f"commits/{HEAD}/pulls?", "pulls/7/reviews?"):
+            with self.subTest(endpoint=endpoint):
+                api = GitHub()
+                api.reviews[7] = [[REVIEW]]
+                reconcile(api)
+                api.pulls = []
+                api.associated = [[MERGED]]
+                unavailable = True
+
+                def flaky(path, *args):
+                    nonlocal unavailable
+                    if unavailable and path.startswith(endpoint):
+                        unavailable = False
+                        raise OSError("temporary outage")
+                    return api(path, *args)
+
+                reconcile(flaky, "Recheck " + HEAD)
+                self.assertEqual(api.checks[0]["conclusion"], "success")
+                self.assertEqual(len(api.writes), 1)
+
+    def test_recovery_rechecks_reviews_if_final_membership_lookup_fails(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reviewed = False
+
+        def dismissal(path, *args):
+            nonlocal reviewed
+            if path.startswith("pulls/7/reviews?"):
+                reviewed = True
+            if reviewed and path.startswith("pulls?") and api.reviews[7] == [[REVIEW]]:
+                api.reviews[7] = [[dict(REVIEW, state="DISMISSED")]]
+                raise OSError("temporary outage")
+            return api(path, *args)
+
+        reconcile(dismissal, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
+
+    def test_merge_lookup_outage_does_not_leave_a_stale_success(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+
+        def outage(path, *args):
+            if path.startswith(f"commits/{HEAD}/pulls?"):
+                raise OSError("unavailable")
+            return api(path, *args)
+
+        with self.assertRaises(RuntimeError):
+            reconcile(outage, "Recheck " + HEAD)
+        self.assertNotEqual(api.checks[0]["conclusion"], "success")
 
     def test_departure_invalidates_receipt_before_reuse(self):
         api = GitHub()
