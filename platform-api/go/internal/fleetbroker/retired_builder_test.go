@@ -341,7 +341,9 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 func TestCompletedRebuiltTarget(t *testing.T) {
 	type row = map[string]any
 	terminal := "mig-rebuild-" + strings.Repeat("a", 64)
-	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "other pod", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
+	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "other pod", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "wrong input epoch", "return epoch",
+		"no release", "stale rebuild release", "missing return release", "stale return release", "return not released", "rebuild not released",
+		"current lease", "retired home", "pending retirement", "early dispatch", "late dispatch", "same instance", "wrong fresh store VM", "wrong promotion disk", "wrong candidate disk", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
 		t.Run(change, func(t *testing.T) {
 			s, b := retainedFixture(false)
 			a, ret := &s.ops[0], &s.ops[1]
@@ -386,10 +388,41 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 			case "missing ACK":
 				delete(a.RestoreAttempt, "acknowledgedAt")
 			case "wrong rebuild epoch":
+				a.RestoreAttempt["assignmentEpoch"] = 7
+			case "wrong input epoch":
 				a.Input["expectedSourceEpoch"] = 4
 			case "return epoch":
 				asObject(ret.SchedulerHandoff["forwardRecovery"])["sourceEpoch"] = 7
 			case "no release":
+				a.SchedulerHandoffReleasedAt = nil
+			case "stale rebuild release":
+				a.SchedulerHandoffReleasedAt = new(*a.CompletedAt - 1)
+			case "missing return release":
+				ret.SchedulerHandoffReleasedAt = nil
+			case "stale return release":
+				ret.SchedulerHandoffReleasedAt = new(*ret.CompletedAt - 1)
+			case "current lease":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["leaseId"] = u.ActivationLease["leaseId"]
+			case "retired home":
+				rt.VMHome["durableRebuildRetiredHome"] = row{}
+			case "pending retirement":
+				u.Fences.PendingNativeSchedulerRetirement = row{}
+			case "early dispatch":
+				a.RestoreAttempt["dispatchedAt"] = *a.StartedAt - 1
+			case "late dispatch":
+				a.RestoreAttempt["dispatchedAt"] = *a.CutoverCommittedAt + 1
+			case "same instance":
+				a.Input["sourceInstanceId"] = b.PodUID
+				asObject(a.RestoreAttempt["durableRebuildHomePromotion"])["sourceInstanceId"] = b.PodUID
+			case "wrong fresh store VM":
+				asObject(a.RestoreAttempt["freshRuntimeStoreReceipt"])["podUid"] = "999"
+			case "wrong promotion disk":
+				asObject(a.RestoreAttempt["durableRebuildHomePromotion"])["targetHome"] = row{"id": "99", "source": disk["source"]}
+			case "wrong candidate disk":
+				asObject(rt.VMHome["durableRebuildCandidate"])["home"] = row{"id": "99", "source": disk["source"]}
+			case "rebuild not released":
+				a.SchedulerHandoffReleased = new(false)
+			case "return not released":
 				ret.SchedulerHandoffReleased = new(false)
 			case "wrong checkpoint":
 				rt.VMHome["checkpointAcknowledgedAt"] = 20
@@ -421,6 +454,25 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 			if change == "valid" {
 				if id["bootMode"] != "prelaunch" || id["retiredTargetMigrationId"] != terminal {
 					t.Fatalf("did not retire prior rebuild: %+v", id)
+				}
+				// Independently omit each required field from otherwise valid evidence.
+				for group, fields := range map[string]row{
+					"input": a.Input, "output": a.Output, "handoff": a.SchedulerHandoff, "restore": a.RestoreAttempt,
+					"scope":      asObject(a.RestoreAttempt["rebuildActivationScope"]),
+					"promotion":  asObject(a.RestoreAttempt["durableRebuildHomePromotion"]),
+					"candidate":  asObject(rt.VMHome["durableRebuildCandidate"]),
+					"checkpoint": asObject(rt.VMHome["lastCheckpoint"]), "return": ret.Output,
+				} {
+					for key, original := range fields {
+						t.Run(group+"/"+key, func(t *testing.T) {
+							delete(fields, key)
+							defer func() { fields[key] = original }()
+							got := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+							if got["retiredTargetMigrationId"] != nil {
+								t.Fatalf("retired without %s.%s", group, key)
+							}
+						})
+					}
 				}
 			} else if id["retiredTargetMigrationId"] != nil {
 				t.Fatalf("retired despite %s", change)
