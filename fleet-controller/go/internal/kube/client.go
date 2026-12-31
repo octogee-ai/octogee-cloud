@@ -977,15 +977,16 @@ func (c *Client) DeleteOwnedWarmPod(ctx context.Context, ns, name, expectedUID, 
 	}
 	meta, _ := obj["metadata"].(map[string]any)
 	uid, _ := meta["uid"].(string)
+	rev, _ := meta["resourceVersion"].(string)
 	labels, _ := meta["labels"].(map[string]any)
-	if uid != expectedUID || labels["gateway-id"] != gatewayID {
+	if uid != expectedUID || rev == "" || labels["gateway-id"] != gatewayID {
 		return nil
 	}
 	path, err := ResourcePath("v1", "Pod", ns, name)
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": expectedUID}})
+	raw, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": expectedUID, "resourceVersion": rev}})
 	if err != nil {
 		return err
 	}
