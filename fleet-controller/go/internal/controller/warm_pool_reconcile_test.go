@@ -367,3 +367,54 @@ func TestReconcileTickCancelsWithoutSemaphoreDeadlock(t *testing.T) {
 		t.Fatal("forEachRootBounded deadlocked on cancellation")
 	}
 }
+
+func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
+	store, cleanup := openWakeTestStore(t)
+	defer cleanup()
+
+	ctx := t.Context()
+	gwID := "alice-s-prebind1"
+	if err := store.Gateways.CreateRoot(ctx, map[string]any{
+		"gatewayId":      gwID,
+		"gatewayClass":   "isolated",
+		"desiredStatus":  "running",
+		"desiredRelease": 1,
+		"sizingTier":     "s",
+		"createdAt":      1000,
+		"createdBy":      "test",
+	}); err != nil {
+		t.Fatalf("CreateRoot: %v", err)
+	}
+
+	info := sleepdriver.WarmPodBindInfo{
+		GatewayID:                  gwID,
+		SlotID:                     "slot123456",
+		ServiceAccountName:         sleepdriver.WarmSlotSAPrefix + "slot123456",
+		PodName:                    sleepdriver.WarmSlotPodPrefix + "slot123456",
+		PodUID:                     "pod-uid-prebind",
+		TurnCapabilityKeyID:        "turn-kid-1",
+		TurnCapabilityPublicKeyPEM: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n",
+	}
+	nowFn := func() time.Time { return time.UnixMilli(2000) }
+	if err := bindWarmPodSlotInStore(ctx, store, nowFn, info); err != nil {
+		t.Fatalf("bindWarmPodSlotInStore: %v", err)
+	}
+
+	root, err := store.Gateways.GetRoot(ctx, gwID)
+	if err != nil {
+		t.Fatalf("GetRoot: %v", err)
+	}
+	if value(root.ServiceAccountName) != info.ServiceAccountName {
+		t.Fatalf("serviceAccountName=%q want %q", value(root.ServiceAccountName), info.ServiceAccountName)
+	}
+	if root.EphemeralWriter == nil || root.EphemeralWriter["podName"] != info.PodName || root.EphemeralWriter["podUid"] != info.PodUID {
+		t.Fatalf("unexpected ephemeralWriter: %+v", root.EphemeralWriter)
+	}
+	keyRec, err := store.Gateways.GetTurnCapabilityKey(ctx, gwID)
+	if err != nil {
+		t.Fatalf("GetTurnCapabilityKey: %v", err)
+	}
+	if keyRec == nil || keyRec.KID != info.TurnCapabilityKeyID || keyRec.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM {
+		t.Fatalf("unexpected turn capability key: %+v", keyRec)
+	}
+}

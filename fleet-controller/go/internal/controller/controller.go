@@ -1448,6 +1448,11 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 		if root.DesiredStatus == "retired" || root.RetirementClaim != nil {
 			return fmt.Errorf("gateway %s is retiring and cannot bind warm slot %s", info.GatewayID, info.SlotID)
 		}
+		if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
+			if err := tx.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), root.Revision); err != nil {
+				return err
+			}
+		}
 		nextWriter := map[string]any{}
 		if root.EphemeralWriter != nil {
 			nextWriter = maps.Clone(root.EphemeralWriter)
@@ -1463,22 +1468,7 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 		if strings.TrimSpace(info.ServiceAccountName) != "" {
 			patch["serviceAccountName"] = strings.TrimSpace(info.ServiceAccountName)
 		}
-		if err := tx.Gateways.PatchRoot(ctx, info.GatewayID, patch, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-			return err
-		}
-		if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
-			updated, err := tx.Gateways.GetRoot(ctx, info.GatewayID)
-			if err != nil {
-				return err
-			}
-			if updated == nil {
-				return &platformstate.MissingRecordError{Record: platformstate.RecordKey{Aggregate: "gateway", Key: info.GatewayID}}
-			}
-			if err := tx.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), updated.Revision); err != nil {
-				return err
-			}
-		}
-		return nil
+		return tx.Gateways.PatchRoot(ctx, info.GatewayID, patch, &platformstate.GatewayRootFence{Revision: root.Revision})
 	})
 }
 
