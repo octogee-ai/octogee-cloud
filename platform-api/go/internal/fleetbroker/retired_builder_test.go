@@ -337,3 +337,80 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletedRebuiltTarget(t *testing.T) {
+	type row = map[string]any
+	terminal := "mig-rebuild-" + strings.Repeat("a", 64)
+	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return"} {
+		t.Run(change, func(t *testing.T) {
+			s, b := retainedFixture(false)
+			a, ret := &s.ops[0], &s.ops[1]
+			u, rt := s.users[b.OwnerUID], s.fleet[b.GatewayID]
+			// The rebuild promoted g1. A later cancelled request consumed g2.
+			a.ID = strings.TrimPrefix(terminal, "mig-")
+			a.Input = row{"source": "operator-durable-rebuild", "durableRebuild": true, "fromGatewayId": "former", "toGatewayId": "gw1",
+				"uid": u.UID, "userSlug": "alice", "sourceInstanceId": "122", "targetInstanceId": "123", "expectedSourceEpoch": 5}
+			a.Output = row{"rebuildVersion": "1", "phase": "complete"}
+			a.SchedulerHandoff = row{"migrationId": terminal, "uid": u.UID, "slug": "alice", "fromGatewayId": "former", "toGatewayId": "gw1", "stageAfterCutover": true}
+			a.SchedulerHandoffReleasedAt = a.CompletedAt
+			disk := row{"id": "89", "source": "projects/test/zones/z/disks/home"}
+			u.Home.HomeDisk = disk
+			rt.VMHome = row{"checkpointAcknowledgedAt": 21, "lastCheckpoint": row{"instanceId": "123"},
+				"durableRebuildCandidate": row{"phase": "promoted", "uid": u.UID, "instanceId": "123", "sourceGatewayId": "former", "sourceAssignmentEpoch": 5, "home": disk}}
+			a.RestoreAttempt = row{"operationId": a.ID, "phase": "acknowledged", "uid": u.UID, "slug": "alice", "gatewayId": "gw1", "fromGatewayId": "former", "assignmentEpoch": 6,
+				"acknowledgedAt": 11, "dispatchedAt": 10, "freshRuntimeStores": true, "freshRuntimeStoreReceipt": row{"podUid": "123"},
+				"rebuildActivationScope":      row{"status": "active", "leaseId": "previous", "generation": 1, "targetGatewayId": "former"},
+				"durableRebuildHomePromotion": row{"sourceInstanceId": "122", "targetInstanceId": "123", "targetHome": disk}}
+			ret.ID = "builder-return-gw1-g1"
+			ret.SchedulerHandoff["migrationId"] = "mig-" + ret.ID + ":scheduler:1:claim:20"
+			ret.SchedulerHandoffReleasedAt = ret.CompletedAt
+			ret.Output["returnInstance"] = "123"
+			request, field := terminal, "completedTargetMigrationId"
+			switch change {
+			case "wrong receipt":
+				request = "mig-rebuild-" + strings.Repeat("b", 64)
+			case "rollback":
+				field = "rolledBackTargetMigrationId"
+			case "old generation":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["generation"] = 3
+			case "other VM":
+				ret.Output["sourcePodUid"] = "other"
+			case "changed disk":
+				u.Home.HomeDisk = row{"id": "99", "source": "other"}
+			case "not promoted":
+				asObject(rt.VMHome["durableRebuildCandidate"])["phase"] = "unknown"
+			case "missing ACK":
+				delete(a.RestoreAttempt, "acknowledgedAt")
+			case "wrong rebuild epoch":
+				a.Input["expectedSourceEpoch"] = 4
+			case "return epoch":
+				asObject(ret.SchedulerHandoff["forwardRecovery"])["sourceEpoch"] = 7
+			case "no release":
+				ret.SchedulerHandoffReleased = new(false)
+			case "wrong checkpoint":
+				rt.VMHome["checkpointAcknowledgedAt"] = 20
+			case "shared gap":
+				s.ops = append(s.ops[:2], s.ops[3:]...)
+			case "pending started":
+				s.ops[4].StartedAt = new(int64(50))
+			case "extra cutover":
+				extra := s.ops[3]
+				extra.CutoverCommittedAt = new(int64(15))
+				s.ops = append(s.ops, extra)
+			case "changed scope":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["targetGatewayId"] = "elsewhere"
+			case "no return":
+				ret.Status = "failed"
+			}
+			body := fmt.Sprintf(`{"nativeBoot":true,"durableRebuildHeld":true,%q:%q}`, field, request)
+			id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+			if change == "valid" {
+				if id["bootMode"] != "prelaunch" || id["retiredTargetMigrationId"] != terminal {
+					t.Fatalf("did not retire prior rebuild: %+v", id)
+				}
+			} else if id["retiredTargetMigrationId"] != nil {
+				t.Fatalf("retired despite %s", change)
+			}
+		})
+	}
+}

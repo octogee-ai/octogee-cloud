@@ -3,6 +3,7 @@ package surgeopenclaw
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
@@ -13,9 +14,11 @@ const previousActivation = "mig-builder-activate-b-retained-g16"
 
 func TestRetainedPrelaunch(t *testing.T) {
 	for _, tc := range []struct {
-		name                                               string
-		approved, changed, absentFlag, rolledBack, failure bool
+		name                                                        string
+		approved, changed, absentFlag, rolledBack, failure, rebuilt bool
 	}{
+		{name: "completed promoted rebuild", rebuilt: true, approved: true},
+		{name: "unconfirmed rebuild", rebuilt: true},
 		{name: "confirmed older activation", approved: true},
 		{name: "old broker"},
 		{name: "rolled-back pre-cutover activation", approved: true, rolledBack: true},
@@ -27,7 +30,11 @@ func TestRetainedPrelaunch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			gate := NewGate(dir, nil)
-			receipt := &TerminalTarget{MigrationID: previousActivation, Slug: "alice", TargetPodUID: "pod-a"}
+			migration := previousActivation
+			if tc.rebuilt {
+				migration = "mig-rebuild-" + strings.Repeat("a", 64)
+			}
+			receipt := &TerminalTarget{MigrationID: migration, Slug: "alice", TargetPodUID: "pod-a"}
 			if !tc.absentFlag {
 				receipt.CompletionStarted = boolPtr(!tc.rolledBack)
 			}
@@ -44,7 +51,7 @@ func TestRetainedPrelaunch(t *testing.T) {
 				PreparePrelaunch:         func(_ context.Context, check func() error) error { prepared = true; return check() },
 				ConfirmRetiredTarget: func(ctx context.Context, target TerminalTarget) (bool, error) {
 					calls++
-					if !prepared || len(s.serialCh) != 0 || target.MigrationID != previousActivation {
+					if !prepared || len(s.serialCh) != 0 || target.MigrationID != migration {
 						t.Fatal("confirmation outside serialized prelaunch")
 					}
 					held, err := gate.current("pod-a")
@@ -126,6 +133,8 @@ func TestRetainedPrelaunchScope(t *testing.T) {
 	verify := boot.retirementVerifier(read)
 	for _, bad := range []TerminalTarget{
 		{Slug: "bob", MigrationID: previousActivation},
+		{Slug: "alice", MigrationID: "mig-rebuild-" + strings.Repeat("a", 63)},
+		{Slug: "alice", MigrationID: "mig-rebuild-" + strings.Repeat("g", 64)},
 		{Slug: "alice", MigrationID: "mig-builder-activate-other-g16"},
 		{Slug: "alice", MigrationID: "mig-builder-activate-b-retained-g016"},
 		{Slug: "alice", MigrationID: "mig-builder-activate-b-retained-g17"},
@@ -144,6 +153,26 @@ func TestRetainedPrelaunchScope(t *testing.T) {
 	got.RetiredTargetMigrationID = "mig-builder-activate-b-retained-g15"
 	if ok, err := verify(context.Background(), target); err != nil || ok {
 		t.Fatal("accepted another migration")
+	}
+	got.RetiredTargetMigrationID = previousActivation
+	rebuild := "mig-rebuild-" + strings.Repeat("a", 64)
+	checkRebuild := boot.retirementVerifier(func(_ context.Context, o fleetbroker.BuilderIdentityOptions) (*identity.UserIdentity, error) {
+		if !o.NativeBoot || !o.DurableRebuildHeld || o.CompletedTargetMigrationID != rebuild || o.RolledBackTargetMigrationID != "" {
+			t.Fatalf("wrong rebuild proof request %+v", o)
+		}
+		return &got, nil
+	})
+	r := TerminalTarget{Slug: "alice", MigrationID: rebuild, CompletionStarted: boolPtr(true)}
+	if ok, err := checkRebuild(t.Context(), r); err != nil || ok {
+		t.Fatal("accepted unrelated broker receipt")
+	}
+	got.RetiredTargetMigrationID = rebuild
+	if ok, err := checkRebuild(t.Context(), r); err != nil || !ok {
+		t.Fatal("refused exact rebuild proof")
+	}
+	r.CompletionStarted = boolPtr(false)
+	if ok, err := checkRebuild(t.Context(), r); err != nil || ok {
+		t.Fatal("accepted incomplete rebuild")
 	}
 	got.RetiredTargetMigrationID = previousActivation
 	got.OwnerUID = "uid-another"
