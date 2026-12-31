@@ -64,6 +64,34 @@ func planReset(uid string, t ResetTerms, grant model.OwnerModelBrokerGrant, ledg
 	return r, nil
 }
 
+// Receipt lookup never creates a reset, even if the current grant matches.
+func (m *InMemoryUsageLedger) ReadAllowanceReset(_ context.Context, uid string, t ResetTerms) (Receipt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old, ok := m.resets[[2]string{uid, t.RequestID}]
+	if !ok {
+		return Receipt{}, ErrResetConflict
+	}
+	return old.replay(t)
+}
+
+func (l *PostgresUsageLedger) resetRecord(ctx context.Context, db DBQuerier, uid, id string) (resetRecord, error) {
+	var prior resetRecord
+	err := db.QueryRow(ctx, "SELECT terms,receipt FROM "+l.tables.resets+" WHERE owner_uid=$1 AND request_id=$2", uid, id).Scan(&prior.Terms, &prior.Result)
+	return prior, err
+}
+
+func (l *PostgresUsageLedger) ReadAllowanceReset(ctx context.Context, uid string, t ResetTerms) (Receipt, error) {
+	prior, err := l.resetRecord(ctx, l.pool, uid, t.RequestID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Receipt{}, ErrResetConflict
+	}
+	if err != nil {
+		return Receipt{}, err
+	}
+	return prior.replay(t)
+}
+
 func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t ResetTerms, clock func() int64) (Receipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -124,8 +152,7 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 	if e != nil {
 		return Receipt{}, e
 	}
-	var prior resetRecord
-	e = tx.QueryRow(ctx, "SELECT terms,receipt FROM "+l.tables.resets+" WHERE owner_uid=$1 AND request_id=$2", uid, t.RequestID).Scan(&prior.Terms, &prior.Result)
+	prior, e := l.resetRecord(ctx, tx, uid, t.RequestID)
 	if e == nil {
 		return prior.replay(t)
 	}

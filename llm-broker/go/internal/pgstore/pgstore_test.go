@@ -463,6 +463,26 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 		if ok, err := ledger.Record(ctx, ev2); err != nil || !ok {
 			t.Fatalf("second record: applied=%t err=%v", ok, err)
 		}
+		saved, err := ledger.ReadAllowanceReset(ctx, uid, original)
+		if err != nil || saved != committed {
+			t.Fatal(saved, err)
+		}
+		for _, field := range []string{"owner", "actor", "terms", "request"} {
+			owner, other := uid, original
+			switch field {
+			case "owner":
+				owner = "other"
+			case "actor":
+				other.Actor = "someone"
+			case "terms":
+				other.Week++
+			case "request":
+				other.RequestID = "missing"
+			}
+			if _, e := ledger.ReadAllowanceReset(ctx, owner, other); !errors.Is(e, ErrResetConflict) {
+				t.Fatal(field, e)
+			}
+		}
 		replayed, err := ledger.ResetAllowance(ctx, uid, original, func() int64 { t.Fatal("replacement plan evaluated on replay"); return 0 })
 		if err != nil || replayed != committed {
 			t.Fatal(replayed, err)

@@ -646,7 +646,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if len(segments) == 3 && segments[1] == "usage" && segments[2] == "reset" && r.Method == http.MethodPost {
+	if len(segments) == 3 && segments[1] == "usage" && (segments[2] == "reset" || segments[2] == "reset-receipt") && r.Method == http.MethodPost {
 		body, err := readJSONBodyObject(r)
 		if err != nil {
 			h.handleError(w, err)
@@ -658,7 +658,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, 400, "invalid allowance reset")
 			return
 		}
-		receipt, err := h.deps.Ledger.ResetAllowance(r.Context(), uid, terms, h.deps.Now)
+		var receipt pgstore.Receipt
+		if segments[2] == "reset" {
+			receipt, err = h.deps.Ledger.ResetAllowance(r.Context(), uid, terms, h.deps.Now)
+		} else {
+			receipt, err = h.deps.Ledger.ReadAllowanceReset(r.Context(), uid, terms)
+		}
 		if errors.Is(err, pgstore.ErrResetConflict) {
 			writeJSONError(w, 409, err.Error())
 			return
