@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -256,6 +257,75 @@ func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
 				}
 			} else {
 				check(allowed, "buildx").Refused(t, "Listing")
+			}
+		})
+	}
+}
+
+func TestWaitsForTheRegistryToShowWhatWasJustPushed(t *testing.T) {
+	image := registry + "/octogee-api"
+	digests := nodetest.File(t, "digests.json", nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"octogee-api": digest("1")}}))
+	pushed := t.TempDir()
+	images := map[string]string{}
+	for _, name := range everyImage() {
+		images[name] = digest("1")
+	}
+	nodetest.Write(t, filepath.Join(pushed, "amd64.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": images}), 0o600)
+	missingImage := "ERROR: failed to build: failed to solve: failed to resolve source metadata for " + image + "@" + digest("1") + ": " + image + "@" + digest("1") + ": not found"
+	missingLayer := "ERROR: target octogee-api: failed to solve: failed to compute cache key: failed to copy: httpReadSeeker: failed open: could not fetch content descriptor " + digest("2") + " (application/vnd.oci.image.layer.v1.tar+gzip) from remote: not found"
+	rejectedCache := "ERROR: target octogee-api: failed to solve: error writing manifest blob: errors:\nunknown: blob unknown to registry - " + digest("2")
+	bake := []string{"bake", "--file=bake.json", "--metadata-file=metadata.json"}
+	listing := []string{"tripwire", "--registry=" + registry, "--digests=" + digests, "--buildkit"}
+	publish := []string{"publish", "--registry=" + registry, "--sha=" + commit, "--digests=" + pushed}
+	for name, test := range map[string]struct {
+		args            []string
+		lookup, failure string
+		failures, tries int
+		refused         string
+	}{
+		"image listed late":           {listing, "buildx build", missingImage, 2, 3, ""},
+		"layer listed late":           {listing, "buildx build", missingLayer, 1, 2, ""},
+		"cached layer readable late":  {bake, "buildx bake", missingLayer, 1, 2, ""},
+		"cache saved late":            {bake, "buildx bake", rejectedCache, 1, 2, ""},
+		"digest tagged late":          {publish, "imagetools create --tag=" + image + ":", "ERROR: " + image + "@" + digest("1") + ": not found", 1, 2, ""},
+		"tag readable late":           {publish, "imagetools inspect " + image + ":", "ERROR: " + image + ":" + commit + ": not found", 1, 2, ""},
+		"image never appears":         {listing, "buildx build", missingImage, 99, 5, "Listing " + image},
+		"build never finds its cache": {bake, "buildx bake", missingLayer, 99, 5, "docker buildx bake"},
+		"registry refuses":            {listing, "buildx build", "ERROR: failed to solve: 403 Forbidden", 99, 1, "Listing " + image},
+		"build step fails":            {bake, "buildx bake", "#9 0.1 /bin/sh: tsc: not found\nERROR: target octogee-api: failed to solve: process \"/bin/sh -c tsc\" did not complete successfully: exit code: 127", 99, 1, "docker buildx bake"},
+		"build file is missing":       {bake, "buildx bake", `ERROR: target octogee-api: failed to solve: failed to compute cache key: failed to calculate checksum of ref a::b: "/package.json": not found`, 99, 1, "docker buildx bake"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var lock sync.Mutex
+			failed := 0
+			result := cloud(t, func(call scripttest.Call) scripttest.Reply {
+				if strings.Contains(call.String(), test.lookup) {
+					lock.Lock()
+					defer lock.Unlock()
+					if failed < test.failures {
+						failed++
+						return scripttest.Fail(test.failure)
+					}
+				}
+				if call.Has("inspect") {
+					return scripttest.Out(`{"digest":"` + digest("f") + `"}`)
+				}
+				if _, output, ok := strings.Cut(call.Flag("--output"), "dest="); ok {
+					nodetest.Write(t, filepath.Join(output, "paths.json"), `["usr/bin/node"]`, 0o600)
+				}
+				return scripttest.Reply{}
+			}, append(slices.Clone(test.args), "--pause=0")...)
+			if test.refused == "" {
+				result.Succeeded(t)
+			} else {
+				result.Refused(t, test.refused)
+			}
+			if tries := len(result.Matching(test.lookup)); tries != test.tries {
+				t.Errorf("tried %d times, want %d", tries, test.tries)
+			}
+			if !strings.Contains(result.Stderr, test.failure) {
+				t.Errorf("the registry's answer is missing from the log:\n%s", result.Stderr)
 			}
 		})
 	}

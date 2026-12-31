@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, imagePlan } from "./image-build.mjs";
 import { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
@@ -271,6 +272,26 @@ function collect(stream) {
   return () => text;
 }
 
+const REGISTRY_ATTEMPTS = 5;
+const NOT_YET_VISIBLE = /^ERROR: .*[^"]: not found$|^unknown: blob unknown to registry/m;
+
+async function dockerOncePushed(args, { label = `docker ${args.slice(0, 3).join(" ")}`, pause = 60 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const child = tool("docker", args, ["ignore", "pipe", "pipe"]);
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    child.stderr.pipe(process.stderr, { end: false });
+    try {
+      await exited(child, label);
+      return stdout();
+    } catch (error) {
+      if (attempt === REGISTRY_ATTEMPTS || !NOT_YET_VISIBLE.test(stderr())) throw error;
+      process.stderr.write(`${error.message}\nThe registry can take minutes to show what was just pushed. Trying again in ${pause} seconds.\n`);
+      await setTimeout(pause * 1000);
+    }
+  }
+}
+
 export async function imagePaths(image) {
   const create = tool("docker", ["create", image], ["ignore", "pipe", "inherit"]);
   const id = collect(create.stdout);
@@ -293,17 +314,16 @@ export async function imagePaths(image) {
   }
 }
 
-export async function buildkitImagePaths(image, platform) {
+export async function buildkitImagePaths(image, platform, { pause } = {}) {
   if (!/@sha256:[a-f0-9]{64}$/.test(image)) throw new Error("An immutable image digest is required");
   if (!PLATFORMS.includes(platform)) throw new Error(`Unsupported platform: ${platform}`);
   const directory = mkdtempSync(join(tmpdir(), "image-paths-"));
   try {
     const dockerfile = fileURLToPath(new URL("./image-paths.Dockerfile", import.meta.url));
-    const build = tool("docker", [
+    await dockerOncePushed([
       "buildx", "build", `--file=${dockerfile}`, `--platform=${platform}`,
       `--build-context=subject=docker-image://${image}`, `--output=type=local,dest=${directory}`, dirname(dockerfile),
-    ], ["ignore", "ignore", "inherit"]);
-    await exited(build, `Listing ${image}`);
+    ], { label: `Listing ${image}`, pause });
     const paths = JSON.parse(readFileSync(join(directory, "paths.json"), "utf8"));
     if (!Array.isArray(paths) || paths.some(path => typeof path !== "string" || !path)) throw new Error(`Invalid image path inventory for ${image}`);
     if (!paths.length) throw new Error(`${image} lists no files`);
@@ -415,6 +435,8 @@ export async function copyPublishedAsync({ registry, sha, platform, tagPrefix, m
   return { platform, images: digests };
 }
 
+const lookup = opts => (opts.pause === undefined ? {} : { pause: Number(opts.pause) });
+
 const selectedImages = opts => (typeof opts.images === "string" ? { images: opts.images.split(",") } : {});
 
 async function tripwire(opts) {
@@ -423,7 +445,7 @@ async function tripwire(opts) {
   const outcomes = await mapConcurrent(Object.entries(pushed), 4, async ([name, digest]) => {
     const image = `${opts.registry}/${name}@${digest}`;
     if (opts.pull === true && opts.buildkit !== true) await dockerAsync(["pull", "--quiet", image]);
-    const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform) : imagePaths(image));
+    const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform, lookup(opts)) : imagePaths(image));
     const findings = productFindings(paths, path => existsSync(join(root, path)));
     return {
       image,
@@ -437,9 +459,9 @@ async function tripwire(opts) {
 
 async function publish(opts) {
   const digests = readDigestDirectory(opts.digests);
-  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerAsync(args));
+  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerOncePushed(args, lookup(opts)));
   const indexEntries = await mapConcurrent(PLATFORM_IMAGES, 4, async name => [
-    name, JSON.parse(await dockerAsync(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
+    name, JSON.parse(await dockerOncePushed(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"], lookup(opts))).digest,
   ]);
   return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes: Object.fromEntries(indexEntries) });
 }
@@ -453,6 +475,10 @@ const COMMANDS = {
     ...(typeof opts.runtime === "string" ? { runtimeMode: opts.runtime } : {}),
     ...selectedImages(opts),
   }),
+  bake: async opts => {
+    await dockerOncePushed(["buildx", "bake", `--file=${opts.file}`, `--metadata-file=${opts["metadata-file"]}`], lookup(opts));
+    return { metadata: opts["metadata-file"] };
+  },
   digests: opts => {
     if (!PLATFORMS.includes(opts.platform)) throw new Error(`Unsupported platform: ${opts.platform}`);
     return { platform: opts.platform, images: digestsFromMetadata(JSON.parse(readFileSync(opts.metadata, "utf8")), selectedImages(opts).images ?? imagesFor(opts.platform)) };
@@ -464,7 +490,7 @@ const COMMANDS = {
 };
 
 async function cli([command, ...rest]) {
-  if (!Object.hasOwn(COMMANDS, command ?? "")) throw new Error("Usage: cloud-build.mjs plan|digests|resolve|copy|publish|tripwire [--options]");
+  if (!Object.hasOwn(COMMANDS, command ?? "")) throw new Error("Usage: cloud-build.mjs plan|bake|digests|resolve|copy|publish|tripwire [--options]");
   return COMMANDS[command](options(rest));
 }
 

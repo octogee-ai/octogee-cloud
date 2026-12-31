@@ -57,7 +57,7 @@ jobs:
           IMAGES: ${{ matrix.images }}
         run: |
           node scripts/ci/cloud-build.mjs plan --registry="$REGISTRY" --sha="$GITHUB_SHA" --platform="$PLATFORM" --images="$IMAGES" --cache=registry-main > "$RUNNER_TEMP/bake.json"
-          docker buildx bake --file="$RUNNER_TEMP/bake.json" --metadata-file="$RUNNER_TEMP/metadata.json"
+          node scripts/ci/cloud-build.mjs bake --file="$RUNNER_TEMP/bake.json" --metadata-file="$RUNNER_TEMP/metadata.json"
           mkdir -p "$RUNNER_TEMP/digests"
           node scripts/ci/cloud-build.mjs digests --platform="$PLATFORM" --images="$IMAGES" --metadata="$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/amd64-$LANE.json"
       - name: Check the images carry only platform source
