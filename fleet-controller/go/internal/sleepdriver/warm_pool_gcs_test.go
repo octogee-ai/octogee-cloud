@@ -632,8 +632,8 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 	if len(k8s.patchHistory) < 2 {
 		t.Fatalf("expected 2 pod patches (claiming -> claimed), got %d: %+v", len(k8s.patchHistory), k8s.patchHistory)
 	}
-	if _, hasInstance := k8s.patchHistory[0]["gateway-instance"]; hasInstance || k8s.patchHistory[0]["app"] != "octogee-gateway" || k8s.patchHistory[0]["octogee.ai/pool-state"] != "claiming" {
-		t.Fatalf("intermediate patch must be pool-state=claiming with app=octogee-gateway and without gateway-instance, got %+v", k8s.patchHistory[0])
+	if _, hasInstance := k8s.patchHistory[0]["gateway-instance"]; hasInstance || k8s.patchHistory[0]["app"] != "octogee-gateway" || k8s.patchHistory[0]["octogee.ai/claiming-instance"] != "gw-alice" || k8s.patchHistory[0]["octogee.ai/pool-state"] != "claiming" {
+		t.Fatalf("intermediate patch must be pool-state=claiming with app=octogee-gateway, claiming-instance=gw-alice, and without gateway-instance, got %+v", k8s.patchHistory[0])
 	}
 	// Verify claimed pod labels were atomically patched.
 	gotLabels := k8s.patchedLabels["octogee-warm-slot02"]

@@ -1013,6 +1013,9 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		if state != "claiming" && state != "claimed" {
 			continue
 		}
+		if state == "claiming" && cand.Metadata.Labels["octogee.ai/claiming-instance"] != revisionID {
+			continue
+		}
 		if state == "claimed" && cand.Metadata.Labels["gateway-instance"] != revisionID {
 			continue
 		}
@@ -1078,9 +1081,10 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 			meta := map[string]any{
 				"resourceVersion": cand.Metadata.ResourceVersion,
 				"labels": map[string]any{
-					"app":                 "octogee-gateway",
-					"gateway-id":          target.GatewayID,
-					WarmPoolStateLabelKey: "claiming",
+					"app":                          "octogee-gateway",
+					"gateway-id":                   target.GatewayID,
+					"octogee.ai/claiming-instance": revisionID,
+					WarmPoolStateLabelKey:          "claiming",
 				},
 			}
 			if strings.TrimSpace(cand.Metadata.UID) != "" {
@@ -1290,12 +1294,13 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		// intervening kubelet status updates during claim/health do not 409.
 		promoteMeta := map[string]any{
 			"labels": map[string]any{
-				"app":                 "octogee-gateway",
-				"gateway-id":          target.GatewayID,
-				"gateway-instance":    revisionID,
-				"gateway-class":       "isolated",
-				"tier":                "s",
-				WarmPoolStateLabelKey: "claimed",
+				"app":                          "octogee-gateway",
+				"gateway-id":                   target.GatewayID,
+				"gateway-instance":             revisionID,
+				"gateway-class":                "isolated",
+				"tier":                         "s",
+				"octogee.ai/claiming-instance": nil,
+				WarmPoolStateLabelKey:          "claimed",
 			},
 		}
 		if strings.TrimSpace(claimedInfo.UID) != "" {
