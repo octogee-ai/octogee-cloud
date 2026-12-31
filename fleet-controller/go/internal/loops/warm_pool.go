@@ -31,7 +31,7 @@ import (
 const (
 	DefaultWarmPoolSReplicas       = 3
 	DefaultWarmPoolReconcilePeriod = 5 * time.Second
-	warmPoolAppLabel               = "octogee-gateway-warm"
+	warmPoolAppLabel               = "octogee-gateway"
 	warmPoolTierLabelKey           = "octogee.ai/warm-pool"
 	warmPoolStateLabelKey          = "octogee.ai/pool-state"
 	warmPoolSlotLabelKey           = "octogee.ai/warm-slot"
@@ -1092,7 +1092,7 @@ func (c *WarmPoolController) ReconcileOnce(ctx context.Context) (WarmPoolTickRes
 		if pod.Metadata.Annotations != nil {
 			gotSpecHash = pod.Metadata.Annotations[warmPoolSpecHashAnnotationKey]
 		}
-		if gotGW != gwImg || gotEdge != edgeImg || gotSpecHash != desiredSpecHash {
+		if gotGW != gwImg || gotEdge != edgeImg || gotSpecHash != desiredSpecHash || pod.Metadata.Labels["app"] != warmPoolAppLabel {
 			if delErr := c.deleteStandbySlot(ctx, pod.Metadata.Name, pod.Metadata.UID, pod.Metadata.ResourceVersion, slotID); delErr != nil {
 				errs = append(errs, delErr)
 			} else {

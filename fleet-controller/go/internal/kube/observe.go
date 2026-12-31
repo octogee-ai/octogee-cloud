@@ -35,6 +35,9 @@ func (c *Client) ObserveGatewayPodsInNamespace(ctx context.Context, namespace, i
 	for _, p := range all.Items {
 		labels := p.Metadata.Labels
 		gateway := gatewayLabel(labels)
+		if gateway == "" && labels["octogee.ai/pool-state"] == "standby" {
+			continue
+		}
 		if gateway == "" || labels["octogee.io/gateway-id"] != "" && labels["octogee.io/gateway-id"] != gateway {
 			return unknown, errors.New("ambiguous gateway pod identity")
 		}

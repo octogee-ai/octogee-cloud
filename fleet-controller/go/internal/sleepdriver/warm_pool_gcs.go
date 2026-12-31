@@ -36,7 +36,7 @@ const (
 	WarmPoolGCSDriverName      = "warm-pool-gcs"
 	DefaultSupervisorPort      = 3003
 	DefaultWarmSignedURLTTL    = 5 * time.Minute
-	WarmPoolStandbySelector    = "app=octogee-gateway-warm,octogee.ai/warm-pool=s,octogee.ai/pool-state=standby"
+	WarmPoolStandbySelector    = "octogee.ai/warm-pool=s,octogee.ai/pool-state=standby"
 	WarmSlotLabelKey           = "octogee.ai/warm-slot"
 	WarmPoolStateLabelKey      = "octogee.ai/pool-state"
 	WarmSlotPodPrefix          = "octogee-warm-"
@@ -410,9 +410,6 @@ func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
 		pollInterval = DefaultPollInterval
 	}
 	policySettleDelay := cfg.PolicySettleDelay
-	if policySettleDelay == 0 {
-		policySettleDelay = 2500 * time.Millisecond
-	}
 	if policySettleDelay < 0 {
 		policySettleDelay = 0
 	}
@@ -1069,6 +1066,9 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 
 		candidates := make([]kube.K8sObject, 0, len(list.Items))
 		for _, item := range list.Items {
+			if item.Metadata.Labels["app"] != "octogee-gateway" {
+				continue
+			}
 			if _, ready := isPodReady(item); !ready {
 				continue
 			}

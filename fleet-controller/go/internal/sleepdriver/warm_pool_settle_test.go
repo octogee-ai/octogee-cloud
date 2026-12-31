@@ -18,8 +18,8 @@ func TestWarmClaimPolicyDelay(t *testing.T) {
 		retry                            bool
 		poll, delay, bind, timeout, want time.Duration
 	}{
-		{name: "default", bind: second, want: 2500 * time.Millisecond},
-		{name: "fast-poll", poll: 100 * time.Millisecond, want: 2500 * time.Millisecond},
+		{name: "default", bind: second, want: second},
+		{name: "fast-poll", poll: 100 * time.Millisecond, want: 0},
 		{name: "retry", retry: true, delay: 10 * second, bind: second, want: 10 * second},
 		{name: "elapsed", delay: second, bind: 2 * second, want: 2 * second},
 		{name: "cancel", delay: 10 * second, timeout: second},
