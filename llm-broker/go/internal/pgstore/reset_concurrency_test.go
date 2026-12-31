@@ -142,7 +142,7 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 			t.Fatal("committed reset lost", original)
 		}
 		abandoned := terms
-		abandoned.RequestID = "abandoned"
+		abandoned.RequestID = "7b0e1c1e-5f0a-4c7e-9a43-2f6f2f0b8a11"
 		for range 2 {
 			decision, err := ledger.ResolveAllowanceReset(ctx, uid, abandoned)
 			check(err)
@@ -152,6 +152,22 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 			if _, err = ledger.ResetAllowance(ctx, uid, abandoned, clock.Load); !errors.Is(err, ErrResetConflict) {
 				t.Fatal("delayed reset applied", err)
 			}
+		}
+		// A pre-cancellation Broker ignores unknown receipt fields. Its
+		// replay decision depends solely on equality of stored and submitted
+		// terms. Exercise that contract on the actual persisted JSON.
+		legacyMatches := func(in ResetTerms) bool {
+			var stored ResetTerms
+			check(reader.QueryRow(ctx, "SELECT terms FROM "+schema+".model_broker_allowance_resets WHERE owner_uid=$1 AND request_id=$2", uid, in.RequestID).Scan(&stored))
+			return stored == in
+		}
+		if !legacyMatches(terms) || legacyMatches(abandoned) {
+			t.Fatal("legacy reader misclassified a reset decision")
+		}
+		other := abandoned
+		other.Actor = "another"
+		if _, e := ledger.ResolveAllowanceReset(ctx, uid, other); !errors.Is(e, ErrResetConflict) {
+			t.Fatal("cancellation did not bind actor", e)
 		}
 		if receipt.ResetAt != now {
 			t.Fatal("sampled clock before lock", receipt)

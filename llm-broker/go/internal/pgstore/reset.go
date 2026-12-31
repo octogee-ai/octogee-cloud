@@ -39,12 +39,25 @@ func (r resetRecord) replay(t ResetTerms) (Receipt, error) {
 	}
 	return r.resolve(t)
 }
+
 func (r resetRecord) resolve(t ResetTerms) (Receipt, error) {
+	if r.Result.Canceled {
+		t = cancellationTerms(t)
+	}
 	if r.Terms != t {
 		return Receipt{}, ErrResetConflict
 	}
 	return r.Result, nil
 }
+
+// The original ID remains in the owner/request primary key. Leave its
+// redundant JSON copy empty on cancellations so older Brokers, which
+// compare terms but ignore the canceled flag, always reject replay.
+func cancellationTerms(t ResetTerms) ResetTerms {
+	t.RequestID = ""
+	return t
+}
+
 func planReset(uid string, t ResetTerms, grant model.OwnerModelBrokerGrant, ledger *model.StoredFundedBudgetLedger, now int64) (Receipt, error) {
 	r := Receipt{ResetAt: now}
 	if t.Actor == "" || t.RequestID == "" || t.Rail != grant.Rail {
@@ -112,7 +125,7 @@ func (m *InMemoryUsageLedger) ResolveAllowanceReset(_ context.Context, uid strin
 		return Receipt{}, ErrResetConflict
 	}
 	r := Receipt{Canceled: true}
-	m.resets[key] = resetRecord{t, r}
+	m.resets[key] = resetRecord{cancellationTerms(t), r}
 	return r, nil
 }
 
@@ -197,8 +210,8 @@ func (l *PostgresUsageLedger) decideReset(ctx context.Context, uid string, t Res
 	if missingGrant {
 		return Receipt{}, ErrResetConflict
 	}
-	commit := func(r Receipt) (Receipt, error) {
-		_, e = tx.Exec(ctx, "INSERT INTO "+l.tables.resets+" (owner_uid,request_id,terms,receipt) VALUES ($1,$2,$3,$4)", uid, t.RequestID, t, r)
+	commit := func(stored ResetTerms, r Receipt) (Receipt, error) {
+		_, e = tx.Exec(ctx, "INSERT INTO "+l.tables.resets+" (owner_uid,request_id,terms,receipt) VALUES ($1,$2,$3,$4)", uid, t.RequestID, stored, r)
 		if e != nil {
 			return Receipt{}, e
 		}
@@ -206,7 +219,7 @@ func (l *PostgresUsageLedger) decideReset(ctx context.Context, uid string, t Res
 	}
 
 	if resolveOnly {
-		return commit(Receipt{Canceled: true})
+		return commit(cancellationTerms(t), Receipt{Canceled: true})
 	}
 	// Share Record's lock even when a new window has no spend row yet.
 	// Choose both periods only after waiting for charges and prior resets.
@@ -260,5 +273,5 @@ func (l *PostgresUsageLedger) decideReset(ctx context.Context, uid string, t Res
 	if e != nil {
 		return Receipt{}, e
 	}
-	return commit(r)
+	return commit(t, r)
 }
