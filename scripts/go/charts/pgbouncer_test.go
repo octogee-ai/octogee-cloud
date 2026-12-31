@@ -30,6 +30,25 @@ func TestPgBouncerDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestPgBouncerLongCAName(t *testing.T) {
+	t.Parallel()
+	name := strings.Repeat("a", 64)
+	dep := deployment(t, umbrella(set{"pgbouncer.enabled": "true", "pgbouncer.caConfigMapName": name}), "pgbouncer")
+	ca := charttest.Named(t, charttest.List(mainContainer(t, dep), "env"), "PGBOUNCER_CA_CERT")
+	charttest.Equal(t, "CA ConfigMap name", charttest.At(ca, "valueFrom.configMapKeyRef.name"), name)
+}
+
+func TestPgBouncerSeparateCA(t *testing.T) {
+	t.Parallel()
+	dep := deployment(t, umbrella(set{"pgbouncer.enabled": "true", "pgbouncer.caConfigMapName": "platform.test-ca"}), "pgbouncer")
+	container := mainContainer(t, dep)
+	ca := charttest.Named(t, charttest.List(container, "env"), "PGBOUNCER_CA_CERT")
+	charttest.Equal(t, "dedicated CA", charttest.At(ca, "valueFrom"), "{configMapKeyRef: {name: platform.test-ca, key: ca-cert}}")
+	if !strings.Contains(charttest.Text(container, "command"), "server_tls_sslmode = verify-ca") {
+		t.Fatal("missing upstream CA verification")
+	}
+}
+
 func TestPgBouncerHARenderingSecurityAndDisruptionBudget(t *testing.T) {
 	t.Parallel()
 	enabled := set{"pgbouncer.enabled": "true"}
@@ -204,6 +223,9 @@ func TestPgBouncerSchemaValidation(t *testing.T) {
 		name   string
 		values string
 	}{
+		{"empty CA name label", "pgbouncer:\n  enabled: true\n  caConfigMapName: a..b\n"},
+		{"hyphen at label end", "pgbouncer:\n  enabled: true\n  caConfigMapName: a-.b\n"},
+		{"overlong CA name", "pgbouncer:\n  enabled: true\n  caConfigMapName: " + strings.Repeat("abc.", 63) + "ab\n"},
 		{"invalid poolMode", "pgbouncer:\n  enabled: true\n  poolMode: invalid_mode\n"},
 		{"invalid tlsMode", "pgbouncer:\n  enabled: true\n  tlsMode: plaintext\n"},
 		{"out-of-range port", "pgbouncer:\n  enabled: true\n  port: 70000\n"},

@@ -122,7 +122,7 @@ pgbouncer:
   image:
     repository: edoburu/pgbouncer
     tag: "v1.24.1-p0"
-    digest: "sha256:b3adfc986117a54fc80be84aa8ff1d3fbcf5d477607b29c45ec20b56d2a49bf8"
+    digest: "sha256:53d98b3174b0842c475b9842fb0a733b2d9f7ec9da834ec42252aa553f48c628"
   poolMode: transaction
   maxClientConn: 600
   defaultPoolSize: 25
@@ -132,6 +132,8 @@ pgbouncer:
   upstreamPort: 5432
   upstreamDbName: platform
   authSecretName: platform-state-postgres
+  # Optional ConfigMap with ca-cert when the client Secret omits the upstream CA.
+  caConfigMapName: ""
   authSecretRevision: ""
   tlsMode: verify-ca
   resources:

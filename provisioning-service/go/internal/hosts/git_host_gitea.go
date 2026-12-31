@@ -186,7 +186,7 @@ func (h *GiteaGitHost) ensureBuildersTeam(ctx context.Context, slug string) (int
 		}
 		return 0, NewHostError(HostErrorTransient, "ensure git owner: invalid team id")
 	}
-	if created.Status != http.StatusUnprocessableEntity {
+	if created.Status != http.StatusConflict && created.Status != http.StatusUnprocessableEntity {
 		return 0, gitFailure("ensure git owner", created.Status)
 	}
 	listResp, err := h.request(ctx, "ensure git owner", "GET", fmt.Sprintf("/orgs/%s/teams", slug), nil, false)
@@ -208,7 +208,7 @@ func (h *GiteaGitHost) ensureBuildersTeam(ctx context.Context, slug string) (int
 			}
 		}
 	}
-	return 0, NewHostError(HostErrorTransient, fmt.Sprintf("ensure git owner: builders team missing after 422 for %s", slug))
+	return 0, NewHostError(HostErrorTransient, fmt.Sprintf("ensure git owner: builders team missing after %d for %s", created.Status, slug))
 }
 
 func (h *GiteaGitHost) createGatewayUserIfMissing(ctx context.Context, slug string) error {
