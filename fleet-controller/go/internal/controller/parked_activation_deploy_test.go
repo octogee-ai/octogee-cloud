@@ -1487,7 +1487,7 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		"input": map[string]any{"gatewayId": a.to, "targetRelease": rel2},
 		"steps": []any{},
 	}))
-	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+	if err := smMismatch.Run(ctx, a.load()); err == nil || !strings.Contains(err.Error(), "isolated release differs from shared guest family") {
 		t.Fatalf("expected mismatched -oc version with different openclawSourceSha to fail closed, got %v", err)
 	}
 	if a.load().Output["reboundTargetRelease"] != nil {
