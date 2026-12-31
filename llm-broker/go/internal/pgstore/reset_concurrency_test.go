@@ -109,6 +109,23 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 		clock.Store(now)
 		check(tx.Commit(ctx))
 		check(<-done)
+		original, err := ledger.ResolveAllowanceReset(ctx, uid, terms)
+		check(err)
+		if original != receipt {
+			t.Fatal("committed reset lost", original)
+		}
+		abandoned := terms
+		abandoned.RequestID = "abandoned"
+		for range 2 {
+			decision, err := ledger.ResolveAllowanceReset(ctx, uid, abandoned)
+			check(err)
+			if !decision.Canceled {
+				t.Fatal("missing cancellation")
+			}
+			if _, err = ledger.ResetAllowance(ctx, uid, abandoned, clock.Load); !errors.Is(err, ErrResetConflict) {
+				t.Fatal("delayed reset applied", err)
+			}
+		}
 		if receipt.ResetAt != now {
 			t.Fatal("sampled clock before lock", receipt)
 		}

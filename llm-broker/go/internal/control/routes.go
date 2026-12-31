@@ -646,7 +646,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if len(segments) == 3 && segments[1] == "usage" && (segments[2] == "reset" || segments[2] == "reset-receipt") && r.Method == http.MethodPost {
+	if len(segments) == 3 && segments[1] == "usage" && (segments[2] == "reset" || segments[2] == "reset-receipt" || segments[2] == "resolve-reset") && r.Method == http.MethodPost {
 		body, err := readJSONBodyObject(r)
 		if err != nil {
 			h.handleError(w, err)
@@ -659,9 +659,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var receipt pgstore.Receipt
-		if segments[2] == "reset" {
+		switch segments[2] {
+		case "reset":
 			receipt, err = h.deps.Ledger.ResetAllowance(r.Context(), uid, terms, h.deps.Now)
-		} else {
+		case "resolve-reset":
+			receipt, err = h.deps.Ledger.ResolveAllowanceReset(r.Context(), uid, terms)
+		case "reset-receipt":
 			receipt, err = h.deps.Ledger.ReadAllowanceReset(r.Context(), uid, terms)
 		}
 		if errors.Is(err, pgstore.ErrResetConflict) {

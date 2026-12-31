@@ -20,6 +20,7 @@ type ResetTerms struct {
 	LedgerKey string  `json:"ledgerKey"`
 }
 type Receipt struct {
+	Canceled     bool    `json:"canceled,omitempty"`
 	ResetAt      int64   `json:"resetAtMs"`
 	WindowCharge float64 `json:"previousWindowChargeUsd"`
 	WeekCharge   float64 `json:"previousWeekChargeUsd"`
@@ -33,6 +34,12 @@ type resetRecord struct {
 }
 
 func (r resetRecord) replay(t ResetTerms) (Receipt, error) {
+	if r.Result.Canceled {
+		return Receipt{}, ErrResetConflict
+	}
+	return r.resolve(t)
+}
+func (r resetRecord) resolve(t ResetTerms) (Receipt, error) {
 	if r.Terms != t {
 		return Receipt{}, ErrResetConflict
 	}
@@ -92,6 +99,23 @@ func (l *PostgresUsageLedger) ReadAllowanceReset(ctx context.Context, uid string
 	return prior.replay(t)
 }
 
+// ResolveAllowanceReset returns the original decision or permanently closes an
+// unused ID. A read miss alone cannot exclude delayed applications.
+func (m *InMemoryUsageLedger) ResolveAllowanceReset(_ context.Context, uid string, t ResetTerms) (Receipt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := [2]string{uid, t.RequestID}
+	if old, ok := m.resets[key]; ok {
+		return old.resolve(t)
+	}
+	if _, ok := m.ownerGrants[uid]; !ok {
+		return Receipt{}, ErrResetConflict
+	}
+	r := Receipt{Canceled: true}
+	m.resets[key] = resetRecord{t, r}
+	return r, nil
+}
+
 func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t ResetTerms, clock func() int64) (Receipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -133,6 +157,14 @@ func (m *InMemoryUsageLedger) ResetAllowance(_ context.Context, uid string, t Re
 // The grant lock serializes retries and plan changes. Lock spend in metering
 // order, retaining request counts, actual provider costs and usage events.
 func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t ResetTerms, clock func() int64) (Receipt, error) {
+	return l.decideReset(ctx, uid, t, clock, false)
+}
+
+func (l *PostgresUsageLedger) ResolveAllowanceReset(ctx context.Context, uid string, t ResetTerms) (Receipt, error) {
+	return l.decideReset(ctx, uid, t, nil, true)
+}
+
+func (l *PostgresUsageLedger) decideReset(ctx context.Context, uid string, t ResetTerms, clock func() int64, resolveOnly bool) (Receipt, error) {
 	db, ok := l.pool.(interface {
 		Begin(context.Context) (pgx.Tx, error)
 	})
@@ -146,18 +178,35 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 	defer tx.Rollback(ctx)
 	var grant model.OwnerModelBrokerGrant
 	e = tx.QueryRow(ctx, "SELECT grant_json FROM "+l.tables.ownerGrants+" WHERE owner_uid=$1 FOR UPDATE", uid).Scan(&grant)
-	if errors.Is(e, pgx.ErrNoRows) {
-		return Receipt{}, ErrResetConflict
-	}
-	if e != nil {
+	missingGrant := errors.Is(e, pgx.ErrNoRows)
+	if e != nil && !missingGrant {
 		return Receipt{}, e
 	}
 	prior, e := l.resetRecord(ctx, tx, uid, t.RequestID)
 	if e == nil {
+		if resolveOnly {
+			return prior.resolve(t)
+		}
 		return prior.replay(t)
 	}
 	if !errors.Is(e, pgx.ErrNoRows) {
 		return Receipt{}, e
+	}
+	// Never recreate owner data after erasure. Both decisions take the
+	// same grant lock before looking for a previous decision.
+	if missingGrant {
+		return Receipt{}, ErrResetConflict
+	}
+	commit := func(r Receipt) (Receipt, error) {
+		_, e = tx.Exec(ctx, "INSERT INTO "+l.tables.resets+" (owner_uid,request_id,terms,receipt) VALUES ($1,$2,$3,$4)", uid, t.RequestID, t, r)
+		if e != nil {
+			return Receipt{}, e
+		}
+		return r, tx.Commit(ctx)
+	}
+
+	if resolveOnly {
+		return commit(Receipt{Canceled: true})
 	}
 	// Share Record's lock even when a new window has no spend row yet.
 	// Choose both periods only after waiting for charges and prior resets.
@@ -211,9 +260,5 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 	if e != nil {
 		return Receipt{}, e
 	}
-	_, e = tx.Exec(ctx, "INSERT INTO "+l.tables.resets+" (owner_uid,request_id,terms,receipt) VALUES ($1,$2,$3,$4)", uid, t.RequestID, t, r)
-	if e != nil {
-		return Receipt{}, e
-	}
-	return r, tx.Commit(ctx)
+	return commit(r)
 }

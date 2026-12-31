@@ -25,6 +25,7 @@ var (
 
 type UsageLedger interface {
 	ReadAllowanceReset(context.Context, string, ResetTerms) (Receipt, error)
+	ResolveAllowanceReset(context.Context, string, ResetTerms) (Receipt, error)
 	ResetAllowance(context.Context, string, ResetTerms, func() int64) (Receipt, error)
 	Record(ctx context.Context, entry model.ModelBrokerUsageLedgerEntry) (bool, error)
 	ReadSpend(ctx context.Context, ownerKey string, period model.ModelBrokerSpendPeriod, startMs int64) (model.ModelBrokerSpendTotals, error)
