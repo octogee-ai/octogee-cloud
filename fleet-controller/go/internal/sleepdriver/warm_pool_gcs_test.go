@@ -270,7 +270,7 @@ func matchesLabels(labels, selector map[string]string) bool {
 
 func makeWarmPod(name, uid, rv, ip, slotID, state, gwImage, edgeImage string) kube.K8sObject {
 	labels := map[string]string{
-		"app":                   "octogee-gateway-warm",
+		"app":                   "octogee-gateway",
 		"octogee.ai/warm-pool":  "s",
 		"octogee.ai/pool-state": state,
 		"octogee.ai/warm-slot":  slotID,
