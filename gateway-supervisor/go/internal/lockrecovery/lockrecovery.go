@@ -32,6 +32,7 @@ var (
 	holderRe              = regexp.MustCompile(`(?:^|: )holder (?:\d+|unknown) at ([^\s,/]+)(?:/pid-ns (\d+))?, last renewed `)
 	confirmationHexRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	replicaSetPodSuffixRe = regexp.MustCompile(`^[a-z0-9]{1,10}-[a-z0-9]{5}$`)
+	warmSlotSuffixRe      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
 )
 
 type GatewayContainerNamespaces struct {
@@ -198,9 +199,17 @@ func ParseGatewayLockHolder(holder string) *GatewayLockHolder {
 }
 
 func isDeploymentPodOf(gatewayID, hostname string) bool {
+	if len(hostname) > MaxHostnameLength {
+		return false
+	}
 	prefix := "octogee-gateway-" + gatewayID + "-"
-	return len(hostname) <= MaxHostnameLength && strings.HasPrefix(hostname, prefix) &&
-		replicaSetPodSuffixRe.MatchString(hostname[len(prefix):])
+	if strings.HasPrefix(hostname, prefix) && replicaSetPodSuffixRe.MatchString(hostname[len(prefix):]) {
+		return true
+	}
+	if slot, ok := strings.CutPrefix(hostname, "octogee-warm-"); ok && warmSlotSuffixRe.MatchString(slot) {
+		return true
+	}
+	return false
 }
 
 func holderStopped(holder *GatewayLockHolder, hostname string, earlier []string, singlePodGatewayID string) bool {

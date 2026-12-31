@@ -1448,8 +1448,23 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 		if root.DesiredStatus == "retired" || root.RetirementClaim != nil {
 			return fmt.Errorf("gateway %s is retiring and cannot bind warm slot %s", info.GatewayID, info.SlotID)
 		}
+		existingRT, err := tx.FleetRegistry.Get(ctx, info.GatewayID)
+		if err != nil {
+			return err
+		}
 		if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
 			if err := tx.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), root.Revision); err != nil {
+				return err
+			}
+		}
+		if existingRT == nil {
+			if err := tx.FleetRegistry.Create(ctx, map[string]any{
+				"gatewayId": info.GatewayID,
+				"release":   root.DesiredRelease,
+				"lifecycle": "active",
+				"runtime":   "cluster",
+				"createdAt": nowFn().UnixMilli(),
+			}); err != nil {
 				return err
 			}
 		}
