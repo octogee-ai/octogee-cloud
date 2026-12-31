@@ -60,24 +60,25 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 		tx, err := writer.Begin(ctx)
 		check(err)
 		defer tx.Rollback(t.Context())
+		wrong := terms
 		if funded {
-			// A stale or foreign key must be rejected without waiting on its owner.
-			wrong := terms
 			wrong.LedgerKey = uid + "-other"
 			_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "funded:"+wrong.LedgerKey)
 			check(err)
-			short, stop := context.WithTimeout(ctx, 2*time.Second)
-			_, err = ledger.ResetAllowance(short, uid, wrong, func() int64 { return now })
-			stop()
-			if !errors.Is(err, ErrResetConflict) {
-				t.Fatalf("foreign key should conflict before metering lock: %v", err)
-			}
+		} else {
+			wrong.Rail = "prepaid_balance"
 		}
 		// Record acquires the metering lock until its transaction commits.
 		applied, err := NewPostgresUsageLedger(tx, schema).Record(ctx, ev)
 		check(err)
 		if !applied {
 			t.Fatal("charge not applied")
+		}
+		short, stop := context.WithTimeout(ctx, 2*time.Second)
+		_, err = ledger.ResetAllowance(short, uid, wrong, func() int64 { return now })
+		stop()
+		if !errors.Is(err, ErrResetConflict) {
+			t.Fatalf("mismatched terms should conflict before metering lock: %v", err)
 		}
 		pid := int32(reader.PgConn().PID())
 		var clock atomic.Int64
@@ -124,5 +125,48 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 				t.Fatal(receipt, s)
 			}
 		}
+		// Reverse the order. A charge started after the reset owns its locks
+		// must remain visible when the reset commits.
+		terms.RequestID = "first"
+		ev.EventID += "-later"
+		writerPID := int32(writer.PgConn().PID())
+		later := make(chan error, 1)
+		_, err = ledger.ResetAllowance(ctx, uid, terms, func() int64 {
+			go func() {
+				ok, e := NewPostgresUsageLedger(writer, schema).Record(ctx, ev)
+				if e == nil && !ok {
+					e = errors.New("later charge not recorded")
+				}
+				later <- e
+			}()
+			for {
+				select {
+				case e := <-later:
+					t.Fatalf("charge bypassed reset: %v", e)
+				case <-time.After(10 * time.Millisecond):
+				}
+				var waiting bool
+				check(reader.QueryRow(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))", writerPID).Scan(&waiting))
+				if waiting {
+					return now + 1
+				}
+			}
+		})
+		check(err)
+		check(<-later)
+		if funded {
+			row, e := ledger.ReadFundedBudgetLedger(ctx, uid)
+			check(e)
+			if row.ChargeUsd != 1 || row.ResetFloorUsd != 2.5 {
+				t.Fatal("unexpected later funded charge", row)
+			}
+		} else {
+			s, e := ledger.ReadOwnerUsageSummary(ctx, uid, now+1)
+			check(e)
+			if s.Window.ChargeUsd != 0.5 || s.Week.ChargeUsd != 0.5 {
+				t.Fatal("unexpected later charge", s)
+			}
+		}
+
 	}
 }
