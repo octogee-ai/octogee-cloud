@@ -61,26 +61,37 @@ func TestPullRequestUsesTheBaseOfTheTestedMerge(t *testing.T) {
 	if got, full := plan(git("rev-parse", "HEAD^1")), checked(t); !reflect.DeepEqual(got, full) {
 		t.Errorf("unexpected head ran only %s", got.names())
 	}
-	// Deleting a large directory can produce more than 32 MiB of paths. Reuse
-	// Git tree objects so this fixture needs only one blob on disk.
-	tree := func(kind, object string) string {
-		var entries strings.Builder
-		for i := range 450 {
-			fmt.Fprintf(&entries, "%s %s\t%090d\n", kind, object, i)
-		}
+	// The same fleet-only deletion must run all jobs if Git's output overflows.
+	// Reuse subtrees so 384 x 384 paths of 256 bytes each need only one blob.
+	tree := func(entries string) string {
 		cmd := exec.Command("git", "--git-dir="+filepath.Join(dir, ".git"), "mktree")
-		cmd.Stdin = strings.NewReader(entries.String())
+		cmd.Stdin = strings.NewReader(entries)
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatal(err)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	files := tree("100644 blob", git("rev-parse", "HEAD:"+path))
-	largeBase := git("commit-tree", tree("040000 tree", files), "-m", "large base")
-	merge := git("commit-tree", "HEAD^{tree}", "-p", largeBase, "-p", head, "-m", "remove large directory")
-	git("update-ref", "HEAD", merge)
-	if got, full := plan(head), checked(t); !reflect.DeepEqual(got, full) {
+	repeat := func(kind, object string, count int) string {
+		var entries strings.Builder
+		for i := range count {
+			fmt.Fprintf(&entries, "%s %s\t%0117d\n", kind, object, i)
+		}
+		return tree(entries.String())
+	}
+	files := repeat("100644 blob", git("rev-parse", "HEAD:"+path), 384)
+	deletion := func(n int) matrix {
+		dirs := repeat("040000 tree", files, n)
+		fleet := tree("040000 tree " + dirs + "\tgo\n")
+		base := git("commit-tree", tree("040000 tree "+fleet+"\tfleet-controller\n"), "-m", "before deletion")
+		merge := git("commit-tree", head+"^{tree}", "-p", base, "-p", head, "-m", "remove directories")
+		git("update-ref", "HEAD", merge)
+		return plan(head)
+	}
+	if got, want := deletion(1), checked(t, path); !reflect.DeepEqual(got, want) {
+		t.Errorf("small deletion ran %s, want %s", got.names(), want.names())
+	}
+	if got, full := deletion(384), checked(t); !reflect.DeepEqual(got, full) {
 		t.Errorf("large deletion ran only %s", got.names())
 	}
 }
