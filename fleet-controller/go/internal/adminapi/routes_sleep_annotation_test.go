@@ -587,7 +587,11 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		go func() {
 			wake1Done <- doAdminSleepReq(srv1, http.MethodPost, "/api/admin/gateways/"+gwID+"/wake", `{}`, true)
 		}()
-		<-staleStopPaused
+		select {
+		case <-staleStopPaused:
+		case rec := <-wake1Done:
+			t.Fatalf("orchestrator #1 finished with %d (%s) without trying to scale down: %+v", rec.Code, rec.Body.String(), cluster.deployment())
+		}
 
 		// Verify Orchestrator #1 has NOT yet called AbortWake (cleanup runs while the wake epoch is still held!).
 		store.mu.Lock()
