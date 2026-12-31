@@ -341,7 +341,7 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 func TestCompletedRebuiltTarget(t *testing.T) {
 	type row = map[string]any
 	terminal := "mig-rebuild-" + strings.Repeat("a", 64)
-	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return"} {
+	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "return epoch", "no release", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
 		t.Run(change, func(t *testing.T) {
 			s, b := retainedFixture(false)
 			a, ret := &s.ops[0], &s.ops[1]
@@ -373,6 +373,8 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 				field = "rolledBackTargetMigrationId"
 			case "old generation":
 				asObject(a.RestoreAttempt["rebuildActivationScope"])["generation"] = 3
+				ret.ID = "builder-return-gw1-g3"
+				ret.SchedulerHandoff["migrationId"] = "mig-" + ret.ID + ":scheduler:1:claim:20"
 			case "other VM":
 				ret.Output["sourcePodUid"] = "other"
 			case "changed disk":
@@ -400,6 +402,8 @@ func TestCompletedRebuiltTarget(t *testing.T) {
 			case "changed scope":
 				asObject(a.RestoreAttempt["rebuildActivationScope"])["targetGatewayId"] = "elsewhere"
 			case "no return":
+				s.ops = append(s.ops[:1], s.ops[2:]...)
+			case "failed return":
 				ret.Status = "failed"
 			}
 			body := fmt.Sprintf(`{"nativeBoot":true,"durableRebuildHeld":true,%q:%q}`, field, request)
