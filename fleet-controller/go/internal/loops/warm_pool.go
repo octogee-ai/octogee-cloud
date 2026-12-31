@@ -842,6 +842,7 @@ exit "$status"`, warmPoolDefaultPreStopTimeoutS),
 					"httpGet":             map[string]any{"path": "/health", "port": 3003},
 					"initialDelaySeconds": 5,
 					"periodSeconds":       10,
+					"failureThreshold":    12,
 				},
 				"resources": map[string]any{
 					"requests": map[string]any{"cpu": "1000m", "memory": "4Gi", "ephemeral-storage": "7Gi"},
