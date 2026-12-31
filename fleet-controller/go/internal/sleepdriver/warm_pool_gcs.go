@@ -665,6 +665,17 @@ func (d *WarmPoolGCSDriver) objectUID(ctx context.Context, path string) (uid str
 	return strings.TrimSpace(obj.Metadata.UID), true, nil
 }
 
+// UploadedHome looks up the original preparation epoch without creating
+// another archive or touching a Pod that may now belong to a later epoch.
+func (d *WarmPoolGCSDriver) UploadedHome(ctx context.Context, gatewayID string, epoch int64) (string, error) {
+	object := warmHomeArchiveObject(gatewayID, epoch)
+	exists, _, err := d.headArchiveObject(ctx, object)
+	if err != nil || !exists {
+		return "", err
+	}
+	return "gs://" + d.bucket + "/" + object, nil
+}
+
 func (d *WarmPoolGCSDriver) headArchiveObject(ctx context.Context, object string) (exists bool, sizeBytes int64, err error) {
 	headURL, err := d.urlMinter.SignURL(ctx, http.MethodHead, d.bucket, object, d.signedURLTTL)
 	if err != nil {
@@ -938,7 +949,7 @@ func extractTurnCapPublicKey(data, anns map[string]string) (pubPEM, kid string, 
 	return pubPEM, kid, nil
 }
 
-func (d *WarmPoolGCSDriver) waitForNonStandbyHealth(ctx context.Context, healthURL string) error {
+func (d *WarmPoolGCSDriver) waitForHealth(ctx context.Context, healthURL, want string) error {
 	var lastErr error
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
@@ -953,7 +964,7 @@ func (d *WarmPoolGCSDriver) waitForNonStandbyHealth(ctx context.Context, healthU
 				var parsed struct {
 					Status string `json:"status"`
 				}
-				if json.Unmarshal(body, &parsed) == nil && parsed.Status != "" && parsed.Status != "standby" {
+				if json.Unmarshal(body, &parsed) == nil && parsed.Status == want {
 					return nil
 				}
 				lastErr = fmt.Errorf("status=%q from %s", parsed.Status, healthURL)
@@ -980,13 +991,15 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	if preBind != nil && postFreeze == nil {
 		return WakeResult{}, errors.New("warm-pool-gcs Restore refuses pre-bind without post-freeze rollback hook")
 	}
+	if target.SleepEpoch > 0 && ref.Driver == WarmPoolGCSDriverName && strings.TrimSpace(ref.ID) == "" {
+		return WakeResult{}, errors.New("warm home reference required after sleep")
+	}
 	if strings.TrimSpace(ref.ID) != "" {
 		_, object, ok := parseGCSURI(ref.ID, d.bucket)
 		if !ok {
 			return WakeResult{}, fmt.Errorf("invalid warm-pool-gcs archive URI %q", ref.ID)
 		}
-		expectedPrefix := "homes/" + strings.TrimSpace(target.GatewayID) + "/"
-		if !strings.HasPrefix(object, expectedPrefix) {
+		if !validHomeObject(target.GatewayID, object) {
 			return WakeResult{}, fmt.Errorf("archive object %q does not belong to gateway %q", object, target.GatewayID)
 		}
 	}
@@ -1041,8 +1054,8 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		edgeOrigin := edgeOriginForPodIP(claimedInfo.PodIP, d.edgePort)
 		supOrigin := "http://" + net.JoinHostPort(claimedInfo.PodIP, strconv.Itoa(d.supervisorPort))
 		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
-		edgeErr := d.waitForNonStandbyHealth(probeCtx, edgeOrigin+DefaultEdgeHealthPath)
-		supErr := d.waitForNonStandbyHealth(probeCtx, supOrigin+defaultSupervisorHealthURL)
+		edgeErr := d.waitForHealth(probeCtx, edgeOrigin+DefaultEdgeHealthPath, "ok")
+		supErr := d.waitForHealth(probeCtx, supOrigin+defaultSupervisorHealthURL, "ready")
 		probeCancel()
 		if edgeErr == nil && supErr == nil {
 			return WakeResult{
@@ -1298,11 +1311,11 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		edgeHealthErr = d.waitForNonStandbyHealth(ctx, edgeOrigin+DefaultEdgeHealthPath)
+		edgeHealthErr = d.waitForHealth(ctx, edgeOrigin+DefaultEdgeHealthPath, "ok")
 	}()
 	go func() {
 		defer wg.Done()
-		supHealthErr = d.waitForNonStandbyHealth(ctx, supOrigin+defaultSupervisorHealthURL)
+		supHealthErr = d.waitForHealth(ctx, supOrigin+defaultSupervisorHealthURL, "ready")
 	}()
 	wg.Wait()
 	if err := errors.Join(edgeHealthErr, supHealthErr); err != nil {
@@ -1344,18 +1357,43 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 }
 
 func (d *WarmPoolGCSDriver) DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error {
-	gwID := strings.TrimSpace(target.GatewayID)
-	if gwID == "" {
-		return nil
+	bucket, object, ok := parseGCSURI(ref.ID, d.bucket)
+	if !ok || target.GatewayID == "" || !validHomeObject(target.GatewayID, object) {
+		return errors.New("invalid warm home snapshot deletion target")
+	}
+	return d.deleteHomes(ctx, bucket, object)
+}
+
+func validHomeObject(gatewayID, object string) bool {
+	raw, ok := strings.CutPrefix(object, "homes/"+gatewayID+"/sleep-e")
+	if !ok {
+		return false
+	}
+	epoch, err := strconv.ParseInt(strings.TrimSuffix(raw, ".tar.zst"), 10, 64)
+	return err == nil && epoch > 0 && object == warmHomeArchiveObject(gatewayID, epoch)
+}
+
+// DeleteGatewayArchives is reserved for retirement, including previously
+// consumed homes whose references have already been cleared by CommitAwake.
+func (d *WarmPoolGCSDriver) DeleteGatewayArchives(ctx context.Context, gatewayID, ref string) error {
+	if gatewayID == "" || strings.Contains(gatewayID, "/") {
+		return errors.New("invalid warm home gateway")
 	}
 	bucket := d.bucket
-	if parsedBucket, _, ok := parseGCSURI(ref.ID, d.bucket); ok {
-		bucket = parsedBucket
+	if ref != "" {
+		b, object, ok := parseGCSURI(ref, d.bucket)
+		if !ok || !validHomeObject(gatewayID, object) {
+			return errors.New("invalid warm home retirement target")
+		}
+		bucket = b
 	}
+	return d.deleteHomes(ctx, bucket, "homes/"+gatewayID+"/")
+}
+
+func (d *WarmPoolGCSDriver) deleteHomes(ctx context.Context, bucket, prefix string) error {
 	if bucket == "" {
-		return nil
+		return errors.New("missing warm home bucket")
 	}
-	prefix := "homes/" + gwID + "/"
 	if d.customGCSDeleter != nil {
 		return d.customGCSDeleter(ctx, bucket, prefix)
 	}

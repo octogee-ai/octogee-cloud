@@ -63,6 +63,9 @@ type GatewayWorkloadStatus struct {
 	ActivePod                 *GatewayPodInfo
 	ReadyPod                  *GatewayPodInfo
 	AmbiguousRollout          bool
+	// A sole reserved slot may be discarded by its fenced wake owner, but
+	// must never pass ordinary workload ownership or readiness checks.
+	InterruptedWarmClaim *kube.ObjectMeta
 }
 
 // IsFullyStopped reports whether no Deployment replicas are desired and no
@@ -252,6 +255,15 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 				}
 			}
 		}
+		if !status.DeploymentExists && len(activePodObjs) == 1 {
+			pod := activePodObjs[0]
+			labels := pod.Metadata.Labels
+			if isBareWarmSlot(pod, gatewayID) && labels[WarmPoolStateLabelKey] == "claiming" &&
+				labels["octogee.ai/claiming-instance"] == gatewayID && labels["gateway-instance"] == "" &&
+				pod.Metadata.ResourceVersion != "" && pod.Metadata.DeletionTimestamp == "" {
+				status.InterruptedWarmClaim = &pod.Metadata
+			}
+		}
 		if !status.AmbiguousRollout && readyPod != nil {
 			owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, readyPodObj, status)
 			if ownErr != nil {
@@ -362,14 +374,20 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
-func isClaimedBareWarmPod(pod kube.K8sObject, gatewayID string) bool {
+func isBareWarmSlot(pod kube.K8sObject, gatewayID string) bool {
 	gwID := strings.TrimSpace(gatewayID)
 	return gwID != "" &&
 		len(pod.Metadata.OwnerReferences) == 0 &&
-		pod.Metadata.Labels[WarmPoolStateLabelKey] == "claimed" &&
 		pod.Metadata.Labels["octogee.ai/warm-pool"] == "s" &&
 		strings.TrimSpace(pod.Metadata.Labels[WarmSlotLabelKey]) != "" &&
+		pod.Metadata.Name == WarmSlotPodPrefix+pod.Metadata.Labels[WarmSlotLabelKey] &&
+		pod.Metadata.UID != "" &&
+		pod.Metadata.Labels["app"] == "octogee-gateway" &&
 		pod.Metadata.Labels["gateway-id"] == gwID
+}
+
+func isClaimedBareWarmPod(pod kube.K8sObject, gatewayID string) bool {
+	return isBareWarmSlot(pod, gatewayID) && pod.Metadata.Labels[WarmPoolStateLabelKey] == "claimed" && pod.Metadata.Labels["gateway-instance"] == gatewayID
 }
 
 func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {

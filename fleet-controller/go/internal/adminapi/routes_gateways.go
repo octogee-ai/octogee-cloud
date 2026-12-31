@@ -1191,7 +1191,9 @@ func readSleepStateForReleaseChange(ctx context.Context, tx *platformstate.Store
 }
 
 func shouldInvalidateSnapshotOnReleaseChange(ss *platformstate.GatewaySleepState, newDesiredRelease int) bool {
-	if ss == nil {
+	// A warm home is portable across releases. Select cold_upgrade at wake
+	// from the original snapshot release and the actual target release.
+	if ss == nil || ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
 		return false
 	}
 	if ss.SnapshotRelease != nil && int64(newDesiredRelease) == *ss.SnapshotRelease {

@@ -589,6 +589,12 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	if err := r.store.CommitSleeping(ctx, gwID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
+			// An expired warm preparation may have committed the same archive.
+			// Leave recovery to the winner, including any subsequent wake.
+			if r.driver.Name() == sleepdriver.WarmPoolGCSDriverName {
+				r.warn("lost warm sleep fence; retaining archive", gwID, err)
+				return "failed"
+			}
 			r.warn("commit sleeping fence mismatch; deleting unreferenced snapshot", gwID, err)
 			if snapRef.ID != "" {
 				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -645,6 +651,18 @@ const (
 	readyPodWakeStopped
 )
 
+// Without a Deployment, InspectGatewayWorkload verifies the bare claimed
+// slot labels and owner references. Reject overlapping or terminating writers.
+func readyForWake(st sleepdriver.GatewayWorkloadStatus) bool {
+	if st.AmbiguousRollout || st.ReadyPod == nil || st.ReadyPod.UID == "" {
+		return false
+	}
+	if st.DeploymentExists {
+		return st.Replicas > 0
+	}
+	return st.ActivePods == 1 && st.ActivePod != nil && st.ActivePod.UID == st.ReadyPod.UID
+}
+
 // captureRestoredPodIdentity returns the pod UID and origin to target with
 // PostWake and verify before CommitAwake. When KubeClient is available and
 // driver.Restore omitted PodUID, inspection MUST establish a single unambiguous
@@ -660,7 +678,7 @@ func (r *SleepReaper) captureRestoredPodIdentity(ctx context.Context, gwID strin
 	if inspectErr != nil {
 		return "", "", fmt.Errorf("inspect restored pod identity: %w", inspectErr)
 	}
-	if st.AmbiguousRollout || !st.DeploymentExists || st.Replicas <= 0 || st.ReadyPod == nil || strings.TrimSpace(st.ReadyPod.UID) == "" {
+	if !readyForWake(st) {
 		return "", "", errors.New("restored pod identity unavailable or rollout ambiguous")
 	}
 	podUID = strings.TrimSpace(st.ReadyPod.UID)
@@ -683,11 +701,11 @@ func (r *SleepReaper) confirmPodBeforeCommit(ctx context.Context, gwID, expected
 		return fallbackOrigin, true
 	}
 	st, err := sleepdriver.InspectGatewayWorkload(ctx, r.kubeClient, r.namespace, gwID, r.edgePort)
-	if err != nil || st.AmbiguousRollout || !st.DeploymentExists || st.Replicas <= 0 || st.ReadyPod == nil {
+	if err != nil || !readyForWake(st) {
 		r.warn("reaper observed pod identity change or rollout ambiguity before commit awake; deferring reconciliation", gwID, err)
 		return "", false
 	}
-	if expectedPodUID != "" && st.ReadyPod.UID != expectedPodUID {
+	if (!st.DeploymentExists && expectedPodUID == "") || (expectedPodUID != "" && st.ReadyPod.UID != expectedPodUID) {
 		r.warn("reaper observed pod UID replacement before commit awake; deferring reconciliation", gwID, nil)
 		return "", false
 	}
@@ -732,6 +750,9 @@ func (r *SleepReaper) completeReadyPodWake(
 			LastSeenPostByChannel: lastSeenPosts,
 		})
 		cancelPost()
+		if postErr == nil && postResp.PodUID != "" && podUID != "" && postResp.PodUID != podUID {
+			return readyPodWakeDeferred, errors.New("post-wake returned a different pod UID")
+		}
 		if postErr != nil || !postResp.Ready {
 			if parentCtx.Err() != nil {
 				return readyPodWakeDeferred, parentCtx.Err()
@@ -1375,6 +1396,9 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 }
 
 func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.GatewaySleepState, res *ExpiredTransitionResult) error {
+	if row.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		return r.reapWarmTransition(ctx, row, res)
+	}
 	rowNowMs := r.now().UnixMilli()
 	var reapErr error
 	reaped := false

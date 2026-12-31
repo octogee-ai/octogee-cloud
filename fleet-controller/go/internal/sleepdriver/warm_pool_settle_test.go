@@ -53,7 +53,11 @@ func TestWarmClaimPolicyDelay(t *testing.T) {
 							}
 						}
 						rec := httptest.NewRecorder()
-						_, _ = rec.WriteString(`{"ok":true,"status":"ready"}`)
+						if r.Method == http.MethodGet && r.URL.Port() == "3001" {
+							_, _ = rec.WriteString(`{"status":"ok"}`)
+						} else {
+							_, _ = rec.WriteString(`{"ok":true,"status":"ready"}`)
+						}
 						return rec.Result(), nil
 					})},
 				})

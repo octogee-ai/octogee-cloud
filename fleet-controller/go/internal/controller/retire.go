@@ -497,10 +497,23 @@ func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gateway
 	if err != nil || ss == nil {
 		return err
 	}
+	drv := d.sleepDriver
+	if ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		warm, ok := drv.(*sleepdriver.WarmPoolGCSDriver)
+		if !ok {
+			return fmt.Errorf("cannot erase warm homes for %s without warm-pool-gcs", gatewayID)
+		}
+		if err := warm.DeleteGatewayArchives(ctx, gatewayID, value(ss.SnapshotRef)); err != nil {
+			return err
+		}
+		if value(ss.SnapshotRef) != "" {
+			return d.store.SleepState.ClearSnapshotRef(ctx, gatewayID)
+		}
+		return nil
+	}
 	if ss.SnapshotRef == nil || *ss.SnapshotRef == "" {
 		return nil
 	}
-	drv := d.sleepDriver
 	if drv == nil {
 		if ss.SleepDriver == platformstate.SleepDriverNoop || ss.SleepDriver == "" {
 			drv = sleepdriver.NewNoopDriver()

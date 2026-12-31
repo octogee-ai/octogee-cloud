@@ -429,6 +429,50 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	if rt == nil || value(rt.Runtime) != "cluster" {
 		t.Fatalf("expected fleet_registry runtime=cluster after pre-bind, got %+v", rt)
 	}
+
+	// Exercise the same registration callback used by the controller, with
+	// real Postgres bindings and a simulated Helm / Kubernetes transport.
+	runner := helm.NewSubprocessRunner(helm.RunnerDeps{
+		AuthEnsurer: &kube.AuthSecretEnsurer{Client: kube.NewClient("test", &vmChartTransport{})},
+		RegisterTurnPublicKey: func(ctx context.Context, id, rev, pub, kid string) error {
+			return registerTurnCapabilityKey(ctx, store, nowFn, id, rev, pub, kid)
+		},
+		RunHelm: func(_ context.Context, args []string, _ int) (helm.SubprocessResult, error) {
+			if args[0] == "status" {
+				return helm.SubprocessResult{Code: 1, Stderr: "release: not found"}, nil
+			}
+			return helm.SubprocessResult{}, nil
+		},
+	})
+	checkReconcile := func() {
+		t.Helper()
+		bound, err := store.Gateways.GetRoot(ctx, gwID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.UpsertInstance(ctx, helm.UpsertInstanceOpts{
+			Namespace: "test", GatewayID: gwID, GatewayRootRevision: bound.Revision,
+			ImageRepository: "ghcr.io/octogee-ai/gateway", ImageTag: "sha-abc", ChartPath: "/charts/gw",
+			GatewayClass: "isolated", SizingTier: "s", WarmPoolManaged: true, ServiceAccountName: value(bound.ServiceAccountName),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		key, err := store.Gateways.GetTurnCapabilityKey(ctx, gwID)
+		if err != nil || key == nil || key.KID != info.TurnCapabilityKeyID || key.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM || value(bound.ServiceAccountName) != info.ServiceAccountName || bound.EphemeralWriter["podUid"] != info.PodUID {
+			t.Fatalf("slot %s after Helm: key=%+v writer=%v err=%v", info.SlotID, key, bound.EphemeralWriter, err)
+		}
+	}
+	checkReconcile()
+	info.SlotID = "slot789012"
+	info.ServiceAccountName = sleepdriver.WarmSlotSAPrefix + info.SlotID
+	info.PodName = sleepdriver.WarmSlotPodPrefix + info.SlotID
+	info.PodUID = "pod-uid-replacement"
+	info.TurnCapabilityKeyID = "turn-kid-2"
+	info.TurnCapabilityPublicKeyPEM = "-----BEGIN PUBLIC KEY-----\nREPLACEMENT\n-----END PUBLIC KEY-----\n"
+	if err := bindWarmPodSlotInStore(ctx, store, nowFn, info); err != nil {
+		t.Fatal(err)
+	}
+	checkReconcile()
 }
 
 func TestPostgresResolveCurrentWarmPoolImagesPrefersNewestLiveSharedRelease(t *testing.T) {

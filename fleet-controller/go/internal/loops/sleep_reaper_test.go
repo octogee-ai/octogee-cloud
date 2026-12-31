@@ -2403,3 +2403,91 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 		})
 	}
 }
+
+func TestWarmReaperConfirmsBarePod(t *testing.T) {
+	item := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+	item["metadata"].(map[string]any)["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": "gw-a", "gateway-instance": "gw-a", "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/namespaces/test/pods" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}})
+			return
+		}
+		http.NotFound(w, r)
+	}), "test")
+	store, row := liveRow("gw-a", stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	store.expired[0] = *row
+	store.roots["gw-a"].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
+	sup := &mockSupervisor{}
+	reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: row.SleepDriver}, Supervisor: sup, KubeClient: client, Namespace: "test", EdgePort: 3001, PrepLeaseMs: 100})
+	st, err := sleepdriver.InspectGatewayWorkload(t.Context(), client, "test", "gw-a", 3001)
+	if err != nil || st.ReadyPod == nil || st.AmbiguousRollout || st.DeploymentExists {
+		t.Fatalf("unexpected workload %+v, err=%v", st, err)
+	}
+	if _, ok := reaper.confirmPodBeforeCommit(t.Context(), "gw-a", "uid-1", ""); ok {
+		t.Error("accepted previous UID")
+	}
+	if origin, ok := reaper.confirmPodBeforeCommit(t.Context(), "gw-a", "uid-2", ""); !ok || origin != "http://10.0.0.55:3001" {
+		t.Errorf("reaper rejected verified bare pod, origin=%q", origin)
+	}
+	res, err := reaper.RunExpiredTransitionReaperTick(t.Context())
+	if err != nil || res.ReapedWake != 1 || row.SleepState != stAwake || sup.postWakeCalls != 1 || store.lastCommitAwakeOrigin != "http://10.0.0.55:3001" {
+		t.Fatalf("reap=%+v post=%d row=%+v err=%v", res, sup.postWakeCalls, row, err)
+	}
+}
+
+func TestWarmReaperLostFreezeFencePreservesHome(t *testing.T) {
+	now := int64(1798216900000)
+	store, _ := staleStore("gw-a", stWaking, 4, platformstate.WakeModeSnapshot, stWaking, now)
+	store.candidates[0].SleepState.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	driver := &mockDriver{name: platformstate.SleepDriverWarmPoolGCS}
+	r := mkReaper(t, store, driver, nil, &mockSupervisor{}, &now)
+	_, err := r.RunIdleSleepTick(t.Context())
+	if err != nil || driver.freezeCalls != 1 || driver.deleteCalls != 0 || driver.restoreCalls != 0 {
+		t.Fatalf("freeze=%d deletes=%d restores=%d err=%v", driver.freezeCalls, driver.deleteCalls, driver.restoreCalls, err)
+	}
+}
+
+func TestWarmReaperInterruptedClaim(t *testing.T) {
+	const id = "gw-a"
+	store, row := liveRow(id, stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	store.expired[0] = *row
+	now := int64(100000)
+	pod := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+	meta := pod["metadata"].(map[string]any)
+	meta["resourceVersion"] = "20"
+	meta["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "octogee.ai/claiming-instance": id, "octogee.ai/pool-state": "claiming", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+	deleted := false
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/namespaces/prod/pods":
+			items := []any{}
+			if !deleted {
+				items = append(items, pod)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case "/api/v1/namespaces/prod/pods/octogee-warm-slot2":
+			var opts struct{ Preconditions map[string]string }
+			if r.Method != "DELETE" || json.NewDecoder(r.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "uid-2" || opts.Preconditions["resourceVersion"] != "20" {
+				t.Fatalf("unfenced claim cleanup: %v", opts)
+			}
+			deleted = true
+			_, _ = w.Write([]byte("{}"))
+		default:
+			http.NotFound(w, r)
+		}
+	}), "prod")
+	sup := &mockSupervisor{}
+	r := mkReaper(t, store, &mockDriver{name: row.SleepDriver}, client, sup, &now, 100)
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !deleted || row.SleepState != stWaking || sup.postWakeCalls != 0 {
+		t.Fatalf("err=%v deleted=%t state=%v postWake=%d", err, deleted, row.SleepState, sup.postWakeCalls)
+	}
+	now += 101
+	store.expired[0] = *row
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || row.SleepState != stSleeping || row.WakeMode != platformstate.WakeModeSnapshot || row.SnapshotRef == nil {
+		t.Fatalf("err=%v row=%+v", err, row)
+	}
+}

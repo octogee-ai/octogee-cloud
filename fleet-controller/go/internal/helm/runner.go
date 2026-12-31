@@ -1058,22 +1058,26 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 		if err != nil {
 			return err
 		}
-		effectiveSecretName, _, err := EnsureAndRegisterTurnCapabilitySecret(ctx, TurnCapabilityEnsureParams{
-			Namespace:              opts.Namespace,
-			GatewayID:              opts.GatewayID,
-			GatewayRootRevision:    opts.GatewayRootRevision,
-			SecretName:             opts.TurnCapabilitySecretName,
-			AuthEnsurer:            r.deps.AuthEnsurer,
-			RegisterTurnPublicKey:  r.deps.RegisterTurnPublicKey,
-			InspectGatewayState:    r.deps.InspectTurnCapabilityState,
-			Logger:                 r.deps.Logger,
-			NewlyCreatedAuthSecret: &authRes,
-			AuthSecretName:         authSecretName,
-		})
-		if err != nil {
-			return err
+		// The bare edge signs with the slot key registered during pre-bind.
+		// Reconciling its Services must never replace that registration.
+		if !opts.WarmPoolManaged {
+			effectiveSecretName, _, err := EnsureAndRegisterTurnCapabilitySecret(ctx, TurnCapabilityEnsureParams{
+				Namespace:              opts.Namespace,
+				GatewayID:              opts.GatewayID,
+				GatewayRootRevision:    opts.GatewayRootRevision,
+				SecretName:             opts.TurnCapabilitySecretName,
+				AuthEnsurer:            r.deps.AuthEnsurer,
+				RegisterTurnPublicKey:  r.deps.RegisterTurnPublicKey,
+				InspectGatewayState:    r.deps.InspectTurnCapabilityState,
+				Logger:                 r.deps.Logger,
+				NewlyCreatedAuthSecret: &authRes,
+				AuthSecretName:         authSecretName,
+			})
+			if err != nil {
+				return err
+			}
+			opts.TurnCapabilitySecretName = effectiveSecretName
 		}
-		opts.TurnCapabilitySecretName = effectiveSecretName
 	}
 	if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
 		if err := r.deps.SharedSecretsEnsurer.EnsureSharedGatewaySecrets(ctx, opts.ControlPlaneNamespace, opts.Namespace); err != nil {

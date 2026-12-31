@@ -496,7 +496,7 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 				if !edgeClaimed.Load() || edgeHealthPolls.Add(1) < 2 {
 					_, _ = rec.Write([]byte(`{"status":"standby"}`))
 				} else {
-					_, _ = rec.Write([]byte(`{"status":"ready"}`))
+					_, _ = rec.Write([]byte(`{"status":"ok"}`))
 				}
 			case podIP + ":3003/internal/lifecycle/claim":
 				body, _ := io.ReadAll(r.Body)
@@ -517,6 +517,8 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 				rec.WriteHeader(http.StatusOK)
 				if !supClaimed.Load() || supHealthPolls.Add(1) < 2 {
 					_, _ = rec.Write([]byte(`{"status":"standby","warmStandby":true}`))
+				} else if supHealthPolls.Load() == 2 {
+					_, _ = rec.Write([]byte(`{"status":"booting"}`))
 				} else {
 					_, _ = rec.Write([]byte(`{"status":"ready","warmStandby":false}`))
 				}
@@ -598,6 +600,9 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 		t.Fatalf("Restore failed: %v", err)
 	}
 
+	if supHealthPolls.Load() < 3 {
+		t.Error("promoted while supervisor was still booting")
+	}
 	if wakeRes.PodName != "octogee-warm-slot02" || wakeRes.PodUID != "uid-2" || wakeRes.CacheTier != "warm" {
 		t.Fatalf("unexpected WakeResult: %+v", wakeRes)
 	}
@@ -663,8 +668,16 @@ func TestWarmPoolGCSDriverDeleteSnapshot(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DeleteSnapshot failed: %v", err)
 	}
-	if deletedBucket != "other-bucket" || deletedPrefix != "homes/gw-alice/" {
+	if deletedBucket != "other-bucket" || deletedPrefix != "homes/gw-alice/sleep-e4.tar.zst" {
 		t.Fatalf("unexpected delete target: bucket=%q prefix=%q", deletedBucket, deletedPrefix)
+	}
+	for _, ref := range []string{"", "gs://other-bucket/homes/gw-alice/", "gs://other-bucket/homes/gw-bob/sleep-e4.tar.zst"} {
+		if err := drv.DeleteSnapshot(t.Context(), GatewaySleepTarget{GatewayID: "gw-alice"}, SnapshotRef{ID: ref}); err == nil {
+			t.Fatalf("accepted unsafe deletion %q", ref)
+		}
+	}
+	if err := drv.DeleteGatewayArchives(t.Context(), "gw-alice", ""); err != nil || deletedBucket != "octogee-warm-homes" || deletedPrefix != "homes/gw-alice/" {
+		t.Fatalf("retirement bucket=%q prefix=%q err=%v", deletedBucket, deletedPrefix, err)
 	}
 }
 
@@ -934,7 +947,11 @@ func TestWarmPoolGCSDriverRestoreReusesClaimedPodWithoutClaimingSecond(t *testin
 			rec.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/health" {
 				rec.WriteHeader(http.StatusOK)
-				_, _ = rec.Write([]byte(`{"status":"ready"}`))
+				if r.URL.Port() == "3001" {
+					_, _ = rec.Write([]byte(`{"status":"ok"}`))
+				} else {
+					_, _ = rec.Write([]byte(`{"status":"ready"}`))
+				}
 				return rec.Result(), nil
 			}
 			rec.WriteHeader(http.StatusNotFound)
