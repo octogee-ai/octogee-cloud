@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
@@ -918,6 +919,10 @@ func TestContextConvergenceShrinksMigratedToolsPreservesBoundedNotesAndConverges
 }
 
 func TestPeriodicContextMaintenanceReconvergesOnTemplateReleaseOrIntervalAndSkipsFenced(t *testing.T) {
+	synctest.Test(t, periodicContextMaintenance)
+}
+
+func periodicContextMaintenance(t *testing.T) {
 	templatesDir := seedContextTemplates(t, map[string]string{
 		"octogee": "# AGENTS.md — Coach Operating Manual\n\nVersion 1.\n",
 	}, "# Project Agent Operating Manual\n\nProject v1.\n")
@@ -979,6 +984,21 @@ func TestPeriodicContextMaintenanceReconvergesOnTemplateReleaseOrIntervalAndSkip
 	l.maintainMountedContextFiles(t.Context(), []string{"alice"}, map[string]bool{"alice": true}, map[string]bool{})
 	if got, _ := os.ReadFile(filepath.Join(customerDir, "AGENTS.md")); !strings.Contains(string(got), "Version 2 shrunk.") {
 		t.Fatalf("expected template digest change to trigger immediate convergence, got: %q", string(got))
+	}
+
+	// The same template: an edit survives until the interval is over, and no longer.
+	if err := os.WriteFile(filepath.Join(customerDir, "AGENTS.md"), []byte("# AGENTS.md - Your Workspace\n\nLate self-edit.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		wait time.Duration
+		want string
+	}{{30*time.Minute - time.Millisecond, "Late self-edit."}, {time.Millisecond, "Version 2 shrunk."}} {
+		time.Sleep(step.wait)
+		l.maintainMountedContextFiles(t.Context(), []string{"alice"}, map[string]bool{"alice": true}, map[string]bool{})
+		if got, _ := os.ReadFile(filepath.Join(customerDir, "AGENTS.md")); !strings.Contains(string(got), step.want) {
+			t.Fatalf("%v later: got %q, want %q", step.wait, string(got), step.want)
+		}
 	}
 }
 
