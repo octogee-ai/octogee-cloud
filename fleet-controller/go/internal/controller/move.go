@@ -1291,6 +1291,8 @@ func (d *deploymentReconciler) verifiedPreclaimUpgrade(ctx context.Context, s mi
 	}
 	switch op.Status {
 	case "pending":
+		// Queued retries require two Shared peers (migration.sharedHandoffScope).
+		// A Builder retries its first claim in running state.
 		if op.FirstStartedAt != nil || op.StartedAt != nil || s.QueuedRetry || op.CutoverCommittedAt != nil {
 			return false, nil
 		}
@@ -1305,7 +1307,7 @@ func (d *deploymentReconciler) verifiedPreclaimUpgrade(ctx context.Context, s mi
 	if err != nil || parent == nil || parent.PayloadHash != helm.CanonicalFingerprint(parent.Payload) || !adminapi.SameGuestImages(shared, parent.Payload) {
 		return false, err
 	}
-	ops, err := d.store.Journal.ListOperationsByGateway(ctx, in.To, 50)
+	ops, err := d.store.Journal.ListReleaseRollouts(ctx, *target)
 	if err != nil {
 		return false, err
 	}

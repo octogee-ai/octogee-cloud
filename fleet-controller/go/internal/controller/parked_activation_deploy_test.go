@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -224,7 +225,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-parked-activation-deploy-test")
 	check(err)
 	defer pool.Close()
-	schema := fmt.Sprintf("go_parked_deploy_%d", time.Now().UnixNano())
+	schema := fmt.Sprintf("go_parked_deploy_%t_%d", unclaimed, time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
@@ -964,6 +965,35 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 				t.Fatalf("accepted %s rollout", name)
 			}
 		}
+		// A release pin is part of the durable handoff identity. Reconstruct
+		// that identity with release 2 at both sides of the scheduler retry.
+		assertPinned := func(op *platformstate.OperationRecord) {
+			t.Helper()
+			if op.StartedAt == nil || op.Output["reboundTargetRelease"] != nil {
+				t.Fatal("expected first claim without a rebind")
+			}
+			var src, dst surge.SurgePod
+			for key, pod := range map[string]*surge.SurgePod{"sourceEndpoint": &src, "targetEndpoint": &dst} {
+				raw, e := json.Marshal(op.Output[key])
+				check(e)
+				check(json.Unmarshal(raw, pod))
+			}
+			req := state.Request
+			req.ClaimStartedAt, req.ToRelease = *op.StartedAt, 2
+			dst.Ready = true
+			raw, e := json.Marshal([]any{req, src, dst})
+			check(e)
+			if op.Output["identity"] != fmt.Sprintf("%x", sha256.Sum256(raw)) || !strings.Contains(dst.ObservedGatewayImage, digest2) || !strings.Contains(dst.ObservedEdgeImage, digest2) {
+				t.Fatal("durable claim is not bound to release 2")
+			}
+		}
+		// The audited deployment must be found even outside the recent activity window.
+		for i := range 51 {
+			check(db.Journal.CreateOperation(ctx, rec{
+				"id": fmt.Sprintf("later-%d", i), "kind": "restart-gateway", "origin": "operator", "status": "succeeded",
+				"createdAt": now + 1, "createdBy": "fixture", "gatewayId": id, "input": rec{"gatewayId": id}, "steps": []any{},
+			}))
+		}
 		// A first claim pins release 2 directly. It never rebinds a prior
 		// endpoint. Keep the target on this same build through the retry.
 		openclawSHA3 = openclawSHA
@@ -975,10 +1005,15 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		if moved.Status != "running" || moved.Output["reboundTargetRelease"] != nil || moved.CutoverCommittedAt == nil || moved.SchedulerHandoff["builderAcknowledgment"] == nil {
 			t.Fatalf("expected first claim and cutover on upgraded target, got %s cutover=%v ack=%v: %v", moved.Status, moved.CutoverCommittedAt, moved.SchedulerHandoff["builderAcknowledgment"] != nil, tickErr)
 		}
+		assertPinned(moved)
 		now += 60_000
 		check(d.operationTick(ctx))
 		done, e := db.Journal.GetOperation(ctx, moveID)
 		check(e)
+		assertPinned(done)
+		if done.Output["identity"] != moved.Output["identity"] {
+			t.Fatal("claim changed across retry")
+		}
 		owner, e = db.Users.Get(ctx, uid)
 		check(e)
 		if done.Status != "succeeded" || done.SchedulerHandoffReleased == nil || !*done.SchedulerHandoffReleased || owner.Gateway.GatewayID != id || owner.ActivationLease["status"] != "active" || sends["schedules-restore"] != 2 || sends["unmount"] != 1 {

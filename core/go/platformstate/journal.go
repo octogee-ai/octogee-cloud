@@ -446,6 +446,19 @@ func (r *JournalRepo) HasGatewayMigration(ctx context.Context, gatewayID string)
 	return len(rows) != 0, err
 }
 
+// ListReleaseRollouts locates the rollout journal evidence for an immutable
+// release independently of later gateway activity.
+func (r *JournalRepo) ListReleaseRollouts(ctx context.Context, release GatewayRelease) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.releaseRollouts", `
+ SELECT * FROM $schema.operations
+ WHERE gateway_id = $1::text AND created_at = $2::bigint AND kind = 'rollout'
+ AND input->>'targetRelease' = ($3::integer)::text`, release.GatewayID, release.CreatedAt, release.Release)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
 func (r *JournalRepo) ListOperationsByGateway(ctx context.Context, gatewayID string, limit int) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	gwSQL := params.Add(gatewayID, "text")
