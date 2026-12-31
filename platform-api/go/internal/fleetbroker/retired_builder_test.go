@@ -337,3 +337,146 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletedRebuiltTarget(t *testing.T) {
+	type row = map[string]any
+	terminal := "mig-rebuild-" + strings.Repeat("a", 64)
+	for _, change := range []string{"valid", "wrong receipt", "rollback", "old generation", "other VM", "other pod", "changed disk", "not promoted", "missing ACK", "wrong rebuild epoch", "wrong input epoch", "return epoch",
+		"no release", "stale rebuild release", "missing return release", "stale return release", "return not released", "rebuild not released",
+		"current lease", "retired home", "pending retirement", "early dispatch", "late dispatch", "same instance", "wrong fresh store VM", "wrong promotion disk", "wrong candidate disk", "wrong checkpoint", "shared gap", "pending started", "extra cutover", "changed scope", "no return", "failed return"} {
+		t.Run(change, func(t *testing.T) {
+			s, b := retainedFixture(false)
+			a, ret := &s.ops[0], &s.ops[1]
+			u, rt := s.users[b.OwnerUID], s.fleet[b.GatewayID]
+			// The rebuild promoted g1. A later cancelled request consumed g2.
+			a.ID = strings.TrimPrefix(terminal, "mig-")
+			a.Input = row{"source": "operator-durable-rebuild", "durableRebuild": true, "fromGatewayId": "former", "toGatewayId": "gw1",
+				"uid": u.UID, "userSlug": "alice", "sourceInstanceId": "122", "targetInstanceId": "123", "expectedSourceEpoch": 5}
+			a.Output = row{"rebuildVersion": "1", "phase": "complete"}
+			a.SchedulerHandoff = row{"migrationId": terminal, "uid": u.UID, "slug": "alice", "fromGatewayId": "former", "toGatewayId": "gw1", "stageAfterCutover": true}
+			a.SchedulerHandoffReleasedAt = a.CompletedAt
+			disk := row{"id": "89", "source": "projects/test/zones/z/disks/home"}
+			u.Home.HomeDisk = disk
+			rt.VMHome = row{"checkpointAcknowledgedAt": 21, "lastCheckpoint": row{"instanceId": "123"},
+				"durableRebuildCandidate": row{"phase": "promoted", "uid": u.UID, "instanceId": "123", "sourceGatewayId": "former", "sourceAssignmentEpoch": 5, "home": disk}}
+			a.RestoreAttempt = row{"operationId": a.ID, "phase": "acknowledged", "uid": u.UID, "slug": "alice", "gatewayId": "gw1", "fromGatewayId": "former", "assignmentEpoch": 6,
+				"acknowledgedAt": 11, "dispatchedAt": 10, "freshRuntimeStores": true, "freshRuntimeStoreReceipt": row{"podUid": "123"},
+				"rebuildActivationScope":      row{"status": "active", "leaseId": "previous", "generation": 1, "targetGatewayId": "former"},
+				"durableRebuildHomePromotion": row{"sourceInstanceId": "122", "targetInstanceId": "123", "targetHome": disk}}
+			ret.ID = "builder-return-gw1-g1"
+			ret.SchedulerHandoff["migrationId"] = "mig-" + ret.ID + ":scheduler:1:claim:20"
+			ret.SchedulerHandoffReleasedAt = ret.CompletedAt
+			ret.Output["returnInstance"] = "123"
+			request, field := terminal, "completedTargetMigrationId"
+			switch change {
+			case "wrong receipt":
+				request = "mig-rebuild-" + strings.Repeat("b", 64)
+			case "rollback":
+				field = "rolledBackTargetMigrationId"
+			case "old generation":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["generation"] = 3
+				ret.ID = "builder-return-gw1-g3"
+				ret.SchedulerHandoff["migrationId"] = "mig-" + ret.ID + ":scheduler:1:claim:20"
+			case "other VM":
+				ret.Output["returnInstance"] = "999"
+			case "other pod":
+				ret.Output["sourcePodUid"] = "other"
+			case "changed disk":
+				u.Home.HomeDisk = row{"id": "99", "source": "other"}
+			case "not promoted":
+				asObject(rt.VMHome["durableRebuildCandidate"])["phase"] = "unknown"
+			case "missing ACK":
+				delete(a.RestoreAttempt, "acknowledgedAt")
+			case "wrong rebuild epoch":
+				a.RestoreAttempt["assignmentEpoch"] = 7
+			case "wrong input epoch":
+				a.Input["expectedSourceEpoch"] = 4
+			case "return epoch":
+				asObject(ret.SchedulerHandoff["forwardRecovery"])["sourceEpoch"] = 7
+			case "no release":
+				a.SchedulerHandoffReleasedAt = nil
+			case "stale rebuild release":
+				a.SchedulerHandoffReleasedAt = new(*a.CompletedAt - 1)
+			case "missing return release":
+				ret.SchedulerHandoffReleasedAt = nil
+			case "stale return release":
+				ret.SchedulerHandoffReleasedAt = new(*ret.CompletedAt - 1)
+			case "current lease":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["leaseId"] = u.ActivationLease["leaseId"]
+			case "retired home":
+				rt.VMHome["durableRebuildRetiredHome"] = row{}
+			case "pending retirement":
+				u.Fences.PendingNativeSchedulerRetirement = row{}
+			case "early dispatch":
+				a.RestoreAttempt["dispatchedAt"] = *a.StartedAt - 1
+			case "late dispatch":
+				a.RestoreAttempt["dispatchedAt"] = *a.CutoverCommittedAt + 1
+			case "same instance":
+				a.Input["sourceInstanceId"] = b.PodUID
+				asObject(a.RestoreAttempt["durableRebuildHomePromotion"])["sourceInstanceId"] = b.PodUID
+			case "wrong fresh store VM":
+				asObject(a.RestoreAttempt["freshRuntimeStoreReceipt"])["podUid"] = "999"
+			case "wrong promotion disk":
+				asObject(a.RestoreAttempt["durableRebuildHomePromotion"])["targetHome"] = row{"id": "99", "source": disk["source"]}
+			case "wrong candidate disk":
+				asObject(rt.VMHome["durableRebuildCandidate"])["home"] = row{"id": "99", "source": disk["source"]}
+			case "rebuild not released":
+				a.SchedulerHandoffReleased = new(false)
+			case "return not released":
+				ret.SchedulerHandoffReleased = new(false)
+			case "wrong checkpoint":
+				rt.VMHome["checkpointAcknowledgedAt"] = 20
+			case "shared gap":
+				s.ops = append(s.ops[:2], s.ops[3:]...)
+			case "pending started":
+				s.ops[4].StartedAt = new(int64(50))
+			case "extra cutover":
+				// A conflicting return committed between promotion and the recorded return.
+				extra := platformstate.OperationRecord{
+					ID: "intervening", Kind: "migrate-user", Status: "succeeded", InputUID: &u.UID, GatewayID: new("shared-other"),
+					Input:     row{"source": builderLeaseSource, "uid": u.UID, "userSlug": *u.Slug, "fromGatewayId": "gw1", "toGatewayId": "shared-other"},
+					StartedAt: new(int64(14)), CutoverCommittedAt: new(int64(15)), CompletedAt: new(int64(16)),
+					SchedulerHandoff: row{"migrationId": "mig-intervening:scheduler:1:claim:14", "uid": u.UID, "slug": *u.Slug,
+						"fromGatewayId": "gw1", "toGatewayId": "shared-other", "forwardRecovery": row{"phase": "source-flushed", "sourceEpoch": 6}},
+					SchedulerHandoffReleased: new(true), SchedulerHandoffReleasedAt: new(int64(16)),
+					Output: row{"sharedMoveVersion": "1", "sourcePodUid": b.PodName, "returnInstance": b.PodUID, "nativeSourcePark": row{"parked": "suspended"}},
+				}
+				s.ops = append(s.ops, extra)
+			case "changed scope":
+				asObject(a.RestoreAttempt["rebuildActivationScope"])["targetGatewayId"] = "elsewhere"
+			case "no return":
+				s.ops = append(s.ops[:1], s.ops[2:]...)
+			case "failed return":
+				ret.Status = "failed"
+			}
+			body := fmt.Sprintf(`{"nativeBoot":true,"durableRebuildHeld":true,%q:%q}`, field, request)
+			id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+			if change == "valid" {
+				if id["bootMode"] != "prelaunch" || id["retiredTargetMigrationId"] != terminal {
+					t.Fatalf("did not retire prior rebuild: %+v", id)
+				}
+				// Independently omit each required field from otherwise valid evidence.
+				for group, fields := range map[string]row{
+					"input": a.Input, "output": a.Output, "handoff": a.SchedulerHandoff, "restore": a.RestoreAttempt,
+					"scope":      asObject(a.RestoreAttempt["rebuildActivationScope"]),
+					"promotion":  asObject(a.RestoreAttempt["durableRebuildHomePromotion"]),
+					"candidate":  asObject(rt.VMHome["durableRebuildCandidate"]),
+					"checkpoint": asObject(rt.VMHome["lastCheckpoint"]), "return": ret.Output,
+				} {
+					for key, original := range fields {
+						t.Run(group+"/"+key, func(t *testing.T) {
+							delete(fields, key)
+							defer func() { fields[key] = original }()
+							got := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+							if got["retiredTargetMigrationId"] != nil {
+								t.Fatalf("retired without %s.%s", group, key)
+							}
+						})
+					}
+				}
+			} else if id["retiredTargetMigrationId"] != nil {
+				t.Fatalf("retired despite %s", change)
+			}
+		})
+	}
+}
