@@ -646,9 +646,9 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := d.removeRetiredInstances(ctx, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
-	if pod.Name != "" && strings.HasPrefix(pod.Name, "octogee-warm-") && d.k8s != nil {
+	if pod.Name != "" && value(pod.UID) != "" && strings.HasPrefix(pod.Name, "octogee-warm-") && d.k8s != nil {
 		for _, ns := range d.gatewayNamespaces() {
-			if err := d.k8s.DeleteObservedResource(ctx, "Pod", ns, pod.Name); err != nil {
+			if err := d.k8s.DeleteOwnedWarmPod(ctx, ns, pod.Name, value(pod.UID), id); err != nil {
 				return finish(fmt.Errorf("warm pod deletion failed: %w", err))
 			}
 		}

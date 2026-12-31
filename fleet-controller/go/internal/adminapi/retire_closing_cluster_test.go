@@ -45,6 +45,17 @@ func TestClosingIsolatedClusterGateway(t *testing.T) {
 	if ClosingIsolatedClusterGateway(root, rtCluster, ownerScheduled, "operator-1", "account-lifecycle") {
 		t.Fatal("non-account-lifecycle actor must not bypass convergence/heartbeat checks")
 	}
+	if ClosingIsolatedClusterGateway(root, rtCluster, ownerScheduled, "account-lifecycle", "operator") {
+		t.Fatal("non-account-lifecycle source must not bypass convergence/heartbeat checks")
+	}
+	if ClosingIsolatedClusterGateway(root, rtCluster, nil, "account-lifecycle", "account-lifecycle") {
+		t.Fatal("nil owner must not bypass convergence/heartbeat checks")
+	}
+	otherOwner := *ownerScheduled
+	otherOwner.UID = "u-other"
+	if ClosingIsolatedClusterGateway(root, rtCluster, &otherOwner, "account-lifecycle", "account-lifecycle") {
+		t.Fatal("mismatched owner UID must not bypass convergence/heartbeat checks")
+	}
 	shared := *root
 	shared.GatewayClass = "shared"
 	if ClosingIsolatedClusterGateway(&shared, rtCluster, ownerScheduled, "account-lifecycle", "account-lifecycle") {
