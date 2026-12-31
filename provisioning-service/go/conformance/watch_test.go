@@ -22,8 +22,10 @@ func TestWatchWindow(t *testing.T) {
 	s.put(t, "old", spec("old"), 201)
 	s.get(t, watch(from, 0))
 	deadline := time.Now().Add(15 * time.Second)
-	for {
+	for i := 0; ; i++ {
 		time.Sleep(250 * time.Millisecond)
+		uid := fmt.Sprintf("later-%d", i)
+		s.put(t, uid, spec(uid), 201)
 		r, err := s.send(t.Context(), "GET", watch(from, 0), writer, nil)
 		check(t, err)
 		if r.status == 410 {
@@ -194,6 +196,8 @@ func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
 	const uid = "recover-owner"
 	launch := replicaLauncher(t)
 	victim := launch(0, "PROVISIONING_FAKE_HOST_DELAY_MS=1500")
+	const lease = 60 * time.Second
+	started := time.Now()
 	victim.put(t, uid, spec(uid), 201)
 	// Only one provisioning exists. A successful host call and a held lease
 	// must belong to the same unfinished attempt.
@@ -212,6 +216,13 @@ func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
 	if _, err := victim.send(t.Context(), "GET", "/readyz", "", nil); err == nil {
 		t.Fatal("victim still serves requests")
 	}
+	var seconds float64
+	check(t, victim.db.QueryRow(t.Context(), "SELECT extract(epoch FROM lease_expires_at - now())::float8 FROM provisioning_work").Scan(&seconds))
+	if remaining := time.Duration(seconds * float64(time.Second)); remaining > lease || remaining < lease-time.Since(started) {
+		t.Fatalf("the lost replica's lease expires in %s, want %s from its last renewal", remaining, lease)
+	}
+	_, err := victim.db.Exec(t.Context(), "UPDATE provisioning_work SET lease_expires_at = now() - interval '1 second'")
+	check(t, err)
 	survivor := launch(1)
 	survivor.ready(t, uid, 1)
 	if survivor.gauge(t, "provisioning_lease_expired_total") <= 0 {
