@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1518,27 +1519,35 @@ func resolveCurrentWarmPoolImages(ctx context.Context, store *platformstate.Stor
 		}
 		return gwImg, edgeImg
 	}
+	if store != nil && store.Pool() != nil {
+		roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+		if err != nil {
+			return "", "", err
+		}
+		slices.SortFunc(roots, func(a, b platformstate.GatewayRoot) int {
+			if a.CreatedAt != b.CreatedAt {
+				if a.CreatedAt > b.CreatedAt {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.GatewayID, a.GatewayID)
+		})
+		for _, r := range roots {
+			if r.DesiredStatus != "running" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease {
+				continue
+			}
+			rel, err := store.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
+			if err != nil || rel == nil {
+				continue
+			}
+			if gw, edge := extract(rel.Payload); gw != "" && edge != "" {
+				return gw, edge, nil
+			}
+		}
+	}
 	if gw, edge := extract(platformArtifact); gw != "" && edge != "" {
 		return gw, edge, nil
-	}
-	if store == nil || store.Pool() == nil {
-		return "", "", nil
-	}
-	roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
-	if err != nil {
-		return "", "", err
-	}
-	for _, r := range roots {
-		if r.DesiredStatus != "running" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease {
-			continue
-		}
-		rel, err := store.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
-		if err != nil || rel == nil {
-			continue
-		}
-		if gw, edge := extract(rel.Payload); gw != "" && edge != "" {
-			return gw, edge, nil
-		}
 	}
 	return "", "", nil
 }

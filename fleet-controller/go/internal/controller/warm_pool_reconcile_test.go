@@ -418,3 +418,80 @@ func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
 		t.Fatalf("unexpected turn capability key: %+v", keyRec)
 	}
 }
+
+func TestResolveCurrentWarmPoolImagesPrefersNewestLiveSharedReleasePostgres(t *testing.T) {
+	store, cleanup := openWakeTestStore(t)
+	defer cleanup()
+
+	ctx := t.Context()
+	createShared := func(gwID string, createdAt int64, isoTag, edgeTag string) {
+		t.Helper()
+		if err := store.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId":      gwID,
+			"gatewayClass":   "shared",
+			"desiredStatus":  "running",
+			"desiredRelease": 1,
+			"liveRelease":    1,
+			"createdAt":      createdAt,
+			"createdBy":      "test",
+		}); err != nil {
+			t.Fatalf("CreateRoot(%s): %v", gwID, err)
+		}
+		if _, err := store.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID:             gwID,
+			ExpectedLatestRelease: 0,
+			CreatedAt:             createdAt,
+			CreatedBy:             "test",
+			Payload: map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway",
+				"imageTag":        isoTag,
+				"profileImages": map[string]any{
+					"isolated": map[string]any{
+						"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway-builder",
+						"imageTag":        isoTag,
+					},
+				},
+				"gatewayEdgeImage": map[string]any{
+					"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+					"imageTag":        edgeTag,
+				},
+			},
+			PayloadHash: "hash-" + gwID,
+			Activate:    true,
+			UpdatedBy:   "test",
+		}); err != nil {
+			t.Fatalf("AppendRelease(%s): %v", gwID, err)
+		}
+		root, err := store.Gateways.GetRoot(ctx, gwID)
+		if err != nil {
+			t.Fatalf("GetRoot(%s): %v", gwID, err)
+		}
+		if err := store.Gateways.PatchRoot(ctx, gwID, map[string]any{"liveRelease": 1}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
+			t.Fatalf("PatchRoot(%s): %v", gwID, err)
+		}
+	}
+
+	createShared("shared-old", 1000, "sha-old", "edge-old")
+	createShared("shared-new", 2000, "sha-new", "edge-new")
+
+	staleArtifact := map[string]any{
+		"profileImages": map[string]any{
+			"isolated": map[string]any{
+				"imageRepository": "us-docker.pkg.dev/proj/repo/octogee-gateway-builder",
+				"imageTag":        "sha-stale-env",
+			},
+		},
+		"gatewayEdgeImage": map[string]any{
+			"imageRepository": "us-docker.pkg.dev/proj/repo/gateway-edge",
+			"imageTag":        "edge-stale-env",
+		},
+	}
+
+	gw, edge, err := resolveCurrentWarmPoolImages(ctx, store, staleArtifact)
+	if err != nil {
+		t.Fatalf("resolveCurrentWarmPoolImages: %v", err)
+	}
+	if gw != "us-docker.pkg.dev/proj/repo/octogee-gateway-builder:sha-new" || edge != "us-docker.pkg.dev/proj/repo/gateway-edge:edge-new" {
+		t.Fatalf("expected newest live shared release images, got gw=%q edge=%q", gw, edge)
+	}
+}
