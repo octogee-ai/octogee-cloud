@@ -24,7 +24,7 @@ func (m manifest) sections() map[string]map[string]string {
 	}
 }
 
-const minimumReleaseMinutes = 7 * 24 * 60
+const minimumReleaseMinutes = 3 * 24 * 60
 
 var (
 	packageManifest = regexp.MustCompile(`(?:^|/)package\.json$`)
@@ -57,7 +57,7 @@ func manifests(r Repository) ([]string, error) {
 	if age := releaseAge.FindStringSubmatch(workspace); age == nil {
 		report("pnpm-workspace.yaml has no minimumReleaseAge")
 	} else if minutes, _ := strconv.Atoi(age[1]); minutes < minimumReleaseMinutes {
-		report("pnpm-workspace.yaml installs releases younger than seven days")
+		report("pnpm-workspace.yaml installs releases younger than 72 hours")
 	}
 	if !allowedBuilds.MatchString(workspace) {
 		report("pnpm-workspace.yaml does not name the packages that may run install scripts")

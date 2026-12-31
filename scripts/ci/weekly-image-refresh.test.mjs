@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PINS, compareVersions, filesHolding, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
+import { PINS, compareVersions, githubReleases, parseOptions, filesHolding, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
 
 const cutoff = new Date("2026-12-14T23:59:59Z");
 const releases = [
@@ -87,4 +87,26 @@ test("follows digests only in the files a selected pin lives in", () => {
   assert.ok(dockerfiles.length > 0);
   for (const file of dockerfiles) assert.match(readFileSync(`${root}${file}`, "utf8"), /golang:/, file);
   assert.ok(!files.includes("gateway/Dockerfile.base"));
+});
+
+test("checks the stable Bun compiler release against the archive builder", () => {
+  const bun = PINS.find(pin => pin.name === "bun");
+  const [current] = pinnedValues(bun);
+  const next = `${current.split(".")[0]}.999.1`;
+  const release = { published_at: "2026-12-01T00:00:00Z", tag_name: `bun-v${next}` };
+  const candidates = githubReleases([
+    release,
+    { ...release, tag_name: "bun-v2.0.0", prerelease: true },
+    { ...release, tag_name: "bun-v3.0.0", draft: true },
+    { ...release, tag_name: "v9.0.0" },
+  ], bun.tagPrefix);
+  assert.deepEqual(pickCooled(candidates, { current, cutoff }), { target: next, newest: next });
+  assert.ok(bun.manual);
+});
+
+test("requires the full seven days for Builder tools even on the cutoff date", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  const { cutoff } = parseOptions(["check"], now);
+  assert.equal(cutoff.toISOString(), "2026-12-24T14:00:00.000Z");
+  assert.throws(() => parseOptions(["apply", "--cooldown-days=-1"], now));
 });

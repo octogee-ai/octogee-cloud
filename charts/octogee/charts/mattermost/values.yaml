@@ -1,11 +1,9 @@
 image:
   repository: mattermost/mattermost-team-edition
-  tag: "12.0.4"
-  digest: "sha256:140e1ece4eed3352a9475a73a4a9635ae4ed9edc61b20bbe2c545971c9c396dc"
+  tag: "12.2.1"
+  digest: "sha256:e278ae5ebdd97100ecd56631b9009d23d2aad1770398e1df1ce843c4e1573d26"
 
-# Node architecture the image is built for. The stock image is published for
-# amd64 only, and the digest names that platform's manifest. Empty schedules on
-# any node.
+# The digest selects the Linux amd64 manifest. Schedule it on matching nodes.
 architecture: amd64
 
 db:

@@ -81,7 +81,7 @@ func (p *project) gcloud(c call) reply {
 		}
 		switch {
 		case strings.Contains(command, "omarchy-version"), strings.Contains(command, "omarchy version"):
-			return scripttest.Out("4.6.2-1\n")
+			return scripttest.Out("4.6.3-1\n")
 		case strings.Contains(command, "tail -n +"):
 			return scripttest.Out("PIPELINE_DONE\n")
 		}
@@ -218,8 +218,8 @@ func TestBaseFingerprintCoversEveryInput(t *testing.T) {
 		}
 		return scripttest.Script{Path: python(t), Args: []string{scripttest.Path("desktop/image/base-fingerprint.py"), root, version, "iso", "40"}}.Run(t).Succeeded(t).Stdout
 	}
-	seen := map[string]string{fingerprint("4.6.2", nil): "the same input"}
-	if fingerprint("4.6.2", nil) != slices.Collect(maps.Keys(seen))[0] {
+	seen := map[string]string{fingerprint("4.6.3", nil): "the same input"}
+	if fingerprint("4.6.3", nil) != slices.Collect(maps.Keys(seen))[0] {
 		t.Error("the same input has two fingerprints")
 	}
 	for name, change := range map[string]func(string){
@@ -232,7 +232,7 @@ func TestBaseFingerprintCoversEveryInput(t *testing.T) {
 		"path":    func(root string) { nodetest.Write(t, filepath.Join(root, "rootfs/other"), "", 0o644) },
 		"version": nil,
 	} {
-		version := "4.6.2"
+		version := "4.6.3"
 		if name == "version" {
 			version = "4.7.0"
 		}

@@ -55,7 +55,7 @@ func TestCustomizationInstallsAPinnedSnapshotAndMigratesInTheUsersSession(t *tes
 			quiet := func(call) reply { return reply{} }
 			result := scripttest.Script{
 				Path: script,
-				Env:  map[string]string{"OMARCHY_VERSION": "4.6.2", "IMAGE_NAME": "test"},
+				Env:  map[string]string{"OMARCHY_VERSION": "4.6.3", "IMAGE_NAME": "test"},
 				Tools: fakes{
 					"pacman": func(c call) reply {
 						config := nodetest.Read(t, c.Flag("--config"))
@@ -63,7 +63,7 @@ func TestCustomizationInstallsAPinnedSnapshotAndMigratesInTheUsersSession(t *tes
 							t.Errorf("unexpected call: %s", c)
 						}
 						for _, source := range regexp.MustCompile(`(?m)^Server = (.*)$`).FindAllStringSubmatch(config, -1) {
-							if !strings.HasPrefix(source[1], "https://archive.archlinux.org/repos/2026/12/22/") {
+							if !strings.HasPrefix(source[1], "https://archive.archlinux.org/repos/2026/12/24/") {
 								t.Errorf("installs from %s", source[1])
 							}
 						}
@@ -103,22 +103,22 @@ func TestCustomizationInstallsAPinnedSnapshotAndMigratesInTheUsersSession(t *tes
 func TestImageRecordsTheInstalledRelease(t *testing.T) {
 	t.Parallel()
 	script := nodetest.Read(t, function(t, customize, "record_image_identity", "record_image_identity"))
-	for version, matches := range map[string]bool{"4.6.2-1": true, "4.5.0-3": false, "4.7.0-1": false, "": false} {
+	for version, matches := range map[string]bool{"4.6.3-1": true, "4.5.0-3": false, "4.7.0-1": false, "": false} {
 		record := filepath.Join(t.TempDir(), "octogee-computer.env")
 		result := scripttest.Script{
 			Path:  nodetest.File(t, "record.sh", strings.ReplaceAll(script, "/etc/octogee-computer.env", record)),
-			Env:   map[string]string{"OMARCHY_VERSION": "4.6.2", "OMARCHY_PACKAGE_VERSION": "4.6.2-1", "IMAGE_NAME": "candidate"},
+			Env:   map[string]string{"OMARCHY_VERSION": "4.6.3", "OMARCHY_PACKAGE_VERSION": "4.6.3-1", "IMAGE_NAME": "candidate"},
 			Tools: fakes{"omarchy": func(call) reply { return scripttest.Out(version + "\n") }},
 		}.Run(t)
 		if !matches {
-			result.Refused(t, "does not match pinned package 4.6.2-1")
+			result.Refused(t, "does not match pinned package 4.6.3-1")
 			if _, err := os.Stat(record); !os.IsNotExist(err) {
 				t.Errorf("recorded %q", version)
 			}
 			continue
 		}
 		result.Succeeded(t)
-		if got := nodetest.Read(t, record); got != "OMARCHY_ISO_VERSION=4.6.2\nOMARCHY_VERSION=4.6.2-1\nIMAGE_NAME=candidate\n" {
+		if got := nodetest.Read(t, record); got != "OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=candidate\n" {
 			t.Errorf("recorded %q", got)
 		}
 	}

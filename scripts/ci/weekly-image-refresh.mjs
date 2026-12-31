@@ -91,6 +91,12 @@ async function sha256Of(url) {
   return hash.digest("hex");
 }
 
+export function githubReleases(releases, tagPrefix = "") {
+  return releases
+    .filter(release => !release.draft && !release.prerelease && release.tag_name.startsWith(tagPrefix))
+    .map(release => ({ version: release.tag_name.slice(tagPrefix.length).replace(/^v/, ""), date: release.published_at }));
+}
+
 const resolvers = {
   async npm({ name }) {
     const doc = await json(`https://registry.npmjs.org/${name.replaceAll("/", "%2f")}`);
@@ -104,11 +110,8 @@ const resolvers = {
       .filter(([, files]) => files.length > 0 && files.every(file => !file.yanked))
       .map(([version, files]) => ({ version, date: `${files.map(file => file.upload_time).sort()[0]}Z` }));
   },
-  async github({ repo }) {
-    const releases = await github(`repos/${repo}/releases?per_page=100`);
-    return releases
-      .filter(release => !release.draft && !release.prerelease)
-      .map(release => ({ version: release.tag_name.replace(/^v/, ""), date: release.published_at }));
+  async github({ repo, tagPrefix }) {
+    return githubReleases(await github(`repos/${repo}/releases?per_page=100`), tagPrefix);
   },
   async go() {
     const releases = await json("https://go.dev/dl/?mode=json&include=all");
@@ -230,6 +233,31 @@ export const PINS = [
     derived: async version => [
       { value: await kubectlSha(version, "amd64"), site: { files: [FLEET], pattern: `amd64\\) HELM_SHA256=${HEX}; KUBECTL_SHA256=(${HEX})` } },
       { value: await kubectlSha(version, "arm64"), site: { files: [FLEET], pattern: `arm64\\) HELM_SHA256=${HEX}; KUBECTL_SHA256=(${HEX})` } },
+    ],
+  },
+  {
+    name: "bun",
+    resolver: "github",
+    repo: "oven-sh/bun",
+    tagPrefix: "bun-v",
+    manual: "verify the Linux x64 archive checksum and revision, reassess carry patches and qualify both images",
+    sites: [{ files: ["gateway/openclaw-tarball/aot/build-aot-archive.sh"], pattern: `^BUN_VERSION="(${V})"` }],
+  },
+  {
+    name: "gitea",
+    resolver: "github",
+    repo: "go-gitea/gitea",
+    manual: "review migrations and the Helm chart, then verify the rootless digest",
+    sites: [{ files: ["charts/octogee/values.yaml"], pattern: `^gitea:\n  image:\n    tag: "(${V})"` }],
+  },
+  {
+    name: "mattermost",
+    resolver: "github",
+    repo: "mattermost/mattermost",
+    manual: "review migrations and qualify stock and hosted builds from the same release",
+    sites: [
+      { files: ["charts/octogee/values.yaml", "charts/octogee/charts/mattermost/values.yaml"], pattern: `repository: mattermost/mattermost-team-edition\n +tag: "(${V})"` },
+      { files: ["charts/octogee/charts/mattermost/Chart.yaml"], pattern: `^appVersion: "(${V})"` },
     ],
   },
   {
@@ -424,15 +452,17 @@ export function installScriptChanges(allowances, lockPackages) {
   return { moved, review };
 }
 
-function parseOptions(argv) {
+export function parseOptions(argv, now = new Date()) {
   const [mode, ...flags] = argv;
   if (mode !== "check" && mode !== "apply") {
     throw new Error("usage: weekly-image-refresh.mjs check|apply [--cooldown-days=7] [--date=YYYY-MM-DD] [--only=a,b]");
   }
   const option = name => flags.find(flag => flag.startsWith(`--${name}=`))?.split("=")[1];
-  const today = option("date") ?? new Date().toISOString().slice(0, 10);
+  const today = option("date") ?? now.toISOString().slice(0, 10);
   const cooldownDays = Number(option("cooldown-days") ?? 7);
-  const cutoff = new Date(new Date(`${today}T23:59:59Z`).getTime() - cooldownDays * 86_400_000);
+  if (!Number.isSafeInteger(cooldownDays) || cooldownDays < 0) throw new Error("Invalid cooldown days");
+  const asOf = option("date") ? Math.min(Date.parse(today), now.getTime()) : now.getTime();
+  const cutoff = new Date(asOf - cooldownDays * 86_400_000);
   return { apply: mode === "apply", today, cutoff, only: option("only")?.split(",") };
 }
 

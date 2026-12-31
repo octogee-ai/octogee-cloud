@@ -9,31 +9,71 @@ never deploys TEST or PROD.
 
 ## Latest Gateway refresh
 
-### December 30 native Mattermost turn context
+### December 31 daily refresh
 
-The [Linux AOT build](https://github.com/octogee-ai/octogee-cloud/actions/runs/52807611159)
-uses the [daily refresh](#december-30-daily-refresh) source `3b167458d007`
-and the same 88 embedded plugins. The seventh carry patch,
-[0011](aot/patches/0011-mattermost-run-post-context.patch), preserves the
-triggering post and thread root for a human message. The hosted chat hook
-passes both to Edge so it can check who asked a question even when several
-threads share a channel session. The [compatibility table](../../docs/openclaw-compatibility.md)
-records when to remove the patch.
+OpenClaw 2026.12.24 at [`14236d5224b4df58a37d524d09a047a7895ef785`](https://github.com/openclaw/openclaw/commit/14236d5224b4df58a37d524d09a047a7895ef785)
+advanced 635 commits. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52978957220)
+was cancelled before any jobs ran. The last [full green run](https://github.com/openclaw/openclaw/actions/runs/52654414488)
+found at freeze passed 162 jobs and skipped 16 at `47ca4079385d`.
 
-The [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-3b167458d007-20261230-ops1)
-uses the same root and Mattermost packages. The embedded Mattermost connector
-changes in the compiled runtime. The publisher checked the full SHA-256 of
-each storage generation and each release asset against `current.json`.
+[The overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261231)
+at `61abc324b4a119ffc232fe48a72273c0f3b6f579` retains 22 commits.
+Against `6e9bb01f2cc..3b167458d00`, range-diff with creation factor 100
+pairs all 22, including regenerated inventories. Fourteen are unchanged.
+Keep native deferred restart rollback, agent name changes, cron timer
+failures, channel routing and the new recovery descriptor. Drop redundant
+publication work and the superseded npm 12.2.1 exception. The diff shrank
+by one file, 100 additions and 57 deletions. Stock npm 12.2.3 passed five
+of 29 distribution controls. The packed npm passed all 29.
+
+Native code failed the abandoned one-minute lease control and lacks the
+PostgreSQL suspend function and Mattermost sleep module. Keep the five
+operator methods and current membership checks. See the [upstream review](#upstream-contributions)
+and [retirement criteria](../../docs/openclaw-compatibility.md).
+
+Node 26.15.1 with SQLite 3.54.1 reproduced all 11 catalogs on native and
+overlay. The package build, build-info, isolated reload suite (17), three
+type lanes, config checks, archive inventory, Browser and Tool routes and
+plugin declarations passed. After packing restored the manifest, all 114
+locks and the outstanding focused tests passed. All 111 focused files,
+the six extra process and integration files and five database files had
+passing runs. PostgreSQL reruns covered the three database-dependent skips.
+
+Aggregate preflight still flags four physical row identifiers in legacy
+cron import and the four-second bridge drain inside a five-second budget.
+Both files match the previous pin. Oxlint shards passed. The comment guard
+reports 153 lines against the frozen base. None also appeared in the direct
+comparison with the previous pin.
+
+[Linux AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/52980819672)
+uses Bun `1.5.0+9749a871a`, 88 embedded plugins and seven carry patches.
+0006 preserves the native clock export used by the read worker. The extra
+Linux run `c1b1002d-ff2d-4810-b82a-acb6f01cf281` hit planner timing failures
+with direct Vitest. Run `14308571-fe78-46d2-a5a3-4e60001bf72e` passed all
+16 planner tests through the project worker compiler and seven direct Bun
+controls at unchanged timeouts.
+
+The [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-61abc324b4a1-20261231)
+assets and all three storage generations matched their SHA-256 hashes.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
-| `openclaw-fork-d2ff9d47.tgz` | `1798649416363674` | `d2ff9d4747aceb2e783031fbf0b4f3331ecf57dcb62c5abc0632c2f819df836d` |
-| `openclaw-mattermost-479afd68.tgz` | `1798646069060094` | `479afd68771b5d906b3e32c68ccbdfd6da1a2e3dd9bd63aac5cbad23966c7740` |
-| `openclaw-aot-9851db46.tgz` | `1798656166617286` | `9851db464ab704a1be988cb0b82a1f991bba3d8759176f4084d5f5fcdc39d566` |
+| `openclaw-fork-a7231cb1.tgz` | `1798729817279714` | `a7231cb1784ef92b6961767a0dbe454d6653ade010c0a9f57ba21d054cc1a38d` |
+| `openclaw-mattermost-8c2d199c.tgz` | `1798729471376112` | `8c2d199ca152c44cb43862421e920d8f8be9fd68d4e218bb06cc5279452f33e3` |
+| `openclaw-aot-e1a9e9ab.tgz` | `1798729778179819` | `e1a9e9ab89c6e7bddd495f2fd7248f6d79b58c97bf6390006908a381208d5b2a` |
 
-Installer `863abf0b-3771-4948-8dde-7254ff4dcbb3` and PostgreSQL `bdb1ba7c-c3dd-4287-a62a-f87f12e6bfcd`
-passed on the published package pair and the oldest retained state
-baseline `e9c9cd30ff6d`. See the Cloud PR for final image qualification.
+The December 31 OpenRouter snapshot contains 304 tool-capable models.
+Codestral 2508 left the snapshot. Five prices and two output limits changed.
+Sync-only regeneration reproduced the TypeScript and Go mirrors. Keep the
+13 direct candidates deferred pending provider and pricing verification.
+
+Installer `b28672d4-c000-401e-94b8-0f7018ed76ff` and PostgreSQL
+`4ffba751-80ca-4b69-a345-c194c03e4d48` passed, including the state roll
+from `e9c9cd30ff6d` and agent memory isolation. The agent catalog changed
+only in provenance. The Builder catalog adds two index fingerprints,
+`idx_meeting_transcript_sessions_id` and `idx_state_leases_expiry`,
+for [upstream's schema 43 withdrawal](https://github.com/openclaw/openclaw/pull/236485).
+See the Cloud PR for the final image build.
 
 ## Maintaining the pin
 
@@ -389,6 +429,32 @@ through a separate product PR. Operators can select the published release SHA
 once the workflow qualifies it.
 
 ## Current Gateway overlay
+
+### December 30 native Mattermost turn context
+
+The [Linux AOT build](https://github.com/octogee-ai/octogee-cloud/actions/runs/52807611159)
+uses the [daily refresh](#december-30-daily-refresh) source `3b167458d007`
+and the same 88 embedded plugins. The seventh carry patch,
+[0011](aot/patches/0011-mattermost-run-post-context.patch), preserves the
+triggering post and thread root for a human message. The hosted chat hook
+passes both to Edge so it can check who asked a question even when several
+threads share a channel session. The [compatibility table](../../docs/openclaw-compatibility.md)
+records when to remove the patch.
+
+The [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-3b167458d007-20261230-ops1)
+uses the same root and Mattermost packages. The embedded Mattermost connector
+changes in the compiled runtime. The publisher checked the full SHA-256 of
+each storage generation and each release asset against `current.json`.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-d2ff9d47.tgz` | `1798649416363674` | `d2ff9d4747aceb2e783031fbf0b4f3331ecf57dcb62c5abc0632c2f819df836d` |
+| `openclaw-mattermost-479afd68.tgz` | `1798646069060094` | `479afd68771b5d906b3e32c68ccbdfd6da1a2e3dd9bd63aac5cbad23966c7740` |
+| `openclaw-aot-9851db46.tgz` | `1798656166617286` | `9851db464ab704a1be988cb0b82a1f991bba3d8759176f4084d5f5fcdc39d566` |
+
+Installer `863abf0b-3771-4948-8dde-7254ff4dcbb3` and PostgreSQL `bdb1ba7c-c3dd-4287-a62a-f87f12e6bfcd`
+passed on the published package pair and the oldest retained state
+baseline `e9c9cd30ff6d`. See the Cloud PR for final image qualification.
 
 ### December 30 daily refresh
 
@@ -2508,11 +2574,14 @@ superseding earlier fork/carry hunks, plus upstream launcher size bounds in
 
 [Account-scoped removal](https://github.com/openclaw/openclaw/pull/167431)
 and the [launcher size bound](https://github.com/openclaw/openclaw/pull/228198)
-are also native. All 16 open OpenClaw heads matched their fork refs and
-ClawSweeper verdicts on December 30. Thirteen passed review. Fifteen
-reported a failing `openclaw/ci-gate` status and #219359 failed the schema
-reader floor. Git found conflicts against the frozen base for #186893,
-#230523, #230553, #230576 and #230591. Resolutions stay in the overlay.
+are also native. On December 31 all 17 open OpenClaw heads matched
+their fork refs. Thirteen have a passing ClawSweeper review, three need
+owner decisions and one review is stale. Fourteen report a failing
+`openclaw/ci-gate`. Also check actionlint on #211130 and #230582, the
+changed-path scan on #230576 and the schema reader floor on #219359.
+Git found conflicts against the frozen base for #186893, #211130,
+#230523, #230553, #230576, #230591 and #233516. Resolve only the parts
+needed by the fleet in the overlay and AOT series.
 
 | OpenClaw PR | Head | Review | Fleet decision |
 | --- | --- | --- | --- |
@@ -2532,6 +2601,7 @@ reader floor. Git found conflicts against the frozen base for #186893,
 | [#233507](https://github.com/openclaw/openclaw/pull/233507) | `9063f0c93fad` | [Pass](https://github.com/openclaw/openclaw/pull/233507#issuecomment-8097780734) | AOT 0006 uses local elapsed time for durations. |
 | [#233508](https://github.com/openclaw/openclaw/pull/233508) | `2a0f428921eb` | [Pass](https://github.com/openclaw/openclaw/pull/233508#issuecomment-8097801226) | AOT 0006 withdraws failed waits and preserves the worker error. |
 | [#233516](https://github.com/openclaw/openclaw/pull/233516) | `63aa94900cc3` | [Pass](https://github.com/openclaw/openclaw/pull/233516#issuecomment-8098229836) | AOT 0006 selects the Linux clock before worker creation. |
+| [#236491](https://github.com/openclaw/openclaw/pull/236491) | `6c386e6bd74f` | [Stale](https://github.com/openclaw/openclaw/pull/236491#issuecomment-8230464463) | Track separately. The follow-up restores Browser after a disconnect during resize. The review covers the earlier head. |
 
 [Bun #51326](https://github.com/oven-sh/bun/pull/51326) remains open at
 `7aa482b92c7e` with [Buildkite](https://buildkite.com/bun/bun/builds/150846) pending. OpenClaw already preserves file URL queries.

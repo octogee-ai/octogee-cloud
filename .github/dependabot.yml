@@ -1,9 +1,23 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directories:
-      - /
-      - /scripts/ci/clawhub-cli
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7
+      semver-minor-days: 3
+      semver-patch-days: 3
+    open-pull-requests-limit: 5
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /scripts/ci/clawhub-cli
     schedule:
       interval: weekly
       day: monday
@@ -12,10 +26,6 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
-    groups:
-      security-updates:
-        applies-to: security-updates
-        patterns: ['*']
   # Security updates only. Version bumps move the manifest, groups.json, the base
   # image and the hydrator allowlist together: scripts/ci/weekly-image-refresh.mjs.
   - package-ecosystem: npm
@@ -45,3 +55,5 @@ updates:
       day: monday
       time: '09:00'
       timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7

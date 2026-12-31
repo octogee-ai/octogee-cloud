@@ -1,5 +1,5 @@
 {
-  "sourceSha": "3b167458d0072134cf832ba9cc408e0e40cd5718",
+  "sourceSha": "61abc324b4a119ffc232fe48a72273c0f3b6f579",
   "family": "state",
   "routines": {},
   "triggers": {},
@@ -2056,6 +2056,9 @@
     "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_export_key": [
       "b219863f1784af2e18d3ede7498da96a46ad855c9aff56321176cdd760408a0d"
     ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_id": [
+      "d3ddf17145e4af51099cc3fb45e8eaad859c9ac741756f0e8a719ce6cabf9e29"
+    ],
     "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_slug": [
       "3e2a1c73d6a3bae1b77316dcaf173726f48c24ee0befb690027ca173744094db"
     ],
@@ -2355,6 +2358,9 @@
     ],
     "index:skill_workshop_changes:skill_workshop_changes_pkey": [
       "59906db3ed9741d09a625cfb46793184063889d46edce2268c50ec6f4334b817"
+    ],
+    "index:state_leases:idx_state_leases_expiry": [
+      "933a62ab82236237070b8558672f1043a830b7af64357afcb5009601329bf286"
     ],
     "index:state_leases:idx_state_leases_owner": [
       "ef938c61c0a0a0a12bf0a63fb7229f6068ef49a37f62a0a356a9a978cd7c7d35"
