@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 26.15.1
@@ -41,14 +42,10 @@ jobs:
       - name: Select package checks
         id: packages
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths"
-            matrix="$(node scripts/ci/check-packages.mjs "$RUNNER_TEMP/changed-paths")"
+            matrix="$(node scripts/ci/check-packages.mjs --pull-request "$PR_HEAD")"
           else
             matrix="$(node scripts/ci/check-packages.mjs --full)"
           fi
