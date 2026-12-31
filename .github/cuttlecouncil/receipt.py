@@ -58,6 +58,15 @@ def received(api, pr):
 API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
+def retry_read(read, *args):
+    # Only retry read-only operations. Repeat the whole verification so
+    # that a retry observes changes to reviews and PR membership.
+    try:
+        return read(*args)
+    except (OSError, subprocess.SubprocessError):
+        return read(*args)
+
+
 def candidates(title):
     # Concurrency keys ignore case. Equivalent titles must refresh the
     # same commits regardless of which signal survives coalescing.
@@ -99,7 +108,7 @@ def reconcile(api, title=None):
         if not groups:
             return
     try:
-        for page in api("pulls?base=main&state=open&per_page=100"):
+        for page in retry_read(api, "pulls?base=main&state=open&per_page=100"):
             for pr in page:
                 sha = pr["head"]["sha"]
                 if title is not None and sha not in groups:
@@ -194,12 +203,7 @@ def retire(api, sha, checks, has_draft):
     successes = [c for c in checks if c.get("conclusion") == "success"]
     if successes and not has_draft:
         try:
-            try:
-                keep = confirmed_merges(api, sha, successes)
-            except (OSError, subprocess.SubprocessError):
-                # Retry only the read-only verification. Never retry a write
-                # or reinstate a check that has already been retired.
-                keep = confirmed_merges(api, sha, successes)
+            keep = retry_read(confirmed_merges, api, sha, successes)
         except API_ERRORS:
             invalidate(api, checks, "Unable to verify merged pull requests.")
             raise

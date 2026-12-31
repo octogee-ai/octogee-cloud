@@ -329,7 +329,7 @@ class Receipts(unittest.TestCase):
         self.assertEqual(api.checks[0]["conclusion"], "cancelled")
 
     def test_transient_merge_lookup_failure_does_not_rewrite_success(self):
-        for endpoint in (f"commits/{HEAD}/pulls?", "pulls/7/reviews?"):
+        for endpoint in ("pulls?", f"commits/{HEAD}/pulls?", "pulls/7/reviews?"):
             with self.subTest(endpoint=endpoint):
                 api = GitHub()
                 api.reviews[7] = [[REVIEW]]
@@ -348,6 +348,26 @@ class Receipts(unittest.TestCase):
                 reconcile(flaky, "Recheck " + HEAD)
                 self.assertEqual(api.checks[0]["conclusion"], "success")
                 self.assertEqual(len(api.writes), 1)
+
+    def test_recovery_rechecks_reviews_if_final_membership_lookup_fails(self):
+        api = GitHub()
+        api.reviews[7] = [[REVIEW]]
+        reconcile(api)
+        api.pulls = []
+        api.associated = [[MERGED]]
+        reviewed = False
+
+        def dismissal(path, *args):
+            nonlocal reviewed
+            if path.startswith("pulls/7/reviews?"):
+                reviewed = True
+            if reviewed and path.startswith("pulls?") and api.reviews[7] == [[REVIEW]]:
+                api.reviews[7] = [[dict(REVIEW, state="DISMISSED")]]
+                raise OSError("temporary outage")
+            return api(path, *args)
+
+        reconcile(dismissal, "Recheck " + HEAD)
+        self.assertEqual(api.checks[0]["conclusion"], "cancelled")
 
     def test_merge_lookup_outage_does_not_leave_a_stale_success(self):
         api = GitHub()
