@@ -368,7 +368,7 @@ func TestReconcileTickCancelsWithoutSemaphoreDeadlock(t *testing.T) {
 	}
 }
 
-func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
+func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	store, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
@@ -426,7 +426,7 @@ func TestBindWarmPodSlotInStoreWithTurnCapabilityKeyPostgres(t *testing.T) {
 	}
 }
 
-func TestResolveCurrentWarmPoolImagesPrefersNewestLiveSharedReleasePostgres(t *testing.T) {
+func TestPostgresResolveCurrentWarmPoolImagesPrefersNewestLiveSharedRelease(t *testing.T) {
 	store, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
