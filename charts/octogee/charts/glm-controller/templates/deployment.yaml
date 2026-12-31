@@ -122,6 +122,14 @@ spec:
                 secretKeyRef:
                   name: agent-store-postgres
                   key: client-dsn
+            {{- if (.Values.agentStore).withholdCreate }}
+            - name: OCTOGEE_WITHHOLD_AGENT_STORE_CREATE
+              value: "true"
+            {{- end }}
+            {{- if (.Values.agentStore).withholdSharedCreate }}
+            - name: OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE
+              value: "true"
+            {{- end }}
             {{- $agentStoreCells := .Values.agentStoreCells | default ((.Values.global).agentStoreCells | default dict) }}
             {{- if and (kindIs "map" $agentStoreCells) (gt (len $agentStoreCells) 0) }}
             {{- with $agentStoreCells.secretName }}
