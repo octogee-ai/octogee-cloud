@@ -334,6 +334,27 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	if entry["workspace"] != filepath.Join(dst, "customers", "alice") {
 		t.Fatal("source workspace leaked into target")
 	}
+	current := map[string]any{
+		"agents":   map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"model": "local", "default": true}, "octogee-other-coach": map[string]any{"model": "other"}}},
+		"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": map[string]any{}, "alice-proj-old": map[string]any{}, "other-coach": map[string]any{}}}},
+		"bindings": []any{map[string]any{"agentId": "octogee-alice-coach", "match": map[string]any{"channel": "discord", "accountId": "custom"}}},
+	}
+	change, err := from.prepareSharedPatch(ctx, source, current)
+	check(err)
+	rawPatch, err := json.Marshal(change.Patch)
+	check(err)
+	if bytes.Contains(rawPatch, []byte("fixture")) {
+		t.Fatalf("raw account token in the config patch: %s", rawPatch)
+	}
+	coachPatch := asMap(asMap(asMap(change.Patch["agents"])["entries"])["octogee-alice-coach"])
+	accounts := mattermostAccounts(change.Patch)
+	stale, listed := accounts["alice-proj-old"]
+	if coachPatch["model"] != "local" || coachPatch["default"] != true || !listed || stale != nil || accounts["alice-coach"] == nil || bytes.Contains(rawPatch, []byte("other-coach")) || !change.SecretContractChanged {
+		t.Fatalf("patch lost a local setting, kept a removed account or reached another user: %s", rawPatch)
+	}
+	if want := []string{"alice-coach"}; !reflect.DeepEqual(change.Routing, want) || !reflect.DeepEqual(change.RestartExisting, want) {
+		t.Fatal("wrong routing activation", change.Routing, change.RestartExisting)
+	}
 	if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
 		tmp := t.TempDir()
 		const raw = `{"agents":{"entries":{"octogee-alice-coach":{"model":"local","default":true,"tools":{"profile":"minimal","alsoAllow":["known"]}},"octogee-other-coach":{"model":"other"}}},"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-old":{},"other-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"discord","accountId":"custom"}}]}`
@@ -771,34 +792,100 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		})
 	}
 
-	// Exercise a rolling change and rollback with the real bundled
-	// handlers. A pre-copy cannot publish, the final copy supersedes it,
-	// and a delayed completion cannot publish a second time.
-	if os.Getenv("OCTOGEE_RSYNC_TS_PEER") != "" {
-		for _, bundledSource := range []bool{true, false} {
-			name := "native-to-bundled"
-			if bundledSource {
-				name = "bundled-to-native"
-			}
-			t.Run(name, func(t *testing.T) {
-				plan, src, _ := anchorTransferFixture(t)
-				seed(t, src)
-				dst := t.TempDir()
-				source, target := gateway("src", src), gateway("dst", dst)
-				for _, g := range []*MigrationHTTPState{source, target} {
-					g.PublicKey = pub
-					g.RPC = &deliveryRPC{root: g.OpenClawDir, ready: true}
-					g.Lifecycle = NewLifecycleService(g.GatewayID, "shared", g.OpenClawDir, false, "", g.Lifecycle.Broker, g.RPC, g.Runtime, g.LookupEnv, nil)
-					g.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
-				}
-				write(src, "customers/alice/work.txt", "draft")
-				write(src, "customers/bob/proof", "foreign")
-				write(dst, "customers/bob/proof", "keep")
-				exerciseMixedHandoff(t, source, target, key, plan, bundledSource, &rejectNextReport, &reports)
-
-			})
+	// A pre-copy cannot publish, a cancelled final copy leaves it in place, and the
+	// last copy is all the target needs: the source home is gone when it finishes.
+	t.Run("source-offline-after-final", func(t *testing.T) {
+		plan, src, _ := anchorTransferFixture(t)
+		seed(t, src)
+		dst := t.TempDir()
+		source, target := gateway("src", src), gateway("dst", dst)
+		for _, g := range []*MigrationHTTPState{source, target} {
+			g.PublicKey = pub
+			g.RPC = &deliveryRPC{root: g.OpenClawDir, ready: true}
+			g.Lifecycle = NewLifecycleService(g.GatewayID, "shared", g.OpenClawDir, false, "", g.Lifecycle.Broker, g.RPC, g.Runtime, g.LookupEnv, nil)
+			g.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
 		}
-	}
+		defer target.closeAllReceiving()
+		const work, obsolete = "customers/alice/work.txt", "customers/alice/obsolete.txt"
+		write(src, work, "draft")
+		write(src, obsolete, "dropped before the final copy")
+		write(src, "customers/bob/proof", "foreign")
+		write(dst, "customers/bob/proof", "keep")
+		call := signedTransferCall(t, key)
+		phase := func(op, mode string, attempt int) map[string]any {
+			b := control()
+			b["rpcPhase"], b["mode"] = op, mode
+			if op != push {
+				b["transferAttemptId"] = fmt.Sprintf("transfer-%d", attempt)
+			}
+			if op == prepare || op == push {
+				b["transferUser"], b["transferKey"] = "migration", strings.Repeat(fmt.Sprint(attempt), 64)
+			}
+			if op == prepare {
+				b["transferAttempt"], b["sourcePodIp"] = attempt, "127.0.0.1"
+			}
+			return b
+		}
+		transfer := func(mode string, attempt int) {
+			t.Helper()
+			prepared := call(target, prepare, phase(prepare, mode, attempt), 200)
+			send := phase(push, mode, attempt)
+			send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+			send["includeActivationManifest"] = mode == "final"
+			call(source, push, send, 200)
+		}
+		wantFiles := func(want map[string]string) {
+			t.Helper()
+			for rel, content := range want {
+				raw, err := os.ReadFile(filepath.Join(dst, rel))
+				if content == "" && os.IsNotExist(err) {
+					continue
+				}
+				if err != nil || string(raw) != content {
+					t.Fatalf("%s holds %q, want %q: %v", rel, raw, content, err)
+				}
+			}
+		}
+		unpublished := func() {
+			t.Helper()
+			if HasMountedMarker(filepath.Join(dst, "customers"), "alice") || dirExists(filepath.Join(dst, "agents")) {
+				t.Fatal("published before the final copy was finished")
+			}
+		}
+		for _, mode := range []string{"keys", "pre"} {
+			transfer(mode, 1)
+			call(target, finish, phase(finish, mode, 1), 200)
+			unpublished()
+		}
+		// The same size and time as the draft, so only its content tells it apart.
+		stamp, err := os.Stat(filepath.Join(src, work))
+		check(err)
+		write(src, work, "final")
+		check(os.Chtimes(filepath.Join(src, work), stamp.ModTime(), stamp.ModTime()))
+		check(os.Remove(filepath.Join(src, obsolete)))
+
+		transfer("final", 1)
+		const abort = "abort-rsync-import"
+		call(target, abort, phase(abort, "final", 1), 200)
+		wantFiles(map[string]string{work: "draft", obsolete: "dropped before the final copy"})
+		unpublished()
+
+		transfer("final", 2)
+		unpublished()
+		call(target, finish, phase(finish, "final", 1), 409)
+		check(os.Rename(src, filepath.Join(t.TempDir(), "offline")))
+		call(target, finish, phase(finish, "final", 2), 200)
+		wantFiles(map[string]string{work: "final", obsolete: "", identityPath: "original", "customers/bob/proof": "keep", "customer-keys/alice/fixture": "fixture"})
+		a := plan.Anchors[0]
+		installed, err := plan.Ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(dst, a.AgentID))
+		if err != nil || installed == nil || installed.StoreID != a.StoreID || installed.Schema != a.Schema {
+			t.Fatal("anchor changed", installed, err)
+		}
+		if !HasMountedMarker(filepath.Join(dst, "customers"), "alice") || source.RPC.(*deliveryRPC).detached != 2 {
+			t.Fatal("the final copy was not published, or the source did not detach once per attempt")
+		}
+		call(target, finish, phase(finish, "final", 2), 404)
+	})
 
 	// Retire the preceding source receipt before simulating the new assignment.
 	from.Log = func(string) {}

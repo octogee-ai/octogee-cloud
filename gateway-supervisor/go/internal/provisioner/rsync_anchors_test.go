@@ -296,6 +296,10 @@ func TestNativeRsyncCodexPreservesExistingAndOmitsCorrupt(t *testing.T) {
 	if file, err := os.Stat(filepath.Join(landing, home, "d.sqlite")); err != nil || file.Size() == 0 || file.Mode().Perm() != 0600 {
 		t.Fatal("verified sibling lost", file, err)
 	}
+	want := plan.Anchors[0]
+	if got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, filepath.Join(landing, home, "d.sqlite")); err != nil || got == nil || got.StoreID != want.StoreID || got.Schema != want.Schema {
+		t.Fatal("verified sibling landed without its rows", got, err)
+	}
 }
 
 func TestRsyncActiveRoster(t *testing.T) {
