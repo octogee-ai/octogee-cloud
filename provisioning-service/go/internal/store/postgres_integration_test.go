@@ -3,7 +3,6 @@ package store_test
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -77,6 +76,21 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 		_, _ = db.Pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS "go_integration_test" CASCADE`)
 	}()
 
+	// Return to the version 5 shape, with a tombstone that release wrote.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE "go_integration_test"."deleted_sources" DROP COLUMN deleted_at;
+		INSERT INTO "go_integration_test"."deleted_sources" (uid, source_revision) VALUES ('u-old', 7);
+		UPDATE "go_integration_test"."schema_version" SET version = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if from, to, err := db.Migrate(ctx); err != nil || from != 5 || to != 6 {
+		t.Fatalf("Migrate failed: from=%d to=%d err=%v", from, to, err)
+	}
+	var tombstones, indexes int
+	if err := db.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM "go_integration_test"."deleted_sources" WHERE uid = 'u-old' AND source_revision = 7 AND deleted_at <= now()),
+		(SELECT count(*) FROM pg_indexes WHERE schemaname = 'go_integration_test' AND indexname = 'deleted_sources_deleted_at')`).Scan(&tombstones, &indexes); err != nil || tombstones != 1 || indexes != 1 {
+		t.Fatalf("after migration: tombstones=%d indexes=%d err=%v", tombstones, indexes, err)
+	}
+
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	credStore, err := store.NewPostgresCredentialStore(db, key)
@@ -135,10 +149,6 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 	list, err := provStore.List(ctx, types.UserProvisioningListQuery{Limit: 10})
 	if err != nil || len(list.Items) != 1 {
 		t.Fatalf("List failed: %+v err=%v", list, err)
-	}
-	rawSpec, _ := json.Marshal(list.Items[0])
-	if len(rawSpec) == 0 {
-		t.Fatalf("empty JSON")
 	}
 
 	// Regression: deleting a user at revision 7, aging deleted_at well past change_log retention, and running
