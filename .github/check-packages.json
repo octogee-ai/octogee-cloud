@@ -75,7 +75,25 @@
       "goOnly": true,
       "postgres": true,
       "helm": true,
-      "run": "node scripts/ci/core-postgres.mjs --only=go-fleet-controller\n"
+      "run": "node scripts/ci/core-postgres.mjs --only=go-fleet-controller-a-f\n"
+    },
+    {
+      "name": "go-postgres-fleet-controller-g-r",
+      "installs": "fleet-controller/go",
+      "go": true,
+      "goOnly": true,
+      "postgres": true,
+      "helm": true,
+      "run": "node scripts/ci/core-postgres.mjs --only=go-fleet-controller-g-r\n"
+    },
+    {
+      "name": "go-postgres-fleet-controller-rest",
+      "installs": "fleet-controller/go",
+      "go": true,
+      "goOnly": true,
+      "postgres": true,
+      "helm": true,
+      "run": "node scripts/ci/core-postgres.mjs --only=go-fleet-controller-rest\n"
     },
     {
       "name": "go-postgres-fleet-other",

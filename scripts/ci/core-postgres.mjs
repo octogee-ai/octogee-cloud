@@ -139,16 +139,26 @@ function recordStepFailure({ failures, log }, label, fn) {
   }
 }
 
+// Split only top-level names. The complement includes bare TestPostgres and
+// future tests with numeric, lowercase or non-ASCII suffixes.
+const controllerFilters = new Map([
+  ["go-fleet-controller-a-f", ["-run", "^TestPostgres[A-F]"]],
+  ["go-fleet-controller-g-r", ["-run", "^TestPostgres[G-R]"]],
+  ["go-fleet-controller-rest", ["-run", "^TestPostgres($|[^A-R])"]],
+]);
+
 function parseMode(only) {
   if (only === "all" || only === "go") return { runGoFleetController: true, runGoFleetOther: true, runGoOther: true };
   if (only === "go-fleet") return { runGoFleetController: true, runGoFleetOther: true, runGoOther: false };
-  if (only === "go-fleet-controller") return { runGoFleetController: true, runGoFleetOther: false, runGoOther: false };
+  if (only === "go-fleet-controller" || controllerFilters.has(only)) {
+    return { runGoFleetController: true, runGoFleetOther: false, runGoOther: false, filter: controllerFilters.get(only) };
+  }
   if (only === "go-fleet-other") return { runGoFleetController: false, runGoFleetOther: true, runGoOther: false };
   if (only === "go-other") return { runGoFleetController: false, runGoFleetOther: false, runGoOther: true };
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleetController, runGoFleetOther, runGoOther }) {
+function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleetController, runGoFleetOther, runGoOther, filter = ["-run", "^TestPostgres"] }) {
   const step = (label, fn) => recordStepFailure({ failures, log }, label, fn);
   if (runGoOther) {
     step("Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
@@ -166,7 +176,7 @@ function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout,
     const fleetEnv = runGoFleetController
       ? { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") }
       : env;
-    step("Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", ...packages], { cwd: join(root, "fleet-controller/go"), env: fleetEnv }));
+    step("Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", ...filter, ...packages], { cwd: join(root, "fleet-controller/go"), env: fleetEnv }));
   }
   if (runGoFleetOther) {
     step("PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, socket, checkout, env, run }));
@@ -190,7 +200,8 @@ function stopPrivateCluster({ started, data, directory, server }) {
 }
 
 export function runCorePostgresChecks({ only = "all" } = {}) {
-  const { runGoFleetController, runGoFleetOther, runGoOther } = parseMode(only);
+  const mode = parseMode(only);
+  const { runGoFleetController, runGoFleetOther } = mode;
   const needsNative = runGoFleetController || runGoFleetOther;
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
@@ -235,7 +246,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     if (needsNative) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
     watch = watchLockHolders({ bin, connection, directory });
-    runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleetController, runGoFleetOther, runGoOther });
+    runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, ...mode });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     watch?.kill();
