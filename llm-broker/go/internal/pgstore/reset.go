@@ -135,8 +135,17 @@ func (l *PostgresUsageLedger) ResetAllowance(ctx context.Context, uid string, t 
 	// Share Record's lock even when a new window has no spend row yet.
 	// Choose both periods only after waiting for charges and prior resets.
 	key := "spend:" + uid
-	if t.LedgerKey != "" {
-		key = "funded:" + t.LedgerKey
+	if t.Rail != grant.Rail {
+		return Receipt{}, ErrResetConflict
+	}
+	if grant.Rail == "funded_budget" {
+		b := grant.FundedBudget
+		if b == nil || b.OwnerUID != uid || b.LedgerKey == "" || t.LedgerKey != b.LedgerKey {
+			return Receipt{}, ErrResetConflict
+		}
+		key = "funded:" + b.LedgerKey
+	} else if t.LedgerKey != "" {
+		return Receipt{}, ErrResetConflict
 	}
 	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key); e != nil {
 		return Receipt{}, e

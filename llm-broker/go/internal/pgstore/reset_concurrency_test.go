@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"sync/atomic"
@@ -58,6 +59,20 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 		check(err)
 		tx, err := writer.Begin(ctx)
 		check(err)
+		defer tx.Rollback(t.Context())
+		if funded {
+			// A stale or foreign key must be rejected without waiting on its owner.
+			wrong := terms
+			wrong.LedgerKey = uid + "-other"
+			_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "funded:"+wrong.LedgerKey)
+			check(err)
+			short, stop := context.WithTimeout(ctx, 2*time.Second)
+			_, err = ledger.ResetAllowance(short, uid, wrong, func() int64 { return now })
+			stop()
+			if !errors.Is(err, ErrResetConflict) {
+				t.Fatalf("foreign key should conflict before metering lock: %v", err)
+			}
+		}
 		// Record acquires the metering lock until its transaction commits.
 		applied, err := NewPostgresUsageLedger(tx, schema).Record(ctx, ev)
 		check(err)

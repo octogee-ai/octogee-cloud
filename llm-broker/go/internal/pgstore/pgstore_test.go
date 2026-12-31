@@ -401,6 +401,8 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 	if summary.Window.RequestCount != 1 || summary.BalanceUsd != 4.5 {
 		t.Fatalf("unexpected owner summary: %+v", summary)
 	}
+	var original ResetTerms
+	var committed Receipt
 	t.Run("reset preserves costs, purchased balance and funded ceiling", func(t *testing.T) {
 		g := model.OwnerModelBrokerGrant{Rail: "prepaid_balance", Policy: model.ModelBrokerTokenPolicy{HouseFallback: true}, Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(0.25), SpendWeekUsd: new(1.0)}}
 		if _, e := ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
@@ -433,6 +435,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 		if e != nil || after.Window.CostUsd != 0.5 || after.Week.ChargeUsd != 0 || after.Window.ChargeUsd != 0 || after.BalanceUsd != 4.5 {
 			t.Fatal(after, e)
 		}
+		original, committed = terms, r
 		replay, e := ledger.ResetAllowance(ctx, uid, terms, func() int64 { t.Fatal("replay sampled clock"); return 0 })
 		if e != nil || r != replay {
 			t.Fatal(replay, e)
@@ -462,6 +465,18 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 	ev2.FundedBudget = nil
 	if ok, err := ledger.Record(ctx, ev2); err != nil || !ok {
 		t.Fatalf("second record: applied=%t err=%v", ok, err)
+	}
+	replayed, err := ledger.ResetAllowance(ctx, uid, original, func() int64 { t.Fatal("replacement plan evaluated on replay"); return 0 })
+	if err != nil || replayed != committed {
+		t.Fatal(replayed, err)
+	}
+	current, err := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+	if err != nil || current.Window.ChargeUsd != 0.5 || current.Week.ChargeUsd != 0.5 || current.BalanceUsd != 4.5 {
+		t.Fatal(current, err)
+	}
+	budget, err := ledger.ReadFundedBudgetLedger(ctx, "starter")
+	if err != nil || budget.ResetFloorUsd != 5 || budget.ChargeUsd != 0.5 {
+		t.Fatal(budget, err)
 	}
 	page1, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: 0, Limit: 1})
 	if err != nil {

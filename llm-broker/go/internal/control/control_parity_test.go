@@ -303,6 +303,11 @@ func (d delayedReset) ResetAllowance(ctx context.Context, uid string, terms pgst
 }
 
 func TestDelayedAllowanceReset(t *testing.T) {
+	t.Run("same plan", func(t *testing.T) { delayedAllowanceReset(t, false) })
+	t.Run("replacement plan", func(t *testing.T) { delayedAllowanceReset(t, true) })
+}
+
+func delayedAllowanceReset(t *testing.T, replacement bool) {
 	f := newControlFlow(t, true)
 	f.now = model.WeekWindowStartMs(baseMs) + model.ModelBrokerUsageWindowMs
 	boundary := model.UsageWindowStartMs(f.now)
@@ -314,7 +319,11 @@ func TestDelayedAllowanceReset(t *testing.T) {
 	// Another reset and charge complete while the original request waits.
 	delayed := delayedReset{f.ledger, func() {
 		f.now = boundary
-		f.request("POST", reset, strings.Replace(body, "c712", "d712", 1), 200)
+		if replacement {
+			f.request("PUT", grantPath, `{"rail":"spend_window","limits":{"spendWindowUsd":6,"spendWeekUsd":9},"policy":{"houseFallback":false}}`, 200)
+		} else {
+			f.request("POST", reset, strings.Replace(body, "c712", "d712", 1), 200)
+		}
 		f.call(200)
 	}}
 	first := &controlFlow{t: t, handler: NewHandler(RouterDeps{Ledger: delayed, Now: func() int64 { return f.now },
@@ -324,9 +333,13 @@ func TestDelayedAllowanceReset(t *testing.T) {
 			}
 			return ""
 		}})}
-	first.request("POST", reset, body, 200)
+	want, window, week := 200, 0.0, 0.0
+	if replacement {
+		want, window, week = 409, 3, 6
+	}
+	first.request("POST", reset, body, want)
 	s, err := f.ledger.ReadOwnerUsageSummary(t.Context(), "u1", f.now)
-	if err != nil || s.Window.ChargeUsd != 0 || s.Week.ChargeUsd != 0 {
+	if err != nil || s.Window.ChargeUsd != window || s.Week.ChargeUsd != week || s.BalanceUsd != 0 {
 		t.Fatalf("delayed reset split current spend: window=%v week=%v err=%v", s.Window.ChargeUsd, s.Week.ChargeUsd, err)
 	}
 }
