@@ -32,6 +32,9 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 	reader, err := pgx.Connect(ctx, dsn)
 	check(err)
 	defer reader.Close(t.Context())
+	resolver, err := pgx.Connect(ctx, dsn)
+	check(err)
+	defer resolver.Close(t.Context())
 	schema := "reset_contract_" + strconv.Itoa(int(writer.PgConn().PID()))
 	_, err = writer.Exec(ctx, "BEGIN; CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+platformSchema(t)+"; COMMIT")
 	check(err)
@@ -106,11 +109,35 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 				break
 			}
 		}
+		// A resolution arriving before the reset commits must wait for the
+		// same grant lock and report that reset, never cancel a live request.
+		resolverPID := int32(resolver.PgConn().PID())
+		var original Receipt
+		resolved := make(chan error, 1)
+		resolvingDone := make(chan struct{})
+		go func(input ResetTerms) {
+			defer close(resolvingDone)
+			var e error
+			original, e = NewPostgresUsageLedger(resolver, schema).ResolveAllowanceReset(ctx, uid, input)
+			resolved <- e
+		}(terms)
+		defer func() { cancel(); <-resolvingDone }()
+		for {
+			select {
+			case e := <-resolved:
+				t.Fatalf("resolution overtook reset: %v", e)
+			case <-time.After(10 * time.Millisecond):
+			}
+			var waiting bool
+			check(tx.QueryRow(ctx, "SELECT $1::int = ANY(pg_blocking_pids($2))", pid, resolverPID).Scan(&waiting))
+			if waiting {
+				break
+			}
+		}
 		clock.Store(now)
 		check(tx.Commit(ctx))
 		check(<-done)
-		original, err := ledger.ResolveAllowanceReset(ctx, uid, terms)
-		check(err)
+		check(<-resolved)
 		if original != receipt {
 			t.Fatal("committed reset lost", original)
 		}
