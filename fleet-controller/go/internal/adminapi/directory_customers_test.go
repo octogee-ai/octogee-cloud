@@ -36,6 +36,7 @@ func TestDirectoryStanding(t *testing.T) {
 		{"no balance", directoryObservation{rawGrant: []byte(credits)}, "balance", "balance_exhausted", true, true},
 		{"missing binding", directoryObservation{uid: "u", rawGrant: []byte(budget)}, "funded_budget_unavailable", "funded_budget_unavailable", true, true},
 		{"other owner", directoryObservation{uid: "other", rawGrant: []byte(budget), funded: &used}, "funded_budget_unavailable", "funded_budget_unavailable", true, true},
+		{"restored allowance", directoryObservation{uid: "u", rawGrant: []byte(budget), funded: &used, resetFloor: 6}, "funded_budget", nil, false, false},
 		{"waiting", directoryObservation{uid: "u", rawGrant: []byte(budget), funded: &used}, "funded_budget", "funded_budget_waiting", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

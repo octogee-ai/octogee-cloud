@@ -27,6 +27,7 @@ type controlFlow struct {
 	handler                 http.Handler
 	now                     int64
 	requests, interruptions int
+	expectExhausted         bool
 }
 
 // Exercise real HTTP routing with an in-memory ledger. Only model calls
@@ -46,7 +47,11 @@ func (f *controlFlow) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.requests++
 		reply = fmt.Sprintf(`{"id":"msg-%d","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0}}`, f.requests)
 	case "https://fixture.invalid/interrupted":
-		if r.Method != "POST" || r.Header.Get(K8sSATokenHeader) != "fixture" || len(data) != 2 || data["uid"] != "u1" || data["reason"] != "awaiting_increase" {
+		reason := "awaiting_increase"
+		if f.expectExhausted {
+			reason = "exhausted"
+		}
+		if r.Method != "POST" || r.Header.Get(K8sSATokenHeader) != "fixture" || len(data) != 2 || data["uid"] != "u1" || data["reason"] != reason {
 			f.t.Error("unexpected interruption notification")
 		}
 		f.interruptions++
@@ -245,6 +250,43 @@ func TestFundedUnlockAndPrepaidFallback(t *testing.T) {
 			if int(event.Seq) != after+i+1 {
 				t.Fatal("non-consecutive event sequence")
 			}
+		}
+	}
+}
+
+func TestAllowanceResetReopensOnlyIncludedUsage(t *testing.T) {
+	for _, funded := range []bool{false, true} {
+		f := newControlFlow(t, true)
+		grant := `{"rail":"spend_window","limits":{"spendWindowUsd":3,"spendWeekUsd":3},"policy":{"houseFallback":false}}`
+		terms := `"rail":"spend_window","windowUsd":3,"weekUsd":3`
+		if funded {
+			f.request("PUT", ownerPath+"/funded-budgets/offer", `{"binding":{"rev":1},"expiresAtMs":1700000600000}`, 200)
+			grant = `{"rail":"funded_budget","fundedBudget":{"ledgerKey":"offer","ledgerBinding":{"rev":1},"expiresAtMs":1700000600000,"capUsd":3,"hardCapUsd":6,"unlockSchedule":[{"atMs":1700000000000,"capUsd":3},{"atMs":1700000200000,"capUsd":6}]}}`
+			terms = `"rail":"funded_budget","ledgerKey":"offer"`
+		}
+		f.request("PUT", grantPath, grant, 200)
+		f.call(200)
+		f.call(402)
+		reset := ownerPath + "/usage/reset"
+		body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin",` + terms + `}`
+		f.request("POST", reset, body, 200)
+		f.call(200)
+		f.request("POST", reset, body, 200)
+		f.request("POST", reset, strings.Replace(body, "admin", "other", 1), 409)
+		f.request("POST", reset, `{"requestId":"17128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin","rail":"prepaid_balance","windowUsd":1,"weekUsd":1}`, 409)
+		if funded {
+			f.now += 200000
+			f.expectExhausted = true
+		}
+		f.call(402)
+		var s struct {
+			Lifetime            model.ModelBrokerSpendTotals
+			BalanceUsd          float64
+			ActiveFundedBudgets []model.StoredFundedBudgetLedger
+		}
+		f.get(ownerPath+"/usage/summary", &s)
+		if s.Lifetime.RequestCount != 2 || s.BalanceUsd != 0 || funded && (len(s.ActiveFundedBudgets) != 1 || s.ActiveFundedBudgets[0].ChargeUsd != 6) {
+			t.Fatalf("reset altered charge history or balance %+v", s)
 		}
 	}
 }

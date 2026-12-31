@@ -58,6 +58,7 @@ var platformErasureRecords = []struct{ table, where string }{
 	{"model_broker_spend_leases", `lease_key = 'balance:model_broker_balances/' || @uid
  OR lease_key = 'spend:' || @uid
  OR lease_key IN (SELECT 'funded:' || ledger_key FROM $schema.model_broker_funded_budgets WHERE owner_uid = @uid)`},
+	{"model_broker_allowance_resets", "owner_uid = @uid"},
 	{"model_broker_funded_budgets", "owner_uid = @uid"},
 	{"model_broker_owner_grants", "owner_uid = @uid"},
 	{"model_broker_metering_holds", "owner_id = @uid"},

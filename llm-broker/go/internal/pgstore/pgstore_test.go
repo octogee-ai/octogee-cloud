@@ -401,6 +401,42 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 	if summary.Window.RequestCount != 1 || summary.BalanceUsd != 4.5 {
 		t.Fatalf("unexpected owner summary: %+v", summary)
 	}
+	t.Run("reset preserves costs, purchased balance and funded ceiling", func(t *testing.T) {
+		g := model.OwnerModelBrokerGrant{Rail: "prepaid_balance", Policy: model.ModelBrokerTokenPolicy{HouseFallback: true}, Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(0.25), SpendWeekUsd: new(1.0)}}
+		if _, e := ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
+			t.Fatal(e)
+		}
+		terms := ResetTerms{Actor: "admin", RequestID: "once", Rail: g.Rail, Window: 0.25, Week: 1}
+		r, e := ledger.ResetAllowance(ctx, uid, terms, now)
+		if e != nil || r.WeekCharge != 0.5 || r.WindowCharge != 0.5 {
+			t.Fatal(r, e)
+		}
+		after, e := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+		if e != nil || after.Window.CostUsd != 0.5 || after.Week.ChargeUsd != 0 || after.Window.ChargeUsd != 0 || after.BalanceUsd != 4.5 {
+			t.Fatal(after, e)
+		}
+		replay, e := ledger.ResetAllowance(ctx, uid, terms, now+1)
+		if e != nil || r != replay {
+			t.Fatal(replay, e)
+		}
+		g = model.OwnerModelBrokerGrant{Rail: "funded_budget", FundedBudget: &model.FundedBudget{OwnerUID: uid, LedgerKey: "starter", LedgerBinding: ev.FundedBudget.Binding, ExpiresAtMs: now + 10000, CapUsd: 4.8, HardCapUsd: 5}}
+		if _, e = ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
+			t.Fatal(e)
+		}
+		terms = ResetTerms{Actor: "admin", RequestID: "trial", Rail: g.Rail, LedgerKey: "starter"}
+		r, e = ledger.ResetAllowance(ctx, uid, terms, now)
+		if e != nil || r.Cap != 5 || r.Spent != 0.5 {
+			t.Fatal(r, e)
+		}
+		row, e := ledger.ReadFundedBudgetLedger(ctx, "starter")
+		if e != nil || row.ResetFloorUsd != 5 || row.ChargeUsd != 0.5 {
+			t.Fatal(row, e)
+		}
+		terms.RequestID = "expired"
+		if _, e = ledger.ResetAllowance(ctx, uid, terms, now+10000); !errors.Is(e, ErrResetConflict) {
+			t.Fatal("reset expired trial", e)
+		}
+	})
 
 	ev2 := ev
 	ev2.EventID = "ev-2"

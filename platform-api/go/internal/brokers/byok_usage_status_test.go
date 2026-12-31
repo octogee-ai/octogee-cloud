@@ -399,6 +399,14 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 		t.Fatalf("expected funded_budget_waiting, got %#v", throttle)
 	}
 
+	store.fundedLedgers[ledgerKey].ResetFloorUsd = 8
+	code, _, body = postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+	spend = body["spend"].(map[string]any)
+	meter = spend["meter"].(map[string]any)
+	if code != 200 || spend["throttle"].(map[string]any)["blocked"] != false || meter["availableUsd"] != float64(8) || meter["usedUsd"] != float64(6) || meter["nextIncreaseAt"] != nil {
+		t.Fatalf("reset not reflected in usage: %#v", spend)
+	}
+
 	// 3. Spent reaches hard cap (8.0) with positive prepaid balance -> falls back to balance, unblocked.
 	store.fundedLedgers[ledgerKey].ChargeUsd = 8.0
 	store.usageSummary.BalanceUsd = 5.0

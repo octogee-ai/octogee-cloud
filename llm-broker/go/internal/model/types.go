@@ -101,10 +101,11 @@ type FundedBudget struct {
 }
 
 type FundedBudgetLedger struct {
-	ChargeUsd    float64 `json:"chargeUsd"`
-	RequestCount int64   `json:"requestCount"`
-	TotalTokens  int64   `json:"totalTokens"`
-	UpdatedAt    int64   `json:"updatedAt"`
+	ResetFloorUsd float64 `json:"resetFloorUsd,omitempty"`
+	ChargeUsd     float64 `json:"chargeUsd"`
+	RequestCount  int64   `json:"requestCount"`
+	TotalTokens   int64   `json:"totalTokens"`
+	UpdatedAt     int64   `json:"updatedAt"`
 }
 
 type FundedBudgetInterruption string
@@ -255,14 +256,15 @@ type AdjustBalanceResult struct {
 }
 
 type StoredFundedBudgetLedger struct {
-	LedgerKey    string         `json:"ledgerKey"`
-	OwnerUID     string         `json:"ownerUid"`
-	Binding      map[string]any `json:"binding"`
-	ChargeUsd    float64        `json:"chargeUsd"`
-	RequestCount int64          `json:"requestCount"`
-	TotalTokens  int64          `json:"totalTokens"`
-	UpdatedAt    int64          `json:"updatedAt"`
-	ExpiresAtMs  int64          `json:"expiresAtMs"`
+	ResetFloorUsd float64        `json:"resetFloorUsd,omitempty"`
+	LedgerKey     string         `json:"ledgerKey"`
+	OwnerUID      string         `json:"ownerUid"`
+	Binding       map[string]any `json:"binding"`
+	ChargeUsd     float64        `json:"chargeUsd"`
+	RequestCount  int64          `json:"requestCount"`
+	TotalTokens   int64          `json:"totalTokens"`
+	UpdatedAt     int64          `json:"updatedAt"`
+	ExpiresAtMs   int64          `json:"expiresAtMs"`
 }
 
 type UpsertFundedBudgetInput struct {
