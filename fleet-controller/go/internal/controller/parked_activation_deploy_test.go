@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,6 +198,11 @@ func (k *parkedDeployKubeTransport) Request(ctx context.Context, req kube.HTTPRe
 }
 
 func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
+	t.Run("before claim", func(t *testing.T) { testParkedDeploy(t, true) })
+	t.Run("during import", func(t *testing.T) { testParkedDeploy(t, false) })
+}
+
+func testParkedDeploy(t *testing.T, unclaimed bool) {
 	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -697,54 +703,99 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		},
 	}, nil))
 
-	// 0. Run actual builder-activate move on release 1 until final-sync-state repeatedly fails and gets stall-parked.
-	metrics := adminapi.NewMetricsRegistry()
-	for range 10 {
-		now += 600_000
-		proc := rec{"state": prelaunchState}
-		if prelaunchState == "hydrated" {
-			proc["migrationId"] = migID
-		}
-		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vmBootRecovery": rec{
-				"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
-				"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
-			},
-			"heartbeat": rec{
-				"status": "booting", "startedAt": 85, "lastHeartbeatAt": now,
-				"mountedCustomers":  []string{},
-				"openclawProcess":   proc,
-				"configuredBuilder": rec{"state": "claimed", "generation": gen},
-			},
-			"vmImages": rec{
-				"instanceId": "123", "observedAt": now,
-				"containers": []any{
-					container("gateway", "octogee-gateway-builder", digest1),
-					container("gateway-edge", "gateway-edge", digest1),
-				},
-			},
-		}, nil))
-		_ = d.operationTick(ctx)
-		check(d.observeStalls(ctx, metrics))
+	var priorAttempt int
+	if unclaimed {
 		op, e := db.Journal.GetOperation(ctx, moveID)
 		check(e)
-		if isParked(*op) {
-			break
+		check(d.journalStall(ctx, *op, operationStall{reason: "repeated-failure", attempts: 3, streak: 3, stuck: 96, stalled: 99, cause: "target readiness unavailable"}, now, true))
+		for _, field := range []string{"sourceAssignmentEpoch", "sourceGatewayId", "activationOperationId", "generation", "leaseId"} {
+			stale := *user1
+			stale.ActivationLease = maps.Clone(user1.ActivationLease)
+			delete(stale.ActivationLease, field)
+			_, ok, e := parkedActivationTarget(ctx, db, *root, &stale)
+			check(e)
+			if ok {
+				t.Fatalf("permitted rollout without %s", field)
+			}
 		}
-	}
-	parkedOp, err := db.Journal.GetOperation(ctx, moveID)
-	check(err)
-	if !isParked(*parkedOp) || parkedOp.Status != "running" || finalImportFailures < 3 {
-		t.Fatalf("expected %s to stall-park at final-sync-state, got status=%s stallPark=%v waitingOn=%v history=%+v failures=%d", moveID, parkedOp.Status, parkedOp.StallPark, value(parkedOp.WaitingOn), parkedOp.AttemptHistory, finalImportFailures)
-	}
-	lastStep, _ := parkedOp.Steps[len(parkedOp.Steps)-1].(map[string]any)
-	if lastStep["name"] != "final-sync-state" || lastStep["status"] != "running" {
-		t.Fatalf("expected last step final-sync-state running, got %+v", lastStep)
-	}
-	failedFinalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
-	check(err)
-	if failedFinalTask == nil || failedFinalTask.Status != "failed" || failedFinalTask.Attempt < 3 {
-		t.Fatalf("expected failed final transfer task before upgrade, got %+v", failedFinalTask)
+		parked, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		for name, mutate := range map[string]func(*platformstate.OperationRecord){
+			"cancelled":    func(o *platformstate.OperationRecord) { o.CancellationRequestedAt = &now },
+			"superseded":   func(o *platformstate.OperationRecord) { o.SupersededBy = rec{} },
+			"claimed":      func(o *platformstate.OperationRecord) { o.FirstStartedAt = &now },
+			"transfer":     func(o *platformstate.OperationRecord) { o.SourceTransferExecution = rec{} },
+			"resumed":      func(o *platformstate.OperationRecord) { o.StallPark["resumedAt"] = now },
+			"unrelated":    func(o *platformstate.OperationRecord) { o.Input["source"] = "operator-isolated-gateway" },
+			"wrong target": func(o *platformstate.OperationRecord) { o.GatewayID = &source },
+		} {
+			other := *parked
+			other.Input = maps.Clone(parked.Input)
+			other.StallPark = maps.Clone(parked.StallPark)
+			mutate(&other)
+			if unclaimedActivationTarget(other) != "" {
+				t.Fatalf("unexpected exception for %s", name)
+			}
+		}
+		competing := platformstate.OperationRecord{ID: "other", Kind: "restart-gateway", Status: "running", GatewayID: &id, Input: rec{"gatewayId": id}}
+		roll := platformstate.OperationRecord{ID: "roll", Kind: "rollout", Status: "pending", GatewayID: &id, Input: rec{"gatewayId": id}}
+		for _, op := range selectOperations([]platformstate.OperationRecord{*parked, competing, roll}, now) {
+			if op.ID == roll.ID {
+				t.Fatal("admitted rollout beside competing target work")
+			}
+		}
+	} else {
+		// 0. Run actual builder-activate move on release 1 until final-sync-state repeatedly fails and gets stall-parked.
+		metrics := adminapi.NewMetricsRegistry()
+		for range 10 {
+			now += 600_000
+			proc := rec{"state": prelaunchState}
+			if prelaunchState == "hydrated" {
+				proc["migrationId"] = migID
+			}
+			check(db.FleetRegistry.Patch(ctx, id, rec{
+				"vmBootRecovery": rec{
+					"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
+					"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
+				},
+				"heartbeat": rec{
+					"status": "booting", "startedAt": 85, "lastHeartbeatAt": now,
+					"mountedCustomers":  []string{},
+					"openclawProcess":   proc,
+					"configuredBuilder": rec{"state": "claimed", "generation": gen},
+				},
+				"vmImages": rec{
+					"instanceId": "123", "observedAt": now,
+					"containers": []any{
+						container("gateway", "octogee-gateway-builder", digest1),
+						container("gateway-edge", "gateway-edge", digest1),
+					},
+				},
+			}, nil))
+			_ = d.operationTick(ctx)
+			check(d.observeStalls(ctx, metrics))
+			op, e := db.Journal.GetOperation(ctx, moveID)
+			check(e)
+			if isParked(*op) {
+				break
+			}
+		}
+		parkedOp, err := db.Journal.GetOperation(ctx, moveID)
+		check(err)
+		if !isParked(*parkedOp) || parkedOp.Status != "running" || finalImportFailures < 3 {
+			t.Fatalf("expected %s to stall-park at final-sync-state, got status=%s stallPark=%v waitingOn=%v history=%+v failures=%d", moveID, parkedOp.Status, parkedOp.StallPark, value(parkedOp.WaitingOn), parkedOp.AttemptHistory, finalImportFailures)
+		}
+		lastStep, _ := parkedOp.Steps[len(parkedOp.Steps)-1].(map[string]any)
+		if lastStep["name"] != "final-sync-state" || lastStep["status"] != "running" {
+			t.Fatalf("expected last step final-sync-state running, got %+v", lastStep)
+		}
+		failedFinalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
+		check(err)
+		if failedFinalTask == nil || failedFinalTask.Status != "failed" || failedFinalTask.Attempt < 3 {
+			t.Fatalf("expected failed final transfer task before upgrade, got %+v", failedFinalTask)
+		}
+
+		priorAttempt = failedFinalTask.Attempt
 	}
 
 	releases := map[string]adminapi.ResolvedGatewayRelease{
@@ -846,6 +897,20 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	check(err)
 	if roll2.Status != "succeeded" {
 		t.Fatalf("expected rollout2 succeeded, got %+v", roll2)
+	}
+
+	if unclaimed {
+		op, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		owner, e := db.Users.Get(ctx, uid)
+		check(e)
+		if !parkedUnstartedSharedMove(*op) || owner.Fences.Migration != nil || owner.Gateway.GatewayID != source {
+			t.Fatal("rollout disturbed the pending activation or Shared owner")
+		}
+		if rCode, body := resumeParked("resume-unclaimed"); rCode != 202 {
+			t.Fatalf("expected resume after convergence, got %d: %s", rCode, body)
+		}
+		return
 	}
 
 	// 4. Resume moveID on release 2, then simulate octo-gateway-agent crash-looping on release 2
@@ -1104,8 +1169,8 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	}
 	finalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
 	check(err)
-	if finalTask == nil || finalTask.Status != "succeeded" || finalTask.Attempt != failedFinalTask.Attempt+1 {
-		t.Fatalf("expected final transfer task recovered and succeeded on next attempt, got %+v (prior=%d)", finalTask, failedFinalTask.Attempt)
+	if finalTask == nil || finalTask.Status != "succeeded" || finalTask.Attempt != priorAttempt+1 {
+		t.Fatalf("expected final transfer task recovered and succeeded on next attempt, got %+v (prior=%d)", finalTask, priorAttempt)
 	}
 	tr, err := db.ScheduleTransfers.Get(ctx, uid, migID)
 	check(err)
