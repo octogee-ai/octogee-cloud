@@ -30,6 +30,14 @@ func TestPgBouncerDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestPgBouncerLongCAName(t *testing.T) {
+	t.Parallel()
+	name := strings.Repeat("a", 64)
+	dep := deployment(t, umbrella(set{"pgbouncer.enabled": "true", "pgbouncer.caConfigMapName": name}), "pgbouncer")
+	ca := charttest.Named(t, charttest.List(mainContainer(t, dep), "env"), "PGBOUNCER_CA_CERT")
+	charttest.Equal(t, "CA ConfigMap name", charttest.At(ca, "valueFrom.configMapKeyRef.name"), name)
+}
+
 func TestPgBouncerSeparateCA(t *testing.T) {
 	t.Parallel()
 	dep := deployment(t, umbrella(set{"pgbouncer.enabled": "true", "pgbouncer.caConfigMapName": "platform.test-ca"}), "pgbouncer")
