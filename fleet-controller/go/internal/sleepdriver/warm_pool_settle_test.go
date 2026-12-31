@@ -14,14 +14,15 @@ import (
 func TestWarmClaimPolicyDelay(t *testing.T) {
 	const second = time.Second
 	for _, tc := range []struct {
-		name                       string
-		retry                      bool
-		delay, bind, timeout, want time.Duration
+		name                             string
+		retry                            bool
+		poll, delay, bind, timeout, want time.Duration
 	}{
-		{"default", false, 0, second, 0, 2500 * time.Millisecond},
-		{"retry", true, 10 * second, second, 0, 10 * second},
-		{"elapsed", false, second, 2 * second, 0, 2 * second},
-		{"cancel", false, 10 * second, 0, second, 0},
+		{name: "default", bind: second, want: 2500 * time.Millisecond},
+		{name: "fast-poll", poll: 100 * time.Millisecond, want: 2500 * time.Millisecond},
+		{name: "retry", retry: true, delay: 10 * second, bind: second, want: 10 * second},
+		{name: "elapsed", delay: second, bind: 2 * second, want: 2 * second},
+		{name: "cancel", delay: 10 * second, timeout: second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -40,7 +41,8 @@ func TestWarmClaimPolicyDelay(t *testing.T) {
 				var unbound bool
 				start := time.Now()
 				d, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{
-					Client: k, Bucket: "homes", FleetControllerPrivateKey: key, PolicySettleDelay: tc.delay,
+					Client: k, Bucket: "homes", FleetControllerPrivateKey: key,
+					PollInterval: tc.poll, PolicySettleDelay: tc.delay,
 					PreBindHook:    func(context.Context, WarmPodBindInfo) error { time.Sleep(tc.bind); return nil },
 					PostFreezeHook: func(context.Context, string, string) error { unbound = true; return nil },
 					HTTPClient: &http.Client{Transport: warmRoundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -66,6 +68,9 @@ func TestWarmClaimPolicyDelay(t *testing.T) {
 				}
 				_, err = d.Restore(ctx, GatewaySleepTarget{GatewayID: "gw-alice", Namespace: "gw-ns", GatewayImage: "gw", EdgeImage: "edge"}, SnapshotRef{})
 				if tc.timeout > 0 {
+					if elapsed := time.Since(start); elapsed != tc.timeout {
+						t.Errorf("rollback after %v, want %v", elapsed, tc.timeout)
+					}
 					if !errors.Is(err, context.DeadlineExceeded) || posts.Load() != 0 || !unbound || len(k.pods) != 0 {
 						t.Fatalf("cancelled claim: err=%v posts=%d unbound=%v pods=%d", err, posts.Load(), unbound, len(k.pods))
 					}
