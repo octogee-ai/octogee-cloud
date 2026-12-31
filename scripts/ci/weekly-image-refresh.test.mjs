@@ -108,5 +108,13 @@ test("requires the full seven days for Builder tools even on the cutoff date", (
   const now = new Date("2026-12-31T14:00:00Z");
   const { cutoff } = parseOptions(["check"], now);
   assert.equal(cutoff.toISOString(), "2026-12-24T14:00:00.000Z");
-  assert.throws(() => parseOptions(["apply", "--cooldown-days=-1"], now));
+  assert.deepEqual(parseOptions(["check", "--date=2027-01-01"], now).cutoff, cutoff);
+});
+
+test("only an explicit zero disables the cooldown", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  for (const days of ["", " ", "-1", "1.5", "0=7"]) {
+    assert.throws(() => parseOptions(["apply", `--cooldown-days=${days}`], now), /Invalid cooldown days/);
+  }
+  assert.deepEqual(parseOptions(["apply", "--cooldown-days=0"], now).cutoff, now);
 });

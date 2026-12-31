@@ -26,6 +26,10 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ['*']
   # Security updates only. Version bumps move the manifest, groups.json, the base
   # image and the hydrator allowlist together: scripts/ci/weekly-image-refresh.mjs.
   - package-ecosystem: npm

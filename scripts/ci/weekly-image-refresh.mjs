@@ -457,10 +457,14 @@ export function parseOptions(argv, now = new Date()) {
   if (mode !== "check" && mode !== "apply") {
     throw new Error("usage: weekly-image-refresh.mjs check|apply [--cooldown-days=7] [--date=YYYY-MM-DD] [--only=a,b]");
   }
-  const option = name => flags.find(flag => flag.startsWith(`--${name}=`))?.split("=")[1];
+  const option = name => {
+    const prefix = `--${name}=`;
+    return flags.find(flag => flag.startsWith(prefix))?.slice(prefix.length);
+  };
   const today = option("date") ?? now.toISOString().slice(0, 10);
-  const cooldownDays = Number(option("cooldown-days") ?? 7);
-  if (!Number.isSafeInteger(cooldownDays) || cooldownDays < 0) throw new Error("Invalid cooldown days");
+  const days = option("cooldown-days") ?? "7";
+  const cooldownDays = Number(days);
+  if (!/^\d+$/.test(days) || !Number.isSafeInteger(cooldownDays)) throw new Error("Invalid cooldown days");
   const asOf = option("date") ? Math.min(Date.parse(today), now.getTime()) : now.getTime();
   const cutoff = new Date(asOf - cooldownDays * 86_400_000);
   return { apply: mode === "apply", today, cutoff, only: option("only")?.split(",") };
