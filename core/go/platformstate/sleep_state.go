@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -269,6 +270,41 @@ func sleepStateKey(gatewayID string) RecordKey {
 // and pod replacement. A supervisor call cannot be retried by the transaction.
 // Leave the sleep row writable for incoming posts during the bounded RPC.
 func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
+	return s.withPreparationFence(ctx, gatewayID, epoch, func(tx *Store, root *GatewayRoot, state *GatewaySleepState, through int64) error {
+		// through caps cron catch-up only. Mattermost reconnects first,
+		// then scans from ReplayFrom with no upper cutoff. A successful
+		// resume covers posts made during this call, including ones that
+		// wrote a deadline after the cron sample.
+		if err := resume(root, state, through); err != nil {
+			return err
+		}
+		at, err := tx.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		return tx.SleepState.AbortSleepPrep(ctx, gatewayID, epoch, at, reason)
+	})
+}
+
+// GuardWarmFreeze serializes a paused slot's retirement with resume, owner
+// changes and lease takeover. No database locks are held while uploading.
+func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.withPreparationFence(ctx, gatewayID, epoch, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
+		if root.DesiredStatus != "paused" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			root.EphemeralWriter["podName"] != podName || root.EphemeralWriter["podUid"] != podUID ||
+			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now {
+			return errors.New("paused warm preparation or writer changed")
+		}
+		if stop == nil {
+			return nil
+		}
+		return stop(ctx)
+	})
+}
+
+func (s *Store) withPreparationFence(ctx context.Context, gatewayID string, epoch int64, apply func(*Store, *GatewayRoot, *GatewaySleepState, int64) error) error {
 	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
 		// A webhook insert takes KEY SHARE on the gateway. Only serialize
 		// changes to the root itself. The final epoch CAS fences the sleep row.
@@ -295,24 +331,13 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 			return err
 		}
 		if state == nil || state.SleepEpoch != epoch || state.SleepState != SleepStateSleepingPrep {
-			return fmt.Errorf("preparation changed before resume")
+			return fmt.Errorf("preparation changed before recovery")
 		}
 		through, err := tx.SleepState.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
-		// through caps cron catch-up only. Mattermost reconnects first,
-		// then scans from ReplayFrom with no upper cutoff. A successful
-		// resume covers posts made during this call, including ones that
-		// wrote a deadline after the cron sample.
-		if err := resume(root, state, through); err != nil {
-			return err
-		}
-		at, err := tx.SleepState.DatabaseTime(ctx)
-		if err != nil {
-			return err
-		}
-		return tx.SleepState.AbortSleepPrep(ctx, gatewayID, epoch, at, reason)
+		return apply(tx, root, state, through)
 	})
 }
 

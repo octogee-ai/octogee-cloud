@@ -19,9 +19,14 @@ import (
 
 func sleepAdmissionFixture(t *testing.T) *gatewayReleasePort {
 	t.Helper()
+	return sleepAdmissionWithRoot(t, nil)
+}
+
+func sleepAdmissionWithRoot(t *testing.T, overrides placementRow) *gatewayReleasePort {
+	t.Helper()
 	p := newGatewayReleasePort(t)
 	p.user("uid-sleeptest", "sleeptest", "", nil)
-	p.isolated("builder-sleeptest", "uid-sleeptest", "sleeptest", nil)
+	p.isolated("builder-sleeptest", "uid-sleeptest", "sleeptest", overrides)
 	p.assignment("builder-sleeptest", "uid-sleeptest", "sleeptest", "serving", 1)
 	p.mirror("uid-sleeptest", "builder-sleeptest")
 	p.release("builder-sleeptest", 1, "current")
@@ -91,7 +96,12 @@ func TestPostgresSleepAdmissionScheduleClock(t *testing.T) {
 }
 
 func TestPostgresWarmWakeRetryPreservesHome(t *testing.T) {
-	p := sleepAdmissionFixture(t)
+	t.Run("same release", func(t *testing.T) { testWarmWakeRetry(t, false) })
+	t.Run("rollback", func(t *testing.T) { testWarmWakeRetry(t, true) })
+}
+
+func testWarmWakeRetry(t *testing.T, upgrade bool) {
+	p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2})
 	const id = "builder-sleeptest"
 	ctx := t.Context()
 	s := p.db.SleepState
@@ -107,19 +117,31 @@ func TestPostgresWarmWakeRetryPreservesHome(t *testing.T) {
 		_, _, err := o.Wake(ctx, id, WakeRequest{Reason: "admin"})
 		return err
 	}
-	if err := wake(); err == nil || driver.lastRef.ID != ref {
+	want := platformstate.WakeModeSnapshot
+	if upgrade {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+		p.release(id, 2, "next")
+		want = platformstate.WakeModeColdUpgrade
+	}
+	if err := wake(); err == nil || driver.lastRef.ID != ref || driver.lastTarget.WakeMode != want {
 		t.Fatalf("first wake ref=%q error=%v", driver.lastRef.ID, err)
 	}
 	row, err := s.Get(ctx, id)
 	p.check(err)
-	if row.SleepState != platformstate.SleepStateSleeping || row.WakeMode != platformstate.WakeModeSnapshot || ptrStringValue(row.SnapshotRef) != ref {
+	if row.SleepState != platformstate.SleepStateSleeping || row.WakeMode != want || ptrStringValue(row.SnapshotRef) != ref {
 		t.Fatalf("aborted wake lost home: %+v", row)
+	}
+	if upgrade {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 1}, nil))
 	}
 	driver.restoreErr = nil
 	driver.restoreResult = sleepdriver.WakeResult{Origin: "http://10.4.0.2:3001", PodName: "octogee-warm-slot2", PodUID: "uid2"}
 	p.check(wake())
 	row, err = s.Get(ctx, id)
 	p.check(err)
+	if driver.lastTarget.WakeMode != platformstate.WakeModeSnapshot {
+		t.Fatalf("retry kept obsolete wake mode %q", driver.lastTarget.WakeMode)
+	}
 	if driver.lastRef.ID != ref || driver.lastTarget.LastSeenPosts["ch"] != "last" || row.SleepState != platformstate.SleepStateAwake || ptrStringValue(row.ActiveEndpointOrigin) != driver.restoreResult.Origin || row.SnapshotRef != nil {
 		t.Fatalf("retry ref=%+v state=%+v", driver.lastRef, row)
 	}
@@ -159,7 +181,7 @@ func (warmHomeSigner) SignURL(_ context.Context, method, bucket, object string, 
 }
 
 func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
-	for _, scenario := range []string{"already stopped", "missing archive", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+	for _, scenario := range []string{"already stopped", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
 		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
 	}
 }
@@ -192,6 +214,9 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"octogee.ai/warm-slot":"slot1"}}}`)
 		case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 			archives++
+			if scenario == "restart during upload" {
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+			}
 			var body struct {
 				PutURL string
 				Epoch  int64
@@ -199,7 +224,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Epoch != epoch || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
 				t.Fatalf("wrong archive target: %+v err=%v", body, err)
 			}
-			if archives == 1 {
+			if archives == 1 && scenario != "restart during upload" {
 				rec.WriteHeader(503)
 				break
 			}
@@ -250,6 +275,9 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		if req.Epoch <= epoch || target.SleepEpoch != req.Epoch || target.PreviousOrigin != "http://10.1.0.3:3001" || target.PodUID != "uid-1" {
 			t.Fatalf("invalid preparation retry: %+v", target)
 		}
+		if scenario == "restart during prepare" {
+			p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+		}
 		return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: req.Epoch}, nil
 	}
 	newReaper := func() *loops.SleepReaper {
@@ -275,6 +303,18 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			t.Fatalf("missing archive must preserve recovery epoch: %+v", row)
 		}
 		uploaded = true
+	case "restart during prepare", "restart during upload":
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		want := 0
+		if scenario == "restart during upload" {
+			want = 1
+		}
+		if sup.prepareSleepCalls.Load() != 1 || archives != want || deletes != 0 || !live {
+			t.Fatalf("ignored restart: archives=%d deletes=%d", archives, deletes)
+		}
+		return
 	case "stop after failed resume":
 		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 		_, err = r.RunExpiredTransitionReaperTick(ctx)

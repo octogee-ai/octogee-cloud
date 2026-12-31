@@ -649,11 +649,13 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 
 func TestWarmPoolGCSDriverDeleteSnapshot(t *testing.T) {
 	k8s := newFakeWarmKubeClient()
+	deletes := 0
 	var deletedBucket, deletedPrefix string
 	drv, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{
 		Client: k8s,
 		Bucket: "octogee-warm-homes",
 		GCSDeleter: func(_ context.Context, bucket, prefix string) error {
+			deletes++
 			deletedBucket = bucket
 			deletedPrefix = prefix
 			return nil
@@ -672,8 +674,8 @@ func TestWarmPoolGCSDriverDeleteSnapshot(t *testing.T) {
 		t.Fatalf("unexpected delete target: bucket=%q prefix=%q", deletedBucket, deletedPrefix)
 	}
 	for _, ref := range []string{"", "gs://other-bucket/homes/gw-alice/", "gs://other-bucket/homes/gw-bob/sleep-e4.tar.zst"} {
-		if err := drv.DeleteSnapshot(t.Context(), GatewaySleepTarget{GatewayID: "gw-alice"}, SnapshotRef{ID: ref}); err == nil {
-			t.Fatalf("accepted unsafe deletion %q", ref)
+		if err := drv.DeleteSnapshot(t.Context(), GatewaySleepTarget{GatewayID: "gw-alice"}, SnapshotRef{Driver: WarmPoolGCSDriverName, ID: ref}); err == nil || deletes != 1 {
+			t.Fatalf("unsafe deletion %q: calls=%d err=%v", ref, deletes, err)
 		}
 	}
 	if err := drv.DeleteGatewayArchives(t.Context(), "gw-alice", ""); err != nil || deletedBucket != "octogee-warm-homes" || deletedPrefix != "homes/gw-alice/" {

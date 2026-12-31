@@ -187,6 +187,10 @@ func (s *fakeReaperStore) liveMatch(id, wantState string, wantEp int64) (*platfo
 	return st, nil
 }
 
+func (s *fakeReaperStore) GuardWarmFreeze(context.Context, string, int64, string, string, func(context.Context) error) error {
+	return errors.New("unexpected paused warm freeze")
+}
+
 func (s *fakeReaperStore) RecoverWarmPreparation(context.Context, platformstate.GatewaySleepState, int64, int64, bool) error {
 	return errors.New("unexpected warm preparation recovery")
 }
@@ -2485,6 +2489,39 @@ func TestWarmReaperLostFreezeFencePreservesHome(t *testing.T) {
 	_, err := r.RunIdleSleepTick(t.Context())
 	if err != nil || driver.freezeCalls != 1 || driver.deleteCalls != 0 || driver.restoreCalls != 0 {
 		t.Fatalf("freeze=%d deletes=%d restores=%d err=%v", driver.freezeCalls, driver.deleteCalls, driver.restoreCalls, err)
+	}
+}
+
+func TestWarmReaperPromotionDuringTakeover(t *testing.T) {
+	const id = "gw-a"
+	store, row := liveRow(id, stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	store.expired[0] = *row
+	var promoted atomic.Bool
+	store.claimWakingFn = func(_ string, ep int64) (int64, error) {
+		promoted.Store(true)
+		store.roots[id].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
+		row.SleepEpoch = ep + 1
+		return row.SleepEpoch, nil
+	}
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/api/v1/namespaces/prod/pods" {
+			http.NotFound(w, req)
+			return
+		}
+		items := []any{}
+		if promoted.Load() {
+			pod := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+			pod["metadata"].(map[string]any)["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+			items = append(items, pod)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	}), "prod")
+	now := int64(100000)
+	r := mkReaper(t, store, &mockDriver{name: row.SleepDriver}, client, &mockSupervisor{}, &now)
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !promoted.Load() || row.SleepState != stWaking || store.abortWakeCalls != 0 {
+		t.Fatalf("promotion lost during takeover: state=%s aborts=%d err=%v", row.SleepState, store.abortWakeCalls, err)
 	}
 }
 

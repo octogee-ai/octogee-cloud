@@ -157,6 +157,13 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	}
 	mode := sleepdriver.WarmWakeMode(row.WakeMode, release, int64(root.DesiredRelease))
 	if st.IsFullyStopped() {
+		// A stalled waker may have promoted its slot between LIST and
+		// takeover. Only a fresh, unambiguous empty workload authorizes abort.
+		current, err := sleepdriver.InspectGatewayWorkload(rowCtx, r.kubeClient, r.namespace, id, r.edgePort)
+		if err != nil || current.AmbiguousRollout || !current.IsFullyStopped() {
+			r.warn("cannot confirm stopped warm workload after takeover", id, err)
+			return nil
+		}
 		if err := r.store.AbortWake(rowCtx, id, epoch, now, mode, "warm wake expired without an active pod"); err != nil {
 			return err
 		}
@@ -206,10 +213,21 @@ func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformsta
 		r.warn("cannot prepare paused warm pod for archive", id, err)
 		return nil
 	}
+	driver, ok := r.driver.(*sleepdriver.WarmPoolGCSDriver)
+	if !ok {
+		return errors.New("guarded warm freeze unavailable")
+	}
+	guard := func(stop func(context.Context) error) error {
+		return r.store.GuardWarmFreeze(ctx, id, row.SleepEpoch+1, pod.Name, pod.UID, stop)
+	}
+	if err := guard(nil); err != nil {
+		r.warn("paused warm preparation changed before upload", id, err)
+		return nil
+	}
 	// Use the original object key through process crashes and retries.
 	// Commit only after the next inspection confirms exit and the upload.
 	target.SleepEpoch = row.WarmArchiveEpoch()
-	if _, err := r.driver.Freeze(ctx, target); err != nil {
+	if _, err := driver.FreezeWithGuard(ctx, target, guard); err != nil {
 		r.warn("retaining paused warm preparation after archive failure", id, err)
 	}
 	return nil

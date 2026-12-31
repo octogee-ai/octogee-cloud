@@ -668,7 +668,13 @@ func (d *WarmPoolGCSDriver) objectUID(ctx context.Context, path string) (uid str
 
 // WarmWakeMode applies the same release policy during admission and recovery.
 func WarmWakeMode(mode string, snapshotRelease, desiredRelease int64) string {
-	if mode == platformstate.WakeModeColdUpgrade || (snapshotRelease > 0 && snapshotRelease != desiredRelease) {
+	if snapshotRelease > 0 && desiredRelease > 0 {
+		if snapshotRelease == desiredRelease {
+			return platformstate.WakeModeSnapshot
+		}
+		return platformstate.WakeModeColdUpgrade
+	}
+	if mode == platformstate.WakeModeColdUpgrade {
 		return platformstate.WakeModeColdUpgrade
 	}
 	return platformstate.WakeModeSnapshot
@@ -768,6 +774,13 @@ func podHasControllerOwner(pod kube.K8sObject) bool {
 }
 
 func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarget) (SnapshotRef, error) {
+	return d.FreezeWithGuard(ctx, target, nil)
+}
+
+// FreezeWithGuard permits a paused retry to lock the writer only for
+// Kubernetes removal. The upload and post-freeze store callback must
+// run outside that lock.
+func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewaySleepTarget, guard func(func(context.Context) error) error) (SnapshotRef, error) {
 	if strings.TrimSpace(target.GatewayID) == "" {
 		return SnapshotRef{}, errors.New("warm-pool-gcs Freeze requires gatewayId")
 	}
@@ -783,7 +796,7 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		// If a previous Freeze already uploaded the archive and deleted the pod
 		// before postFreeze or slot cleanup completed, resume ONLY when the pod is
 		// confirmed absent (not on transient Kubernetes API errors).
-		if errors.Is(err, errNoActiveGatewayPod) {
+		if guard == nil && errors.Is(err, errNoActiveGatewayPod) {
 			if exists, sizeBytes, headErr := d.headArchiveObject(ctx, object); headErr == nil && exists {
 				resumedSlotID := ""
 				if trimmedPod := strings.TrimSpace(target.PodName); strings.HasPrefix(trimmedPod, WarmSlotPodPrefix) {
@@ -856,24 +869,36 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		return SnapshotRef{}, errors.New("archive-home reported ok=false")
 	}
 
-	// If freezing an awake Deployment-backed "s" gateway on its first sleep
-	// under warm-pool-gcs, scale its Deployment to 0 first so the ReplicaSet
-	// does not spawn a replacement pod before reconcile deletes the Deployment.
-	if deploymentOwned {
-		var dep kube.K8sObject
-		depFound, depErr := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
-		if depErr != nil {
-			return SnapshotRef{}, fmt.Errorf("read deployment %s/%s for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), depErr)
-		}
-		if depFound {
-			if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, dep.Metadata.UID, dep.Metadata.ResourceVersion, nil); err != nil && !kube.IsNotFoundError(err) {
-				return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0 for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+	stop := func(ctx context.Context) error {
+		// If freezing an awake Deployment-backed "s" gateway on its first sleep
+		// under warm-pool-gcs, scale its Deployment to 0 first so the ReplicaSet
+		// does not spawn a replacement pod before reconcile deletes the Deployment.
+		if deploymentOwned {
+			var dep kube.K8sObject
+			depFound, depErr := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
+			if depErr != nil {
+				return fmt.Errorf("read deployment %s/%s for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), depErr)
+			}
+			if depFound {
+				if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, dep.Metadata.UID, dep.Metadata.ResourceVersion, nil); err != nil && !kube.IsNotFoundError(err) {
+					return fmt.Errorf("scale deployment %s/%s to 0 for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+				}
 			}
 		}
-	}
 
-	if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) {
-		return SnapshotRef{}, fmt.Errorf("delete claimed warm pod %s/%s: %w", ns, podInfo.Name, err)
+		if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) {
+			return fmt.Errorf("delete claimed warm pod %s/%s: %w", ns, podInfo.Name, err)
+		}
+
+		return nil
+	}
+	if guard != nil {
+		err = guard(stop)
+	} else {
+		err = stop(ctx)
+	}
+	if err != nil {
+		return SnapshotRef{}, err
 	}
 
 	if postFreeze != nil {
