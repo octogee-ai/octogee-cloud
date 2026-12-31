@@ -173,10 +173,10 @@ func TestTranslateWriteErrorAndContention(t *testing.T) {
 }
 
 func TestMigrationsEmbeddedCount(t *testing.T) {
-	if len(Migrations) != 46 {
-		t.Fatalf("expected 46 migrations, got %d", len(Migrations))
+	if len(Migrations) != 47 {
+		t.Fatalf("expected 47 migrations, got %d", len(Migrations))
 	}
-	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 46 {
+	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 47 {
 		t.Fatalf("unexpected migration version range: %d..%d", Migrations[0].Version, Migrations[len(Migrations)-1].Version)
 	}
 	schema := parseMigratedTables()

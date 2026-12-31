@@ -223,3 +223,20 @@ func TestPostgresConcurrentChargesAreEachCountedOnce(t *testing.T) {
 		t.Fatalf("spend %+v, funded %+v, balance %v", spend, funded, balance)
 	}
 }
+
+func TestPostgresUpgradeResetFloor(t *testing.T) {
+	ctx := t.Context()
+	l := postgresLedger(t, "usage_ledger_upgrade")
+	if _, e := l.pool.Exec(ctx, "ALTER TABLE "+l.tables.fundedBudgets+" DROP COLUMN reset_floor_usd; INSERT INTO "+l.tables.fundedBudgets+" (ledger_key,owner_uid,binding,charge_usd,updated_at,expires_at) VALUES ('offer','u1','{}',1.25,1,2)"); e != nil {
+		t.Fatal(e)
+	}
+	for range 2 {
+		if e := l.EnsureSchema(ctx); e != nil {
+			t.Fatal(e)
+		}
+		row, e := l.ReadFundedBudgetLedger(ctx, "offer")
+		if e != nil || row == nil || row.ResetFloorUsd != 0 || row.ChargeUsd != 1.25 {
+			t.Fatal(row, e)
+		}
+	}
+}

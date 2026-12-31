@@ -1298,7 +1298,7 @@ func (h *BrokerHandler) acquireSpendLease(
 				return 0, pgstore.ErrFundedLedgerMismatch
 			}
 			nowMs = h.now()
-			capUsd, next := ResolveFundedBudgetCap(*grant.FundedBudget, nowMs)
+			capUsd, next := grant.FundedBudget.Cap(nowMs, ledger.ResetFloorUsd)
 			nextIncrease, charge = next, ledger.ChargeUsd
 			return math.Max(0, capUsd-charge), nil
 		})
@@ -1737,7 +1737,7 @@ func (h *BrokerHandler) remainingBudgetUsd(
 		if ledger == nil {
 			return 0, false, errors.New("funded budget ledger missing")
 		}
-		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
+		capUsd, _ := grant.FundedBudget.Cap(h.now(), ledger.ResetFloorUsd)
 		held, err := h.distributedOrLocalHeldUsd(ctx, "funded:"+grant.FundedBudget.LedgerKey, h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey))
 		if err != nil {
 			return 0, false, err

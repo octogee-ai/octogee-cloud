@@ -777,6 +777,17 @@ func buildAgentUsageStatus(ctx context.Context, deps ByokBrokerDeps, gatewayID, 
 			return nil, lerr
 		}
 		fundedLedger = parseFundedBudgetLedger(stored, fundedBudget)
+		if fundedLedger != nil && stored.ResetFloorUsd > 0 {
+			floor := min(stored.ResetFloorUsd, fundedBudget.HardCapUSD)
+			fundedBudget.CapUSD = max(fundedBudget.CapUSD, floor)
+			for i := range fundedBudget.UnlockSchedule {
+				step := &fundedBudget.UnlockSchedule[i]
+				step.CapUSD = max(step.CapUSD, floor)
+			}
+			if floor >= fundedBudget.HardCapUSD {
+				fundedBudget.NextCapIncreaseAtMs = nil
+			}
+		}
 	}
 
 	var balancePtr *float64

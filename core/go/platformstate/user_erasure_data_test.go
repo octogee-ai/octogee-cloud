@@ -449,6 +449,11 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		erasedInOrder[rec.table] = idx
 	}
 
+	// A reset holds the owner grant until its receipt commits.
+	if erasedInOrder["model_broker_owner_grants"] >= erasedInOrder["model_broker_allowance_resets"] {
+		t.Fatal("erasure must wait for in-flight resets before removing receipts")
+	}
+
 	// Compute transitive ON DELETE CASCADE closure rooted at users and workspaces
 	// (only for tables that have no RESTRICT / NO ACTION incoming or outgoing blocking erasure).
 	cascaded := map[string]bool{
@@ -591,6 +596,7 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 				{"owner_uid": "u1"},
 				{"owner_uid": "u10"},
 			},
+			"model_broker_allowance_resets": {{"owner_uid": "u1"}, {"owner_uid": "u10"}},
 			"model_broker_funded_budgets": {
 				{"ledger_key": "fb-1", "owner_uid": "u1"},
 				{"ledger_key": "fb-2", "owner_uid": "u10"},
@@ -622,7 +628,7 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		"project_agent_handoffs", "project_agent_delivery_intents",
 		"workspace_storage_accounting_entries", "workspace_storage_accounting",
 		"model_broker_balance_adjustments", "model_broker_balances",
-		"model_broker_funded_budgets", "model_broker_owner_grants",
+		"model_broker_allowance_resets", "model_broker_funded_budgets", "model_broker_owner_grants",
 	} {
 		if got := len(sim.rows[table]); got != 1 {
 			t.Errorf("after erasing u1/alice, table %s has %d rows, want 1 surviving peer row", table, got)
@@ -750,7 +756,8 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.project_agent_delivery_intents(workspace_slug,project_slug,kind,started_at) VALUES ('alice','camp','kickoff',1),('bob','sample','kickoff',1);
 		INSERT INTO $schema.workspace_storage_accounting(workspace_slug,used_bytes,limit_bytes) VALUES ('alice',10,100),('bob',20,100);
 		INSERT INTO $schema.workspace_storage_accounting_entries(workspace_slug,path,size_bytes) VALUES ('alice','a.txt',10),('bob','b.txt',20);
-		INSERT INTO $schema.model_broker_owner_grants(owner_uid,grant_json,updated_at) SELECT uid,'{}',1 FROM $schema.users;
+		INSERT INTO $schema.model_broker_allowance_resets(owner_uid,request_id,terms,receipt) SELECT uid,'request','{}','{}' FROM $schema.users;
+        INSERT INTO $schema.model_broker_owner_grants(owner_uid,grant_json,updated_at) SELECT uid,'{}',1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_balances(owner_uid,balance_usd,updated_at) SELECT uid,5.0,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_balance_adjustments(idempotency_key,owner_uid,delta_usd,created_at) SELECT 'adj-'||uid,uid,5.0,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_funded_budgets(ledger_key,owner_uid,binding,updated_at,expires_at) SELECT 'fb-'||uid,uid,'{}',1,2 FROM $schema.users;
@@ -846,7 +853,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	}
 	for _, table := range []string{
 		"workspaces", "model_broker_tokens", "model_broker_gateway_tokens", "chat_artifact_jobs",
-		"model_broker_owner_grants", "model_broker_balances", "model_broker_balance_adjustments", "model_broker_funded_budgets",
+		"model_broker_owner_grants", "model_broker_balances", "model_broker_balance_adjustments", "model_broker_allowance_resets", "model_broker_funded_budgets",
 	} {
 		count(table, "owner_uid='u10'", 1)
 		count(table, "true", 1)

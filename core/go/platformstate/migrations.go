@@ -2083,4 +2083,18 @@ DROP TRIGGER gateway_assignments_mirror_assigned ON gateway_assignments;
 DROP FUNCTION user_mirror_assigned();
 `,
 	},
+	{
+		Version: 47,
+		Name:    "broker-allowance-resets",
+		SQL: `
+ALTER TABLE model_broker_funded_budgets ADD COLUMN IF NOT EXISTS reset_floor_usd double precision NOT NULL DEFAULT 0 CHECK (reset_floor_usd >= 0);
+CREATE TABLE model_broker_allowance_resets (
+ owner_uid text NOT NULL,
+ request_id text NOT NULL,
+ terms jsonb NOT NULL,
+ receipt jsonb NOT NULL,
+ PRIMARY KEY(owner_uid,request_id)
+);
+`,
+	},
 }

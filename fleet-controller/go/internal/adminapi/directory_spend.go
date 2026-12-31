@@ -63,6 +63,7 @@ type directoryObservation struct {
 	rawGrant              []byte
 	window, week, balance float64
 	funded                *float64
+	resetFloor            float64
 }
 
 func (o directoryObservation) standing(now int64, hasLedger bool) directorySpend {
@@ -165,6 +166,7 @@ func (o directoryObservation) fundedSpend(g directoryGrant, now int64) directory
 				capUSD = step.CapUSD
 			}
 		}
+		capUSD = max(capUSD, o.resetFloor)
 		if capUSD < b.HardCapUSD {
 			for _, step := range b.UnlockSchedule {
 				if step.AtMs > now && step.AtMs < b.ExpiresAtMs && step.CapUSD > capUSD && (next == nil || step.AtMs < *next) {
@@ -173,7 +175,10 @@ func (o directoryObservation) fundedSpend(g directoryGrant, now int64) directory
 			}
 		}
 	}
-	capUSD = min(capUSD, b.HardCapUSD)
+	capUSD = min(max(capUSD, o.resetFloor), b.HardCapUSD)
+	if capUSD >= b.HardCapUSD {
+		next = nil
+	}
 	used := *o.funded
 	percent := spendPercent(used, capUSD)
 	s.Meter = map[string]any{"kind": "funded_budget", "usedUsd": spendCents(used), "availableUsd": spendCents(capUSD),

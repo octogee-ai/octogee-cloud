@@ -24,6 +24,7 @@ var (
 )
 
 type UsageLedger interface {
+	ResetAllowance(context.Context, string, ResetTerms, func() int64) (Receipt, error)
 	Record(ctx context.Context, entry model.ModelBrokerUsageLedgerEntry) (bool, error)
 	ReadSpend(ctx context.Context, ownerKey string, period model.ModelBrokerSpendPeriod, startMs int64) (model.ModelBrokerSpendTotals, error)
 	ReserveRequest(ctx context.Context, rateKey string, startMs int64) (int64, error)
@@ -146,6 +147,7 @@ func parseListInput(input model.ListUsageEventsInput) (int64, int, error) {
 }
 
 type usageTables struct {
+	resets        string
 	events        string
 	spend         string
 	rate          string
@@ -169,6 +171,7 @@ func NewPostgresUsageLedger(pool DBQuerier, schema string) *PostgresUsageLedger 
 	return &PostgresUsageLedger{
 		pool: pool,
 		tables: usageTables{
+			resets:        id + ".model_broker_allowance_resets",
 			events:        id + ".model_broker_usage_events",
 			spend:         id + ".model_broker_spend_periods",
 			rate:          id + ".model_broker_rate_windows",
@@ -480,7 +483,7 @@ func scanFundedBudgetRow(row pgx.Row) (model.StoredFundedBudgetLedger, error) {
 		&out.RequestCount,
 		&out.TotalTokens,
 		&out.UpdatedAt,
-		&out.ExpiresAtMs,
+		&out.ExpiresAtMs, &out.ResetFloorUsd,
 	)
 	if err != nil {
 		return model.StoredFundedBudgetLedger{}, err
@@ -499,7 +502,7 @@ func (l *PostgresUsageLedger) ReadFundedBudgetLedger(ctx context.Context, ledger
 		return nil, err
 	}
 	sql := fmt.Sprintf(
-		`SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at
+		`SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd
 		   FROM %s WHERE ledger_key = $1%s`,
 		l.tables.fundedBudgets,
 		l.rowLockClause(),
@@ -544,7 +547,7 @@ func (l *PostgresUsageLedger) UpsertFundedBudget(ctx context.Context, input mode
 		   expires_at = GREATEST(current.expires_at, EXCLUDED.expires_at)
 		 WHERE current.owner_uid = EXCLUDED.owner_uid
 		   AND current.binding = EXCLUDED.binding
-		 RETURNING ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at`,
+		 RETURNING ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd`,
 		l.tables.fundedBudgets,
 	)
 	out, err := scanFundedBudgetRow(l.pool.QueryRow(ctx, sql, input.LedgerKey, input.OwnerUID, string(bindingBytes), input.NowMs, input.ExpiresAtMs))
@@ -711,7 +714,7 @@ func (l *PostgresUsageLedger) ReadOwnerUsageSummary(ctx context.Context, ownerUI
 		return model.OwnerUsageSummary{}, err
 	}
 	fundedSQL := fmt.Sprintf(
-		`SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at
+		`SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd
 		   FROM %s
 		  WHERE owner_uid = $1 AND expires_at > $2::bigint
 		  ORDER BY expires_at ASC, ledger_key ASC`,
@@ -763,6 +766,7 @@ type inMemoryAdjustment struct {
 }
 
 type InMemoryUsageLedger struct {
+	resets         map[[2]string]resetRecord
 	mu             sync.Mutex
 	seqCounter     int64
 	eventIDs       map[string]struct{}
@@ -792,6 +796,7 @@ type inMemoryBalance struct {
 
 func NewInMemoryUsageLedger() *InMemoryUsageLedger {
 	return &InMemoryUsageLedger{
+		resets:         make(map[[2]string]resetRecord),
 		eventIDs:       make(map[string]struct{}),
 		events:         make([]model.ModelBrokerUsageEventCursorItem, 0),
 		spendPeriods:   make(map[string]inMemorySpendPeriod),
@@ -876,14 +881,15 @@ func (m *InMemoryUsageLedger) Record(_ context.Context, entry model.ModelBrokerU
 			expiresAt = entry.FundedBudget.ExpiresAtMs
 		}
 		m.fundedBudgets[entry.FundedBudget.LedgerKey] = model.StoredFundedBudgetLedger{
-			LedgerKey:    matchedFunded.LedgerKey,
-			OwnerUID:     matchedFunded.OwnerUID,
-			Binding:      matchedFunded.Binding,
-			ChargeUsd:    matchedFunded.ChargeUsd + entry.ChargeUsd,
-			RequestCount: matchedFunded.RequestCount + 1,
-			TotalTokens:  matchedFunded.TotalTokens + entry.TotalTokens,
-			UpdatedAt:    updatedAt,
-			ExpiresAtMs:  expiresAt,
+			LedgerKey:     matchedFunded.LedgerKey,
+			ResetFloorUsd: matchedFunded.ResetFloorUsd,
+			OwnerUID:      matchedFunded.OwnerUID,
+			Binding:       matchedFunded.Binding,
+			ChargeUsd:     matchedFunded.ChargeUsd + entry.ChargeUsd,
+			RequestCount:  matchedFunded.RequestCount + 1,
+			TotalTokens:   matchedFunded.TotalTokens + entry.TotalTokens,
+			UpdatedAt:     updatedAt,
+			ExpiresAtMs:   expiresAt,
 		}
 	}
 	return true, nil

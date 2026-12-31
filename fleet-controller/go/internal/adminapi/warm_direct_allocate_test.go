@@ -320,7 +320,7 @@ func TestHandleAllocateDirectValidationRules(t *testing.T) {
 	}
 }
 
-func TestDirectInitialIsolatedBuilderAllocationPostgres(t *testing.T) {
+func TestPostgresDirectInitialIsolatedBuilderAllocation(t *testing.T) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	check := func(err error) {
@@ -342,7 +342,7 @@ func TestDirectInitialIsolatedBuilderAllocationPostgres(t *testing.T) {
 				},
 			},
 		},
-	}, "fixture"))
+	}, ""))
 
 	// Brand-new admitted user with u.Gateway == nil and requested direct lease.
 	uid := "uid-direct-builder"

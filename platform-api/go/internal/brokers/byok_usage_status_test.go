@@ -352,7 +352,8 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 				"nextCapIncreaseAtMs": nextUnlockMs,
 				"unlockSchedule": []map[string]any{
 					{"atMs": nowMs - 3600, "capUsd": 6.0},
-					{"atMs": nextUnlockMs, "capUsd": 8.0},
+					{"atMs": nextUnlockMs, "capUsd": 6.5},
+					{"atMs": nextUnlockMs + 3_600_000, "capUsd": 8.0},
 				},
 			},
 		},
@@ -397,6 +398,26 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	throttle = body["spend"].(map[string]any)["throttle"].(map[string]any)
 	if throttle["blocked"] != true || throttle["reason"] != "funded_budget_waiting" {
 		t.Fatalf("expected funded_budget_waiting, got %#v", throttle)
+	}
+
+	// A partial reset skips the next scheduled step but preserves the later increase.
+	store.fundedLedgers[ledgerKey].ResetFloorUsd = 7
+	code, _, body = postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %v", code, body)
+	}
+	spend = body["spend"].(map[string]any)
+	meter = spend["meter"].(map[string]any)
+	if spend["throttle"].(map[string]any)["blocked"] != false || meter["availableUsd"] != float64(7) || meter["nextIncreaseAt"] != formatISOMillis(nextUnlockMs+3_600_000) {
+		t.Fatalf("unexpected partial reset: %#v", spend)
+	}
+
+	store.fundedLedgers[ledgerKey].ResetFloorUsd = 8
+	code, _, body = postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+	spend = body["spend"].(map[string]any)
+	meter = spend["meter"].(map[string]any)
+	if code != 200 || spend["throttle"].(map[string]any)["blocked"] != false || meter["availableUsd"] != float64(8) || meter["usedUsd"] != float64(6) || meter["nextIncreaseAt"] != nil {
+		t.Fatalf("reset not reflected in usage: %#v", spend)
 	}
 
 	// 3. Spent reaches hard cap (8.0) with positive prepaid balance -> falls back to balance, unblocked.
