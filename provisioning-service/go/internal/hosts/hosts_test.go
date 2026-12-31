@@ -851,9 +851,22 @@ func TestGiteaReusesExistingBuildersTeam(t *testing.T) {
 			gt.orgs["lin"] = struct{}{}
 			gt.teams[42] = map[string]any{"id": 42, "org": "lin", "name": "builders"}
 			gt.teamMembers[42] = make(map[string]struct{})
-			client, cleanup := newPipeServer(gt)
+			// Both owner checks can race with the new team's visibility.
+			var visible atomic.Bool
+			client, cleanup := newPipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/orgs/lin/teams" && !visible.Load() {
+					writeJSONResp(w, http.StatusOK, []any{})
+					return
+				}
+				gt.ServeHTTP(w, r)
+			}))
+
 			defer cleanup()
 			host := NewGiteaGitHost(GiteaConfig{APIBaseURL: "http://git.invalid/api/v1", HTTPClient: client})
+			if _, err := host.EnsureOwner(t.Context(), "lin", "lin"); err == nil || GetHostErrorKind(err) != HostErrorTransient {
+				t.Fatalf("expected transient error while team is hidden, got %v", err)
+			}
+			visible.Store(true)
 			owner, err := host.EnsureOwner(t.Context(), "lin", "lin")
 			if err != nil || owner != "lin" {
 				t.Fatalf("EnsureOwner = %q, %v", owner, err)
