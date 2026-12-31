@@ -464,6 +464,7 @@ type SleepWakeStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
 	MarkWarmPostWake(ctx context.Context, gatewayID string, epoch int64) error
 	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
@@ -721,6 +722,10 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 		return nil, nil
 	}
 	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
+}
+
+func (s *PlatformSleepWakeStore) RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
+	return s.Store.SleepState.RelinkWarmHome(ctx, row, ref)
 }
 
 func (s *PlatformSleepWakeStore) MarkWarmPostWake(ctx context.Context, id string, epoch int64) error {
@@ -1487,6 +1492,29 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 
 	if staleWakeEvent(ss, req.OccurredAtMs) {
 		return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
+	}
+	// Older release changes cleared the reference without removing the
+	// portable archive. Never search earlier epochs or boot an empty home.
+	if ss.SleepState == platformstate.SleepStateSleeping && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
+		ss.WakeMode == platformstate.WakeModeColdUpgrade && ss.SnapshotRef == nil && ss.SleepEpoch > 0 && o.driver != nil && o.driver.Name() == sleepdriver.WarmPoolGCSDriverName {
+		if homes, ok := o.driver.(interface {
+			UploadedHome(context.Context, string, int64) (string, error)
+		}); ok {
+			ref, err := homes.UploadedHome(ctx, gatewayID, ss.SleepEpoch)
+			if err != nil {
+				return WakeResponse{}, http.StatusServiceUnavailable, fmt.Errorf("verify legacy warm home: %w", err)
+			}
+			if ref != "" {
+				if err := o.store.RelinkWarmHome(ctx, *ss, ref); err != nil {
+					var fence *platformstate.FenceMismatchError
+					if errors.As(err, &fence) {
+						return WakeResponse{}, http.StatusConflict, errRetryWakeAdmission
+					}
+					return WakeResponse{}, http.StatusServiceUnavailable, err
+				}
+				ss.SnapshotRef = &ref
+			}
+		}
 	}
 	if ss.SleepState == platformstate.SleepStateSleeping && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
 		(strings.TrimSpace(ptrStringValue(ss.SnapshotRef)) == "" || o.driver == nil || o.driver.Name() != sleepdriver.WarmPoolGCSDriverName) {

@@ -327,6 +327,9 @@ type WarmPodBindInfo struct {
 	GatewayID                  string
 	SlotID                     string
 	ServiceAccountName         string
+	ServiceAccountUID          string
+	TurnSecretUID              string
+	Release                    int64
 	PodName                    string
 	PodUID                     string
 	TurnCapabilityPublicKeyPEM string
@@ -737,14 +740,18 @@ func (d *WarmPoolGCSDriver) headArchiveObject(ctx context.Context, object string
 // CleanupStoppedWarmSlot completes a freeze interrupted between Pod
 // deletion and credential cleanup. A same-name replacement or a stale
 // Pod list must never authorize deletion of another writer's resources.
-func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id, podName string) error {
+func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id string, writer map[string]any) error {
+	podName, _ := writer["podName"].(string)
+	podUID, _ := writer["podUid"].(string)
 	slot, ok := strings.CutPrefix(podName, WarmSlotPodPrefix)
 	if !ok || slot == "" {
 		return nil
 	}
-	if _, found, err := d.objectUID(ctx, podPath(ns, podName)); err != nil {
+	uid, found, err := d.objectUID(ctx, podPath(ns, podName))
+	if err != nil {
 		return err
-	} else if found {
+	}
+	if found && (uid == "" || podUID == "" || uid == podUID) {
 		return errors.New("warm slot still present")
 	}
 	_, unbind, _ := d.hooks()
@@ -753,7 +760,15 @@ func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id, 
 			return err
 		}
 	}
-	return d.deleteSlotResources(ctx, ns, slot, "", "")
+	// Never adopt credential identities by name after Pod deletion.
+	// Pre-upgrade or partially bound slots are collected by the pool's
+	// orphan sweep. A different Pod UID owns its own credentials.
+	sa, _ := writer["warmServiceAccountUid"].(string)
+	secret, _ := writer["warmTurnSecretUid"].(string)
+	if found || sa == "" || secret == "" {
+		return nil
+	}
+	return d.deleteSlotResources(ctx, ns, slot, sa, secret)
 }
 
 func (d *WarmPoolGCSDriver) deleteSlotResources(ctx context.Context, ns, slotID, saUID, secUID string) error {
@@ -761,17 +776,10 @@ func (d *WarmPoolGCSDriver) deleteSlotResources(ctx context.Context, ns, slotID,
 		return nil
 	}
 	remove := func(path, uid string) error {
-		if uid == "" {
-			observed, found, err := d.objectUID(ctx, path)
-			if err != nil || !found {
-				return err
-			}
-			uid = observed
-		}
 		if strings.TrimSpace(uid) == "" {
-			return fmt.Errorf("missing UID for slot credential %s", path)
-		}
-		if _, err := d.deleteWithUID(ctx, path, uid); err != nil && !kube.IsNotFoundError(err) {
+			return nil
+		} // No identity: defer to the pool orphan sweep.
+		if _, err := d.deleteWithUID(ctx, path, uid); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
 			return fmt.Errorf("delete slot credential %s: %w", path, err)
 		}
 		return nil
@@ -825,9 +833,6 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 						return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
 					}
 				}
-				if delErr := d.deleteSlotResources(ctx, ns, resumedSlotID, "", ""); delErr != nil {
-					return SnapshotRef{}, delErr
-				}
 				return SnapshotRef{
 					Driver:      WarmPoolGCSDriverName,
 					ID:          fmt.Sprintf("gs://%s/%s", d.bucket, object),
@@ -842,6 +847,13 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 	}
 	if podInfo.PodIP == "" {
 		return SnapshotRef{}, fmt.Errorf("active pod %s/%s has no podIP", ns, podInfo.Name)
+	}
+	// Capture identities before the final Pod UID check. Never resolve
+	// names after DELETE, when the slot may have been reused.
+	var saUID, secretUID string
+	if slot, ok := strings.CutPrefix(podInfo.Name, WarmSlotPodPrefix); ok && slot != "" {
+		saUID, _, _ = d.objectUID(ctx, serviceAccountPath(ns, WarmSlotSAPrefix+slot))
+		secretUID, _, _ = d.objectUID(ctx, secretPath(ns, WarmSlotTurnCapPrefix+slot))
 	}
 	var fullPod kube.K8sObject
 	found, err := d.client.Get(ctx, podPath(ns, podInfo.Name), &fullPod)
@@ -924,7 +936,7 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 			return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, err)
 		}
 	}
-	if err := d.deleteSlotResources(ctx, ns, slotID, "", ""); err != nil {
+	if err := d.deleteSlotResources(ctx, ns, slotID, saUID, secretUID); err != nil {
 		return SnapshotRef{}, err
 	}
 
@@ -1253,6 +1265,9 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 			GatewayID:                  target.GatewayID,
 			SlotID:                     slotID,
 			ServiceAccountName:         saName,
+			ServiceAccountUID:          slotSAUID,
+			TurnSecretUID:              slotSecUID,
+			Release:                    target.Release,
 			PodName:                    claimedInfo.Name,
 			PodUID:                     claimedInfo.UID,
 			TurnCapabilityPublicKeyPEM: turnPubPEM,

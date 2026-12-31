@@ -47,6 +47,7 @@ type fakeReaperStore struct {
 	claimPrepCalls         int
 	claimPrepFenceMismatch bool
 	claimPrepNowMs         []int64
+	lastClaimOwner         string
 	claimWakingCalls       int
 	claimWakingFn          func(gatewayID string, expectedEpoch int64) (int64, error)
 	claimOwnedCleanupCalls int
@@ -233,6 +234,7 @@ func (s *fakeReaperStore) ClaimExpiredWaking(ctx context.Context, id string, ep 
 	}
 	s.mu.Lock()
 	s.claimWakingCalls++
+	s.lastClaimOwner = owner
 	if fn := s.claimWakingFn; fn != nil {
 		s.mu.Unlock()
 		return fn(id, ep)
@@ -2510,15 +2512,22 @@ func TestWarmReaperPromotionDuringTakeover(t *testing.T) {
 	store, row := liveRow(id, stWaking, 4, platformstate.WakeModeSnapshot, "running")
 	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
 	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	row.TransitionOwner = new("warm:restoring")
 	store.expired[0] = *row
-	var promoted atomic.Bool
+	var promoted, deleted atomic.Bool
 	store.claimWakingFn = func(_ string, ep int64) (int64, error) {
 		promoted.Store(true)
+		row.TransitionOwner = &store.lastClaimOwner
 		store.roots[id].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
 		row.SleepEpoch = ep + 1
 		return row.SleepEpoch, nil
 	}
 	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "DELETE" && req.URL.Path == "/api/v1/namespaces/prod/pods/octogee-warm-slot2" {
+			deleted.Store(true)
+			w.WriteHeader(200)
+			return
+		}
 		if req.URL.Path != "/api/v1/namespaces/prod/pods" {
 			http.NotFound(w, req)
 			return
@@ -2527,14 +2536,23 @@ func TestWarmReaperPromotionDuringTakeover(t *testing.T) {
 		if promoted.Load() {
 			pod := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
 			pod["metadata"].(map[string]any)["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+			pod["metadata"].(map[string]any)["resourceVersion"] = "17"
+			pod["status"].(map[string]any)["conditions"] = []any{}
 			items = append(items, pod)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 	}), "prod")
 	now := int64(100000)
-	r := mkReaper(t, store, &mockDriver{name: row.SleepDriver}, client, &mockSupervisor{}, &now)
-	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !promoted.Load() || row.SleepState != stWaking || store.abortWakeCalls != 0 {
-		t.Fatalf("promotion lost during takeover: state=%s aborts=%d err=%v", row.SleepState, store.abortWakeCalls, err)
+	r := mkReaper(t, store, &retainedHomeDriver{mockDriver: &mockDriver{name: row.SleepDriver}, exists: true}, client, &mockSupervisor{}, &now)
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !promoted.Load() || row.TransitionOwner == nil || *row.TransitionOwner != "warm:restoring" || row.SleepState != stWaking || store.abortWakeCalls != 0 {
+		t.Fatalf("promotion lost during takeover: state=%s owner=%s aborts=%d err=%v", row.SleepState, store.lastClaimOwner, store.abortWakeCalls, err)
+	}
+	store.claimWakingFn = nil
+	row.TransitionDeadlineAt = new(now + 90000)
+	store.expired[0] = *row
+	now += 200000
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !deleted.Load() {
+		t.Fatalf("stalled slot retained: %v", err)
 	}
 }
 

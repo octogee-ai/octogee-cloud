@@ -396,8 +396,9 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	}
 
 	info := sleepdriver.WarmPodBindInfo{
-		GatewayID:                  gwID,
-		SlotID:                     "slot123456",
+		GatewayID:         gwID,
+		SlotID:            "slot123456",
+		ServiceAccountUID: "sa-1", TurnSecretUID: "secret-1", Release: 1,
 		ServiceAccountName:         sleepdriver.WarmSlotSAPrefix + "slot123456",
 		PodName:                    sleepdriver.WarmSlotPodPrefix + "slot123456",
 		PodUID:                     "pod-uid-prebind",
@@ -461,8 +462,12 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		bound, err = store.Gateways.GetRoot(ctx, gwID)
+		if err != nil || bound == nil {
+			t.Fatalf("bound root after Helm: %v", err)
+		}
 		key, err := store.Gateways.GetTurnCapabilityKey(ctx, gwID)
-		if err != nil || key == nil || key.KID != info.TurnCapabilityKeyID || key.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM || value(bound.ServiceAccountName) != info.ServiceAccountName || bound.EphemeralWriter["podName"] != info.PodName || bound.EphemeralWriter["podUid"] != info.PodUID {
+		if err != nil || key == nil || key.KID != info.TurnCapabilityKeyID || key.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM || value(bound.ServiceAccountName) != info.ServiceAccountName || bound.EphemeralWriter["warmServiceAccountUid"] != info.ServiceAccountUID || bound.EphemeralWriter["warmTurnSecretUid"] != info.TurnSecretUID || bound.EphemeralWriter["podName"] != info.PodName || bound.EphemeralWriter["podUid"] != info.PodUID {
 			t.Fatalf("slot %s after Helm: key=%+v writer=%v err=%v", info.SlotID, key, bound.EphemeralWriter, err)
 		}
 	}
@@ -470,6 +475,8 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	// Leave the first slot and all its credentials bound when its wake
 	// expires. The next claim must replace the entire writer identity.
 	retryEpoch := reapUnreadyBinding(t, store, info)
+	info.ServiceAccountUID = "sa-2"
+	info.TurnSecretUID = "secret-2"
 	info.SlotID = "slot789012"
 	info.ServiceAccountName = sleepdriver.WarmSlotSAPrefix + info.SlotID
 	info.PodName = sleepdriver.WarmSlotPodPrefix + info.SlotID
@@ -511,6 +518,7 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 	_, err = sleep.BeginWake(ctx, id, platformstate.WarmRestoring, 400, 500)
 	check(err)
 	deleted := false
+	version := "17"
 	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "", roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		switch {
@@ -518,10 +526,19 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 			items := []any{}
 			if !deleted {
 				labels := map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": info.SlotID}
-				items = append(items, map[string]any{"metadata": map[string]any{"name": info.PodName, "uid": info.PodUID, "resourceVersion": "17", "labels": labels}, "status": map[string]any{"phase": "Running", "podIP": "10.0.0.4"}})
+				items = append(items, map[string]any{"metadata": map[string]any{"name": info.PodName, "uid": info.PodUID, "resourceVersion": version, "labels": labels}, "status": map[string]any{"phase": "Running", "podIP": "10.0.0.4"}})
 			}
 			check(json.NewEncoder(rec).Encode(map[string]any{"items": items}))
 		case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/pods/"+info.PodName):
+			var opts struct{ Preconditions map[string]string }
+			if json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != info.PodUID || opts.Preconditions["resourceVersion"] != version {
+				t.Fatalf("unfenced discard: %v", opts)
+			}
+			if version == "17" {
+				version = "19"
+				rec.WriteHeader(409)
+				break
+			}
 			deleted = true
 			rec.WriteHeader(200)
 		default:
@@ -532,10 +549,13 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 	check(err)
 	now := time.Now().UnixMilli()
 	r := loops.NewSleepReaper(loops.SleepReaperDeps{Store: &loops.PlatformSleepReaperStore{Store: store}, Driver: unreadySlotDriver{}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Now: func() time.Time { return time.UnixMilli(now) }})
-	for range 2 {
+	for tick := range 3 {
 		_, err := r.RunExpiredTransitionReaperTick(ctx)
 		check(err)
-		now += 120_000
+		if tick == 0 && (deleted || version != "19") {
+			t.Fatal("did not preserve changed pod on conflict")
+		}
+		now += 240_000
 	}
 	row, err := sleep.Get(ctx, id)
 	check(err)

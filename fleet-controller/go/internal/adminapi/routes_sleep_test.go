@@ -213,6 +213,10 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
+func (s *fakeSleepWakeStore) RelinkWarmHome(context.Context, platformstate.GatewaySleepState, string) error {
+	return errors.New("unexpected legacy warm home")
+}
+
 func (s *fakeSleepWakeStore) MarkWarmPostWake(_ context.Context, _ string, epoch int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

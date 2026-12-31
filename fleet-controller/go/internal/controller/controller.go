@@ -1472,6 +1472,9 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 		}
 		nextWriter["podName"] = info.PodName
 		nextWriter["podUid"] = info.PodUID
+		nextWriter["warmServiceAccountUid"] = info.ServiceAccountUID
+		nextWriter["warmTurnSecretUid"] = info.TurnSecretUID
+		nextWriter["warmRelease"] = info.Release
 		delete(nextWriter, "exclusion")
 		delete(nextWriter, "node")
 

@@ -538,8 +538,9 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 	k8s.conflictPodRV["octogee-warm-slot01"] = true
 	k8s.pods["octogee-warm-slot02"] = makeWarmPod("octogee-warm-slot02", "uid-2", "11", podIP, "slot02", "standby", "repo/gw:v2", "repo/edge:v2")
 
+	k8s.serviceAccts["octogee-slot-slot02"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot02", "uid": "sa-slot2"}}
 	k8s.secrets["gateway-turn-capability-slot-slot02"] = map[string]any{
-		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot02"},
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot02", "uid": "secret-slot2"},
 		"data": map[string]any{
 			"private-key": base64.StdEncoding.EncodeToString([]byte(turnPriv)),
 			"public-key":  base64.StdEncoding.EncodeToString([]byte(turnPub)),
@@ -609,7 +610,7 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 	if wakeRes.Origin != fmt.Sprintf("http://%s:%d", podIP, edgePort) {
 		t.Fatalf("unexpected Origin: %q", wakeRes.Origin)
 	}
-	if boundInfo.ServiceAccountName != "octogee-slot-slot02" || boundInfo.PodName != "octogee-warm-slot02" || boundInfo.PodUID != "uid-2" || boundInfo.TurnCapabilityKeyID != turnKID || boundInfo.TurnCapabilityPublicKeyPEM != turnPub {
+	if boundInfo.ServiceAccountUID != "sa-slot2" || boundInfo.TurnSecretUID != "secret-slot2" || boundInfo.Release != 2 || boundInfo.ServiceAccountName != "octogee-slot-slot02" || boundInfo.PodName != "octogee-warm-slot02" || boundInfo.PodUID != "uid-2" || boundInfo.TurnCapabilityKeyID != turnKID || boundInfo.TurnCapabilityPublicKeyPEM != turnPub {
 		t.Fatalf("unexpected PreBindHook info: %+v", boundInfo)
 	}
 	// PreBindHook MUST run BEFORE any claim call hits the pod.

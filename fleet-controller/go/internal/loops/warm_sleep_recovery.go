@@ -11,6 +11,15 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
+// Inspection by itself never proves that PostWake was sent. Preserve
+// a known pre-resume phase through both empty and interrupted takeovers.
+func warmInspectionOwner(row platformstate.GatewaySleepState) string {
+	if row.TransitionOwner != nil && (*row.TransitionOwner == platformstate.WarmRestoring || *row.TransitionOwner == platformstate.WarmDiscarding) {
+		return *row.TransitionOwner
+	}
+	return platformstate.WarmResuming
+}
+
 // Warm homes survive process restarts. Never use the Deployment reaper's
 // empty-ref cold boot or scale-to-zero compensation on a claimed slot.
 func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.GatewaySleepState, res *ExpiredTransitionResult) error {
@@ -35,7 +44,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		// A crash after reservation can leave a Kubernetes-Ready standby.
 		// Fence the stalled waker and guard against concurrent promotion.
 		now := r.now().UnixMilli()
-		if _, err := r.store.ClaimExpiredWaking(rowCtx, id, row.SleepEpoch, r.ownerIdentity, now, now+r.prepLeaseMs); err != nil {
+		if _, err := r.store.ClaimExpiredWaking(rowCtx, id, row.SleepEpoch, warmInspectionOwner(row), now, now+r.prepLeaseMs); err != nil {
 			return err
 		}
 		return r.deleteWarmSlot(rowCtx, claim.Name, claim.UID, claim.ResourceVersion)
@@ -72,8 +81,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			}
 			return nil
 		}
-		name, _ := root.EphemeralWriter["podName"].(string)
-		if err := driver.CleanupStoppedWarmSlot(rowCtx, r.namespace, id, name); err != nil {
+		if err := driver.CleanupStoppedWarmSlot(rowCtx, r.namespace, id, root.EphemeralWriter); err != nil {
 			r.warn("retrying interrupted warm slot cleanup", id, err)
 			return nil
 		}
@@ -119,7 +127,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 		if !readyForWake(st) {
 			// Give a promoted slot one additional lease to finish starting.
 			// The Pod resourceVersion prevents deletion if it turned Ready.
-			if row.TransitionOwner == nil || (*row.TransitionOwner != platformstate.WarmRestoring && *row.TransitionOwner != platformstate.WarmDiscarding) {
+			if warmInspectionOwner(row) == platformstate.WarmResuming {
 				r.warn("retaining unready writer that may have resumed", id, nil)
 				return nil
 			}
@@ -151,6 +159,11 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	}
 	now = r.now().UnixMilli()
 	owner := platformstate.WarmResuming
+	// No PostWake is sent on an empty observation. Keep eligibility for
+	// cleanup if a late promotion appears on the post-claim inspection.
+	if st.IsFullyStopped() {
+		owner = warmInspectionOwner(row)
+	}
 	if discardUnready {
 		owner = platformstate.WarmDiscarding
 	}

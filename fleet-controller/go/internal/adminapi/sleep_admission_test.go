@@ -194,17 +194,17 @@ func (s *restartOnWarmRead) GetGatewayRoot(ctx context.Context, id string) (*pla
 }
 
 func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
-	for _, scenario := range []string{"already stopped", "restart during verification", "pause promoted", "restart promoted", "resume confirmation lost", "restart before lease", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+	for _, scenario := range []string{"already stopped", "release during verification", "replacement pod", "replacement credentials", "restart during verification", "pause promoted", "restart promoted", "resume confirmation lost", "restart before lease", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
 		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
 	}
 }
 
 func testWarmPrepRecovery(t *testing.T, scenario string) {
-	p := sleepAdmissionFixture(t)
+	p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2, "liveRelease": nil})
 	ctx := t.Context()
 	const id = "builder-sleeptest"
 	s := p.db.SleepState
-	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "octogee-warm-slot1", "podUid": "uid-1"}}, nil))
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "octogee-warm-slot1", "podUid": "uid-1", "warmServiceAccountUid": "slot-credential", "warmTurnSecretUid": "slot-credential"}}, nil))
 	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.1.0.3:3001", 100)
 	p.check(err)
 	epoch, err := s.BeginSleepPrep(ctx, id, "dead-leader", 200, 300)
@@ -222,8 +222,9 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	if promoted || scenario == "restart during verification" || scenario == "restart before lease" {
 		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 	}
-	live := scenario != "already stopped" && scenario != "missing archive" && scenario != "restart during verification"
-	uploaded := scenario == "exit after failed resume" || scenario == "restart during verification"
+	stopped := scenario == "restart during verification" || scenario == "release during verification" || strings.HasPrefix(scenario, "replacement")
+	live := scenario != "already stopped" && scenario != "missing archive" && !stopped
+	uploaded := scenario == "exit after failed resume" || stopped
 	failConfirm := false
 	replays := map[int64]int{}
 	deletes := 0
@@ -245,6 +246,10 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 				_, _ = rec.WriteString(`{"items":[]}`)
 			}
 		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			if scenario == "replacement pod" {
+				_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"replacement"}}`)
+				break
+			}
 			if !live {
 				rec.WriteHeader(404)
 				break
@@ -289,7 +294,20 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			deletes++
 			rec.WriteHeader(200)
 		case strings.Contains(req.URL.Path, "/serviceaccounts/") || strings.Contains(req.URL.Path, "/secrets/"):
-			if scenario != "exit after failed resume" {
+			if scenario == "replacement credentials" {
+				if req.Method == "GET" {
+					_, _ = rec.WriteString(`{"metadata":{"uid":"new-owner"}}`)
+					break
+				}
+				var opts struct{ Preconditions map[string]string }
+				if json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "slot-credential" {
+					t.Errorf("would remove replacement: %v", opts)
+				} else {
+					rec.WriteHeader(409)
+				}
+				break
+			}
+			if scenario != "exit after failed resume" && !strings.HasPrefix(scenario, "restart") {
 				rec.WriteHeader(404)
 				break
 			}
@@ -312,6 +330,10 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		case promoted && req.Method == "HEAD" && req.URL.String() == strings.Replace(oldRef, "gs://", "https://storage.test/", 1):
 			rec.Header().Set("Content-Length", "500")
 		case req.Method == "HEAD" && req.URL.String() == strings.Replace(ref, "gs://", "https://storage.test/", 1):
+			if scenario == "release during verification" {
+				p.release(id, 2, "next")
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+			}
 			if scenario == "restart during verification" {
 				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
 			}
@@ -378,6 +400,16 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	row, err := s.Get(ctx, id)
 	p.check(err)
 	switch scenario {
+	case "release during verification":
+		if row.SleepState != platformstate.SleepStateSleeping || row.SnapshotRelease == nil || *row.SnapshotRelease != 1 {
+			t.Fatalf("lost producing release after update: %v", row.SnapshotRelease)
+		}
+		return
+	case "replacement pod", "replacement credentials":
+		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || removedSA || removedKey {
+			t.Fatalf("replacement blocked original sleep or lost its credentials: %+v", row)
+		}
+		return
 	case "restart before lease":
 		if row.SleepEpoch != epoch || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt != 300 || sup.prepareSleepCalls.Load() != 0 {
 			t.Fatalf("extended lease after restart: %+v", row)
@@ -389,7 +421,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		}
 		return
 	case "restart promoted":
-		if deletes != 0 || !live || archives != 1 {
+		if deletes != 0 || !live || archives != 1 || unbound || removedSA || removedKey {
 			t.Fatalf("promoted restart: deletes=%d archives=%d", deletes, archives)
 		}
 		return
@@ -444,7 +476,7 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 		if scenario == "restart during upload" {
 			want = 1
 		}
-		if sup.prepareSleepCalls.Load() != 1 || archives != want || deletes != 0 || !live {
+		if sup.prepareSleepCalls.Load() != 1 || archives != want || deletes != 0 || !live || unbound || removedSA || removedKey {
 			t.Fatalf("ignored restart: archives=%d deletes=%d", archives, deletes)
 		}
 		return
@@ -561,5 +593,42 @@ func TestPostgresWarmDiscardFence(t *testing.T) {
 	err = p.db.GuardWarmDiscard(ctx, id, discard, "pod", "uid", ref, func(context.Context) error { called = true; return nil })
 	if called || !errors.As(err, &fence) {
 		t.Fatalf("pause failed to fence discard: called=%t err=%v", called, err)
+	}
+}
+
+type retainedLegacyHome struct {
+	stubWarmPoolDriver
+	object string
+}
+
+func (d *retainedLegacyHome) UploadedHome(_ context.Context, id string, epoch int64) (string, error) {
+	if id != "builder-sleeptest" || epoch != 1 {
+		return "", errors.New("wrong legacy object")
+	}
+	return d.object, nil
+}
+func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "old", 200, 300)
+	p.check(err)
+	const ref = "gs://bucket/homes/builder-sleeptest/sleep-e1.tar.zst"
+	p.check(s.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
+	p.check(s.InvalidateSnapshot(ctx, id, platformstate.WakeModeColdUpgrade, 250))
+	drv := &retainedLegacyHome{stubWarmPoolDriver: stubWarmPoolDriver{restoreErr: errors.New("standby unavailable")}}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: &PlatformSleepWakeStore{Store: p.db}, Driver: drv})
+	if _, status, _ := o.Wake(ctx, id, WakeRequest{Reason: "admin"}); status != 409 || drv.restoreCalls != 0 {
+		t.Fatalf("missing home admitted: %d", status)
+	}
+	drv.object = ref
+	_, _, err = o.Wake(ctx, id, WakeRequest{Reason: "admin"})
+	row, readErr := s.Get(ctx, id)
+	p.check(readErr)
+	if err == nil || drv.lastRef.ID != ref || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref {
+		t.Fatalf("verified home not relinked for retry: %+v err=%v", row, err)
 	}
 }

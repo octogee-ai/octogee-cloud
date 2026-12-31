@@ -449,6 +449,9 @@ func (r *SleepStateRepo) BeginSleepPrep(ctx context.Context, gatewayID, owner st
 			ctx,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'sleeping_prep',
+			     snapshot_release = CASE WHEN sleep_driver='warm-pool-gcs' THEN
+			         (SELECT COALESCE(live_release,desired_release) FROM $schema.gateways WHERE gateway_id=$1)
+			         ELSE snapshot_release END,
 			     next_scheduled_wake_at = NULL,
 			     sleep_epoch = sleep_epoch + 1,
 			     last_state_change_at = $3::bigint,
@@ -561,6 +564,9 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
 			     replay_from_ms = NULL,
+			     snapshot_release = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_release END,
+			     snapshot_ref = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_ref END,
+			     snapshot_payload_hash = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_payload_hash END,
 			     next_scheduled_wake_at = NULL,
 			     last_state_change_at = $3::bigint,
 			     transition_owner = NULL,
@@ -590,6 +596,29 @@ const (
 	WarmResuming   = "warm:resuming"
 	WarmDiscarding = "warm:discarding"
 )
+
+// RelinkWarmHome repairs only the legacy cold-upgrade invalidation of
+// this exact sleep cycle. A concurrent wake or retirement wins the fence.
+func (r *SleepStateRepo) RelinkWarmHome(ctx context.Context, row GatewaySleepState, ref string) error {
+	key := sleepStateKey(row.GatewayID)
+	if row.SleepEpoch < 1 || strings.TrimSpace(ref) == "" {
+		return &MalformedRecordError{Record: key, Detail: "invalid warm home recovery"}
+	}
+	tag, err := r.session.Exec(ctx, "sleepState.relinkWarmHome", key,
+		`UPDATE $schema.gateway_sleep_state SET snapshot_ref=$3
+         WHERE gateway_id=$1 AND sleep_epoch=$2 AND revision::text=$4
+           AND sleep_state='sleeping' AND sleep_driver='warm-pool-gcs'
+           AND wake_mode='cold_upgrade' AND snapshot_ref IS NULL
+           AND EXISTS(SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 AND desired_status='running' AND retirement_claim IS NULL)
+         RETURNING revision`, row.GatewayID, row.SleepEpoch, ref, row.Revision)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return &FenceMismatchError{Record: key, Fence: "sleepRevision", Expected: row.Revision, Actual: "changed"}
+	}
+	return nil
+}
 
 // MarkWarmPostWake must commit before the first supervisor call. A
 // concurrent takeover either wins the epoch or sees this marker.
@@ -659,15 +688,23 @@ func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepStat
 		if !missing && !pausedWarmWriter(root, podName, podUID) {
 			return &FenceMismatchError{Record: key, Fence: "pausedWriter", Expected: podUID, Actual: "changed"}
 		}
+		release := root.DesiredRelease
+		if root.LiveRelease != nil {
+			release = *root.LiveRelease
+		}
+		if n, ok := rowInt(root.EphemeralWriter, "warmRelease"); ok && n > 0 {
+			release = n
+		}
 		fenced := tx.SleepState.session
 		tag, err := fenced.Exec(ctx, "sleepState.recoverWarmPreparation", key,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state='sleeping_prep', sleep_epoch=$3, transition_owner=$4,
+			     snapshot_release=CASE WHEN sleep_state='waking' THEN $10::bigint ELSE snapshot_release END,
 			     transition_started_at=$5, transition_deadline_at=$6, last_sleep_error=$7
 			 WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state=$9
 			   AND sleep_driver='warm-pool-gcs' AND transition_deadline_at=$8
 			   AND transition_deadline_at <= $5
-			 RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt, row.SleepState)
+			 RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt, row.SleepState, release)
 		if err != nil {
 			return err
 		}
@@ -687,7 +724,9 @@ func (s *Store) CommitRecoveredWarmHome(ctx context.Context, row GatewaySleepSta
 			return errors.New("invalid recovered warm home")
 		}
 		release := int64(root.DesiredRelease)
-		if root.LiveRelease != nil {
+		if live.SnapshotRelease != nil && *live.SnapshotRelease > 0 {
+			release = *live.SnapshotRelease
+		} else if root.LiveRelease != nil {
 			release = int64(*root.LiveRelease)
 		}
 		var due *int64
@@ -798,7 +837,7 @@ func (r *SleepStateRepo) ClaimExpiredWaking(ctx context.Context, gatewayID strin
 			   AND sleep_epoch = $2::bigint
 			   AND transition_deadline_at IS NOT NULL
 			   AND transition_deadline_at <= $4::bigint
-               AND ($3::text <> $6 OR (sleep_driver='warm-pool-gcs' AND transition_owner IN ($6,$7)))
+               AND ($3::text NOT IN ($6,$7) OR (sleep_driver='warm-pool-gcs' AND transition_owner IN ($6,$7)))
 			 RETURNING sleep_epoch`,
 			gatewayID, expectedEpoch, owner, nowMs, deadlineMs, WarmDiscarding, WarmRestoring,
 		)
