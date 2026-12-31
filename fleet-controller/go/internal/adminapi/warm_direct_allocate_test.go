@@ -408,7 +408,7 @@ func TestDirectInitialIsolatedBuilderAllocationPostgres(t *testing.T) {
 	var body map[string]any
 	check(json.Unmarshal(rec.Body.Bytes(), &body))
 	gwID := asString(body["gatewayId"])
-	if gwID == "" || body["outcome"] != "allocated" || body["direct"] != true || body["warmClaimed"] != true || body["origin"] != "http://10.4.0.88:3001" {
+	if gwID == "" || body["outcome"] != "allocated" || body["direct"] != true || body["warmClaimed"] != true || body["origin"] != "http://10.4.0.88:3001" || body["activationPending"] != nil {
 		t.Fatalf("unexpected direct allocate body: %+v", body)
 	}
 
@@ -416,6 +416,14 @@ func TestDirectInitialIsolatedBuilderAllocationPostgres(t *testing.T) {
 	check(err)
 	if u.Gateway == nil || u.Gateway.GatewayID != gwID || u.Gateway.GatewayProfile != "isolated" {
 		t.Fatalf("expected user.gateway directly bound to %s, got %+v", gwID, u.Gateway)
+	}
+	if u.ActivationLease == nil || u.ActivationLease["status"] != "active" {
+		t.Fatalf("expected activationLease immediately active after direct warm claim, got %+v", u.ActivationLease)
+	}
+	root, err := db.Gateways.GetRoot(ctx, gwID)
+	check(err)
+	if root == nil || root.LiveRelease == nil || *root.LiveRelease != 1 {
+		t.Fatalf("expected liveRelease=1 after direct warm claim, got %+v", root)
 	}
 	a, err := db.Gateways.GetAssignment(ctx, gwID, uid)
 	check(err)

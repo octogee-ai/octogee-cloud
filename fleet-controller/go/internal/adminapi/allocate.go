@@ -552,14 +552,14 @@ func (deps *ServerDeps) claimDirectWarmPodForAllocation(ctx context.Context, uid
 			if curRoot == nil || curRoot.DesiredStatus != "running" || curRoot.RetirementClaim != nil {
 				return nil
 			}
+			curUser, err := tx.Users.Get(ctx, uid)
+			if err != nil {
+				return err
+			}
 			if curRoot.LiveRelease == nil && curRoot.DesiredRelease == desiredRelease {
 				if err := tx.Gateways.PatchRoot(ctx, gwID, map[string]any{"liveRelease": desiredRelease}, &platformstate.GatewayRootFence{Revision: curRoot.Revision}); err != nil {
 					return err
 				}
-			}
-			curUser, err := tx.Users.Get(ctx, uid)
-			if err != nil {
-				return err
 			}
 			if curUser != nil && curUser.ActivationLease != nil && curUser.ActivationLease["status"] == "provisioning" && curUser.ActivationLease["targetGatewayId"] == gwID {
 				next := leaseSnapshot(curUser)
