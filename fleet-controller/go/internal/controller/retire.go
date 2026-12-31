@@ -353,7 +353,8 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return invalid("rebuild candidate")
 		}
 	}
-	if !expiredCandidate && claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
+	closingCluster := adminapi.ClosingIsolatedClusterGateway(root, rt, owner, value(op.CreatedBy), textField(op.Input, "source"))
+	if !expiredCandidate && !closingCluster && claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || number(claim["liveRelease"]) != int64(*root.LiveRelease) {
 			return invalid("release")
 		}
@@ -644,6 +645,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	stage = "helm-uninstall"
 	if err := d.removeRetiredInstances(ctx, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
+	}
+	if pod.Name != "" && value(pod.UID) != "" && strings.HasPrefix(pod.Name, "octogee-warm-") && d.k8s != nil {
+		for _, ns := range d.gatewayNamespaces() {
+			if err := d.k8s.DeleteOwnedWarmPod(ctx, ns, pod.Name, value(pod.UID), id); err != nil {
+				return finish(fmt.Errorf("warm pod deletion failed: %w", err))
+			}
+		}
 	}
 	stage = "pod-observation"
 	r.removedPod = pod
