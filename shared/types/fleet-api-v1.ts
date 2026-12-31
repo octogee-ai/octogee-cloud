@@ -134,5 +134,6 @@ export interface PlacementFleetStateUser extends FleetStateUser {
 
 export type PlacementFleetStateGateway = FleetGateway & GatewayKubernetesReading & {
   parkedPrewarmActive?: boolean;
+  retainedRebuildSource?: boolean;
   warmStandby?: boolean;
 };
