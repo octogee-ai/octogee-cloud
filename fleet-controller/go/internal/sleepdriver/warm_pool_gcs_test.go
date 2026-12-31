@@ -626,12 +626,14 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 	if !strings.Contains(fmt.Sprint(gotClaimReq["snapshotDownloadUrl"]), "homes/gw-alice/sleep-e6.tar.zst") {
 		t.Fatalf("expected cold_upgrade to preserve snapshotDownloadUrl, got: %v", gotClaimReq["snapshotDownloadUrl"])
 	}
-	// Verify intermediate "claiming" patch omitted app=octogee-gateway before final promotion to "claimed".
+	// Verify intermediate "claiming" patch sets app=octogee-gateway (unlocking
+	// egress NetworkPolicies during pre-boot) while omitting gateway-instance
+	// until final promotion to "claimed".
 	if len(k8s.patchHistory) < 2 {
 		t.Fatalf("expected 2 pod patches (claiming -> claimed), got %d: %+v", len(k8s.patchHistory), k8s.patchHistory)
 	}
-	if _, hasApp := k8s.patchHistory[0]["app"]; hasApp || k8s.patchHistory[0]["octogee.ai/pool-state"] != "claiming" {
-		t.Fatalf("intermediate patch must be pool-state=claiming without app label, got %+v", k8s.patchHistory[0])
+	if _, hasInstance := k8s.patchHistory[0]["gateway-instance"]; hasInstance || k8s.patchHistory[0]["app"] != "octogee-gateway" || k8s.patchHistory[0]["octogee.ai/pool-state"] != "claiming" {
+		t.Fatalf("intermediate patch must be pool-state=claiming with app=octogee-gateway and without gateway-instance, got %+v", k8s.patchHistory[0])
 	}
 	// Verify claimed pod labels were atomically patched.
 	gotLabels := k8s.patchedLabels["octogee-warm-slot02"]
