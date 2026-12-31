@@ -1,6 +1,7 @@
 package release
 
 import (
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -33,28 +34,97 @@ func checked(t *testing.T, paths ...string) matrix {
 	return nodetest.Decode[matrix](t, packageChecks(t, changed).Succeeded(t).Stdout)
 }
 
+func TestPullRequestUsesTheBaseOfTheTestedMerge(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string { return nodetest.Git(t, dir, args...) }
+	git("init", "-b", "main")
+	git("commit", "--allow-empty", "-m", "original base")
+	git("switch", "-c", "pr")
+	path := "fleet-controller/go/internal/sleepdriver/warm_pool_gcs.go"
+	nodetest.Write(t, filepath.Join(dir, path), "package sleepdriver", 0o600)
+	git("add", ".")
+	git("commit", "-m", "change fleet")
+	head := git("rev-parse", "HEAD")
+	git("switch", "main")
+	nodetest.Write(t, filepath.Join(dir, ".github/workflows/unrelated.yml"), "name: unrelated", 0o600)
+	git("add", ".")
+	git("commit", "-m", "main advances")
+	git("merge", "--no-ff", "-m", "test merge", "pr")
+	plan := func(sha string) matrix {
+		result := nodetest.Tool(t, "scripts/ci/check-packages.mjs", scripttest.Script{Dir: dir, Args: []string{"--pull-request", sha}})
+		return nodetest.Decode[matrix](t, result.Succeeded(t).Stdout)
+	}
+	if got, want := plan(head), checked(t, path); !reflect.DeepEqual(got, want) {
+		t.Errorf("merge runs %s, want %s", got.names(), want.names())
+	}
+	if got, full := plan(git("rev-parse", "HEAD^1")), checked(t); !reflect.DeepEqual(got, full) {
+		t.Errorf("unexpected head ran only %s", got.names())
+	}
+}
+
+func TestScriptShardsRunEveryPackageOnceWithRaceDetection(t *testing.T) {
+	list := exec.Command("go", "list", "-race", "./...")
+	list.Dir = scripttest.Path("scripts/go")
+	output, err := list.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tested []string
+	for _, job := range checked(t, "README.md").Include {
+		name := job["name"].(string)
+		if !strings.HasPrefix(name, "scripts") {
+			continue
+		}
+		run := scripttest.Script{Args: []string{"--run", name}, Tools: map[string]func(scripttest.Call) scripttest.Reply{
+			"pnpm": func(scripttest.Call) scripttest.Reply { return scripttest.Out("") },
+			"go": func(c scripttest.Call) scripttest.Reply {
+				if c.Has("list", "./...") {
+					return scripttest.Out(string(output))
+				}
+				return scripttest.Out("")
+			},
+		}}
+		result := nodetest.Tool(t, "scripts/ci/check-packages.mjs", run).Succeeded(t)
+		for _, c := range result.Calls {
+			if c.Tool == "go" && c.Has("test", "-race", "-count=1") {
+				for _, pkg := range c.Operands("-C")[1:] {
+					tested = append(tested, strings.Replace(pkg, "./", "github.com/octogee-ai/octogee-cloud/scripts/go/", 1))
+				}
+			}
+		}
+	}
+	slices.Sort(tested)
+	want := strings.Fields(string(output))
+	slices.Sort(want)
+	if !slices.Equal(tested, want) {
+		t.Errorf("script shards tested %v, want %v", tested, want)
+	}
+}
+
 func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 	all := nodetest.Decode[matrix](t, nodetest.Read(t, scripttest.Path(".github/check-packages.json")))
 	if full := nodetest.Decode[matrix](t, packageChecks(t, "--full").Succeeded(t).Stdout); !reflect.DeepEqual(full, all) {
 		t.Errorf("a push to main runs %s, want every check", full.names())
 	}
+	const scripts = "scripts scripts-installer scripts-operator scripts-smoke "
 	for _, change := range []struct {
 		paths []string
 		want  string
 	}{
-		{[]string{"docs/kind.md", "README.md"}, "scripts release-artifacts"},
-		{[]string{"platform-api/src/routes/index.ts"}, "scripts platform-api release-artifacts"},
-		{[]string{"platform-api/src/a\n'b.ts"}, "scripts platform-api release-artifacts"},
-		{[]string{"gateway-edge/go/old.go", "platform-api/src/new.ts"}, "scripts builder-users gateway-edge platform-api release-artifacts"},
-		{[]string{"vm-gateway-agent/agent.go"}, "scripts vm-gateway-agent builder-users release-artifacts"},
-		{[]string{"fleet-controller/go/main.go"}, "scripts go-postgres go-postgres-fleet-controller go-postgres-fleet-other fleet-controller release-artifacts"},
-		{[]string{"platform-api/go/main.go"}, "scripts go-postgres go-postgres-fleet-controller go-postgres-fleet-other platform-api release-artifacts"},
-		{[]string{"gateway-supervisor/go/main.go"}, "scripts gateway-supervisor builder-users go-postgres go-postgres-fleet-controller go-postgres-fleet-other release-artifacts"},
-		{[]string{"llm-broker/go/main.go"}, "scripts go-postgres go-postgres-fleet-controller go-postgres-fleet-other llm-broker platform-api release-artifacts"},
-		{[]string{"desktop/image/rootfs/etc/systemd/system/octo-desktop.service"}, "scripts gateway-supervisor vm-gateway-agent vm-systemd builder-users fleet-controller release-artifacts"},
-		{[]string{"charts/octogee/values.yaml"}, "scripts builder-users gateway-edge fleet-controller release-artifacts"},
-		{[]string{"terraform/modules/gke/main.tf"}, "scripts release-artifacts"},
-		{[]string{"vm-bridge/Dockerfile"}, "scripts release-artifacts"},
+		{[]string{"docs/kind.md", "README.md"}, scripts + "release-artifacts"},
+		{[]string{"platform-api/src/routes/index.ts"}, scripts + "platform-api release-artifacts"},
+		{[]string{"platform-api/src/a\n'b.ts"}, scripts + "platform-api release-artifacts"},
+		{[]string{"gateway-edge/go/old.go", "platform-api/src/new.ts"}, scripts + "builder-users gateway-edge platform-api release-artifacts"},
+		{[]string{"vm-gateway-agent/agent.go"}, scripts + "vm-gateway-agent builder-users release-artifacts"},
+		{[]string{"fleet-controller/go/main.go"}, scripts + "go-postgres-fleet-controller go-postgres-fleet-other fleet-controller release-artifacts"},
+		{[]string{"platform-api/go/main.go"}, scripts + "go-postgres platform-api release-artifacts"},
+		{[]string{"gateway-supervisor/go/main.go"}, scripts + "gateway-supervisor builder-users go-postgres go-postgres-fleet-other release-artifacts"},
+		{[]string{"llm-broker/go/main.go"}, scripts + "go-postgres llm-broker platform-api release-artifacts"},
+		{[]string{"fleet-controller/go/old.go", "platform-api/go/new.go"}, scripts + "go-postgres go-postgres-fleet-controller go-postgres-fleet-other fleet-controller platform-api release-artifacts"},
+		{[]string{"desktop/image/rootfs/etc/systemd/system/octo-desktop.service"}, scripts + "gateway-supervisor vm-gateway-agent vm-systemd builder-users fleet-controller release-artifacts"},
+		{[]string{"charts/octogee/values.yaml"}, scripts + "builder-users gateway-edge fleet-controller release-artifacts"},
+		{[]string{"terraform/modules/gke/main.tf"}, scripts + "release-artifacts"},
+		{[]string{"vm-bridge/Dockerfile"}, scripts + "release-artifacts"},
 	} {
 		selected := checked(t, change.paths...)
 		if selected.names() != change.want {

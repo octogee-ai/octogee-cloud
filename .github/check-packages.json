@@ -6,7 +6,31 @@
       "go": true,
       "gateway-npm": true,
       "helm": true,
-      "run": "cd scripts\npnpm run typecheck\npnpm test\npnpm run gate\n"
+      "run": "cd scripts\npnpm run typecheck\npackages=\"$(go -C go list -race ./... | grep -Ev '^github[.]com/octogee-ai/octogee-cloud/scripts/go/(installer|operator|smoke)$')\"\ngo -C go test -race -count=1 $packages\npnpm run gate\n"
+    },
+    {
+      "name": "scripts-installer",
+      "installs": "scripts",
+      "go": true,
+      "gateway-npm": true,
+      "helm": true,
+      "run": "go -C scripts/go test -race -count=1 ./installer\n"
+    },
+    {
+      "name": "scripts-operator",
+      "installs": "scripts",
+      "go": true,
+      "gateway-npm": true,
+      "helm": true,
+      "run": "go -C scripts/go test -race -count=1 ./operator\n"
+    },
+    {
+      "name": "scripts-smoke",
+      "installs": "scripts",
+      "go": true,
+      "gateway-npm": true,
+      "helm": true,
+      "run": "go -C scripts/go test -race -count=1 ./smoke\n"
     },
     {
       "name": "gateway-supervisor",
@@ -38,7 +62,7 @@
     },
     {
       "name": "go-postgres",
-      "installs": "go-postgres",
+      "installs": "platform-api/go llm-broker/go gateway-supervisor/go",
       "go": true,
       "goOnly": true,
       "postgres": true,
@@ -46,7 +70,7 @@
     },
     {
       "name": "go-postgres-fleet-controller",
-      "installs": "go-postgres",
+      "installs": "fleet-controller/go",
       "go": true,
       "goOnly": true,
       "postgres": true,
@@ -55,7 +79,7 @@
     },
     {
       "name": "go-postgres-fleet-other",
-      "installs": "go-postgres",
+      "installs": "fleet-controller/go gateway-supervisor/go",
       "go": true,
       "goOnly": true,
       "postgres": true,

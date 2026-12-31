@@ -10,7 +10,7 @@ const scopedExtras = new Map([
   ["terraform", []],
   ["vm-bridge", []],
 ]);
-const repositoryChecks = new Set(["scripts", "release-artifacts"]);
+const repositoryChecks = new Set(["scripts", "scripts-installer", "scripts-operator", "scripts-smoke", "release-artifacts"]);
 const documentation = /^(?:docs\/.*\.md|(?:README|AGENTS|CONTRIBUTING|SHIP|SECURITY|CODE_OF_CONDUCT)\.md)$/;
 
 export function checkPackages(paths, full = false) {
@@ -18,13 +18,15 @@ export function checkPackages(paths, full = false) {
   const changed = new Set();
   for (const path of paths) {
     if (documentation.test(path)) continue;
-    const component = path.split("/")[0];
+    const [component, folder] = path.split("/");
     if (/(?:^|\/)(?:package(?:-lock)?\.json|pnpm-(?:lock|workspace)\.yaml)$/.test(path)) return matrix;
     if (services.has(component)) {
       changed.add(component);
       // The platform API consumes the broker HTTP contract.
       if (component === "llm-broker") changed.add("platform-api");
-      if (/^(?:fleet-controller|platform-api|llm-broker|gateway-supervisor)\/go\//.test(path)) changed.add("go-postgres");
+      // The PostgreSQL jobs declare which Go modules they exercise, including
+      // the supervisor scheduler and state pin-roll checks in fleet-other.
+      if (folder === "go") changed.add(`${component}/go`);
       continue;
     }
     const extra = scopedExtras.get(component);
@@ -37,6 +39,16 @@ export function checkPackages(paths, full = false) {
   };
 }
 
+function pullRequestChecks(head) {
+  // Compare the tested merge with its actual base. The event base can lag behind main.
+  const parents = execFileSync("/usr/bin/git", ["show", "-s", "--format=%P", "HEAD"], { encoding: "utf8" }).trim().split(" ");
+  if (parents.length !== 2 || parents[1] !== head) return matrix;
+  const paths = execFileSync("/usr/bin/git", ["diff", "--name-only", "--no-renames", "-z", parents[0], "HEAD", "--"], {
+    encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+  });
+  return checkPackages(paths.split("\0").filter(Boolean));
+}
+
 export function packageCommand(name) {
   const job = matrix.include.find(job => job.name === name);
   if (!job) throw new Error(`Unknown package check: ${name}`);
@@ -45,9 +57,11 @@ export function packageCommand(name) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const input = process.argv[2];
-  if (!input) throw new Error("Usage: check-packages.mjs <NUL-delimited-paths-file>|--full|--run <name>");
+  if (!input) throw new Error("Usage: check-packages.mjs <NUL-delimited-paths-file>|--pull-request <head>|--full|--run <name>");
   if (input === "--run") {
     execFileSync("/bin/bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", packageCommand(process.argv[3])], { stdio: "inherit" });
+  } else if (input === "--pull-request") {
+    console.log(JSON.stringify(pullRequestChecks(process.argv[3])));
   } else {
     const full = input === "--full";
     const paths = full ? [] : readFileSync(input, "utf8").split("\0").filter(Boolean);
