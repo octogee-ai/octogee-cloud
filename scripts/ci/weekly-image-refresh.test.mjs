@@ -108,7 +108,17 @@ test("requires the full seven days for Builder tools even on the cutoff date", (
   const now = new Date("2026-12-31T14:00:00Z");
   const { cutoff } = parseOptions(["check"], now);
   assert.equal(cutoff.toISOString(), "2026-12-24T14:00:00.000Z");
+  assert.deepEqual(parseOptions(["check", "--date=2026-12-31"], now).cutoff, cutoff);
   assert.deepEqual(parseOptions(["check", "--date=2027-01-01"], now).cutoff, cutoff);
+});
+
+test("uses the entire UTC day for historical runs and rejects invalid dates", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  const { cutoff } = parseOptions(["check", "--date=2026-12-30"], now);
+  assert.equal(cutoff.toISOString(), "2026-12-23T23:59:59.999Z");
+  for (const date of ["", "2026-02-29", "2026-12-31T15:00:00Z"]) {
+    assert.throws(() => parseOptions(["check", `--date=${date}`], now), /Invalid refresh date/);
+  }
 });
 
 test("only an explicit zero disables the cooldown", () => {

@@ -465,7 +465,11 @@ export function parseOptions(argv, now = new Date()) {
   const days = option("cooldown-days") ?? "7";
   const cooldownDays = Number(days);
   if (!/^\d+$/.test(days) || !Number.isSafeInteger(cooldownDays)) throw new Error("Invalid cooldown days");
-  const asOf = option("date") ? Math.min(Date.parse(today), now.getTime()) : now.getTime();
+  const endOfDay = Date.parse(`${today}T23:59:59.999Z`);
+  if (!Number.isFinite(endOfDay) || new Date(endOfDay).toISOString().slice(0, 10) !== today) {
+    throw new Error("Invalid refresh date");
+  }
+  const asOf = Math.min(endOfDay, now.getTime());
   const cutoff = new Date(asOf - cooldownDays * 86_400_000);
   return { apply: mode === "apply", today, cutoff, only: option("only")?.split(",") };
 }
