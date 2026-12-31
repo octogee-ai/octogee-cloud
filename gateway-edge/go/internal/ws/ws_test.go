@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestWebSocketRoundTripFragmentationAndBridge(t *testing.T) {
+func TestWebSocketEchoAndOriginRefusal(t *testing.T) {
 	ln := NewPipeListener()
 	defer ln.Close()
 
