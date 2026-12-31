@@ -23,6 +23,23 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
+// deadlineNow is a request whose deadline passes when the test says so.
+type deadlineNow struct {
+	context.Context
+	passed chan struct{}
+}
+
+func (c *deadlineNow) Done() <-chan struct{} { return c.passed }
+
+func (c *deadlineNow) Err() error {
+	select {
+	case <-c.passed:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 // The updated project list becomes visible before channel verification and
 // the final mount publication finish. A return can legitimately start here.
 func TestBuilderKeysAfterResume(t *testing.T) {
@@ -86,8 +103,12 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			writeClaim(1700000000000)
 			epoch.Store(1)
 			reads.Store(0)
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
+			expiry := &deadlineNow{Context: ctx, passed: make(chan struct{})}
+			if tc.kind == "timeout" {
+				ctx = expiry
+			}
 			waited, refusal := false, ""
 			if tc.kind != "idle" {
 				m.Runtime.BeginProvisioning()
@@ -113,7 +134,8 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 				case "reassigned":
 					epoch.Store(2)
 				case "timeout":
-					return // The request's deadline ends the wait.
+					close(expiry.passed)
+					return
 				case "cancel":
 					cancel()
 					return
