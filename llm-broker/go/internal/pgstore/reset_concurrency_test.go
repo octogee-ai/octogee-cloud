@@ -32,6 +32,9 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 	reader, err := pgx.Connect(ctx, dsn)
 	check(err)
 	defer reader.Close(t.Context())
+	resolver, err := pgx.Connect(ctx, dsn)
+	check(err)
+	defer resolver.Close(t.Context())
 	schema := "reset_contract_" + strconv.Itoa(int(writer.PgConn().PID()))
 	_, err = writer.Exec(ctx, "BEGIN; CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+platformSchema(t)+"; COMMIT")
 	check(err)
@@ -106,9 +109,66 @@ func TestPostgresResetWaitsForMetering(t *testing.T) {
 				break
 			}
 		}
+		// A resolution arriving before the reset commits must wait for the
+		// same grant lock and report that reset, never cancel a live request.
+		resolverPID := int32(resolver.PgConn().PID())
+		var original Receipt
+		resolved := make(chan error, 1)
+		resolvingDone := make(chan struct{})
+		go func(input ResetTerms) {
+			defer close(resolvingDone)
+			var e error
+			original, e = NewPostgresUsageLedger(resolver, schema).ResolveAllowanceReset(ctx, uid, input)
+			resolved <- e
+		}(terms)
+		defer func() { cancel(); <-resolvingDone }()
+		for {
+			select {
+			case e := <-resolved:
+				t.Fatalf("resolution overtook reset: %v", e)
+			case <-time.After(10 * time.Millisecond):
+			}
+			var waiting bool
+			check(tx.QueryRow(ctx, "SELECT $1::int = ANY(pg_blocking_pids($2))", pid, resolverPID).Scan(&waiting))
+			if waiting {
+				break
+			}
+		}
 		clock.Store(now)
 		check(tx.Commit(ctx))
 		check(<-done)
+		check(<-resolved)
+		if original != receipt {
+			t.Fatal("committed reset lost", original)
+		}
+		abandoned := terms
+		abandoned.RequestID = "7b0e1c1e-5f0a-4c7e-9a43-2f6f2f0b8a11"
+		for range 2 {
+			decision, err := ledger.ResolveAllowanceReset(ctx, uid, abandoned)
+			check(err)
+			if !decision.Canceled {
+				t.Fatal("missing cancellation")
+			}
+			if _, err = ledger.ResetAllowance(ctx, uid, abandoned, clock.Load); !errors.Is(err, ErrResetConflict) {
+				t.Fatal("delayed reset applied", err)
+			}
+		}
+		// A pre-cancellation Broker ignores unknown receipt fields. Its
+		// replay decision depends solely on equality of stored and submitted
+		// terms. Exercise that contract on the actual persisted JSON.
+		legacyMatches := func(in ResetTerms) bool {
+			var stored ResetTerms
+			check(reader.QueryRow(ctx, "SELECT terms FROM "+schema+".model_broker_allowance_resets WHERE owner_uid=$1 AND request_id=$2", uid, in.RequestID).Scan(&stored))
+			return stored == in
+		}
+		if !legacyMatches(terms) || legacyMatches(abandoned) {
+			t.Fatal("legacy reader misclassified a reset decision")
+		}
+		other := abandoned
+		other.Actor = "another"
+		if _, e := ledger.ResolveAllowanceReset(ctx, uid, other); !errors.Is(e, ErrResetConflict) {
+			t.Fatal("cancellation did not bind actor", e)
+		}
 		if receipt.ResetAt != now {
 			t.Fatal("sampled clock before lock", receipt)
 		}

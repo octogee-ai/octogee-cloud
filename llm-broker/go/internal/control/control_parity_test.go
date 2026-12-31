@@ -272,8 +272,21 @@ func TestAllowanceResetReopensOnlyIncludedUsage(t *testing.T) {
 		body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin",` + terms + `}`
 		lookup := ownerPath + "/usage/reset-receipt"
 		f.request("POST", lookup, body, 409)
+		resolve := ownerPath + "/usage/resolve-reset"
+		abandoned := strings.Replace(body, "c712", "a712", 1)
+		for range 2 {
+			if out := f.request("POST", resolve, abandoned, 200); !strings.Contains(out.Body.String(), `"canceled":true`) {
+				t.Fatal("missing durable cancellation")
+			}
+			f.request("POST", reset, abandoned, 409)
+			f.request("POST", lookup, abandoned, 409)
+		}
 		f.call(402)
 		committed := f.request("POST", reset, body, 200)
+		if got := f.request("POST", resolve, body, 200); got.Body.String() != committed.Body.String() {
+			t.Fatal("committed reset canceled")
+		}
+		f.request("POST", resolve, strings.Replace(body, "admin", "other", 1), 409)
 		f.call(200)
 		f.request("POST", lookup, strings.Replace(body, "admin", "other", 1), 409)
 		f.request("POST", strings.Replace(lookup, "u1", "u2", 1), body, 409)
