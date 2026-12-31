@@ -22,6 +22,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/fleethttpauth"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/homearchive"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
 type pipeAddr string
@@ -139,6 +140,7 @@ func TestStandbyClaimHealthAuthSnapshotExtractAndEnvHandoff(t *testing.T) {
 	deps.Env = map[string]string{
 		"HOME":                        standbyHome,
 		"OPENCLAW_DIR":                standbyOpenClaw,
+		"POD_UID":                     "pod-uid-claimed-new",
 		"OCTOGEE_WARM_STANDBY":        "true",
 		"FLEET_CONTROLLER_PUBLIC_KEY": pubPEM,
 		"EXISTING_SECRET":             "keep-me",
@@ -299,6 +301,10 @@ func TestStandbyClaimHealthAuthSnapshotExtractAndEnvHandoff(t *testing.T) {
 		if _, err := os.Lstat(stale); !os.IsNotExist(err) {
 			t.Fatalf("expected stale journal %s removed, err=%v", stale, err)
 		}
+	}
+	released, err := surgeopenclaw.NewReadinessGate(standbyOpenClaw, "pod-uid-claimed-new").Released()
+	if err != nil || !released {
+		t.Fatalf("expected surge readiness gate released for claimed pod UID, released=%v err=%v", released, err)
 	}
 }
 
