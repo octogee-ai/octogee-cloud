@@ -295,28 +295,22 @@ func TestWarmPoolGCSWakeDoesNotPreserveNonWarmDriverSnapshotOnColdUpgrade(t *tes
 	}
 }
 
+// TestPostgresDirectInitialIsolatedBuilderAllocation accepts the same request with tier s and no refreshOnly.
 func TestHandleAllocateDirectValidationRules(t *testing.T) {
-	deps := &ServerDeps{
-		Now: func() time.Time { return time.UnixMilli(1798220000000) },
-	}
-	h := handleAllocate(deps)
-
-	// Direct allocation with non-s tier must be rejected with 400.
-	req := httptest.NewRequest(http.MethodPost, "/users/u1/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"l1","generation":1,"sizingKey":"builder-m","sizingTier":"m"}`))
-	req.SetPathValue("uid", "u1")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("direct tier m status = %d, want 400: %s", rec.Code, rec.Body.String())
-	}
-
-	// Direct allocation with refreshOnly=true must be rejected with 400.
-	req2 := httptest.NewRequest(http.MethodPost, "/users/u1/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"l1","generation":1,"sizingKey":"builder-s","sizingTier":"s","refreshOnly":true}`))
-	req2.SetPathValue("uid", "u1")
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusBadRequest {
-		t.Fatalf("direct refreshOnly status = %d, want 400: %s", rec2.Code, rec2.Body.String())
+	h := handleAllocate(&ServerDeps{Now: func() time.Time { return time.UnixMilli(1798220000000) }})
+	for name, body := range map[string]string{
+		"tier m":       `{"leaseId":"l1","generation":1,"sizingKey":"builder-m","sizingTier":"m"}`,
+		"refresh only": `{"leaseId":"l1","generation":1,"sizingKey":"builder-s","sizingTier":"s","refreshOnly":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/users/u1/isolated-gateway/allocate", strings.NewReader(body))
+			req.SetPathValue("uid", "u1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Expected leaseId, generation, sourceGatewayId") {
+				t.Fatalf("status %d, want 400 naming the expected fields: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

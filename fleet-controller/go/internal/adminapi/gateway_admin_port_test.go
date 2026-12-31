@@ -105,21 +105,27 @@ func TestPostgresGatewayCreationWritesTheRootItsFirstReleaseAndTheAddOperation(t
 
 func TestPostgresGatewayCreationRefusesBeforeAnySideEffect(t *testing.T) {
 	h := newGatewayPortHarness(t)
-	for _, tc := range []struct{ name, body string }{
-		{"non-string id", `{"gatewayId":12345}`},
-		{"upper case", `{"gatewayId":"Walter"}`},
-		{"underscore", `{"gatewayId":"gw_test"}`},
-		{"leading dash", `{"gatewayId":"-walter"}`},
-		{"trailing dash", `{"gatewayId":"walter-"}`},
-		{"too long", `{"gatewayId":"` + strings.Repeat("a", 33) + `"}`},
-		{"outside the shared prefix", `{"gatewayId":"team-blue"}`},
-		{"more than one word after the shared prefix", `{"gatewayId":"shared-team-green"}`},
-		{"unknown class", `{"gatewayId":"shared-x","gatewayClass":"operator"}`},
-		{"image profile of another class", `{"gatewayId":"shared-x","imageProfile":"isolated"}`},
+	const (
+		malformed  = "valid gatewayId is required"
+		notShared  = "invalid gateway ID for class"
+		tooLong    = "shared-" + "abcdefghijklmnopqrstuvwxyz"
+		allowedMax = "shared-" + "abcdefghijklmnopqrstuvwxy"
+	)
+	for _, tc := range []struct{ name, body, message string }{
+		{"non-string id", `{"gatewayId":12345}`, malformed},
+		{"upper case", `{"gatewayId":"shared-Walter"}`, malformed},
+		{"underscore", `{"gatewayId":"shared-gw_test"}`, malformed},
+		{"leading dash", `{"gatewayId":"-shared-walter"}`, malformed},
+		{"trailing dash", `{"gatewayId":"shared-walter-"}`, malformed},
+		{"33 characters", `{"gatewayId":"` + tooLong + `"}`, notShared},
+		{"outside the shared prefix", `{"gatewayId":"team-blue"}`, notShared},
+		{"more than one word after the shared prefix", `{"gatewayId":"shared-team-green"}`, notShared},
+		{"unknown class", `{"gatewayId":"shared-x","gatewayClass":"operator"}`, `gatewayClass must be "shared": isolated gateways are created by activation`},
+		{"image profile of another class", `{"gatewayId":"shared-x","imageProfile":"isolated"}`, "imageProfile does not match gatewayClass"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if status, body := h.call("POST", "/gateways", tc.body); status != 400 {
-				t.Fatalf("%d %v", status, body)
+			if status, body := h.call("POST", "/gateways", tc.body); status != 400 || body["message"] != tc.message {
+				t.Fatalf("%d %v, want 400 %q", status, body, tc.message)
 			}
 		})
 	}
@@ -127,6 +133,9 @@ func TestPostgresGatewayCreationRefusesBeforeAnySideEffect(t *testing.T) {
 	h.check(err)
 	if len(ids) != 0 || len(h.provisioned) != 0 {
 		t.Fatalf("refused creation left %v roots and provisioned %v", ids, h.provisioned)
+	}
+	if status, body := h.call("POST", "/gateways", `{"gatewayId":"`+allowedMax+`"}`); status != 202 || h.gateway(allowedMax) == nil {
+		t.Fatalf("32 characters: %d %v", status, body)
 	}
 }
 

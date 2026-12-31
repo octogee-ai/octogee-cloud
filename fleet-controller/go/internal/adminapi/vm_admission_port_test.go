@@ -106,25 +106,40 @@ func TestPostgresBoundVMReplacementQueuesOnlyForTheOwnersCurrentIsolatedGateway(
 	p.computerRuntime("gw-moved", p.boundVM("moved"), "gce-vm")
 	p.user("uid-moved", "moved", "shared-a", nil)
 
-	for _, tc := range []struct{ name, path, body string }{
-		{"destructive action", "/gateways/gw-live/vm/replace", `{"action":"delete"}`},
-		{"caller-chosen owner", "/gateways/gw-live/vm/replace", `{"ownerUid":"someone-else"}`},
-		{"force on a bound VM", "/gateways/gw-live/vm/replace", `{"force":true}`},
-		{"array body", "/gateways/gw-live/vm/replace", `[]`},
-		{"malformed gateway", "/gateways/invalid%2Fgateway/vm/replace", `{}`},
-		{"malformed owner", "/users/invalid%2Fowner/vm/replace", `{}`},
-		{"archive with a physical disk", "/users/uid-live/vm/archive", `{"disk":"unknown"}`},
+	const invalid = "invalid VM request or missing boot data loss confirmation"
+	for _, tc := range []struct{ name, path, body, message string }{
+		{"destructive action", "/gateways/gw-live/vm/replace", `{"action":"delete"}`, invalid},
+		{"caller-chosen owner", "/gateways/gw-live/vm/replace", `{"ownerUid":"someone-else"}`, invalid},
+		{"force on a bound VM", "/gateways/gw-live/vm/replace", `{"force":true}`, invalid},
+		{"array body", "/gateways/gw-live/vm/replace", `[]`, "invalid VM replacement request"},
+		{"malformed gateway", "/gateways/invalid%2Fgateway/vm/replace", `{}`, invalid},
+		{"malformed owner", "/users/invalid%2Fowner/vm/replace", `{}`, invalid},
+		{"archive with a physical disk", "/users/uid-live/vm/archive", `{"disk":"unknown"}`, invalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if status, body := p.call(tc.path, tc.body); status != 400 {
-				t.Fatalf("%d %v", status, body)
+			if status, body := p.call(tc.path, tc.body); status != 400 || body["error"] != tc.message {
+				t.Fatalf("%d %v, want 400 %q", status, body, tc.message)
 			}
 		})
 	}
-	for _, id := range []string{"gw-missing", "gw-retired", "gw-claimed", "gw-orphan", "shared-vm", "gw-pod", "gw-novm", "gw-moved"} {
-		t.Run(id, func(t *testing.T) {
-			if status, body := p.call("/gateways/"+id+"/vm/replace", `{}`); status != 404 && status != 409 {
-				t.Fatalf("%d %v", status, body)
+	const unowned, unbound = "replacement requires an owned, non-retiring isolated gateway", "gateway has no bound VM"
+	for _, tc := range []struct {
+		id      string
+		status  int
+		message string
+	}{
+		{"gw-missing", 404, "gateway not found"},
+		{"gw-retired", 409, unowned},
+		{"gw-claimed", 409, unowned},
+		{"gw-orphan", 404, "owner not found"},
+		{"shared-vm", 409, unowned},
+		{"gw-pod", 409, unbound},
+		{"gw-novm", 409, unbound},
+		{"gw-moved", 409, "gateway is no longer the owner's current assignment"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if status, body := p.call("/gateways/"+tc.id+"/vm/replace", `{}`); status != tc.status || body["error"] != tc.message {
+				t.Fatalf("%d %v, want %d %q", status, body, tc.status, tc.message)
 			}
 		})
 	}
