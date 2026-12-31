@@ -149,8 +149,8 @@ mattermost:
   enabled: true
   image:
     repository: mattermost/mattermost-team-edition
-    tag: "12.0.4"
-    digest: "sha256:140e1ece4eed3352a9475a73a4a9635ae4ed9edc61b20bbe2c545971c9c396dc"
+    tag: "12.2.1"
+    digest: "sha256:e278ae5ebdd97100ecd56631b9009d23d2aad1770398e1df1ce843c4e1573d26"
   db:
     host: postgres
     port: 5432
@@ -199,8 +199,8 @@ mattermost:
 # readable release metadata while the digest is the immutable runtime identity.
 gitea:
   image:
-    tag: "28.5.0"
-    digest: "sha256:90653821ae0010ec43d8cc186521dc4a967f24c48b28cece3200468e5409da06"
+    tag: "29.0.0"
+    digest: "sha256:a9ed3accc5aa651e795321b36a1f615785e32aee89fb33293412b765b14e6e64"
   # The chart's helm-test hook (a busybox wget → gitea:3000) can't pass under the
   # networkPolicy below, which intentionally blocks arbitrary pods — and it adds
   # no signal over gitea's own readiness probe + the deploy's `helm --wait` gate.

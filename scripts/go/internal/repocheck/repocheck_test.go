@@ -47,7 +47,7 @@ func checkout(t *testing.T, changes map[string]string) string {
 	t.Helper()
 	files := map[string]string{
 		"package.json":                    `{"packageManager":"pnpm@12.23.0"}`,
-		"pnpm-workspace.yaml":             "packages:\n  - core\n  - shar*\n\nminimumReleaseAge: 10080\n\nallowBuilds:\n  esbuild: true\n",
+		"pnpm-workspace.yaml":             "packages:\n  - core\n  - shar*\n\nminimumReleaseAge: 4320\n\nallowBuilds:\n  esbuild: true\n",
 		"pnpm-lock.yaml":                  "",
 		"osv-scanner.toml":                "",
 		"renderer/Cargo.toml":             "[package]",
@@ -132,8 +132,8 @@ func TestEachRule(t *testing.T) {
 		"unpinned pnpm":            {"package.json", `{"packageManager":"pnpm@12"}`, "dependency manifests: package.json must pin"},
 		"npm workspaces":           {"package.json", `{"packageManager":"pnpm@12.23.0","workspaces":["core"]}`, "dependency manifests: package.json must pin"},
 		"no release age":           {"pnpm-workspace.yaml", "\nallowBuilds:\n", "dependency manifests: pnpm-workspace.yaml has no minimumReleaseAge"},
-		"young releases":           {"pnpm-workspace.yaml", "minimumReleaseAge: 1440\n\nallowBuilds:\n", "dependency manifests: pnpm-workspace.yaml installs releases younger"},
-		"any install script":       {"pnpm-workspace.yaml", "minimumReleaseAge: 10080\n", "dependency manifests: pnpm-workspace.yaml does not name"},
+		"young releases":           {"pnpm-workspace.yaml", "minimumReleaseAge: 4319\n\nallowBuilds:\n", "dependency manifests: pnpm-workspace.yaml installs releases younger"},
+		"any install script":       {"pnpm-workspace.yaml", "minimumReleaseAge: 4320\n", "dependency manifests: pnpm-workspace.yaml does not name"},
 		"published internal":       {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"@octogee/core":"^1.0.0"}}`, "dependency manifests: scripts/package.json dependencies.@octogee/core must be workspace:*"},
 		"outside package":          {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"a":"file:../../product/a"}}`, "dependency manifests: scripts/package.json dependencies.a comes from outside"},
 		"absolute package":         {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"a":"file:/opt/a"}}`, "dependency manifests: scripts/package.json dependencies.a comes from outside"},

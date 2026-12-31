@@ -39,6 +39,9 @@ tag and SHA-256 hashes for OpenClaw, Mattermost and the Linux AOT archive.
 | Manage chat access | Revoke grants even when the new membership list is empty. Keep one session per Mattermost channel while preserving reply threads. | Upstream supports equivalent revocation and session scope, or Cloud adopts thread sessions. |
 | Suspend and wake isolated Builder gateways | [Fork #16](https://github.com/ceckert/openclaw/pull/16) at `c1f4ef87409b` retains five operator-scoped methods (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`). They pause Mattermost, release PostgreSQL resources and reconcile cron after wake. Mattermost recovery requires socket authentication and complete channel history. The regression suites are `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts` and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Retire when native OpenClaw offers equivalent channel, database and cron lifecycle methods and passes the three regression suites. |
 
+Track [#236491](https://github.com/openclaw/openclaw/pull/236491) (dock resize
+and reconnect) with the workspace UI. Keep it out of the Gateway series.
+
 Track [#211122](https://github.com/openclaw/openclaw/pull/211122) (agent-only plugin reuse), [#211130](https://github.com/openclaw/openclaw/pull/211130)
 (removal-only model refresh) and [#230560](https://github.com/openclaw/openclaw/pull/230560) (workspace caching)
 outside the overlay. The latter did not reduce live Gateway load counts.

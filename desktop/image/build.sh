@@ -9,7 +9,7 @@ source "$HERE/registry.sh"
 PROJECT=""
 ZONE="us-west1-b"
 FALLBACK_ZONES=""
-OMARCHY_VERSION="4.6.2"
+OMARCHY_VERSION="4.6.3"
 BUCKET=""
 BUILDER="octogee-computer-image-builder"
 KEEP_BUILDER=0
@@ -23,7 +23,7 @@ IMAGE_DEVICE_NAME="octogee-image"
 
 iso_sha256_for() {
   case "$1" in
-    4.6.2) echo "69f49dca35f5a5e2c3d3573b7fc86cfd4dea57ad335cc8ebb3d962a9c037ae90" ;;
+    4.6.3) echo "c96912857727a267c074d984a5a6c86a3aa0665dd790a410ac64c2bc88472272" ;;
     *) echo "" ;;
   esac
 }

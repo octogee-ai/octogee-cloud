@@ -583,22 +583,19 @@ index e9da3391ee7421c1d511a577447c4ba388b409c9..717afc9abef46df3b64a5e00ae58b7f0
      {
        cwd: process.cwd(),
 diff --git a/src/infra/process-clock.ts b/src/infra/process-clock.ts
-index 6c51b36addd82b96183f158ef31b471f646a98c7..997a502e489ecfabef59b1483d10a2f6b2abe7ce 100644
+index a923312739e180bd456b4387137cbc8d038f2fc8..5025880fd0af0dfaa60c43d4bd90d0f351e6c159 100644
 --- a/src/infra/process-clock.ts
 +++ b/src/infra/process-clock.ts
-@@ -1,5 +1,7 @@
+@@ -1,3 +1,5 @@
 +import { selectBunLinuxProcessClock } from "./bun-linux-process-clock.js";
 +
  // Stock Bun (including 1.4.4) restarts hrtime and performance.now in each worker.
--// Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
-+// Only the verified fork in scripts/lib/openclaw-bun.json shares native clocks across Bun workers.
+ // Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
  function hasSharedBunClock(runtime: unknown): boolean {
-   if (typeof runtime !== "object" || runtime === null || !("Bun" in runtime)) {
-     return false;
 @@ -14,14 +16,22 @@ function hasSharedBunClock(runtime: unknown): boolean {
  }
  
- const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
+ export const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
 +const readLinuxNs = threadsShareHostClock ? undefined : selectBunLinuxProcessClock();
  const hostClock = process.hrtime;
  const readWallMs = Date.now;
