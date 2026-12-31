@@ -1000,7 +1000,7 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	// instead of claiming a second standby pod.
 	var existingList kube.K8sList[kube.K8sObject]
 	if err := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
-		"labelSelector": "gateway-id=" + target.GatewayID + ",gateway-instance=" + revisionID,
+		"labelSelector": "gateway-id=" + target.GatewayID,
 	}, &existingList); err != nil {
 		return WakeResult{}, fmt.Errorf("list existing warm pods for %s: %w", target.GatewayID, err)
 	}
@@ -1011,6 +1011,12 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		}
 		state := cand.Metadata.Labels[WarmPoolStateLabelKey]
 		if state != "claiming" && state != "claimed" {
+			continue
+		}
+		if state == "claiming" && cand.Metadata.Labels["octogee.ai/claiming-instance"] != revisionID {
+			continue
+		}
+		if state == "claimed" && cand.Metadata.Labels["gateway-instance"] != revisionID {
 			continue
 		}
 		if _, ready := isPodReady(cand); !ready || !podMatchesTargetImages(cand, target) {
@@ -1067,14 +1073,18 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 
 		for i := range candidates {
 			cand := candidates[i]
-			// Reserve into intermediate "claiming" state WITHOUT app=octogee-gateway
-			// so workload observation never treats a standby 503 pod as serving.
+			// Reserve into intermediate "claiming" state with app=octogee-gateway
+			// (so gateway-namespace-egress / postgres-egress NetworkPolicies admit
+			// pre-boot calls to octogee-api and agent-store) while omitting
+			// gateway-instance until final promotion so Services and workload
+			// observation do not route traffic to the pod before health passes.
 			meta := map[string]any{
 				"resourceVersion": cand.Metadata.ResourceVersion,
 				"labels": map[string]any{
-					"gateway-id":          target.GatewayID,
-					"gateway-instance":    revisionID,
-					WarmPoolStateLabelKey: "claiming",
+					"app":                          "octogee-gateway",
+					"gateway-id":                   target.GatewayID,
+					"octogee.ai/claiming-instance": revisionID,
+					WarmPoolStateLabelKey:          "claiming",
 				},
 			}
 			if strings.TrimSpace(cand.Metadata.UID) != "" {
@@ -1284,12 +1294,13 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		// intervening kubelet status updates during claim/health do not 409.
 		promoteMeta := map[string]any{
 			"labels": map[string]any{
-				"app":                 "octogee-gateway",
-				"gateway-id":          target.GatewayID,
-				"gateway-instance":    revisionID,
-				"gateway-class":       "isolated",
-				"tier":                "s",
-				WarmPoolStateLabelKey: "claimed",
+				"app":                          "octogee-gateway",
+				"gateway-id":                   target.GatewayID,
+				"gateway-instance":             revisionID,
+				"gateway-class":                "isolated",
+				"tier":                         "s",
+				"octogee.ai/claiming-instance": nil,
+				WarmPoolStateLabelKey:          "claimed",
 			},
 		}
 		if strings.TrimSpace(claimedInfo.UID) != "" {
