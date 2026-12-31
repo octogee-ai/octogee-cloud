@@ -423,7 +423,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 		if _, e = ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
 			t.Fatal(e)
 		}
-		terms = ResetTerms{Actor: "admin", RequestID: "trial", Rail: g.Rail, LedgerKey: "starter"}
+		terms = ResetTerms{Actor: "admin", RequestID: "funded", Rail: g.Rail, LedgerKey: "starter"}
 		r, e = ledger.ResetAllowance(ctx, uid, terms, now)
 		if e != nil || r.Cap != 5 || r.Spent != 0.5 {
 			t.Fatal(r, e)
@@ -434,7 +434,7 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 		}
 		terms.RequestID = "expired"
 		if _, e = ledger.ResetAllowance(ctx, uid, terms, now+10000); !errors.Is(e, ErrResetConflict) {
-			t.Fatal("reset expired trial", e)
+			t.Fatal("reset expired budget", e)
 		}
 	})
 
