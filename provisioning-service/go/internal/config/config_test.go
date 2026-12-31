@@ -100,8 +100,8 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	for _, tc := range invalid {
 		env := realEnv()
 		env[tc[0]] = tc[1]
-		if _, err := LoadConfig(mapGetenv(env)); err == nil {
-			t.Fatalf("expected error for %s=%s", tc[0], tc[1])
+		if _, err := LoadConfig(mapGetenv(env)); err == nil || !strings.Contains(err.Error(), tc[0]) {
+			t.Fatalf("expected error naming %s=%s, got %v", tc[0], tc[1], err)
 		}
 	}
 
