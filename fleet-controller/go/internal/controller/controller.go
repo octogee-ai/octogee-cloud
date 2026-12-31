@@ -1458,13 +1458,11 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 			}
 		}
 		if existingRT == nil {
-			if err := tx.FleetRegistry.Create(ctx, map[string]any{
-				"gatewayId": info.GatewayID,
-				"release":   root.DesiredRelease,
-				"lifecycle": "active",
-				"runtime":   "cluster",
-				"createdAt": nowFn().UnixMilli(),
-			}); err != nil {
+			rtRow := initialRegistry(info.GatewayID, nowFn().UnixMilli())
+			rtRow["release"] = root.DesiredRelease
+			rtRow["lifecycle"] = "serving"
+			rtRow["runtime"] = "cluster"
+			if err := tx.FleetRegistry.Create(ctx, rtRow); err != nil {
 				return err
 			}
 		}
