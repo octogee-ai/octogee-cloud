@@ -425,28 +425,8 @@ func TestApplyContextFilePolicyConcurrentLeaseContentionRace(t *testing.T) {
 }
 
 type contextMountRPC struct {
-	GatewayRPCClient
-	mu    sync.Mutex
-	cfg   map[string]any
-	slug  string
-	patch any
-}
-
-func (r *contextMountRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return ConfigGetResult{Config: r.cfg, Hash: "base"}, nil
-}
-
-func (r *contextMountRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []string) (ConfigPatchResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.patch = patch
-	return ConfigPatchResult{OK: true, Hash: "next"}, nil
-}
-
-func (r *contextMountRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
-	return SecretsReloadResult{OK: true}, nil
+	mountPatchRPC
+	slug string
 }
 
 func (r *contextMountRPC) ChannelsStatus(context.Context) (any, error) {
@@ -564,7 +544,7 @@ func TestMountOrConvergeUserRemovesFreeTierBootstrapAndRespectsLease(t *testing.
 		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": tokenFile,
 	}
 	lookup := func(k string) string { return env[k] }
-	rpc := &contextMountRPC{cfg: map[string]any{"agents": map[string]any{"entries": map[string]any{}}}, slug: "alice"}
+	rpc := &contextMountRPC{mountPatchRPC{current: emptyRoster()}, "alice"}
 	broker := NewProvisionerBroker("gw-1", "rev-1", lookup, brokerSrv.Client())
 	l := NewLifecycleService("gw-1", "isolated", stateDir, true, "alice", broker, rpc, NewRuntimeTracker(), lookup, func(string) {})
 	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{

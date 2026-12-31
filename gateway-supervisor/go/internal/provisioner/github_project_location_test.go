@@ -10,28 +10,9 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 )
 
-type projectLocationRPC struct {
-	GatewayRPCClient
-	current map[string]any
-	patch   any
-}
-
-func (r *projectLocationRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
-	return ConfigGetResult{Config: r.current, Hash: "base"}, nil
-}
-
-func (r *projectLocationRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []string) (ConfigPatchResult, error) {
-	r.patch = patch
-	return ConfigPatchResult{OK: true, Hash: "next"}, nil
-}
-
-func (r *projectLocationRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
-	return SecretsReloadResult{OK: true}, nil
-}
-
 func TestMountPlacesAGithubProjectAgentInItsWorkspace(t *testing.T) {
 	lookup := projectAgentRepoServer(t, map[string]string{"app1/AGENTS.md": "guide", "app1/IDENTITY.md": "identity"}, http.StatusOK)
-	rpc := &projectLocationRPC{current: map[string]any{"agents": map[string]any{
+	rpc := &mountPatchRPC{current: map[string]any{"agents": map[string]any{
 		"defaults": map[string]any{"cwd": "/srv/default"},
 		"entries":  map[string]any{"octogee-alice-proj-app1-coach": map[string]any{"sandbox": map[string]any{"mode": "all"}}},
 	}}}
@@ -76,14 +57,9 @@ func TestGithubProjectAgentWorkingDirectory(t *testing.T) {
 	}
 }
 
-func (r *projectLocationRPC) AgentsCreate(_ context.Context, in map[string]any) (string, error) {
-	name, _ := in["name"].(string)
-	return name, nil
-}
-
 func TestSharedMountLeavesAGithubProjectAgentWhereItIs(t *testing.T) {
 	lookup := projectAgentRepoServer(t, map[string]string{"app1/AGENTS.md": "guide", "app1/IDENTITY.md": "identity"}, http.StatusOK)
-	rpc := &projectLocationRPC{current: map[string]any{"agents": map[string]any{
+	rpc := &mountPatchRPC{current: map[string]any{"agents": map[string]any{
 		"defaults": map[string]any{"cwd": "/srv/default"},
 		"entries": map[string]any{
 			"octogee-alice-coach":           map[string]any{},
