@@ -46,6 +46,7 @@ type SleepReaperStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error
 	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error
 	CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
 	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error
@@ -200,6 +201,10 @@ func (s *PlatformSleepReaperStore) CommitSleeping(ctx context.Context, gatewayID
 
 func (s *PlatformSleepReaperStore) AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error {
 	return s.Store.SleepState.AbortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason)
+}
+
+func (s *PlatformSleepReaperStore) GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error {
+	return s.Store.GuardWarmDiscard(ctx, id, epoch, name, uid, ref, remove)
 }
 
 func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {

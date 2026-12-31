@@ -734,34 +734,52 @@ func (d *WarmPoolGCSDriver) headArchiveObject(ctx context.Context, object string
 	return true, sizeBytes, nil
 }
 
+// CleanupStoppedWarmSlot completes a freeze interrupted between Pod
+// deletion and credential cleanup. A same-name replacement or a stale
+// Pod list must never authorize deletion of another writer's resources.
+func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id, podName string) error {
+	slot, ok := strings.CutPrefix(podName, WarmSlotPodPrefix)
+	if !ok || slot == "" {
+		return nil
+	}
+	if _, found, err := d.objectUID(ctx, podPath(ns, podName)); err != nil {
+		return err
+	} else if found {
+		return errors.New("warm slot still present")
+	}
+	_, unbind, _ := d.hooks()
+	if unbind != nil {
+		if err := unbind(ctx, id, slot); err != nil {
+			return err
+		}
+	}
+	return d.deleteSlotResources(ctx, ns, slot, "", "")
+}
+
 func (d *WarmPoolGCSDriver) deleteSlotResources(ctx context.Context, ns, slotID, saUID, secUID string) error {
 	if strings.TrimSpace(slotID) == "" {
 		return nil
 	}
-	var errs []error
-	saPath := serviceAccountPath(ns, WarmSlotSAPrefix+slotID)
-	if strings.TrimSpace(saUID) == "" {
-		if uid, found, err := d.objectUID(ctx, saPath); err != nil {
-			errs = append(errs, fmt.Errorf("read slot service account %s/%s: %w", ns, WarmSlotSAPrefix+slotID, err))
-		} else if found {
-			saUID = uid
+	remove := func(path, uid string) error {
+		if uid == "" {
+			observed, found, err := d.objectUID(ctx, path)
+			if err != nil || !found {
+				return err
+			}
+			uid = observed
 		}
-	}
-	if _, err := d.deleteWithUID(ctx, saPath, saUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
-		errs = append(errs, fmt.Errorf("delete slot service account %s/%s: %w", ns, WarmSlotSAPrefix+slotID, err))
-	}
-	secPath := secretPath(ns, WarmSlotTurnCapPrefix+slotID)
-	if strings.TrimSpace(secUID) == "" {
-		if uid, found, err := d.objectUID(ctx, secPath); err != nil {
-			errs = append(errs, fmt.Errorf("read slot turn capability secret %s/%s: %w", ns, WarmSlotTurnCapPrefix+slotID, err))
-		} else if found {
-			secUID = uid
+		if strings.TrimSpace(uid) == "" {
+			return fmt.Errorf("missing UID for slot credential %s", path)
 		}
+		if _, err := d.deleteWithUID(ctx, path, uid); err != nil && !kube.IsNotFoundError(err) {
+			return fmt.Errorf("delete slot credential %s: %w", path, err)
+		}
+		return nil
 	}
-	if _, err := d.deleteWithUID(ctx, secPath, secUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
-		errs = append(errs, fmt.Errorf("delete slot turn capability secret %s/%s: %w", ns, WarmSlotTurnCapPrefix+slotID, err))
-	}
-	return errors.Join(errs...)
+	return errors.Join(
+		remove(serviceAccountPath(ns, WarmSlotSAPrefix+slotID), saUID),
+		remove(secretPath(ns, WarmSlotTurnCapPrefix+slotID), secUID),
+	)
 }
 
 func podHasControllerOwner(pod kube.K8sObject) bool {

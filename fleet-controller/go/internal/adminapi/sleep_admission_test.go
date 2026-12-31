@@ -228,6 +228,8 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	replays := map[int64]int{}
 	deletes := 0
 	archives := 0
+	unbound, removedSA, removedKey := false, false, false
+	var firstPUT string
 	rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		switch {
@@ -243,6 +245,10 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 				_, _ = rec.WriteString(`{"items":[]}`)
 			}
 		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			if !live {
+				rec.WriteHeader(404)
+				break
+			}
 			_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"octogee.ai/warm-slot":"slot1"}}}`)
 		case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 			archives++
@@ -253,7 +259,20 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 				PutURL string
 				Epoch  int64
 			}
-			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Epoch != epoch || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !promoted {
+				if firstPUT != "" && firstPUT == body.PutURL {
+					t.Fatal("late first PUT can overwrite the retried archive")
+				}
+				firstPUT = body.PutURL
+				if body.Epoch != epoch+int64(archives) {
+					t.Fatalf("upload epoch=%d, want fresh attempt", body.Epoch)
+				}
+				ref = fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, body.Epoch)
+			}
+			if (promoted && body.Epoch != epoch) || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
 				t.Fatalf("wrong archive target: %+v err=%v", body, err)
 			}
 			if archives == 1 && scenario != "restart during upload" && !promoted {
@@ -270,7 +289,24 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			deletes++
 			rec.WriteHeader(200)
 		case strings.Contains(req.URL.Path, "/serviceaccounts/") || strings.Contains(req.URL.Path, "/secrets/"):
-			rec.WriteHeader(404)
+			if scenario != "exit after failed resume" {
+				rec.WriteHeader(404)
+				break
+			}
+			if req.Method == "GET" {
+				_, _ = rec.WriteString(`{"metadata":{"uid":"slot-credential"}}`)
+				break
+			}
+			var opts struct{ Preconditions map[string]string }
+			if req.Method != "DELETE" || !strings.HasSuffix(req.URL.Path, "slot1") || json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "slot-credential" {
+				t.Fatalf("unfenced cleanup %s", req.URL.Path)
+			}
+			if strings.Contains(req.URL.Path, "/serviceaccounts/") {
+				removedSA = true
+			} else {
+				removedKey = true
+			}
+			rec.WriteHeader(200)
 		case req.Method == "GET" && strings.Contains(req.URL.Path, "/deployments/"):
 			rec.WriteHeader(404)
 		case promoted && req.Method == "HEAD" && req.URL.String() == strings.Replace(oldRef, "gs://", "https://storage.test/", 1):
@@ -295,7 +331,13 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	p.check(err)
 	client := kube.NewClient("test", tr)
 	priv, _ := generateTestOperatorKeys(t)
-	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
+	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", PostFreezeHook: func(_ context.Context, gatewayID, slotID string) error {
+		if gatewayID != id || slotID != "slot1" {
+			t.Fatalf("unexpected binding %s/%s", gatewayID, slotID)
+		}
+		unbound = true
+		return nil
+	}, URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
 	p.check(err)
 	now := time.Now()
 	if scenario == "already stopped" {
@@ -443,6 +485,9 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	p.check(err)
 	row, err = s.Get(ctx, id)
 	p.check(err)
+	if scenario == "exit after failed resume" && (!unbound || !removedSA || !removedKey) {
+		t.Fatalf("recovered sleep without slot cleanup: unbound=%t account=%t key=%t", unbound, removedSA, removedKey)
+	}
 	if res.ReapedPrep != 1 || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.WakeMode != platformstate.WakeModeSnapshot || row.NextScheduledWakeAt == nil || *row.NextScheduledWakeAt > time.Now().UnixMilli() {
 		t.Fatalf("lost recovered archive or scheduled retry: %+v", row)
 	}
@@ -476,7 +521,45 @@ func TestPostgresWarmPreparationLease(t *testing.T) {
 	}
 	retry, err := s.Get(ctx, id)
 	p.check(err)
-	if retry.SleepEpoch != epoch+1 || retry.WarmArchiveEpoch() != epoch || retry.ReplayFrom() != old.ReplayFrom() {
+	if retry.SleepEpoch != epoch+1 || retry.ReplayFrom() != old.ReplayFrom() {
 		t.Fatalf("lost preparation identity: %+v", retry)
+	}
+}
+
+func TestPostgresWarmDiscardFence(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	const ref = "gs://bucket/homes/builder-sleeptest/sleep-e1.tar.zst"
+	s := p.db.SleepState
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "pod", "podUid": "uid"}}, nil))
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	prep, err := s.BeginSleepPrep(ctx, id, "peer", 200, 300)
+	p.check(err)
+	p.check(s.CommitSleeping(ctx, id, prep, ref, "", 1, nil, nil, 210))
+	epoch, err := s.BeginWake(ctx, id, platformstate.WarmRestoring, 300, 400)
+	p.check(err)
+	// The reaper inspected an unready writer, but the leader won the race.
+	p.check(s.MarkWarmPostWake(ctx, id, epoch))
+	var fence *platformstate.FenceMismatchError
+	if _, err = s.ClaimExpiredWaking(ctx, id, epoch, platformstate.WarmDiscarding, 410, 500); !errors.As(err, &fence) {
+		t.Fatalf("discarded after PostWake: %v", err)
+	}
+	p.check(s.AbortWake(ctx, id, epoch, 420, platformstate.WakeModeSnapshot, "test reset"))
+	epoch, err = s.BeginWake(ctx, id, platformstate.WarmRestoring, 500, 600)
+	p.check(err)
+	now, err := s.DatabaseTime(ctx)
+	p.check(err)
+	discard, err := s.ClaimExpiredWaking(ctx, id, epoch, platformstate.WarmDiscarding, now, now+90000)
+	p.check(err)
+	if err = s.MarkWarmPostWake(ctx, id, epoch); !errors.As(err, &fence) {
+		t.Fatalf("stale leader sent PostWake: %v", err)
+	}
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+	called := false
+	err = p.db.GuardWarmDiscard(ctx, id, discard, "pod", "uid", ref, func(context.Context) error { called = true; return nil })
+	if called || !errors.As(err, &fence) {
+		t.Fatalf("pause failed to fence discard: called=%t err=%v", called, err)
 	}
 }

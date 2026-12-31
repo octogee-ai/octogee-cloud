@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -584,25 +583,58 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 	})
 }
 
-const warmPreparationOwner = "reaper:warm-prep:"
+// Only a wake still in the restoring phase can be discarded. Older
+// controllers left no evidence of whether PostWake reached the writer.
+const (
+	WarmRestoring  = "warm:restoring"
+	WarmResuming   = "warm:resuming"
+	WarmDiscarding = "warm:discarding"
+)
 
-// WarmArchiveEpoch stays fixed through preparation retries. The supervisor
-// requires a newer epoch after PostWake, but a late upload or a crashed
-// refreeze must remain discoverable at the original object name.
-func (s GatewaySleepState) WarmArchiveEpoch() int64 {
-	// A promoted writer may have already resumed. Keep its pre-wake
-	// snapshot separate from the new home while freezing it again.
-	if s.SleepState == SleepStateWaking {
-		return s.SleepEpoch + 1
-	}
-	if s.TransitionOwner != nil {
-		if raw, ok := strings.CutPrefix(*s.TransitionOwner, warmPreparationOwner); ok {
-			if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 && epoch <= s.SleepEpoch {
-				return epoch
-			}
+// MarkWarmPostWake must commit before the first supervisor call. A
+// concurrent takeover either wins the epoch or sees this marker.
+func (r *SleepStateRepo) MarkWarmPostWake(ctx context.Context, id string, epoch int64) error {
+	key := sleepStateKey(id)
+	return r.session.Atomically(ctx, "sleepState.markWarmPostWake", func(fenced Session) error {
+		tag, err := fenced.Exec(ctx, "sleepState.markWarmPostWake", key,
+			`UPDATE $schema.gateway_sleep_state SET transition_owner=$3
+             WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state='waking'
+               AND sleep_driver='warm-pool-gcs' AND transition_owner=$4 RETURNING revision`, id, epoch, WarmResuming, WarmRestoring)
+		if err != nil {
+			return err
 		}
-	}
-	return s.SleepEpoch
+		if tag.RowsAffected() == 0 {
+			return failSleepStateFence(ctx, fenced, key, SleepStateWaking, &epoch)
+		}
+		return nil
+	})
+}
+
+// GuardWarmDiscard serializes deletion of a never-resumed writer with
+// intent changes. The caller has already claimed a new epoch and checked
+// storage. Hold both rows only during the UID/version-bound Pod DELETE.
+func (s *Store) GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.withPreparationFence(ctx, id, epoch, SleepStateWaking, func(tx *Store, root *GatewayRoot, _ *GatewaySleepState, _ int64) error {
+		if root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			root.EphemeralWriter["podName"] != name || root.EphemeralWriter["podUid"] != uid || name == "" || uid == "" || ref == "" {
+			return &FenceMismatchError{Record: sleepStateKey(id), Fence: "warmWriter", Expected: uid, Actual: "changed"}
+		}
+		rows, err := SelectRecords(ctx, tx.SleepState.session, "sleepState.lockDiscard",
+			`SELECT gateway_id FROM $schema.gateway_sleep_state
+             WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state='waking'
+               AND sleep_driver='warm-pool-gcs' AND transition_owner=$3 AND snapshot_ref=$4
+               AND transition_deadline_at > floor(extract(epoch from clock_timestamp())*1000)::bigint
+             FOR UPDATE`, id, epoch, WarmDiscarding, ref)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			return &FenceMismatchError{Record: sleepStateKey(id), Fence: "warmDiscard", Expected: epoch, Actual: "changed"}
+		}
+		return remove(ctx)
+	})
 }
 
 // RecoverWarmPreparation either claims a fresh supervisor epoch for a live
@@ -614,13 +646,14 @@ func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepStat
 	if (row.SleepState != SleepStateSleepingPrep && (missing || row.SleepState != SleepStateWaking)) || row.TransitionDeadlineAt == nil || deadlineMs <= nowMs || row.SleepEpoch < 1 || row.GatewayID == "" {
 		return &MalformedRecordError{Record: key, Detail: "invalid warm preparation lease"}
 	}
-	archiveEpoch := row.WarmArchiveEpoch()
-	owner := warmPreparationOwner + strconv.FormatInt(archiveEpoch, 10)
+	// Every new PUT gets a unique object key. A late previous upload
+	// cannot replace this attempt, even after the writer is removed.
+	owner := "reaper:warm-prep"
 	next := row.SleepEpoch + 1
 	reason := "retrying paused warm preparation"
 	if missing {
 		next = row.SleepEpoch
-		reason = fmt.Sprintf("warm home missing after pod exit: restore homes/%s/sleep-e%d.tar.zst to resume recovery", row.GatewayID, archiveEpoch)
+		reason = fmt.Sprintf("warm home missing after pod exit: restore homes/%s/sleep-e%d.tar.zst to resume recovery", row.GatewayID, row.SleepEpoch)
 	}
 	return s.withPreparationFence(ctx, row.GatewayID, row.SleepEpoch, row.SleepState, func(tx *Store, root *GatewayRoot, live *GatewaySleepState, _ int64) error {
 		if !missing && !pausedWarmWriter(root, podName, podUID) {
@@ -650,7 +683,7 @@ func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepStat
 // lost between reading the gateway and publishing the recovered home.
 func (s *Store) CommitRecoveredWarmHome(ctx context.Context, row GatewaySleepState, ref string) error {
 	return s.withPreparationFence(ctx, row.GatewayID, row.SleepEpoch, SleepStateSleepingPrep, func(tx *Store, root *GatewayRoot, live *GatewaySleepState, now int64) error {
-		if live.SleepDriver != SleepDriverWarmPoolGCS || live.WarmArchiveEpoch() != row.WarmArchiveEpoch() || strings.TrimSpace(ref) == "" {
+		if live.SleepDriver != SleepDriverWarmPoolGCS || strings.TrimSpace(ref) == "" {
 			return errors.New("invalid recovered warm home")
 		}
 		release := int64(root.DesiredRelease)
@@ -765,8 +798,9 @@ func (r *SleepStateRepo) ClaimExpiredWaking(ctx context.Context, gatewayID strin
 			   AND sleep_epoch = $2::bigint
 			   AND transition_deadline_at IS NOT NULL
 			   AND transition_deadline_at <= $4::bigint
+               AND ($3::text <> $6 OR (sleep_driver='warm-pool-gcs' AND transition_owner IN ($6,$7)))
 			 RETURNING sleep_epoch`,
-			gatewayID, expectedEpoch, owner, nowMs, deadlineMs,
+			gatewayID, expectedEpoch, owner, nowMs, deadlineMs, WarmDiscarding, WarmRestoring,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)

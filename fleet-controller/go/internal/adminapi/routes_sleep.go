@@ -464,6 +464,7 @@ type SleepWakeStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	MarkWarmPostWake(ctx context.Context, gatewayID string, epoch int64) error
 	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
@@ -720,6 +721,10 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 		return nil, nil
 	}
 	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
+}
+
+func (s *PlatformSleepWakeStore) MarkWarmPostWake(ctx context.Context, id string, epoch int64) error {
+	return s.Store.SleepState.MarkWarmPostWake(ctx, id, epoch)
 }
 
 func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
@@ -1574,7 +1579,11 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 
 	nowMs := o.now().UnixMilli()
 	beginCtx, beginCancel := context.WithTimeout(admission, 10*time.Second)
-	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
+	owner := o.ownerIdentity
+	if ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		owner = platformstate.WarmRestoring
+	}
+	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, owner, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
@@ -1894,6 +1903,12 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		return
 	}
 	promotedWarmPod = isWarmPoolGCS
+	if promotedWarmPod {
+		if err := o.store.MarkWarmPostWake(wakeCtx, gatewayID, epoch); err != nil {
+			flight.err = fmt.Errorf("fence warm PostWake: %w", err)
+			return
+		}
+	}
 	origin := strings.TrimSpace(wakeRes.Origin)
 	if origin == "" {
 		origin = o.fallbackOrigin(gatewayID)

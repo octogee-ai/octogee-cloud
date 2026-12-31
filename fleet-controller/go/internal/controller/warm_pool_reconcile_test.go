@@ -479,7 +479,10 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	if err := bindWarmPodSlotInStore(ctx, store, nowFn, info); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SleepState.CommitAwake(ctx, gwID, retryEpoch, "http://10.0.0.9:3001", 360_100); err != nil {
+	if err := unbindWarmPodSlotInStore(ctx, store, gwID, "slot123456"); err == nil {
+		t.Fatal("retired slot unbound replacement")
+	}
+	if err := store.SleepState.CommitAwake(ctx, gwID, retryEpoch, "http://10.0.0.9:3001", time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	checkReconcile()
@@ -505,7 +508,7 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 	check(err)
 	ref := "gs://homes/homes/" + id + "/sleep-e1.tar.zst"
 	check(sleep.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
-	_, err = sleep.BeginWake(ctx, id, "leader", 400, 500)
+	_, err = sleep.BeginWake(ctx, id, platformstate.WarmRestoring, 400, 500)
 	check(err)
 	deleted := false
 	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "", roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -527,7 +530,7 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 		return rec.Result(), nil
 	}), nil)
 	check(err)
-	now := int64(120_000)
+	now := time.Now().UnixMilli()
 	r := loops.NewSleepReaper(loops.SleepReaperDeps{Store: &loops.PlatformSleepReaperStore{Store: store}, Driver: unreadySlotDriver{}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Now: func() time.Time { return time.UnixMilli(now) }})
 	for range 2 {
 		_, err := r.RunExpiredTransitionReaperTick(ctx)

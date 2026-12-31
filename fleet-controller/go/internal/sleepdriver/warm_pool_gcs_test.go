@@ -399,8 +399,8 @@ func TestWarmPoolGCSDriverFreeze(t *testing.T) {
 
 	k8s := newFakeWarmKubeClient()
 	k8s.pods["octogee-warm-slot01"] = makeWarmPod("octogee-warm-slot01", "uid-pod-1", "10", "10.0.0.42", "slot01", "claimed", "repo/gw:v1", "repo/edge:v1")
-	k8s.serviceAccts["octogee-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot01"}}
-	k8s.secrets["gateway-turn-capability-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot01"}}
+	k8s.serviceAccts["octogee-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot01", "uid": "uid-octogee-slot-slot01"}}
+	k8s.secrets["gateway-turn-capability-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot01", "uid": "uid-gateway-turn-capability-slot-slot01"}}
 
 	minter := &stubSignedURLMinter{}
 	var postFreezeGW, postFreezeSlot string
@@ -745,7 +745,7 @@ func TestWarmPoolGCSDriverPreBindFailureRollsBackPod(t *testing.T) {
 	k8s := newFakeWarmKubeClient()
 	k8s.pods["octogee-warm-slot03"] = makeWarmPod("octogee-warm-slot03", "uid-3", "11", "10.0.0.3", "slot03", "standby", "repo/gw:v2", "repo/edge:v2")
 	k8s.secrets["gateway-turn-capability-slot-slot03"] = map[string]any{
-		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot03"},
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot03", "uid": "uid-gateway-turn-capability-slot-slot03"},
 		"data": map[string]any{
 			"private-key": base64.StdEncoding.EncodeToString([]byte(turnPriv)),
 			"public-key":  base64.StdEncoding.EncodeToString([]byte(turnPub)),

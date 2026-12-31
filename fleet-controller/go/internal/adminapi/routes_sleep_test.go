@@ -213,6 +213,16 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
+func (s *fakeSleepWakeStore) MarkWarmPostWake(_ context.Context, _ string, epoch int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sleepState.SleepEpoch != epoch || s.sleepState.SleepState != platformstate.SleepStateWaking {
+		return errors.New("stale warm epoch")
+	}
+	s.sleepState.TransitionOwner = new(platformstate.WarmResuming)
+	return nil
+}
+
 func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, eventMs, expectedEpoch int64) (int64, error) {
 	s.mu.Lock()
 	s.eventTimes = append(s.eventTimes, eventMs)
