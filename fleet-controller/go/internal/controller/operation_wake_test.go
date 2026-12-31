@@ -92,6 +92,9 @@ func seedWakeGateway(t *testing.T, db *platformstate.Store, id, class string, li
 	}
 }
 
+// The clock is fixed, so a backed-off operation never comes due: only a gateway notification clears its backoff.
+const wakeDeadline = 10 * time.Second
+
 func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -104,7 +107,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, ms
 	t.Fatal(msg)
 }
 
-func TestGatewayEventWake(t *testing.T) {
+func TestPostgresGatewayEventWake(t *testing.T) {
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
 
@@ -230,8 +233,7 @@ func TestGatewayEventWake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Must wake well before the 8m backoff AND before the 5s periodic ticker!
-		waitForCondition(t, 2*time.Second, func() bool {
+		waitForCondition(t, wakeDeadline, func() bool {
 			for _, id := range []string{"op-pending-iso", "op-running-iso", "op-prewarm-iso"} {
 				op := getOp(id)
 				if op.Revision == before[id] {
@@ -273,7 +275,7 @@ func TestGatewayEventWake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		waitForCondition(t, 2*time.Second, func() bool {
+		waitForCondition(t, wakeDeadline, func() bool {
 			op := getOp(wakeID)
 			return op.Revision != beforeWake && (op.NextAttemptAt == nil || *op.NextAttemptAt < futureBackoff)
 		}, "expected migrate-user referencing shared-hb1 as fromGatewayId to wake immediately on heartbeat ready flip")
@@ -319,14 +321,14 @@ func TestGatewayEventWake(t *testing.T) {
 		if err := db.FleetRegistry.Patch(ctx, "gw-vm", map[string]any{"vm": map[string]any{"status": "SUSPENDED", "instanceId": "123", "instanceName": "gw-vm", "zone": "us-central1-a"}}, nil); err != nil {
 			t.Fatal(err)
 		}
-		waitForCondition(t, 2*time.Second, func() bool {
+		waitForCondition(t, wakeDeadline, func() bool {
 			op := getOp(vmOpID)
 			return op.Revision != before && (op.NextAttemptAt == nil || *op.NextAttemptAt < futureBackoff)
 		}, "expected prewarm-gateway to wake immediately when vm.status transitioned to SUSPENDED")
 	})
 }
 
-func TestDependencyWaitBackoffAndStallPark(t *testing.T) {
+func TestPostgresDependencyWaitBackoffAndStallPark(t *testing.T) {
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
 

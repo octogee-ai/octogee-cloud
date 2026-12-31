@@ -184,7 +184,7 @@ function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout,
   if (runGoOther) {
     step("Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
     step("Go gateway supervisor PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/..."], { cwd: join(root, "gateway-supervisor/go"), env }));
-    step("Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
+    step("Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgres", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
   }
 }
 
