@@ -966,17 +966,19 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 		HTTPClient:          jwksClient,
 		JWKSURL:             "https://jwks.example.internal/certs",
 	}
-	reviewers := NewGatewayIdentityReviewers(kube, vm)
-
-	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
-		Reviewer:  reviewers.Tenant,
-		Store:     store,
-		Namespace: "gateway-fixture",
-		Metrics:   server.NewMetrics(),
-	}, NewBrokerRouteAuth(reviewers, GatewayCredentialAuthOptions{
-		Store:     store,
-		Namespace: "gateway-fixture",
-	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })))
+	newChain := func() http.Handler {
+		reviewers := NewGatewayIdentityReviewers(kube, vm)
+		return NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+			Reviewer:  reviewers.Tenant,
+			Store:     store,
+			Namespace: "gateway-fixture",
+			Metrics:   server.NewMetrics(),
+		}, NewBrokerRouteAuth(reviewers, GatewayCredentialAuthOptions{
+			Store:     store,
+			Namespace: "gateway-fixture",
+		}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })))
+	}
+	chain := newChain()
 	const homeHeader = "x-octogee-vm-home-token"
 	const homePath = "/internal/fleet/computer-home/"
 	const homeAudience = "octogee-api-vm-home"
@@ -1015,10 +1017,17 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
 	check(connector, gceTenantTok, 403, homeHeader, homeToken)
 	check(runtime, gceTenantTok, 403, homeHeader, homeToken)
+	check(runtime, gceTenantTok, 403, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok, homeHeader, homeToken)
 	check(connector, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
 	check(runtime, gceTenantTok, 200, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
 	if k8sCalls != 0 {
 		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)
 	}
 	check(connector, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+
+	// During an API-first rollout, old agents still use the sidecar audience.
+	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "false")
+	chain = newChain()
+	check(restore, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)
 }
