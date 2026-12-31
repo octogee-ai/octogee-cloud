@@ -43,9 +43,16 @@ function pullRequestChecks(head) {
   // Compare the tested merge with its actual base. The event base can lag behind main.
   const parents = execFileSync("/usr/bin/git", ["show", "-s", "--format=%P", "HEAD"], { encoding: "utf8" }).trim().split(" ");
   if (parents.length !== 2 || parents[1] !== head) return matrix;
-  const paths = execFileSync("/usr/bin/git", ["diff", "--name-only", "--no-renames", "-z", parents[0], "HEAD", "--"], {
-    encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-  });
+  let paths;
+  try {
+    paths = execFileSync("/usr/bin/git", ["diff", "--name-only", "--no-renames", "-z", parents[0], "HEAD", "--"], {
+      encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+    });
+  } catch (error) {
+    // Never select a subset from a truncated diff.
+    if (error.code === "ENOBUFS") return matrix;
+    throw error;
+  }
   return checkPackages(paths.split("\0").filter(Boolean));
 }
 

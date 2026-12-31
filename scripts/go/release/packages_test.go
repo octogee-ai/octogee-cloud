@@ -1,6 +1,7 @@
 package release
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -59,6 +60,28 @@ func TestPullRequestUsesTheBaseOfTheTestedMerge(t *testing.T) {
 	}
 	if got, full := plan(git("rev-parse", "HEAD^1")), checked(t); !reflect.DeepEqual(got, full) {
 		t.Errorf("unexpected head ran only %s", got.names())
+	}
+	// Deleting a large directory can produce more than 32 MiB of paths. Reuse
+	// Git tree objects so this fixture needs only one blob on disk.
+	tree := func(kind, object string) string {
+		var entries strings.Builder
+		for i := range 450 {
+			fmt.Fprintf(&entries, "%s %s\t%090d\n", kind, object, i)
+		}
+		cmd := exec.Command("git", "--git-dir="+filepath.Join(dir, ".git"), "mktree")
+		cmd.Stdin = strings.NewReader(entries.String())
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	files := tree("100644 blob", git("rev-parse", "HEAD:"+path))
+	largeBase := git("commit-tree", tree("040000 tree", files), "-m", "large base")
+	merge := git("commit-tree", "HEAD^{tree}", "-p", largeBase, "-p", head, "-m", "remove large directory")
+	git("update-ref", "HEAD", merge)
+	if got, full := plan(head), checked(t); !reflect.DeepEqual(got, full) {
+		t.Errorf("large deletion ran only %s", got.names())
 	}
 }
 
