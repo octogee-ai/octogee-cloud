@@ -270,8 +270,16 @@ func TestAllowanceResetReopensOnlyIncludedUsage(t *testing.T) {
 		f.call(402)
 		reset := ownerPath + "/usage/reset"
 		body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin",` + terms + `}`
-		f.request("POST", reset, body, 200)
+		lookup := ownerPath + "/usage/reset-receipt"
+		f.request("POST", lookup, body, 409)
+		f.call(402)
+		committed := f.request("POST", reset, body, 200)
 		f.call(200)
+		f.request("POST", lookup, strings.Replace(body, "admin", "other", 1), 409)
+		f.request("POST", strings.Replace(lookup, "u1", "u2", 1), body, 409)
+		if got := f.request("POST", lookup, body, 200); got.Body.String() != committed.Body.String() {
+			t.Fatal("receipt changed")
+		}
 		f.request("POST", reset, body, 200)
 		f.request("POST", reset, strings.Replace(body, "admin", "other", 1), 409)
 		f.request("POST", reset, `{"requestId":"17128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin","rail":"prepaid_balance","windowUsd":1,"weekUsd":1}`, 409)
