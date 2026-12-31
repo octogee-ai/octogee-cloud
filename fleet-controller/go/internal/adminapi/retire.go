@@ -87,6 +87,20 @@ func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platfor
 	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
 }
 
+// ClosingIsolatedClusterGateway reports an isolated cluster gateway whose owner
+// is closing their account. Unconverged or dead pods on a closing account must
+// not deadlock suspend-user / erase-user retirement.
+func ClosingIsolatedClusterGateway(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, actor, source string) bool {
+	if actor != "account-lifecycle" || source != "account-lifecycle" || root == nil || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" || owner == nil || owner.UID != *root.OwnerUID {
+		return false
+	}
+	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" {
+		return false
+	}
+	l := owner.AccountLifecycle
+	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing")
+}
+
 // NeverMovedIn reports that the current allocation has not served its owner.
 // The lease must show it, or its receipt once a later demand has replaced the
 // lease.
@@ -177,8 +191,16 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	expiredRebuildCandidate := options["expiredDurableRebuildPreparation"] == true &&
 		actor == ExpiredRebuildPreparationActor &&
 		preparingRebuildCandidate(root, rt)
+	closingCluster := false
+	if actor == "account-lifecycle" && asString(options["source"]) == "account-lifecycle" && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) != "" && (rt == nil || ptrStringValue(rt.Runtime) != "gce-vm") {
+		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+		if e != nil {
+			return e
+		}
+		closingCluster = ClosingIsolatedClusterGateway(root, rt, owner, actor, asString(options["source"]))
+	}
 	var identity map[string]any
-	if !expiredRebuildCandidate && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
+	if !expiredRebuildCandidate && !closingCluster && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 			return retirementRefusal("gateway release not converged")
 		}
