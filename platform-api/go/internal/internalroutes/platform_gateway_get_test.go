@@ -283,6 +283,9 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 		if rec.Code != http.StatusOK || generation < before || generation > time.Now().UnixMilli() {
 			t.Errorf("%d %s, stored generation %d, want the time of the request", rec.Code, rec.Body.String(), generation)
 		}
+		if allowed, stored := root.BuilderAccess["allowPasswordlessSudo"].(bool); !stored || allowed {
+			t.Errorf("stored %v, want passwordless sudo off", root.BuilderAccess)
+		}
 	})
 }
 

@@ -357,24 +357,30 @@ func TestMattermostWSSignInDeadline(t *testing.T) {
 			}
 		})
 	})
-	t.Run("Mattermost's hello ends it", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			const status, hello = `{"status":"OK","seq_reply":1}`, `{"event":"hello","data":{"connection_id":"conn-live"}}`
-			upstream := &fakeMattermost{
-				onOpen: func(conn *ws.Conn) {
-					_ = conn.WriteText([]byte(status))
-					_ = conn.WriteText([]byte(hello))
-				},
-				reply: func(conn *ws.Conn, _ byte, data string) { _ = conn.WriteText([]byte("ack:" + data)) },
-			}
-			client := dialWS(t, newWSProxy(t, upstream, nil), wsHeaders(""))
-			_ = client.SetReadDeadline(time.Time{})
-			wantText(t, client, status)
-			wantText(t, client, hello)
-			time.Sleep(16 * time.Second)
-			sendText(t, client, "after-hello")
-			wantText(t, client, "ack:after-hello")
-			_ = client.WriteClose(1000, "done")
+	for name, frames := range map[string][]string{
+		"Mattermost's hello ends it":                {`{"event":"hello"}`},
+		"Mattermost's hello after a status ends it": {`{"status":"OK","seq_reply":1}`, `{"event":"hello","data":{"connection_id":"conn-live"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &fakeMattermost{
+					onOpen: func(conn *ws.Conn) {
+						for _, frame := range frames {
+							_ = conn.WriteText([]byte(frame))
+						}
+					},
+					reply: func(conn *ws.Conn, _ byte, data string) { _ = conn.WriteText([]byte("ack:" + data)) },
+				}
+				client := dialWS(t, newWSProxy(t, upstream, nil), wsHeaders(""))
+				_ = client.SetReadDeadline(time.Time{})
+				for _, frame := range frames {
+					wantText(t, client, frame)
+				}
+				time.Sleep(16 * time.Second)
+				sendText(t, client, "after-hello")
+				wantText(t, client, "ack:after-hello")
+				_ = client.WriteClose(1000, "done")
+			})
 		})
-	})
+	}
 }
