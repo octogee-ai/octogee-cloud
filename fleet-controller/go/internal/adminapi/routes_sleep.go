@@ -1696,10 +1696,11 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 			close(flight.ready)
 			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{Status: http.StatusGatewayTimeout, Code: "wake_timeout", Message: "timed out waiting for wake admission"}
 		}
-		flight.err = err
+		failedErr := &WakeHTTPError{Status: http.StatusBadGateway, Code: "wake_failed", Message: err.Error()}
+		flight.err = failedErr
 		close(flight.done)
 		close(flight.ready)
-		return WakeResponse{}, http.StatusInternalServerError, err
+		return WakeResponse{}, http.StatusBadGateway, failedErr
 	}
 	beginCancel()
 

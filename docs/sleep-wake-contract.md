@@ -171,6 +171,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 - **`404 Not Found`**: gateway does not exist (`{"error":"...","code":"gateway_not_found"}`).
 - **`409 Conflict`**: gateway cannot be woken (e.g., `desired_status` is `draining`/`retired`, or erasure in progress: `{"error":"...","code":"gateway_not_wakeable"}`).
 - **`429 Too Many Requests`**: per-gateway wake thrash budget exceeded or hold queue full (`Retry-After` header set, `{"error":"...","code":"wake_rate_limited"}`).
+- **`502 Bad Gateway`**: the wake was attempted and failed. The caller that started it and the callers that joined it get the same answer (`{"error":"...","code":"wake_failed"}`).
 - **`503 Service Unavailable`**: standby replica (`X-Octogee-Leader-Required: true`) or leader not ready.
 - **`504 Gateway Timeout`**: wake did not reach `awake` + `:3001` readiness within `timeoutMs` (`{"error":"...","code":"wake_timeout"}`).
 
