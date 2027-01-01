@@ -338,6 +338,7 @@ func TestHydrateFailuresAndDigestChecks(t *testing.T) {
 	pkgPath, lockPath, lockSha, groupsPath, groupsSha, _ := writePinnedInputs(t, home)
 
 	opts := hydrateOptions(root, pkgPath, lockPath, strings.Repeat("0", 64), groupsPath, groupsSha)
+	opts.RegistryCredentialsProvider = nil
 	_, err := Hydrate(context.Background(), opts)
 	var hErr *HydrationError
 	if !errors.As(err, &hErr) || hErr.ReasonCode != "toolchain-lock-digest-mismatch" {
