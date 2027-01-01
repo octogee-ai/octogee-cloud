@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
 const (
@@ -228,9 +230,7 @@ func TestQuarantineNeedsNoInstalledPackages(t *testing.T) {
 		t.Fatal(err)
 	}
 	standalone := filepath.Join(alone, "quarantine-user-cron-jobs")
-	if err := os.WriteFile(standalone, content, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	nodetest.Write(t, standalone, string(content), 0o700)
 	h.runBinary(standalone, nil).Succeeded(t)
 	if len(h.sql("state/openclaw.sqlite", "SELECT job_id FROM cron_jobs")) != len(keptJobs) {
 		t.Error("the standalone command judged jobs differently")
@@ -352,9 +352,7 @@ func TestQuarantinePreservesSystemDeclarationsAndGuardsConcurrentRewrites(t *tes
 			"    ;;\n" +
 			"esac\n" +
 			"printf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n"
-		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		nodetest.Write(t, shimPath, shim, 0o755)
 
 		h.run("quarantine-user-cron-jobs", "PATH="+binDir+":/usr/bin:/bin").Succeeded(t)
 		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
