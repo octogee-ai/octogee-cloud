@@ -119,7 +119,7 @@ func TestReturnURL(t *testing.T) {
 		{"/\\\\evil.com", "https://app.example.com/dashboard"},
 		{"https://evil.com/phish", "https://app.example.com/dashboard"},
 		{"http://app.example.com/settings", "https://app.example.com/dashboard"},
-		{"https://app.example.com@evil.com", "https://app.example.com/dashboard"},
+		{"https://app.example.com@evil.example", "https://app.example.com/dashboard"},
 		{"javascript:bad", "https://app.example.com/dashboard"},
 		{"/%2Fevil.com", "https://app.example.com/dashboard"},
 		{"https://app.example.com:81/settings", "https://app.example.com/dashboard"},

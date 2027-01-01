@@ -779,10 +779,10 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	const restore = homePath + "download-url"
 	const identityHeader = "x-octogee-vm-user-identity-token"
 	const identityAudience = "octogee-api-vm-user-identity"
-	proof := strings.Join(sign(gceClaims(identityAudience)), ".")
+	proof := sign(gceClaims(identityAudience))
 	other["aud"] = identityAudience
 	check(UserIdentityBrokerPath, gceTenantTok, 200, identityHeader, proof)
-	check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, strings.Join(sign(other), "."))
+	check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, sign(other))
 	for _, bad := range []string{homeToken, gceGatewayTok, gceSidecarTok} {
 		check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, bad)
 	}

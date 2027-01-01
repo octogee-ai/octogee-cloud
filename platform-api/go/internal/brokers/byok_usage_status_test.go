@@ -346,7 +346,7 @@ func TestAgentUsageStatusThrottlesFromTheExactLimit(t *testing.T) {
 		}
 		throttle := body["spend"].(map[string]any)["throttle"].(map[string]any)
 		if throttle["reason"] != tc.reason || throttle["degraded"] != (tc.reason != nil) || throttle["blocked"] != false {
-			t.Errorf("$%v of $2 in the window and $%v of $20 in the week: %v, want reason %v", tc.window, tc.week, throttle, tc.reason)
+			t.Errorf("window spend %v (limit 2), week spend %v (limit 20): %v, want reason %v", tc.window, tc.week, throttle, tc.reason)
 		}
 	}
 }
