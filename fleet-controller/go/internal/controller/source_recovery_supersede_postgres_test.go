@@ -247,10 +247,10 @@ func newSourceRecoveryFixture(t *testing.T) *sourceRecoveryFixture {
 	scaler.Replacements = append(scaler.Replacements, recoveryMap{"sourceGatewayId": gw, "targetGatewayId": peer})
 	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, true, nil))
 
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), ReleaseAuthority: registry, Now: now}).Handler()
 	post := func(path, body string) (int, recoveryMap) {
 		req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -687,10 +687,10 @@ func TestPostgresSourceRecoverySupersedeHealthyOpenClawBuildAndImagePull(t *test
 	f.registry = registry
 	f.d.registry = registry
 	f.d.env = map[string]string{"BUILD_SHA": newSHA}
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: f.now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Identity: fixtureAdminIdentity(), ReleaseAuthority: registry, Now: f.now}).Handler()
 	call := func(body string) (int, recoveryMap) {
 		req := httptest.NewRequest("POST", "/api/admin/gateways/"+f.gw+"/recover-source", strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -834,10 +834,10 @@ func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *
 	f.registry = registry
 	f.d.registry = registry
 	f.d.env = map[string]string{"BUILD_SHA": oldSHA}
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: f.now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Identity: fixtureAdminIdentity(), ReleaseAuthority: registry, Now: f.now}).Handler()
 	call := func(body string) (int, recoveryMap) {
 		req := httptest.NewRequest("POST", "/api/admin/gateways/"+f.gw+"/recover-source", strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

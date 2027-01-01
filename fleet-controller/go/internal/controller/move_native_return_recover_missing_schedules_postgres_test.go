@@ -68,7 +68,7 @@ func TestPostgresNativeReturnRecoverMissingSchedulesEndToEnd(t *testing.T) {
 	var woken []string
 	srv := adminapi.NewServer(adminapi.ServerDeps{
 		Store:              c.db,
-		InternalServiceKey: "test-operator-key",
+		Identity:           fixtureAdminIdentity(),
 		Now:                func() time.Time { return *c.clock },
 		WakeLoop:           func(name string) { woken = append(woken, name) },
 	})
@@ -80,7 +80,7 @@ func TestPostgresNativeReturnRecoverMissingSchedulesEndToEnd(t *testing.T) {
 		}
 		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "test-operator-key")
+		req.Header.Set("Authorization", "Bearer fixture")
 		if key != "" {
 			req.Header.Set("Idempotency-Key", key)
 		}

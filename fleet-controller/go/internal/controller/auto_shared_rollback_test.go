@@ -239,7 +239,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 }
 
 func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: d.store, Now: d.now, InternalServiceKey: "fixture"})
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: d.store, Now: d.now, Identity: fixtureAdminIdentity()})
 	t.Cleanup(func() { srv.Shutdown(context.Background()) })
 	return srv
 }
@@ -251,7 +251,7 @@ func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseR
 func postOperatorAction(srv *adminapi.Server, id, action, key, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/"+action, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Authorization", "Bearer fixture")
 	r.Header.Set("Idempotency-Key", key)
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, r)

@@ -143,7 +143,7 @@ func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t
 				p.evicted = first
 			}
 			var dropped, revoked []string
-			srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, InternalServiceKey: "fixture", SharedTargetHolds: f.d.sharedTargetHolds, CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
+			srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, Identity: fixtureAdminIdentity(), SharedTargetHolds: f.d.sharedTargetHolds, CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
 				for _, row := range q.Bound {
 					dropped = append(dropped, row.AgentID)
 				}

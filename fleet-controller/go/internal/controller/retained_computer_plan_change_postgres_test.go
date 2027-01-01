@@ -126,14 +126,14 @@ func (o *retainedOwner) request(plan string, generation int, from []string) {
 func (o *retainedOwner) post(path, plan string, generation int) (int, map[string]any) {
 	o.t.Helper()
 	handler := adminapi.NewServer(adminapi.ServerDeps{
-		Store: o.db, InternalServiceKey: "fixture", Now: o.now,
+		Store: o.db, Identity: fixtureAdminIdentity(), Now: o.now,
 		ReadSizingKey: func(context.Context, string) (string, error) { return plan, nil },
 		VerifyHome:    o.controller.verifyHome,
 	}).Handler()
 	body, _ := json.Marshal(planRow{"leaseId": "lease", "generation": generation, "sourceGatewayId": o.source, "sourceAssignmentEpoch": 1, "sizingKey": plan, "sizingTier": retainedPlans()[plan].tier})
 	r := httptest.NewRequest(http.MethodPost, "/api/admin/users/"+o.uid+path, strings.NewReader(string(body)))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
 	var out map[string]any

@@ -105,7 +105,7 @@ func stoppedReturn(uid, id, shared, operation string, home map[string]any, cutov
 func releaseAction(t *testing.T, handler http.Handler, id, sha string) string {
 	t.Helper()
 	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	var data map[string]any
@@ -157,11 +157,11 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(json.Unmarshal([]byte(strings.ReplaceAll(string(data), strings.Repeat("1", 64), strings.Repeat("2", 64))), &payload))
 	sha := strings.Repeat("a", 40)
 	release := adminapi.ResolvedGatewayRelease{Payload: payload, Artifact: payload, PayloadHash: helm.CanonicalFingerprint(payload), SourceSHA: sha, ManifestDigest: digest}
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	enqueue := func(suffix string, want int) string {
 		req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/prewarm-guest-release"+suffix, strings.NewReader(`{"uid":"u-alice","environmentRollout":true,"sourceSha":"`+sha+`"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != want {
@@ -366,11 +366,11 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	lease := map[string]any{"status": "requested", "leaseId": "wake", "generation": 4, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice"}
 	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 	d.releaseEnvironment = "test"
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, VerifyHome: d.verifyHome}).Handler()
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, VerifyHome: d.verifyHome}).Handler()
 	checkHome := func(t *testing.T, suffix string, code int) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -572,7 +572,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != code || code == 200 && suffix == "" && (!strings.Contains(rec.Body.String(), `"outcome":"resumed"`) || !strings.Contains(rec.Body.String(), `"gatewayId":"gw-alice"`)) {
@@ -834,12 +834,12 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	guest.state.Status = "SUSPENDED"
 	release.Payload, release.Artifact = old, old
 	release.PayloadHash = helm.CanonicalFingerprint(old)
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	give := func(code int) string {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway", strings.NewReader(`{"sourceSha":"`+sha+`","sizingProfile":"retained"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != code {
@@ -872,7 +872,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Helper()
 		req := httptest.NewRequest("PATCH", "/api/admin/users/"+uid+"/placement", strings.NewReader(`{"managedBy":"cowboy","expectedGatewayId":"`+source+`"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != status {

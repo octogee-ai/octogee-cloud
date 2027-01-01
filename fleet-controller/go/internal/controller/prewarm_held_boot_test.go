@@ -211,7 +211,7 @@ func (f *heldGuestFixture) tick(id string) {
 func (f *heldGuestFixture) post(path, body string) (int, string) {
 	req := httptest.NewRequest("POST", "/api/admin/"+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	f.admin.ServeHTTP(w, req)
 	return w.Code, w.Body.String()
@@ -388,7 +388,7 @@ func newHeldGuest(t *testing.T) *heldGuestFixture {
 	f.admin = adminapi.NewServer(adminapi.ServerDeps{
 		Store:              f.db,
 		ReleaseAuthority:   f,
-		InternalServiceKey: "fixture",
+		Identity:           fixtureAdminIdentity(),
 		Now:                f.d.now,
 		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
 		VerifyHome:         f.d.verifyHome,
@@ -1056,7 +1056,7 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 	adminHandler := adminapi.NewServer(adminapi.ServerDeps{
 		Store:              db,
 		ReleaseAuthority:   fixtureAuthority{release3},
-		InternalServiceKey: "fixture",
+		Identity:           fixtureAdminIdentity(),
 		Now:                d.now,
 		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
 		VerifyHome:         d.verifyHome,
@@ -1072,7 +1072,7 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 	prepReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare",
 		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
 	prepReq.Header.Set("Content-Type", "application/json")
-	prepReq.Header.Set("X-Internal-Service-Key", "fixture")
+	prepReq.Header.Set("Authorization", "Bearer fixture")
 	prepRec := httptest.NewRecorder()
 	adminHandler.ServeHTTP(prepRec, prepReq)
 	if prepRec.Code != 200 {
@@ -1082,7 +1082,7 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 	allocReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate",
 		strings.NewReader(`{"leaseId":"lease-g4","generation":4,"sourceGatewayId":"`+source+`","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
 	allocReq.Header.Set("Content-Type", "application/json")
-	allocReq.Header.Set("X-Internal-Service-Key", "fixture")
+	allocReq.Header.Set("Authorization", "Bearer fixture")
 	allocRec := httptest.NewRecorder()
 	adminHandler.ServeHTTP(allocRec, allocReq)
 	if allocRec.Code != 200 || !strings.Contains(allocRec.Body.String(), `"outcome":"resumed"`) {

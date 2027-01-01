@@ -99,12 +99,12 @@ func testBuilderImageAdmission(t *testing.T, d *deploymentReconciler, source, di
 	proof := map[string]any{"leaseId": "pin", "generation": 1, "sizingKey": "retained"}
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": source, "gatewayAssignedAt": 1}, "home": map[string]any{"homeMigration": map[string]any{"phase": "complete", "preparedFor": proof}}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "pin", "generation": 1, "status": "requested", "sourceGatewayId": source, "sourceAssignmentEpoch": 1, "entitlementTier": "retained", "sizingTier": "s"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, CheckFreshBuilderRelease: d.checkFreshBuilderRelease}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, CheckFreshBuilderRelease: d.checkFreshBuilderRelease}).Handler()
 	post := func(path, body string, code int) {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway"+path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != code || code == 409 && !strings.Contains(w.Body.String(), "fresh-builder-image-mismatch") {

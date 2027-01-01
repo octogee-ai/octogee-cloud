@@ -388,10 +388,10 @@ func (a *isolatedActivation) acceptsReturn(t *testing.T) {
 	now := time.Now().UnixMilli()
 	a.check(a.db.FleetRegistry.Patch(ctx, a.from, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now, "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}, nil))
 	req := httptest.NewRequest("POST", "/api/admin/users/"+a.uid+"/placement-migrations?dryRun=true", strings.NewReader(fmt.Sprintf(`{"operationId":"builder-return-%s-g1","slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":100,"source":"builder-activation-lease"}`, a.to, a.slug, a.to, a.from)))
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	adminapi.NewServer(adminapi.ServerDeps{Store: a.db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+	adminapi.NewServer(adminapi.ServerDeps{Store: a.db, Identity: fixtureAdminIdentity(), Now: time.Now}).Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatal("a return for the user was refused", rec.Code, rec.Body.String())
 	}

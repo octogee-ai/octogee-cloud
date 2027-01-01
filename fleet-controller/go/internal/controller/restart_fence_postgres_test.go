@@ -172,10 +172,10 @@ func TestPostgresRestoreRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 
 	clock := time.Now()
 	now := func() time.Time { return clock }
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), ReleaseAuthority: registry, Now: now}).Handler()
 	call := func(method, path, body string) (int, recoveryMap) {
 		req := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

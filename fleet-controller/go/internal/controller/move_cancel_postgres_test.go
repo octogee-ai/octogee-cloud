@@ -899,7 +899,7 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	handler := adminapi.NewServer(adminapi.ServerDeps{
 		Store:                         db,
 		Auditor:                       &adminapi.MutationAuditor{Store: db, Now: d.now},
-		InternalServiceKey:            "fixture",
+		Identity:                      fixtureAdminIdentity(),
 		Now:                           d.now,
 		ObserveGatewayPods:            k8sClient.ObserveGatewayPods,
 		CheckUncommittedBuilderTarget: d.checkUncommittedBuilderTarget,
@@ -909,7 +909,7 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/operations/"+moveID+"/cancel", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Idempotency-Key", idem)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -995,7 +995,7 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	parkReq := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/activation-lease/fail-and-park",
 		strings.NewReader(fmt.Sprintf(`{"leaseId":%q,"generation":%d,"targetGatewayId":%q,"operationId":%q,"message":%q}`, leaseID, gen, id, moveID, cancelledUncommittedFinal)))
 	parkReq.Header.Set("Content-Type", "application/json")
-	parkReq.Header.Set("X-Internal-Service-Key", "fixture")
+	parkReq.Header.Set("Authorization", "Bearer fixture")
 	parkReq.Header.Set("Idempotency-Key", "fail-and-park-g26")
 	pw := httptest.NewRecorder()
 	handler.ServeHTTP(pw, parkReq)

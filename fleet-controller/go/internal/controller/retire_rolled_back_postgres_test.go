@@ -101,7 +101,7 @@ func bootFailed(f *heldGuestFixture) {
 func (f *heldGuestFixture) retire(query string) platformstate.OperationRecord {
 	f.t.Helper()
 	r := httptest.NewRequest("DELETE", "/api/admin/gateways/"+f.id+query, nil)
-	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	f.admin.ServeHTTP(w, r)
 	var out map[string]any

@@ -796,7 +796,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		Store:              db,
 		Auditor:            auditor,
 		ReleaseAuthority:   multiReleaseAuthority(releases),
-		InternalServiceKey: "fixture",
+		Identity:           fixtureAdminIdentity(),
 		Now:                d.now,
 	}).Handler()
 
@@ -804,7 +804,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/gateways/"+id+"/deploy", strings.NewReader(`{"sourceSha":"`+sha+`"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Idempotency-Key", idem)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -816,7 +816,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/operations/"+moveID+"/resume-parked", strings.NewReader(`{"reason":"target upgraded"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Idempotency-Key", idem)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)

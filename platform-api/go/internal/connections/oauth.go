@@ -73,20 +73,20 @@ func isPlainHTTPLoopback(r *http.Request) bool {
 
 func connectCSRFCookieAttrs(r *http.Request) (name string, secure bool) {
 	if isPlainHTTPLoopback(r) {
-		return connectCSRFCookieLoopback, false
+		return connectCSRFCookieLoopback, true
 	}
 	return connectCSRFCookieSecure, true
 }
 
 func setConnectCSRFCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
-	name, secure := connectCSRFCookieAttrs(r)
+	name, _ := connectCSRFCookieAttrs(r)
 	cookie := &http.Cookie{
 		Name:     name,
 		Value:    value,
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 	}
 	if maxAge < 0 {

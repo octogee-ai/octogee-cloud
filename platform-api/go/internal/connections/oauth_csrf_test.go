@@ -19,9 +19,9 @@ func TestConnectCSRFCookieAttrs(t *testing.T) {
 		wantName   string
 		wantSecure bool
 	}{
-		{"plain http localhost", "http://localhost:3001/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, false},
-		{"plain http 127.0.0.1", "http://127.0.0.1:8080/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, false},
-		{"plain http ipv6 loopback", "http://[::1]:8080/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, false},
+		{"plain http localhost", "http://localhost:3001/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, true},
+		{"plain http 127.0.0.1", "http://127.0.0.1:8080/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, true},
+		{"plain http ipv6 loopback", "http://[::1]:8080/api/connect/github/auth-url", "", false, connectCSRFCookieLoopback, true},
 		{"https localhost url scheme", "https://localhost:3001/api/connect/github/auth-url", "", false, connectCSRFCookieSecure, true},
 		{"localhost forwarded https", "http://localhost:3001/api/connect/github/auth-url", "https", false, connectCSRFCookieSecure, true},
 		{"localhost tls", "http://localhost:3001/api/connect/github/auth-url", "", true, connectCSRFCookieSecure, true},

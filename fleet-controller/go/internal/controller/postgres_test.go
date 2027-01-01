@@ -131,11 +131,11 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		user := "new-user"
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: user, CreatedAt: int64(1)}))
 		check(db.Users.Admit(ctx, user, platformstate.AdmitUserInput{Slug: "new-user", Persona: map[string]any{"name": "New User"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
-		handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+		handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 		api := func(path, body string, want int) {
 			t.Helper()
 			req := httptest.NewRequest("POST", "/api/admin/users/"+user+"/"+path, strings.NewReader(body))
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			req.Header.Set("Content-Type", "application/json")
 			if path == "assign" && body == `{"gatewayId":"shared-b"}` {
 				req.Header.Set("Idempotency-Key", "placement-fixture")
@@ -400,7 +400,7 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	}
 	db := d.store
 	meta := adminapi.NewResolvedUserAccountStore()
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, AccountMeta: meta}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now, AccountMeta: meta}).Handler()
 	api := func(path, body string, want int) map[string]any {
 		t.Helper()
 		method := "POST"
@@ -408,7 +408,7 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 			method = "GET"
 		}
 		req := httptest.NewRequest(method, "/api/admin/"+path, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -463,7 +463,7 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	body := `{"leaseId":"lease","generation":2,"targetGatewayId":"gw-test"}`
 	api(complete, body, 409)
 	calls := 0
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(ctx context.Context, id string) (string, error) {
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now, ReadSizingKey: func(ctx context.Context, id string) (string, error) {
 		calls++
 		if id != uid {
 			t.Fatal("unexpected sizing lookup")
@@ -519,7 +519,7 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	ctx := t.Context()
 	now := time.Now()
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: func() time.Time { return now }, InternalServiceKey: "fixture", ControllerStartedAt: now.UnixMilli() + 1, PlatformArtifact: map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: func() time.Time { return now }, Identity: fixtureAdminIdentity(), ControllerStartedAt: now.UnixMilli() + 1, PlatformArtifact: map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}}).Handler()
 	const source = "shared-aaaaaabbbbbb"
 	const slot = "shared-aaaaaacccccc"
 	const departed = "shared-ddddddcccccc"
@@ -527,7 +527,7 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	post := func(path, body string, want int) map[string]any {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/shared-gateways"+path, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -598,7 +598,7 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	payload := map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}
 	target := adminapi.ResolvedGatewayRelease{Payload: payload, Artifact: payload, SourceSHA: strings.Repeat("a", 40), PayloadHash: helm.CanonicalFingerprint(payload)}
 	installed := adminapi.SharedInstallationUnknown
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, InternalServiceKey: "fixture", PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) adminapi.SharedInstallationStatus {
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, Identity: fixtureAdminIdentity(), PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) adminapi.SharedInstallationStatus {
 		if root.GatewayID != slot || release.PayloadHash != target.PayloadHash {
 			return adminapi.SharedInstallationUnknown
 		}
@@ -607,7 +607,7 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	readAdmin := func(query string, status int) map[string]any {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/api/admin/"+query, nil)
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		var out map[string]any

@@ -119,7 +119,7 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 	}
 	d.beforeWrite = d.checkWrite
 	handler := adminapi.NewServer(adminapi.ServerDeps{
-		Store: db, InternalServiceKey: "fixture", Now: now,
+		Store: db, Identity: fixtureAdminIdentity(), Now: now,
 		ReadSizingKey: func(context.Context, string) (string, error) { return "pro", nil },
 		VerifyHome:    d.verifyHome,
 	}).Handler()
@@ -128,7 +128,7 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/admin/users/"+uid+path, strings.NewReader(`{"leaseId":"renew","generation":2,"sourceGatewayId":"shared-rcp","sourceAssignmentEpoch":1,"sizingKey":"pro","sizingTier":"m"}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != want || !strings.Contains(w.Body.String(), part) {

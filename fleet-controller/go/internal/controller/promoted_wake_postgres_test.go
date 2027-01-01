@@ -80,7 +80,7 @@ func TestPostgresWakePromotedBuilderWithRetainedSource(t *testing.T) {
 	}
 	f.check(db.Gateways.DeleteAssignment(ctx, "former", f.uid, nil))
 	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=users,gateways,assignments,runtimes", nil)
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	f.admin.ServeHTTP(w, req)
 	var view struct {
