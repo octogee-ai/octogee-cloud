@@ -639,6 +639,18 @@ func (r *SleepStateRepo) MarkWarmPostWake(ctx context.Context, id string, epoch 
 	})
 }
 
+// CommitWarmAwake holds the writer binding stable between verification
+// and publishing the origin. A pre-bind may have changed during PostWake.
+func (s *Store) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.withPreparationFence(ctx, id, epoch, SleepStateWaking, func(tx *Store, root *GatewayRoot, live *GatewaySleepState, now int64) error {
+		if live.SleepDriver != SleepDriverWarmPoolGCS || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			name == "" || uid == "" || origin == "" || root.EphemeralWriter["podName"] != name || root.EphemeralWriter["podUid"] != uid {
+			return &FenceMismatchError{Record: sleepStateKey(id), Fence: "warmWriter", Expected: uid, Actual: "changed"}
+		}
+		return tx.SleepState.CommitAwake(ctx, id, epoch, origin, now)
+	})
+}
+
 // GuardWarmDiscard serializes deletion of a never-resumed writer with
 // intent changes. The caller has already claimed a new epoch and checked
 // storage. Hold both rows only during the UID/version-bound Pod DELETE.

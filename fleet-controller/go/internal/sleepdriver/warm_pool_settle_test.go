@@ -44,7 +44,7 @@ func TestWarmClaimPolicyDelay(t *testing.T) {
 					Client: k, Bucket: "homes", FleetControllerPrivateKey: key,
 					PollInterval: tc.poll, PolicySettleDelay: tc.delay,
 					PreBindHook:    func(context.Context, WarmPodBindInfo) error { time.Sleep(tc.bind); return nil },
-					PostFreezeHook: func(context.Context, string, string) error { unbound = true; return nil },
+					PostFreezeHook: func(_ context.Context, _, _, uid string) error { unbound = uid == "uid"; return nil },
 					HTTPClient: &http.Client{Transport: warmRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 						if r.Method == http.MethodPost {
 							posts.Add(1)

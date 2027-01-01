@@ -20,6 +20,7 @@ type stubWarmPoolDriver struct {
 	lastRef       sleepdriver.SnapshotRef
 	restoreResult sleepdriver.WakeResult
 	restoreErr    error
+	verifyErr     error
 	restoreCalls  int
 }
 
@@ -42,6 +43,10 @@ func (d *stubWarmPoolDriver) Restore(_ context.Context, target sleepdriver.Gatew
 		return sleepdriver.WakeResult{}, d.restoreErr
 	}
 	return d.restoreResult, nil
+}
+
+func (d *stubWarmPoolDriver) VerifyWarmWriter(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.WakeResult) error {
+	return d.verifyErr
 }
 
 func (d *stubWarmPoolDriver) DeleteSnapshot(_ context.Context, _ sleepdriver.GatewaySleepTarget, _ sleepdriver.SnapshotRef) error {

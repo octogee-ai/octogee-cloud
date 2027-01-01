@@ -136,6 +136,7 @@ func testWarmWakeRetry(t *testing.T, upgrade bool) {
 	}
 	driver.restoreErr = nil
 	driver.restoreResult = sleepdriver.WakeResult{Origin: "http://10.4.0.2:3001", PodName: "octogee-warm-slot2", PodUID: "uid2"}
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": driver.restoreResult.PodName, "podUid": driver.restoreResult.PodUID}}, nil))
 	p.check(wake())
 	row, err = s.Get(ctx, id)
 	p.check(err)
@@ -353,8 +354,8 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 	p.check(err)
 	client := kube.NewClient("test", tr)
 	priv, _ := generateTestOperatorKeys(t)
-	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", PostFreezeHook: func(_ context.Context, gatewayID, slotID string) error {
-		if gatewayID != id || slotID != "slot1" {
+	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", PostFreezeHook: func(_ context.Context, gatewayID, slotID, podUID string) error {
+		if gatewayID != id || slotID != "slot1" || podUID != "uid-1" {
 			t.Fatalf("unexpected binding %s/%s", gatewayID, slotID)
 		}
 		unbound = true
@@ -405,7 +406,12 @@ func testWarmPrepRecovery(t *testing.T, scenario string) {
 			t.Fatalf("lost producing release after update: %v", row.SnapshotRelease)
 		}
 		return
-	case "replacement pod", "replacement credentials":
+	case "replacement pod":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || unbound || removedSA || removedKey {
+			t.Fatalf("recreated pod must block unbind and sleep commit: %+v", row)
+		}
+		return
+	case "replacement credentials":
 		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || removedSA || removedKey {
 			t.Fatalf("replacement blocked original sleep or lost its credentials: %+v", row)
 		}
@@ -575,6 +581,9 @@ func TestPostgresWarmDiscardFence(t *testing.T) {
 	// The reaper inspected an unready writer, but the leader won the race.
 	p.check(s.MarkWarmPostWake(ctx, id, epoch))
 	var fence *platformstate.FenceMismatchError
+	if err := p.db.CommitWarmAwake(ctx, id, epoch, "pod", "stale-uid", "http://10.0.0.1:3001"); !errors.As(err, &fence) {
+		t.Fatalf("committed a replaced writer: %v", err)
+	}
 	if _, err = s.ClaimExpiredWaking(ctx, id, epoch, platformstate.WarmDiscarding, 410, 500); !errors.As(err, &fence) {
 		t.Fatalf("discarded after PostWake: %v", err)
 	}

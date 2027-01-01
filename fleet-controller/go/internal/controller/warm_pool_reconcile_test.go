@@ -486,8 +486,11 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	if err := bindWarmPodSlotInStore(ctx, store, nowFn, info); err != nil {
 		t.Fatal(err)
 	}
-	if err := unbindWarmPodSlotInStore(ctx, store, gwID, "slot123456"); err == nil {
+	if err := unbindWarmPodSlotInStore(ctx, store, gwID, "slot123456", info.PodUID); err == nil {
 		t.Fatal("retired slot unbound replacement")
+	}
+	if err := unbindWarmPodSlotInStore(ctx, store, gwID, info.SlotID, "previous-uid"); err == nil {
+		t.Fatal("stale UID unbound same-name replacement")
 	}
 	if err := store.SleepState.CommitAwake(ctx, gwID, retryEpoch, "http://10.0.0.9:3001", time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)

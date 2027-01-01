@@ -344,7 +344,7 @@ type WarmPoolGCSConfig struct {
 	URLMinter                 SignedURLMinter
 	GCSDeleter                func(ctx context.Context, bucket, prefix string) error
 	PreBindHook               func(ctx context.Context, info WarmPodBindInfo) error
-	PostFreezeHook            func(ctx context.Context, gatewayID, slotID string) error
+	PostFreezeHook            func(ctx context.Context, gatewayID, slotID, podUID string) error
 	EdgePort                  int
 	SupervisorPort            int
 	ControlPlaneNamespace     string
@@ -391,7 +391,7 @@ type WarmPoolGCSDriver struct {
 
 	hooksMu        sync.RWMutex
 	preBindHook    func(ctx context.Context, info WarmPodBindInfo) error
-	postFreezeHook func(ctx context.Context, gatewayID, slotID string) error
+	postFreezeHook func(ctx context.Context, gatewayID, slotID, podUID string) error
 }
 
 func NewWarmPoolGCSDriver(cfg WarmPoolGCSConfig) (*WarmPoolGCSDriver, error) {
@@ -484,7 +484,7 @@ func (*WarmPoolGCSDriver) Name() string {
 // driver construction (e.g. when constructed via NewFromConfig).
 func (d *WarmPoolGCSDriver) SetLifecycleHooks(
 	preBind func(ctx context.Context, info WarmPodBindInfo) error,
-	postFreeze func(ctx context.Context, gatewayID, slotID string) error,
+	postFreeze func(ctx context.Context, gatewayID, slotID, podUID string) error,
 ) {
 	d.hooksMu.Lock()
 	d.preBindHook = preBind
@@ -502,7 +502,7 @@ func (d *WarmPoolGCSDriver) SetControlPlaneNamespace(ns string) {
 
 func (d *WarmPoolGCSDriver) hooks() (
 	preBind func(ctx context.Context, info WarmPodBindInfo) error,
-	postFreeze func(ctx context.Context, gatewayID, slotID string) error,
+	postFreeze func(ctx context.Context, gatewayID, slotID, podUID string) error,
 	controlNS string,
 ) {
 	d.hooksMu.RLock()
@@ -751,12 +751,15 @@ func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id s
 	if err != nil {
 		return err
 	}
-	if found && (uid == "" || podUID == "" || uid == podUID) {
+	if found && uid != podUID {
+		return errors.New("warm slot was replaced during recovery")
+	}
+	if found {
 		return errors.New("warm slot still present")
 	}
 	_, unbind, _ := d.hooks()
 	if unbind != nil {
-		if err := unbind(ctx, id, slot); err != nil {
+		if err := unbind(ctx, id, slot, podUID); err != nil {
 			return err
 		}
 	}
@@ -765,7 +768,7 @@ func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id s
 	// orphan sweep. A different Pod UID owns its own credentials.
 	sa, _ := writer["warmServiceAccountUid"].(string)
 	secret, _ := writer["warmTurnSecretUid"].(string)
-	if found || sa == "" || secret == "" {
+	if sa == "" || secret == "" {
 		return nil
 	}
 	return d.deleteSlotResources(ctx, ns, slot, sa, secret)
@@ -829,7 +832,7 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 					resumedSlotID = strings.TrimPrefix(trimmedPod, WarmSlotPodPrefix)
 				}
 				if postFreeze != nil {
-					if pfErr := postFreeze(ctx, target.GatewayID, resumedSlotID); pfErr != nil {
+					if pfErr := postFreeze(ctx, target.GatewayID, resumedSlotID, target.PodUID); pfErr != nil {
 						return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
 					}
 				}
@@ -932,7 +935,7 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 	}
 
 	if postFreeze != nil {
-		if err := postFreeze(ctx, target.GatewayID, slotID); err != nil {
+		if err := postFreeze(ctx, target.GatewayID, slotID, podUID); err != nil {
 			return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, err)
 		}
 	}
@@ -1232,7 +1235,9 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		if unbind {
 			_, pf, _ := d.hooks()
 			if pf != nil {
-				_ = pf(rbCtx, target.GatewayID, slotID)
+				if err := pf(rbCtx, target.GatewayID, slotID, claimedInfo.UID); err != nil {
+					return // Leave any unowned credentials to the orphan sweep.
+				}
 			}
 		}
 		_ = d.deleteSlotResources(rbCtx, ns, slotID, slotSAUID, slotSecUID)
@@ -1427,6 +1432,22 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		WakeLatencyMs: d.now().Sub(started).Milliseconds(),
 		CacheTier:     "warm",
 	}, nil
+}
+
+// VerifyWarmWriter rechecks the claimed Pod after PostWake. Health
+// probes alone cannot establish that the same writer is still exclusive.
+func (d *WarmPoolGCSDriver) VerifyWarmWriter(ctx context.Context, target GatewaySleepTarget, expected WakeResult) error {
+	st, err := InspectGatewayWorkload(ctx, d.client, defaultNamespace(target.Namespace), target.GatewayID, d.edgePort)
+	if err != nil {
+		return err
+	}
+	pod := st.ReadyPod
+	if st.DeploymentExists || st.AmbiguousRollout || st.ActivePods != 1 || st.ActivePod == nil || st.ActivePod.Terminating ||
+		pod == nil || pod.UID == "" || st.ActivePod.UID != pod.UID || pod.UID != expected.PodUID || pod.Name != expected.PodName ||
+		pod.Origin == "" || pod.Origin != expected.Origin {
+		return errors.New("warm writer changed or is not the sole ready Pod")
+	}
+	return nil
 }
 
 func (d *WarmPoolGCSDriver) DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error {

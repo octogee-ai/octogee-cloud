@@ -280,6 +280,10 @@ func (s *fakeSleepWakeStore) AbortWake(_ context.Context, _ string, expectedEpoc
 	return nil
 }
 
+func (s *fakeSleepWakeStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.CommitAwake(ctx, id, epoch, origin, time.Now().UnixMilli())
+}
+
 func (s *fakeSleepWakeStore) CommitAwake(_ context.Context, _ string, expectedEpoch int64, origin string, nowMs int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2220,6 +2224,7 @@ func TestWarmHomePostWakeFailureKeepsPromotedSlotFenced(t *testing.T) {
 	}{
 		{"unavailable", sleepdriver.PostWakeResponse{}, errors.New("503")},
 		{"different UID", sleepdriver.PostWakeResponse{Ready: true, PodUID: "different"}, nil},
+		{"duplicate writer", sleepdriver.PostWakeResponse{Ready: true, PodUID: "uid-2", Epoch: 2}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const id = "gw-a"
@@ -2230,6 +2235,9 @@ func TestWarmHomePostWakeFailureKeepsPromotedSlotFenced(t *testing.T) {
 			}
 			d := &stubWarmPoolDriver{restoreResult: sleepdriver.WakeResult{Origin: "http://10.0.0.55:3001", PodName: "octogee-warm-slot2", PodUID: "uid-2"}}
 			sup := &fakeSupervisorClient{postWakeFn: func(context.Context, string, sleepdriver.GatewaySleepTarget, sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				if tc.name == "duplicate writer" {
+					d.verifyErr = errors.New("multiple active pods")
+				}
 				return tc.response, tc.err
 			}}
 			o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: d, Supervisor: sup})

@@ -198,7 +198,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	}
 
 	pod := st.ReadyPod
-	outcome, err := r.completeReadyPodWake(ctx, rowCtx, id, epoch, mode, row.ReplayFrom(), row.LastSeenPosts, pod.Name, pod.UID, pod.Origin, budget)
+	outcome, err := r.completeReadyPodWake(ctx, rowCtx, row, epoch, mode, pod.Name, pod.UID, pod.Origin, budget)
 	if outcome == readyPodWakePostFailed {
 		r.warn("retaining warm wake for another PostWake attempt", id, err)
 		return nil

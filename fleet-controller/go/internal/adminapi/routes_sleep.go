@@ -468,6 +468,7 @@ type SleepWakeStore interface {
 	MarkWarmPostWake(ctx context.Context, gatewayID string, epoch int64) error
 	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
+	CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
 	TouchActivityBatch(ctx context.Context, timestamps map[string]int64) error
@@ -738,6 +739,10 @@ func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayI
 
 func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
 	return s.Store.SleepState.AbortWake(ctx, gatewayID, expectedEpoch, nowMs, wakeMode, reason)
+}
+
+func (s *PlatformSleepWakeStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.Store.CommitWarmAwake(ctx, id, epoch, name, uid, origin)
 }
 
 func (s *PlatformSleepWakeStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error {
@@ -1987,7 +1992,23 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	}
 
 	completedAtMs := o.now().UnixMilli()
-	if err := o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs); err != nil {
+	if promotedWarmPod {
+		verifier, ok := o.driver.(interface {
+			VerifyWarmWriter(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.WakeResult) error
+		})
+		if !ok {
+			flight.err = errors.New("warm writer verification unavailable")
+			return
+		}
+		if err := verifier.VerifyWarmWriter(wakeCtx, target, wakeRes); err != nil {
+			flight.err = fmt.Errorf("verify warm writer after PostWake: %w", err)
+			return
+		}
+		err = o.store.CommitWarmAwake(wakeCtx, gatewayID, epoch, restoredPodName, restoredPodUID, origin)
+	} else {
+		err = o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs)
+	}
+	if err != nil {
 		// CommitAwake may have committed in Postgres before wakeCtx expired or
 		// the connection dropped. Re-read durable sleep state with a fresh
 		// context BEFORE touching the running Deployment, because a healthy

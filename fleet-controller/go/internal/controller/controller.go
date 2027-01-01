@@ -604,8 +604,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				func(bCtx context.Context, info sleepdriver.WarmPodBindInfo) error {
 					return bindWarmPodSlotInStore(bCtx, store, nowFn, info)
 				},
-				func(fCtx context.Context, gatewayID, slotID string) error {
-					return unbindWarmPodSlotInStore(fCtx, store, gatewayID, slotID)
+				func(fCtx context.Context, gatewayID, slotID, podUID string) error {
+					return unbindWarmPodSlotInStore(fCtx, store, gatewayID, slotID, podUID)
 				},
 			)
 		}
@@ -1488,7 +1488,7 @@ func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, now
 	})
 }
 
-func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, gatewayID, slotID string) error {
+func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, gatewayID, slotID, podUID string) error {
 	if store == nil || store.Pool() == nil {
 		return nil
 	}
@@ -1497,7 +1497,8 @@ func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, g
 		if err != nil || root == nil {
 			return err
 		}
-		if slotID != "" && root.EphemeralWriter["podName"] != sleepdriver.WarmSlotPodPrefix+slotID {
+		if slotID == "" || podUID == "" || root.EphemeralWriter["podName"] != sleepdriver.WarmSlotPodPrefix+slotID ||
+			root.EphemeralWriter["podUid"] != podUID {
 			return errors.New("warm slot changed before unbind")
 		}
 		defaultSA := helm.ReleaseNameForGateway(gatewayID)

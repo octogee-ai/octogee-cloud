@@ -375,6 +375,10 @@ func (s *fakeReaperStore) BindCleanupOwner(ctx context.Context, id string, ep in
 	return ep + 1, nil
 }
 
+func (s *fakeReaperStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.CommitAwake(ctx, id, epoch, origin, time.Now().UnixMilli())
+}
+
 func (s *fakeReaperStore) CommitAwake(ctx context.Context, id string, ep int64, origin string, _ int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
