@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -287,105 +289,53 @@ func TestSharedSpendLeaseStoreEnforcesCombinedCapAcrossReplicas(t *testing.T) {
 		}
 	})
 
-	t.Run("spend window enforces combined cap across replicas", func(t *testing.T) {
-		state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
-		now := nowMs.Load()
-		_, err := ledger.PutOwnerGrant(t.Context(), "u1", model.OwnerModelBrokerGrant{
-			Rail:   SpendWindowRailID,
-			Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: float64Ptr(0.03)},
-			Policy: model.ModelBrokerTokenPolicy{HouseFallback: false},
-		}, now)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, tc := range []struct {
+		name    string
+		grant   model.OwnerModelBrokerGrant
+		balance float64
+	}{
+		{
+			name:  "spend window",
+			grant: model.OwnerModelBrokerGrant{Rail: SpendWindowRailID, Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: float64Ptr(0.03)}},
+		},
+		{name: "prepaid balance", grant: model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID}, balance: 0.03},
+	} {
+		t.Run(tc.name+" enforces combined cap across replicas", func(t *testing.T) {
+			state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
+			if tc.balance > 0 {
+				if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{IdempotencyKey: "topup-rep", OwnerUID: "u1", DeltaUsd: tc.balance, NowMs: nowMs.Load()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := ledger.PutOwnerGrant(t.Context(), "u1", tc.grant, nowMs.Load()); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(entered)
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg-cap","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
+			})
+			h1, cleanup1 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
+			defer cleanup1()
+			h2, cleanup2 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
+			defer cleanup2()
 
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			close(entered)
-			<-release
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"msg-sw","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
+			body := `{"model":"claude-haiku-4-5","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`
+			first := make(chan *httptest.ResponseRecorder, 1)
+			go func() { first <- brokerCall(h1, "/v1/messages", testToken, body) }()
+			<-entered
+			second := brokerCall(h2, "/v1/messages", testToken, body)
+			close(release)
+			if second.Code != http.StatusPaymentRequired {
+				t.Fatalf("replica 2 status = %d (%s), want 402", second.Code, second.Body.String())
+			}
+			if rec := <-first; rec.Code != http.StatusOK {
+				t.Fatalf("replica 1 status = %d, want 200", rec.Code)
+			}
 		})
-
-		h1, cleanup1 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
-		defer cleanup1()
-		h2, cleanup2 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
-		defer cleanup2()
-
-		body := `{"model":"claude-haiku-4-5","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`
-		var wg sync.WaitGroup
-		var rec1 *httptest.ResponseRecorder
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rec1 = brokerCall(h1, "/v1/messages", testToken, body)
-		}()
-
-		<-entered
-		rec2 := brokerCall(h2, "/v1/messages", testToken, body)
-		if rec2.Code != http.StatusPaymentRequired {
-			t.Fatalf("replica 2 spend_window status = %d (%s), want 402", rec2.Code, rec2.Body.String())
-		}
-		close(release)
-		wg.Wait()
-		if rec1.Code != http.StatusOK {
-			t.Fatalf("replica 1 status = %d, want 200", rec1.Code)
-		}
-	})
-
-	t.Run("prepaid balance enforces combined cap across replicas", func(t *testing.T) {
-		state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
-		now := nowMs.Load()
-		if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{
-			IdempotencyKey: "topup-rep",
-			OwnerUID:       "u1",
-			DeltaUsd:       0.03,
-			NowMs:          now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ledger.PutOwnerGrant(t.Context(), "u1", model.OwnerModelBrokerGrant{
-			Rail:   PrepaidBalanceRailID,
-			Policy: model.ModelBrokerTokenPolicy{HouseFallback: false},
-		}, now); err != nil {
-			t.Fatal(err)
-		}
-
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			close(entered)
-			<-release
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"msg-bal","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
-		})
-
-		h1, cleanup1 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
-		defer cleanup1()
-		h2, cleanup2 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
-		defer cleanup2()
-
-		body := `{"model":"claude-haiku-4-5","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`
-		var wg sync.WaitGroup
-		var rec1 *httptest.ResponseRecorder
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rec1 = brokerCall(h1, "/v1/messages", testToken, body)
-		}()
-
-		<-entered
-		rec2 := brokerCall(h2, "/v1/messages", testToken, body)
-		if rec2.Code != http.StatusPaymentRequired {
-			t.Fatalf("replica 2 prepaid_balance status = %d (%s), want 402", rec2.Code, rec2.Body.String())
-		}
-		close(release)
-		wg.Wait()
-		if rec1.Code != http.StatusOK {
-			t.Fatalf("replica 1 status = %d, want 200", rec1.Code)
-		}
-	})
+	}
 
 	t.Run("spend window with house fallback degrades on replica 2 when replica 1 holds lease", func(t *testing.T) {
 		state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
@@ -449,53 +399,55 @@ func TestSharedSpendLeaseStoreEnforcesCombinedCapAcrossReplicas(t *testing.T) {
 	})
 
 	t.Run("metering hold propagates across replicas until flushed or expired", func(t *testing.T) {
-		state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
-		now := nowMs.Load()
-		if _, err := ledger.PutOwnerGrant(t.Context(), "u1", spendWindowGrant, now); err != nil {
-			t.Fatal(err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
+			now := nowMs.Load()
+			if _, err := ledger.PutOwnerGrant(t.Context(), "u1", spendWindowGrant, now); err != nil {
+				t.Fatal(err)
+			}
 
-		var upstreamCalls atomic.Int32
-		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			upstreamCalls.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"msg-mh-1","model":"claude-haiku-4-5","usage":{"input_tokens":100,"output_tokens":50}}`)
+			var upstreamCalls atomic.Int32
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg-mh-1","model":"claude-haiku-4-5","usage":{"input_tokens":100,"output_tokens":50}}`)
+			})
+
+			var failStore1 *failingUsageStore
+			h1, cleanup1 := newReplicaHandler(t, state, tokens, ledger, leaseStore, func(inner UsageStore) UsageStore {
+				failStore1 = &failingUsageStore{UsageStore: inner}
+				return failStore1
+			}, upstream, nowMs.Load, nil)
+			defer cleanup1()
+			h2, cleanup2 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
+			defer cleanup2()
+
+			failStore1.fail(-1)
+			if rec := brokerCall(h1, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
+				t.Fatalf("replica 1 initial status = %d, want 200", rec.Code)
+			}
+			if upstreamCalls.Load() != 1 {
+				t.Fatalf("upstreamCalls = %d, want 1", upstreamCalls.Load())
+			}
+
+			// Replica 2 must observe the distributed metering hold and return 503 without calling upstream.
+			rec2 := brokerCall(h2, "/v1/messages", testToken, messageFixture)
+			if rec2.Code != http.StatusServiceUnavailable || !strings.Contains(rec2.Body.String(), "model broker metering unavailable") {
+				t.Fatalf("replica 2 during metering hold got %d (%s), want 503", rec2.Code, rec2.Body.String())
+			}
+			if upstreamCalls.Load() != 1 {
+				t.Fatalf("replica 2 called upstream while metering hold was active: calls=%d", upstreamCalls.Load())
+			}
+
+			// Once replica 1's ledger recovers and flushes the pending record, replica 2 admits requests again.
+			failStore1.fail(0)
+			if rec := brokerCall(h1, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
+				t.Fatalf("replica 1 recovery status = %d, want 200", rec.Code)
+			}
+			if rec := brokerCall(h2, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
+				t.Fatalf("replica 2 after flush status = %d (%s), want 200", rec.Code, rec.Body.String())
+			}
 		})
-
-		var failStore1 *failingUsageStore
-		h1, cleanup1 := newReplicaHandler(t, state, tokens, ledger, leaseStore, func(inner UsageStore) UsageStore {
-			failStore1 = &failingUsageStore{UsageStore: inner}
-			return failStore1
-		}, upstream, nowMs.Load, nil)
-		defer cleanup1()
-		h2, cleanup2 := newReplicaHandler(t, state, tokens, ledger, leaseStore, nil, upstream, nowMs.Load, nil)
-		defer cleanup2()
-
-		failStore1.fail(-1)
-		if rec := brokerCall(h1, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
-			t.Fatalf("replica 1 initial status = %d, want 200", rec.Code)
-		}
-		if upstreamCalls.Load() != 1 {
-			t.Fatalf("upstreamCalls = %d, want 1", upstreamCalls.Load())
-		}
-
-		// Replica 2 must observe the distributed metering hold and return 503 without calling upstream.
-		rec2 := brokerCall(h2, "/v1/messages", testToken, messageFixture)
-		if rec2.Code != http.StatusServiceUnavailable || !strings.Contains(rec2.Body.String(), "model broker metering unavailable") {
-			t.Fatalf("replica 2 during metering hold got %d (%s), want 503", rec2.Code, rec2.Body.String())
-		}
-		if upstreamCalls.Load() != 1 {
-			t.Fatalf("replica 2 called upstream while metering hold was active: calls=%d", upstreamCalls.Load())
-		}
-
-		// Once replica 1's ledger recovers and flushes the pending record, replica 2 admits requests again.
-		failStore1.fail(0)
-		if rec := brokerCall(h1, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
-			t.Fatalf("replica 1 recovery status = %d, want 200", rec.Code)
-		}
-		if rec := brokerCall(h2, "/v1/messages", testToken, messageFixture); rec.Code != http.StatusOK {
-			t.Fatalf("replica 2 after flush status = %d (%s), want 200", rec.Code, rec.Body.String())
-		}
 	})
 }
 
@@ -560,12 +512,40 @@ func TestInMemorySpendLeaseStoreTTLExpiryAndValidation(t *testing.T) {
 	if held, err := store.HasMeteringHold(ctx, "u1"); err != nil || held {
 		t.Fatalf("expected cleared hold, held=%v err=%v", held, err)
 	}
-	if _, _, err := store.Reserve(ctx, "", 1, limit, time.Second); err == nil {
-		t.Fatal("expected error for empty lease key")
+}
+
+func TestInMemorySpendLeaseStoreRefusesInvalidReservations(t *testing.T) {
+	store := NewInMemorySpendLeaseStore(func() int64 { return 10_000 })
+	limit := func(usd float64) pgstore.SpendLimit {
+		return func(pgstore.UsageLedger) (float64, error) { return usd, nil }
+	}
+	for _, tc := range []struct {
+		name   string
+		key    string
+		amount float64
+		limit  pgstore.SpendLimit
+		ttl    time.Duration
+	}{
+		{"empty key", "", 1, limit(5), time.Second},
+		{"no lifetime", "k1", 1, limit(5), 0},
+		{"no limit", "k1", 1, nil, time.Second},
+		{"negative amount", "k1", -1, limit(5), time.Second},
+		{"NaN amount", "k1", math.NaN(), limit(5), time.Second},
+		{"infinite amount", "k1", math.Inf(1), limit(5), time.Second},
+		{"negative limit", "k1", 1, limit(-1), time.Second},
+		{"NaN limit", "k1", 1, limit(math.NaN()), time.Second},
+		{"infinite limit", "k1", 1, limit(math.Inf(1)), time.Second},
+	} {
+		if id, ok, err := store.Reserve(t.Context(), tc.key, tc.amount, tc.limit, tc.ttl); err == nil || ok || id != "" {
+			t.Errorf("%s: reserved %q, %v, %v", tc.name, id, ok, err)
+		}
+	}
+	if _, ok, err := store.Reserve(t.Context(), "k1", 5, limit(5), time.Second); err != nil || !ok {
+		t.Fatalf("a refused reservation used the limit: %v, %v", ok, err)
 	}
 }
 
-func TestMultiReplicaOmittedMaxTokensSharesDistributedRemainingBudgetAndRejectsInvalidSettlements(t *testing.T) {
+func TestMultiReplicaOmittedMaxTokensSharesDistributedRemainingBudget(t *testing.T) {
 	state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
 	now := nowMs.Load()
 	owner := "u1"
@@ -701,53 +681,40 @@ func TestMultiReplicaOmittedMaxTokensSharesDistributedRemainingBudgetAndRejectsI
 	if len(caps) != 2 || caps[1] >= 45000 || caps[1] < 35000 {
 		t.Fatalf("expected replica 2 max_tokens lowered to ~40000 for 2.00 remaining distributed budget, got %v", caps)
 	}
+}
 
-	// Settlement boundary validation: negative/NaN/Inf token counts, ReportedCostUsd, or ChargeUsd must fail closed.
-	usageStore := NewLedgerUsageStore(ledger, nowMs.Load)
-	negCharge := -0.5
-	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
-		EventID:        "bad-neg-charge",
-		RequestID:      "r-bad-1",
-		Provider:       model.ProviderAnthropic,
-		GatewayID:      "gw1",
-		OwnerUID:       &owner,
-		Model:          "claude-haiku-4-5",
-		Usage:          model.AnthropicTokenUsage{InputTokens: 10, OutputTokens: 10},
-		Method:         http.MethodPost,
-		Path:           "/v1/messages",
-		UpstreamStatus: 200,
-		ChargeUsd:      &negCharge,
-	}); err == nil {
-		t.Fatal("expected negative ChargeUsd settlement to fail closed")
+func TestInvalidSettlementsAreNotRecorded(t *testing.T) {
+	ledger := pgstore.NewInMemoryUsageLedger()
+	store := NewLedgerUsageStore(ledger, func() int64 { return 1_700_000_000_000 })
+	usage := func(input, output float64) model.AnthropicTokenUsage {
+		return model.AnthropicTokenUsage{InputTokens: input, OutputTokens: output}
 	}
-	negReported := -0.1
-	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
-		EventID:         "bad-neg-reported",
-		RequestID:       "r-bad-2",
-		Provider:        model.ProviderOpenRouter,
-		GatewayID:       "gw1",
-		OwnerUID:        &owner,
-		Model:           "z-ai/glm-5.2",
-		Usage:           model.AnthropicTokenUsage{InputTokens: 10, OutputTokens: 10},
-		Method:          http.MethodPost,
-		Path:            chatCompletionsPath,
-		UpstreamStatus:  200,
-		ReportedCostUsd: &negReported,
-	}); err == nil {
-		t.Fatal("expected negative ReportedCostUsd settlement to fail closed")
+	settle := func(name string, usage model.AnthropicTokenUsage, reported, charge *float64) error {
+		return store.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
+			EventID: name, RequestID: name, Provider: model.ProviderOpenRouter, GatewayID: "gw1", OwnerUID: new("u1"),
+			Model: "z-ai/glm-5.2", Usage: usage, Method: http.MethodPost, Path: chatCompletionsPath, UpstreamStatus: 200,
+			ReportedCostUsd: reported, ChargeUsd: charge,
+		})
 	}
-	if err := usageStore.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
-		EventID:        "bad-neg-tokens",
-		RequestID:      "r-bad-3",
-		Provider:       model.ProviderAnthropic,
-		GatewayID:      "gw1",
-		OwnerUID:       &owner,
-		Model:          "claude-haiku-4-5",
-		Usage:          model.AnthropicTokenUsage{InputTokens: -100, OutputTokens: 200},
-		Method:         http.MethodPost,
-		Path:           "/v1/messages",
-		UpstreamStatus: 200,
-	}); err == nil {
-		t.Fatal("expected negative InputTokens settlement to fail closed")
+	for name, bad := range map[string]float64{"negative": -0.5, "NaN": math.NaN(), "infinite": math.Inf(1)} {
+		if settle(name+" charge", usage(10, 10), nil, &bad) == nil {
+			t.Errorf("recorded a %s charge", name)
+		}
+		if settle(name+" reported cost", usage(10, 10), &bad, nil) == nil {
+			t.Errorf("recorded a %s reported cost", name)
+		}
+		if settle(name+" input", usage(bad, 200), nil, nil) == nil {
+			t.Errorf("recorded %s input tokens", name)
+		}
+		if settle(name+" output", usage(200, bad), nil, nil) == nil {
+			t.Errorf("recorded %s output tokens", name)
+		}
+	}
+	if err := settle("valid", usage(10, 10), new(0.25), new(0.5)); err != nil {
+		t.Fatal(err)
+	}
+	page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 20})
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("recorded %d events, %v; want only the valid one", len(page.Events), err)
 	}
 }

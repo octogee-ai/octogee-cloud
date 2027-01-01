@@ -70,6 +70,7 @@ type service struct {
 	url    string
 	stop   func(syscall.Signal) error
 	client *http.Client
+	db     *pgx.Conn
 }
 
 // Replicas may be launched through a package-manager wrapper. End the
@@ -198,6 +199,8 @@ func replicaLauncher(t *testing.T) func(int, ...string) *service {
 			t.Error(err)
 		}
 	})
+	_, err = db.Exec(ctx, "SET search_path TO "+quoted)
+	check(t, err)
 	server := httptest.NewServer(http.HandlerFunc(review))
 	t.Cleanup(server.Close)
 	token := filepath.Join(t.TempDir(), "reviewer")
@@ -262,7 +265,7 @@ func replicaLauncher(t *testing.T) func(int, ...string) *service {
 				t.Log(logs)
 			}
 		})
-		s := &service{url: "http://" + addr.String(), stop: stop, client: &http.Client{Timeout: 160 * time.Second}}
+		s := &service{url: "http://" + addr.String(), stop: stop, client: &http.Client{Timeout: 160 * time.Second}, db: db}
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		for {

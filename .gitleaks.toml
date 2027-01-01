@@ -32,6 +32,15 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Explicit synthetic keys in Go behavioral tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)[^/]+_test\.go$''']
+regexes = [
+  '''^(AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=|HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=)$''',
+]
+
+[[allowlists]]
 description = "Deterministic activity event hashes in protocol fixtures"
 targetRules = ["generic-api-key"]
 condition = "AND"

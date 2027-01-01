@@ -320,7 +320,7 @@ func TestOwnerAutomationsLegacyProofFallbackWhenNoTurnSignerConfigured(t *testin
 	enforcedReq.Header.Set(proofSignatureHeader, "legacy-oa-sig")
 	enforcedRec := httptest.NewRecorder()
 	h.ServeHTTP(enforcedRec, enforcedReq)
-	if enforcedRec.Code != http.StatusBadRequest && enforcedRec.Code != http.StatusForbidden {
+	if enforcedRec.Code != http.StatusBadRequest {
 		t.Fatalf("enforced mode must reject legacy owner-automation payload, got %d: %s", enforcedRec.Code, enforcedRec.Body.String())
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
@@ -20,12 +22,14 @@ type failingUsageStore struct {
 	mu           sync.Mutex
 	remaining    int
 	attempts     int
+	attemptedAt  []time.Time
 	fundedPurged bool
 }
 
 func (s *failingUsageStore) RecordUsage(ctx context.Context, input ModelBrokerUsageRecordInput) error {
 	s.mu.Lock()
 	s.attempts++
+	s.attemptedAt = append(s.attemptedAt, time.Now())
 	fail := s.remaining != 0
 	if s.remaining > 0 {
 		s.remaining--
@@ -121,61 +125,71 @@ func anthropicReply(n int32) string {
 }
 
 func TestUsageWriteRetriesTransientFailure(t *testing.T) {
-	env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
-	defer env.cleanup()
-	env.store.fail(2)
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
-		t.Fatalf("status %d", w.Code)
-	}
-	if env.store.attempts != 3 || len(env.events(t)) != 1 {
-		t.Fatalf("attempts %d, events %d", env.store.attempts, len(env.events(t)))
-	}
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || len(env.events(t)) != 2 {
-		t.Fatalf("follow-up status %d, events %d", w.Code, len(env.events(t)))
-	}
-}
-
-func TestUnrecordedUsageHoldsOwnerUntilWritten(t *testing.T) {
-	env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
-	defer env.cleanup()
-	env.store.fail(-1)
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
-		t.Fatalf("status %d", w.Code)
-	}
-	if env.store.attempts != 3 || len(env.events(t)) != 0 {
-		t.Fatalf("attempts %d, events %d", env.store.attempts, len(env.events(t)))
-	}
-	var unrecorded *UsageNotRecordedError
-	errs := env.meteringErrors()
-	if len(errs) == 0 || !errors.As(errs[len(errs)-1], &unrecorded) || unrecorded.Input.RequestID == "" || unrecorded.Input.Usage.InputTokens != 1000 {
-		t.Fatalf("metering errors %v", errs)
-	}
-	w := brokerCall(env.h, "/v1/messages", testToken, messageFixture)
-	if w.Code != 503 || !strings.Contains(w.Body.String(), "model broker metering unavailable") || env.calls.Load() != 1 {
-		t.Fatalf("held owner: status %d, upstream calls %d", w.Code, env.calls.Load())
-	}
-	env.store.fail(0)
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || env.calls.Load() != 2 {
-		t.Fatalf("after recovery: status %d, upstream calls %d", w.Code, env.calls.Load())
-	}
-	events := env.events(t)
-	if len(events) != 2 || events[0].Event["requestId"] != unrecorded.Input.RequestID {
-		t.Fatalf("events %v", events)
-	}
-}
-
-func TestUsageWriteFailureLeavesUngatedOwnerAdmitted(t *testing.T) {
-	env := newMeteringFailureEnv(t, model.ProviderAnthropic, model.OwnerModelBrokerGrant{}, anthropicReply)
-	defer env.cleanup()
-	env.store.fail(-1)
-	for range 2 {
+	synctest.Test(t, func(t *testing.T) {
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
+		defer env.cleanup()
+		env.store.fail(2)
 		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
 			t.Fatalf("status %d", w.Code)
 		}
-	}
-	if env.calls.Load() != 2 || len(env.meteringErrors()) == 0 {
-		t.Fatalf("upstream calls %d, errors %v", env.calls.Load(), env.meteringErrors())
-	}
+		if env.store.attempts != 3 || len(env.events(t)) != 1 {
+			t.Fatalf("attempts %d, events %d", env.store.attempts, len(env.events(t)))
+		}
+		at := env.store.attemptedAt
+		if first, second := at[1].Sub(at[0]), at[2].Sub(at[1]); first != 100*time.Millisecond || second != 500*time.Millisecond {
+			t.Fatalf("retried after %s and %s", first, second)
+		}
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || len(env.events(t)) != 2 {
+			t.Fatalf("follow-up status %d, events %d", w.Code, len(env.events(t)))
+		}
+	})
+}
+
+func TestUnrecordedUsageHoldsOwnerUntilWritten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
+		defer env.cleanup()
+		env.store.fail(-1)
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
+			t.Fatalf("status %d", w.Code)
+		}
+		if env.store.attempts != 3 || len(env.events(t)) != 0 {
+			t.Fatalf("attempts %d, events %d", env.store.attempts, len(env.events(t)))
+		}
+		var unrecorded *UsageNotRecordedError
+		errs := env.meteringErrors()
+		if len(errs) == 0 || !errors.As(errs[len(errs)-1], &unrecorded) || unrecorded.Input.RequestID == "" || unrecorded.Input.Usage.InputTokens != 1000 {
+			t.Fatalf("metering errors %v", errs)
+		}
+		w := brokerCall(env.h, "/v1/messages", testToken, messageFixture)
+		if w.Code != 503 || !strings.Contains(w.Body.String(), "model broker metering unavailable") || env.calls.Load() != 1 {
+			t.Fatalf("held owner: status %d, upstream calls %d", w.Code, env.calls.Load())
+		}
+		env.store.fail(0)
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || env.calls.Load() != 2 {
+			t.Fatalf("after recovery: status %d, upstream calls %d", w.Code, env.calls.Load())
+		}
+		events := env.events(t)
+		if len(events) != 2 || events[0].Event["requestId"] != unrecorded.Input.RequestID {
+			t.Fatalf("events %v", events)
+		}
+	})
+}
+
+func TestUsageWriteFailureLeavesUngatedOwnerAdmitted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, model.OwnerModelBrokerGrant{}, anthropicReply)
+		defer env.cleanup()
+		env.store.fail(-1)
+		for range 2 {
+			if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
+				t.Fatalf("status %d", w.Code)
+			}
+		}
+		if env.calls.Load() != 2 || len(env.meteringErrors()) == 0 {
+			t.Fatalf("upstream calls %d, errors %v", env.calls.Load(), env.meteringErrors())
+		}
+	})
 }
 
 func TestUnpricedUsageHoldsOwner(t *testing.T) {
@@ -316,34 +330,36 @@ func TestInterruptedBufferedResponseRecordsEstimate(t *testing.T) {
 }
 
 func TestHeldFundedUsageRecordsAtCostOnceLedgerIsGone(t *testing.T) {
-	binding := map[string]any{"grantId": "fixture"}
-	grant := model.OwnerModelBrokerGrant{Rail: FundedBudgetRailID, FundedBudget: &model.FundedBudget{OwnerUID: "u1", LedgerKey: "funded", LedgerBinding: binding, LedgerRetentionMs: 600000, CapUsd: 10, HardCapUsd: 10, ExpiresAtMs: 1700000000000 + 600000}}
-	env := newMeteringFailureEnv(t, model.ProviderAnthropic, grant, anthropicReply)
-	defer env.cleanup()
-	if _, err := env.ledger.UpsertFundedBudget(t.Context(), model.UpsertFundedBudgetInput{OwnerUID: "u1", LedgerKey: "funded", Binding: binding, ExpiresAtMs: env.h.now() + 600000, NowMs: env.h.now()}); err != nil {
-		t.Fatal(err)
-	}
-	env.store.fail(-1)
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || len(env.events(t)) != 0 {
-		t.Fatalf("status %d, events %d", w.Code, len(env.events(t)))
-	}
-	env.store.fail(0)
-	env.store.purgeFundedLedger(true)
-	if _, err := env.ledger.PutOwnerGrant(t.Context(), "u1", spendWindowGrant, env.h.now()); err != nil {
-		t.Fatal(err)
-	}
-	env.h.deps.GrantResolver.InvalidateOwner("u1")
-	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || env.calls.Load() != 2 {
-		t.Fatalf("status %d, upstream calls %d", w.Code, env.calls.Load())
-	}
-	events := env.events(t)
-	if len(events) != 2 || events[0].Event["fundedBudgetKey"] != nil || events[0].Event["costUsd"].(float64) <= 0 {
-		t.Fatalf("events %v", events)
-	}
-	errs := env.meteringErrors()
-	if !errors.Is(errs[len(errs)-1], pgstore.ErrFundedLedgerMismatch) {
-		t.Fatalf("metering errors %v", errs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		binding := map[string]any{"grantId": "fixture"}
+		grant := model.OwnerModelBrokerGrant{Rail: FundedBudgetRailID, FundedBudget: &model.FundedBudget{OwnerUID: "u1", LedgerKey: "funded", LedgerBinding: binding, LedgerRetentionMs: 600000, CapUsd: 10, HardCapUsd: 10, ExpiresAtMs: 1700000000000 + 600000}}
+		env := newMeteringFailureEnv(t, model.ProviderAnthropic, grant, anthropicReply)
+		defer env.cleanup()
+		if _, err := env.ledger.UpsertFundedBudget(t.Context(), model.UpsertFundedBudgetInput{OwnerUID: "u1", LedgerKey: "funded", Binding: binding, ExpiresAtMs: env.h.now() + 600000, NowMs: env.h.now()}); err != nil {
+			t.Fatal(err)
+		}
+		env.store.fail(-1)
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || len(env.events(t)) != 0 {
+			t.Fatalf("status %d, events %d", w.Code, len(env.events(t)))
+		}
+		env.store.fail(0)
+		env.store.purgeFundedLedger(true)
+		if _, err := env.ledger.PutOwnerGrant(t.Context(), "u1", spendWindowGrant, env.h.now()); err != nil {
+			t.Fatal(err)
+		}
+		env.h.deps.GrantResolver.InvalidateOwner("u1")
+		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || env.calls.Load() != 2 {
+			t.Fatalf("status %d, upstream calls %d", w.Code, env.calls.Load())
+		}
+		events := env.events(t)
+		if len(events) != 2 || events[0].Event["fundedBudgetKey"] != nil || events[0].Event["costUsd"].(float64) <= 0 {
+			t.Fatalf("events %v", events)
+		}
+		errs := env.meteringErrors()
+		if !errors.Is(errs[len(errs)-1], pgstore.ErrFundedLedgerMismatch) {
+			t.Fatalf("metering errors %v", errs)
+		}
+	})
 }
 
 type cancelAwareTokenStore struct {
@@ -411,31 +427,33 @@ func TestClientCanceledRequestDoesNotReportMeteringError(t *testing.T) {
 	})
 
 	t.Run("held billing record flush still reports context.Canceled as metering error", func(t *testing.T) {
-		env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
-		defer env.cleanup()
-		// First call fails usage write and places the record in meteringHolds.
-		env.store.fail(-1)
-		if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
-			t.Fatalf("status %d", w.Code)
-		}
-		before := len(env.meteringErrors())
+		synctest.Test(t, func(t *testing.T) {
+			env := newMeteringFailureEnv(t, model.ProviderAnthropic, spendWindowGrant, anthropicReply)
+			defer env.cleanup()
+			// First call fails usage write and places the record in meteringHolds.
+			env.store.fail(-1)
+			if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 {
+				t.Fatalf("status %d", w.Code)
+			}
+			before := len(env.meteringErrors())
 
-		// Make RecordUsage return context.Canceled on a client-canceled follow-up request.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		var canceledErrs []error
-		env.h.deps.UsageStore = &cancelAwareUsageStore{UsageStore: env.store.UsageStore, err: context.Canceled}
-		env.h.deps.OnMeteringError = func(err error) { canceledErrs = append(canceledErrs, err) }
+			// Make RecordUsage return context.Canceled on a client-canceled follow-up request.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var canceledErrs []error
+			env.h.deps.UsageStore = &cancelAwareUsageStore{UsageStore: env.store.UsageStore, err: context.Canceled}
+			env.h.deps.OnMeteringError = func(err error) { canceledErrs = append(canceledErrs, err) }
 
-		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/messages", strings.NewReader(messageFixture))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-api-key", testToken)
-		w := httptest.NewRecorder()
-		env.h.ServeHTTP(w, req)
+			req := httptest.NewRequestWithContext(ctx, "POST", "/v1/messages", strings.NewReader(messageFixture))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", testToken)
+			w := httptest.NewRecorder()
+			env.h.ServeHTTP(w, req)
 
-		if w.Code != 503 || len(canceledErrs) == 0 || !errors.Is(canceledErrs[len(canceledErrs)-1], context.Canceled) {
-			t.Fatalf("expected held billing flush error to report metering error (before=%d): status=%d errs=%v", before, w.Code, canceledErrs)
-		}
+			if w.Code != 503 || len(canceledErrs) == 0 || !errors.Is(canceledErrs[len(canceledErrs)-1], context.Canceled) {
+				t.Fatalf("expected held billing flush error to report metering error (before=%d): status=%d errs=%v", before, w.Code, canceledErrs)
+			}
+		})
 	})
 }
 

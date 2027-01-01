@@ -90,7 +90,6 @@ func TestBuildAppDepsHealthzAndVertexValidation(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("control handler expected 401 without auth, got %d", rec.Code)
 	}
-	_ = model.ProviderAnthropic
 }
 
 func TestMeteringErrorLoggerCarriesUnrecordedUsage(t *testing.T) {

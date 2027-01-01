@@ -375,14 +375,7 @@ func TestVoiceRouteEndsTheCallWhenTheAgentStopsAnswering(t *testing.T) {
 	var ready atomic.Bool
 	ready.Store(true)
 	broker.ready, broker.poll = ready.Load, 5*time.Millisecond
-	run := startFallbackRunWith(t, broker, true, false, func(conn *ws.Conn, reqID, method string) {
-		if method == "talk.session.create" {
-			createdOK(conn, reqID)
-			talkEvent(conn, `"type":"ready"`)
-			return
-		}
-		_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":true,"payload":{"ok":true}}`)
-	}, sessionStart(""))
+	run := startFallbackRunWith(t, broker, true, false, okNative, sessionStart(""))
 	run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
 	ready.Store(false)
 	run.waitFor(t, func(ev map[string]any) bool {

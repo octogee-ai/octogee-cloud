@@ -91,8 +91,11 @@ func TestServerHealthMetricsAndRollRosterGate(t *testing.T) {
 	subMu.Lock()
 	fn := pushDocs
 	subMu.Unlock()
-	if fn != nil {
-		fn([]rollroster.RosterEntry{{UID: "uid-1", State: rollroster.StateServing, Epoch: 1}})
+	fn([]rollroster.RosterEntry{{UID: "uid-1", State: rollroster.StateServing, Epoch: 1}})
+	recOpen := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOpen, httptest.NewRequest(http.MethodGet, "/api/g/gw-1/computer/egress", nil))
+	if recOpen.Code != http.StatusUnauthorized {
+		t.Fatalf("expected the loaded roster to pass the request to sign-in, got %d %s", recOpen.Code, recOpen.Body.String())
 	}
 
 	recM := httptest.NewRecorder()
@@ -224,8 +227,8 @@ func TestServerMountsWave2RoutesAndVoiceEndpoints(t *testing.T) {
 	autoReq.Header.Set("Authorization", "Bearer good-tok")
 	autoRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(autoRec, autoReq)
-	if autoRec.Code == http.StatusNotFound {
-		t.Fatalf("expected automations/rpc mounted (got 404)")
+	if autoRec.Code != http.StatusBadGateway || !strings.Contains(autoRec.Body.String(), "automation_authorization_unavailable") {
+		t.Fatalf("automations/rpc: %d %s", autoRec.Code, autoRec.Body.String())
 	}
 }
 

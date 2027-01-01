@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
 func TestVoiceRouteLogsTheAfterCallArchiveOutcome(t *testing.T) {
@@ -53,14 +51,7 @@ func TestVoiceRouteLogsTheAfterCallArchiveOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			broker := newFallbackBroker()
 			broker.archive = tc.archive
-			run := startFallbackRunWith(t, broker, true, false, func(conn *ws.Conn, reqID, method string) {
-				if method == "talk.session.create" {
-					createdOK(conn, reqID)
-					talkEvent(conn, `"type":"ready"`)
-					return
-				}
-				_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":true,"payload":{"ok":true}}`)
-			}, sessionStart(""))
+			run := startFallbackRunWith(t, broker, true, false, okNative, sessionStart(""))
 			run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
 			native := <-run.native
 			talkEvent(native, `"type":"transcript","role":"user","text":"Private words","final":true,"transcriptId":"voice:native:1"`)
