@@ -65,7 +65,7 @@ func TestTokenProviders(t *testing.T) {
 	}
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
 	const oauthEndpoint = "https://oauth2.googleapis.com/token"
-	now := time.Unix(1_800_000_000, 0)
+	requested := time.Now().Unix()
 	saCalls := 0
 	saProvider := &ServiceAccountTokenProvider{
 		Creds: ServiceAccountCredentials{
@@ -73,7 +73,6 @@ func TestTokenProviders(t *testing.T) {
 			PrivateKey:   pemStr,
 			PrivateKeyID: "kid-1",
 		},
-		Now: func() time.Time { return now },
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			saCalls++
 			if req.Method != http.MethodPost || req.URL.String() != oauthEndpoint || req.FormValue("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
@@ -83,8 +82,9 @@ func TestTokenProviders(t *testing.T) {
 			if want := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "kid-1"}; !reflect.DeepEqual(header, want) {
 				t.Errorf("assertion header = %v, want %v", header, want)
 			}
-			if want := map[string]any{"iss": "fleet-ctrl@example.invalid", "aud": oauthEndpoint, "scope": "https://www.googleapis.com/auth/compute", "iat": float64(now.Unix()), "exp": float64(now.Add(time.Hour).Unix())}; !reflect.DeepEqual(claims, want) {
-				t.Errorf("assertion claims = %v, want %v", claims, want)
+			issued, _ := claims["iat"].(float64)
+			if want := map[string]any{"iss": "fleet-ctrl@example.invalid", "aud": oauthEndpoint, "scope": "https://www.googleapis.com/auth/compute", "iat": issued, "exp": issued + 3600}; !reflect.DeepEqual(claims, want) || issued < float64(requested) || issued > float64(time.Now().Unix()) {
+				t.Errorf("assertion claims = %v, want %v issued since %d", claims, want, requested)
 			}
 			return jsonResp(200, map[string]any{"access_token": "sa-oauth-tok", "expires_in": 3600}), nil
 		}),
