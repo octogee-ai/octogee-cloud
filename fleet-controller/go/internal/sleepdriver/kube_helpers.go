@@ -57,6 +57,7 @@ type GatewayPodInfo struct {
 // before mutating control-plane sleep state.
 type GatewayWorkloadStatus struct {
 	DeploymentExists          bool
+	DeploymentTerminating     bool
 	DeploymentUID             string
 	DeploymentResourceVersion string
 	Replicas                  int
@@ -216,6 +217,7 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 		}
 		if found {
 			status.DeploymentExists = true
+			status.DeploymentTerminating = dep.Metadata.DeletionTimestamp != ""
 			status.DeploymentUID = strings.TrimSpace(dep.Metadata.UID)
 			status.DeploymentResourceVersion = strings.TrimSpace(dep.Metadata.ResourceVersion)
 			status.Replicas = deploymentSpecReplicas(dep)

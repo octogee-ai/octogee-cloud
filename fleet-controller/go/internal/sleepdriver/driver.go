@@ -15,6 +15,7 @@ import (
 var ErrSleepUnsupported = errors.New("sandbox sleep driver does not support freeze")
 
 type GatewaySleepTarget struct {
+	DeploymentUID                 string // Set only for the first Deployment-backed warm sleep.
 	GatewayID                     string
 	Namespace                     string
 	PodName                       string
@@ -294,7 +295,11 @@ func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.D
 		return 0
 	}
 	uid, _ := r.EphemeralWriter["podUid"].(string)
-	if uid != target.PodUID {
+	if target.DeploymentUID != "" {
+		if r.EphemeralWriter != nil || target.PodUID == "" || target.OwnerUID != l.GatewayOwner {
+			return 0
+		}
+	} else if uid != target.PodUID {
 		return 0
 	}
 	return time.Duration(*s.TransitionDeadlineAt-now) * time.Millisecond
@@ -303,7 +308,7 @@ func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.D
 // ResumeAfterFailedSleep compensates even if a prepare acknowledgement was
 // lost. If the pod is unreachable or paused, leave the durable transition
 // fenced for the expired-transition reaper instead of advertising readiness.
-func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, lease PreparationLease, now int64, posts map[string]string) error {
+func ResumeAfterFailedSleep(ctx context.Context, driver SandboxSleepDriver, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, lease PreparationLease, now int64, posts map[string]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -316,6 +321,15 @@ func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleC
 	}
 	recovery, cancel := context.WithTimeout(ctx, min(remaining, 30*time.Second))
 	defer cancel()
+	if target.DeploymentUID != "" {
+		d, ok := driver.(*WarmPoolGCSDriver)
+		if !ok {
+			return errors.New("deployment sleep driver unavailable")
+		}
+		if _, err := d.sleepDeployment(recovery, target); err != nil {
+			return err
+		}
+	}
 	result, err := supervisor.PostWake(recovery, target.PreviousOrigin, target, PostWakeRequest{
 		Epoch: target.SleepEpoch, GatewayID: target.GatewayID, WakeMode: target.WakeMode,
 		SleptAtMs: lease.State.ReplayFrom(), WokeAtMs: max(lease.State.ReplayFrom(), lease.ReplayThroughMs), LastSeenPostByChannel: posts,
@@ -323,7 +337,7 @@ func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleC
 	if err != nil {
 		return err
 	}
-	if !result.Ready || result.Epoch != target.SleepEpoch {
+	if !result.Ready || result.Epoch != target.SleepEpoch || (target.DeploymentUID != "" && result.PodUID != target.PodUID) {
 		return errors.New("supervisor did not confirm recovery of this sleep attempt")
 	}
 	return recovery.Err()

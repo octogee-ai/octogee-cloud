@@ -208,6 +208,10 @@ func (s *PlatformSleepReaperStore) GuardWarmDiscard(ctx context.Context, id stri
 	return s.Store.GuardWarmDiscard(ctx, id, epoch, name, uid, ref, remove)
 }
 
+func (s *PlatformSleepReaperStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
+	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, owner, release, stop)
+}
+
 func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
 	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, desired, stop)
 }
@@ -547,11 +551,16 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		LastSeenPosts:  cand.SleepState.LastSeenPosts,
 	}
 
+	if err := sleepdriver.PinSleepDeployment(ctx, r.driver, &target, &cand.Root); err != nil {
+		abortPrep(err.Error())
+		r.warn("pin sleep deployment", gwID, err)
+		return "failed"
+	}
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, "", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
-			return sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
+			return sleepdriver.ResumeAfterFailedSleep(ctx, r.driver, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
 		})
 		if err != nil {
 			r.warn("resume after failed sleep", gwID, err)

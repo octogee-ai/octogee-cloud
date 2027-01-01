@@ -810,6 +810,44 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 	return d.FreezeWithGuard(ctx, target, nil)
 }
 
+// PinSleepDeployment directs prepare, archive and compensation to one Pod.
+// A migrated S home initially runs under a Deployment instead of a claimed slot.
+func PinSleepDeployment(ctx context.Context, driver SandboxSleepDriver, target *GatewaySleepTarget, root *platformstate.GatewayRoot) error {
+	d, ok := driver.(*WarmPoolGCSDriver)
+	if !ok || root.EphemeralWriter != nil {
+		return nil
+	}
+	if root.GatewayClass != "isolated" || root.SizingTier == nil || *root.SizingTier != "s" || root.OwnerUID == nil || *root.OwnerUID == "" {
+		return errors.New("missing warm slot binding")
+	}
+	st, err := d.sleepDeployment(ctx, *target)
+	if err != nil {
+		return err
+	}
+	if st.ReadyPod == nil || st.ReadyPod.Origin == "" {
+		return errors.New("sleep deployment is not ready")
+	}
+	target.DeploymentUID = st.DeploymentUID
+	target.PodName, target.PodUID = st.ReadyPod.Name, st.ReadyPod.UID
+	target.PreviousOrigin = st.ReadyPod.Origin
+	target.OwnerUID = *root.OwnerUID
+	return nil
+}
+
+func (d *WarmPoolGCSDriver) sleepDeployment(ctx context.Context, target GatewaySleepTarget) (GatewayWorkloadStatus, error) {
+	st, err := InspectGatewayWorkload(ctx, d.client, defaultNamespace(target.Namespace), target.GatewayID, d.edgePort)
+	if err != nil {
+		return st, err
+	}
+	pod := st.ActivePod
+	if !st.DeploymentExists || st.DeploymentTerminating || st.DeploymentUID == "" || st.DeploymentResourceVersion == "" || st.Replicas != 1 || st.AmbiguousRollout ||
+		st.ActivePods != 1 || pod == nil || pod.Terminating || pod.Name == "" || pod.UID == "" || strings.HasPrefix(pod.Name, WarmSlotPodPrefix) ||
+		(target.DeploymentUID != "" && (st.DeploymentUID != target.DeploymentUID || pod.Name != target.PodName || pod.UID != target.PodUID || pod.Origin != target.PreviousOrigin)) {
+		return st, errors.New("sleep deployment or pod changed")
+	}
+	return st, nil
+}
+
 // FreezePrepared protects both ordinary admin and idle sleep against a
 // concurrent resume of the same Pod while the archive upload is in flight.
 func FreezePrepared(ctx context.Context, driver SandboxSleepDriver, store interface {
@@ -820,6 +858,15 @@ func FreezePrepared(ctx context.Context, driver SandboxSleepDriver, store interf
 		return driver.Freeze(ctx, target)
 	}
 	return warm.FreezeWithGuard(ctx, target, func(stop func(context.Context) error) error {
+		if target.DeploymentUID != "" {
+			fenced, ok := store.(interface {
+				GuardDeploymentFreeze(context.Context, string, int64, string, int64, func(context.Context) error) error
+			})
+			if !ok {
+				return errors.New("deployment sleep fence unavailable")
+			}
+			return fenced.GuardDeploymentFreeze(ctx, target.GatewayID, target.SleepEpoch, target.OwnerUID, target.Release, stop)
+		}
 		return store.GuardWarmFreeze(ctx, target.GatewayID, target.SleepEpoch, target.PodName, target.PodUID, "running", stop)
 	})
 }
@@ -887,6 +934,9 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 	}
 	slotID := slotIDFromPod(fullPod)
 	deploymentOwned := podHasControllerOwner(fullPod)
+	if deploymentOwned != (target.DeploymentUID != "") || target.DeploymentUID != "" && (guard == nil || !deploymentOwned || slotID != "" || target.PodUID != podUID || target.PodName != podInfo.Name || edgeOriginForPodIP(podInfo.PodIP, d.edgePort) != target.PreviousOrigin) {
+		return SnapshotRef{}, errors.New("deployment pod changed before archive")
+	}
 
 	putURL, err := d.urlMinter.SignURL(ctx, http.MethodPut, d.bucket, object, d.signedURLTTL)
 	if err != nil {
@@ -921,20 +971,24 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 	}
 
 	stop := func(ctx context.Context) error {
-		// If freezing an awake Deployment-backed "s" gateway on its first sleep
-		// under warm-pool-gcs, scale its Deployment to 0 first so the ReplicaSet
-		// does not spawn a replacement pod before reconcile deletes the Deployment.
-		if deploymentOwned {
-			var dep kube.K8sObject
-			depFound, depErr := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
-			if depErr != nil {
-				return fmt.Errorf("read deployment %s/%s for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), depErr)
+		// A scaled-to-zero Deployment still blocks VerifyWarmWriter. Retire
+		// exactly the inspected controller and let Kubernetes drain its children.
+		if target.DeploymentUID != "" {
+			st, err := d.sleepDeployment(ctx, target)
+			if err != nil {
+				return err
 			}
-			if depFound {
-				if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, dep.Metadata.UID, dep.Metadata.ResourceVersion, nil); err != nil && !kube.IsNotFoundError(err) {
-					return fmt.Errorf("scale deployment %s/%s to 0 for warm freeze: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-				}
+			deleted, err := d.client.DeleteWithOptions(ctx, deploymentPath(ns, target.GatewayID), nil, map[string]any{
+				"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground",
+				"preconditions": map[string]string{"uid": st.DeploymentUID, "resourceVersion": st.DeploymentResourceVersion},
+			})
+			if err != nil {
+				return fmt.Errorf("retire sleep deployment: %w", err)
 			}
+			if !deleted {
+				return errors.New("sleep deployment disappeared")
+			}
+			return nil
 		}
 
 		if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) {
@@ -952,6 +1006,27 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 		return SnapshotRef{}, err
 	}
 
+	// Keep the sleep transition fenced until the old writer has drained.
+	// Never wait for garbage collection inside the database transaction.
+	if target.DeploymentUID != "" {
+		drain, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		for {
+			st, err := InspectGatewayWorkload(drain, d.client, ns, target.GatewayID, d.edgePort)
+			if err != nil {
+				return SnapshotRef{}, err
+			}
+			if !st.DeploymentExists && st.ActivePods == 0 {
+				break
+			}
+			if st.DeploymentExists && st.DeploymentUID != target.DeploymentUID {
+				return SnapshotRef{}, errors.New("sleep deployment replaced during drain")
+			}
+			if err := sleepContext(drain, d.pollInterval); err != nil {
+				return SnapshotRef{}, err
+			}
+		}
+	}
 	if postFreeze != nil && slotID != "" {
 		if err := postFreeze(ctx, target.GatewayID, slotID, podUID); err != nil {
 			return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, err)

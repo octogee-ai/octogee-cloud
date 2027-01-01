@@ -813,3 +813,91 @@ func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
 		t.Fatalf("verified home not relinked for retry: %+v err=%v", row, err)
 	}
 }
+
+func TestPostgresFirstDeploymentSleep(t *testing.T) {
+	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict"} {
+		t.Run(change, func(t *testing.T) {
+			p := sleepAdmissionFixture(t)
+			ctx := t.Context()
+			const id = "builder-sleeptest"
+			s := p.db.SleepState
+			now, err := s.DatabaseTime(ctx)
+			p.check(err)
+			_, err = s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.1.0.3:3001", now)
+			p.check(err)
+			epoch, err := s.BeginSleepPrep(ctx, id, "owner", now, now+60000)
+			p.check(err)
+			podUID, depUID := "pod1", "dep1"
+			uploaded, drained, deleted := false, false, false
+			rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				pod := fmt.Sprintf(`{"metadata":{"name":"gateway-pod","uid":"%s","labels":{"gateway-id":"builder-sleeptest","app":"octogee-gateway"},"ownerReferences":[{"controller":true,"kind":"ReplicaSet","name":"rs","uid":"rs1"}]},"status":{"phase":"Running","podIP":"10.1.0.3","conditions":[{"type":"Ready","status":"True"}]}}`, podUID)
+				switch {
+				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
+					if deleted {
+						drained = true
+						rec.WriteString(`{"items":[]}`)
+						break
+					}
+					fmt.Fprintf(rec, `{"items":[%s]}`, pod)
+				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/gateway-pod"):
+					rec.WriteString(pod)
+				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/replicasets/rs"):
+					fmt.Fprintf(rec, `{"metadata":{"uid":"rs1","ownerReferences":[{"controller":true,"kind":"Deployment","name":"octogee-gateway-builder-sleeptest","uid":"%s"}]}}`, depUID)
+				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/deployments/octogee-gateway-builder-sleeptest"):
+					if deleted {
+						rec.WriteHeader(404)
+						break
+					}
+					fmt.Fprintf(rec, `{"metadata":{"uid":"%s","resourceVersion":"9"},"spec":{"replicas":1}}`, depUID)
+				case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
+					uploaded = true
+					switch change {
+					case "pod":
+						podUID = "replacement"
+					case "deployment":
+						depUID = "replacement"
+					case "writer":
+						p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "new", "podUid": "new-uid"}}, nil))
+					case "resume":
+						p.check(p.db.ResumePreparation(ctx, id, epoch, "resumed", func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error { return nil }))
+					}
+					rec.WriteString(`{"ok":true,"sizeBytes":640}`)
+				case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/deployments/octogee-gateway-builder-sleeptest"):
+					var opts struct {
+						Preconditions     map[string]string
+						PropagationPolicy string
+					}
+					if !uploaded || json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "dep1" || opts.Preconditions["resourceVersion"] != "9" || opts.PropagationPolicy != "Foreground" {
+						t.Fatal("unfenced delete")
+					}
+					if change == "delete conflict" {
+						rec.WriteHeader(409)
+						break
+					}
+					deleted = true
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL.Path)
+				}
+				return rec.Result(), nil
+			})
+			tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", rt, nil)
+			p.check(err)
+			priv, _ := generateTestOperatorKeys(t)
+			driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: kube.NewClient("test", tr), Bucket: "bucket", URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
+			p.check(err)
+			target := sleepdriver.GatewaySleepTarget{GatewayID: id, Namespace: "test", SleepEpoch: epoch, Release: 1}
+			root, err := p.db.Gateways.GetRoot(ctx, id)
+			p.check(err)
+			p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
+			if target.PodUID != "pod1" || target.PreviousOrigin != "http://10.1.0.3:3001" {
+				t.Fatalf("prepare target: %+v", target)
+			}
+			_, err = sleepdriver.FreezePrepared(ctx, driver, p.db, target)
+			want := change == "none"
+			if !uploaded || drained != want || deleted != want || (err == nil) != want {
+				t.Fatalf("upload=%v drain=%v delete=%v err=%v", uploaded, drained, deleted, err)
+			}
+		})
+	}
+}

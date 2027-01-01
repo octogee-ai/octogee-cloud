@@ -95,6 +95,15 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	running := root.DesiredStatus == "running" && root.RetirementClaim == nil
 	discardUnready := false
 	if !st.IsFullyStopped() {
+		// A controller may have exited before retiring the first Deployment.
+		// Recheck the owner chain under the same lock used to resume a slot.
+		if preparing && running && root.EphemeralWriter == nil && st.DeploymentExists && st.DeploymentUID != "" && st.ActivePods == 1 && readyForWake(st) && r.supervisor != nil {
+			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod, st.DeploymentUID); err != nil {
+				return err
+			}
+			res.ReapedPrep++
+			return nil
+		}
 		// A replacement slot may have appeared during inspection. Only the
 		// current pre-bound writer can receive PostWake or be retired.
 		if st.ActivePods != 1 || st.ActivePod == nil || st.ActivePod.Terminating ||
@@ -117,7 +126,7 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 			if !readyForWake(st) {
 				return nil
 			}
-			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod); err != nil {
+			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod, ""); err != nil {
 				r.warn("retaining warm preparation for recovery", id, err)
 				return nil
 			}
@@ -244,16 +253,25 @@ func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformsta
 
 // A running writer can resume a failed freeze at its current epoch.
 // ResumePreparation locks stop intent and the transition, and rolls back on any callback error.
-func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo) error {
+func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo, deploymentUID string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return r.store.ResumePreparation(ctx, row.GatewayID, row.SleepEpoch, "recovered expired warm preparation", pod.Origin, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 		if root == nil || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-			root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name ||
+			(deploymentUID == "" && (root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name)) ||
 			live == nil || live.SleepDriver != platformstate.SleepDriverWarmPoolGCS || live.TransitionDeadlineAt == nil || *live.TransitionDeadlineAt > through {
 			return errors.New("warm preparation or writer changed before resume")
 		}
 		target := sleepdriver.GatewaySleepTarget{GatewayID: row.GatewayID, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, SleepEpoch: row.SleepEpoch, WakeMode: platformstate.WakeModeSnapshot, LastSeenPosts: live.LastSeenPosts}
+		if deploymentUID != "" {
+			if err := sleepdriver.PinSleepDeployment(ctx, r.driver, &target, root); err != nil {
+				return err
+			}
+			if target.DeploymentUID != deploymentUID || target.PodUID != pod.UID || target.PreviousOrigin != pod.Origin ||
+				root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || (live.ActiveEndpointOrigin != nil && *live.ActiveEndpointOrigin != "" && *live.ActiveEndpointOrigin != pod.Origin) {
+				return errors.New("deployment changed before preparation resume")
+			}
+		}
 		resp, err := r.supervisor.PostWake(ctx, pod.Origin, target, sleepdriver.PostWakeRequest{
 			GatewayID: row.GatewayID, Epoch: row.SleepEpoch, WakeMode: target.WakeMode,
 			SleptAtMs: live.ReplayFrom(), WokeAtMs: max(through, live.ReplayFrom()), LastSeenPostByChannel: live.LastSeenPosts,

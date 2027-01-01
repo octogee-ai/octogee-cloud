@@ -730,6 +730,10 @@ func (s *PlatformSleepWakeStore) RelinkWarmHome(ctx context.Context, row platfor
 	return s.Store.SleepState.RelinkWarmHome(ctx, row, ref)
 }
 
+func (s *PlatformSleepWakeStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
+	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, owner, release, stop)
+}
+
 func (s *PlatformSleepWakeStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
 	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, desired, stop)
 }
@@ -1257,6 +1261,10 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		LastSeenPosts:  prevLastSeen,
 	}
 
+	if err := sleepdriver.PinSleepDeployment(ctx, o.driver, &target, &pre.Root); err != nil {
+		abortPrep(err.Error())
+		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: err.Error()}
+	}
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		live, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
@@ -1266,7 +1274,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 		err = o.store.ResumePreparation(ctx, gatewayID, epoch, reason, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
 			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: state, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
-			return sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
+			return sleepdriver.ResumeAfterFailedSleep(ctx, o.driver, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
 		})
 		if err != nil {
 			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))

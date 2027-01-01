@@ -315,6 +315,24 @@ func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int
 	})
 }
 
+// GuardDeploymentFreeze covers the first sleep after migration from Shared.
+// The controller must separately verify the Deployment and Pod UIDs in stop.
+// Never use this path for a claimed slot, even if its binding is incomplete.
+func (s *Store) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
+		if root.GatewayClass != "isolated" || root.SizingTier == nil || *root.SizingTier != "s" ||
+			root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			root.EphemeralWriter != nil || owner == "" || root.OwnerUID == nil || *root.OwnerUID != owner ||
+			root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || int64(root.DesiredRelease) != release ||
+			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now || stop == nil {
+			return errors.New("deployment preparation or ownership changed")
+		}
+		return stop(ctx)
+	})
+}
+
 func (s *Store) withPreparationFence(ctx context.Context, gatewayID string, epoch int64, expectedState string, apply func(*Store, *GatewayRoot, *GatewaySleepState, int64) error) error {
 	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
 		// A webhook insert takes KEY SHARE on the gateway. Only serialize
