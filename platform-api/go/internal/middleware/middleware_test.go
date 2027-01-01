@@ -902,7 +902,14 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	check(connector, gceTenantTok, 403, homeHeader, homeToken)
 	check(runtime, gceTenantTok, 403, homeHeader, homeToken)
 	check(runtime, gceTenantTok, 403, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok, homeHeader, homeToken)
-	check(connector, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	const agentIdentity = "/internal/openclaw/activity/agent-identity"
+	otherSidecar := gceClaims(k8sauth.SidecarBrokerTokenAudience)
+	otherSidecarVM := otherSidecar["google"].(map[string]any)["compute_engine"].(map[string]any)
+	otherSidecarVM["instance_id"], otherSidecarVM["instance_name"] = "1234567890123456790", "vm-1234567890123456790"
+	check(connector, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(agentIdentity, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(agentIdentity, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)
+	check(agentIdentity, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, sign(otherSidecar))
 	check(runtime, gceTenantTok, 200, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
 	if k8sCalls != 0 {
 		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)

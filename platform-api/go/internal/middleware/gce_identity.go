@@ -508,11 +508,12 @@ func NewRejectGoogleIssuerReviewer(k8sReviewer Reviewer, rejectionReason string)
 	}
 }
 
-// Use the same issuer policy on every gateway audience unless GCE metadata
-// tokens are explicitly disabled for SidecarBroker materialization routes.
+// Use the same issuer policy on every gateway audience except where GCE metadata
+// tokens are explicitly disabled for SidecarBroker routes that have a dedicated
+// VM-only proof header (computer-home and user-identity/verify).
 // Each verifier and its cache belong to one audience, even when the VM identity is the same.
 type GatewayIdentityReviewers struct {
-	Tenant, Gateway, Sidecar, VMHome, VMUserIdentity Reviewer
+	Tenant, Gateway, Sidecar, SidecarCompat, VMHome, VMUserIdentity Reviewer
 }
 
 func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
@@ -540,11 +541,17 @@ func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm
 		opts.Audience = audience
 		return NewGCEIdentityReviewer(opts)
 	}
+	sidecarCompat := forAudience(k8sauth.SidecarBrokerTokenAudience, false)
+	sidecar := sidecarCompat
+	if rejectGCESidecar {
+		sidecar = forAudience(k8sauth.SidecarBrokerTokenAudience, true)
+	}
 	return GatewayIdentityReviewers{
 		VMHome:         vmOnly(vmHomeAudience),
 		VMUserIdentity: vmOnly(vmUserIdentityAudience),
 		Tenant:         forAudience(k8sauth.TenantBindingAudience, false),
 		Gateway:        forAudience(k8sauth.GatewayCredentialTokenAudience, false),
-		Sidecar:        forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar),
+		Sidecar:        sidecar,
+		SidecarCompat:  sidecarCompat,
 	}
 }

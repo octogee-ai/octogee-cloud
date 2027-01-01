@@ -1124,16 +1124,23 @@ type GatewayCredentialAuthOptions struct {
 }
 
 // NewBrokerRouteAuth verifies the second credential after tenant binding.
-// Legacy home callers still pass through the configured sidecar policy.
-// A VM home proof is accepted only for the host's checkpoint operations.
+// Routes with a dedicated VM-only proof (computer-home and user-identity/verify)
+// use reviewers.Sidecar, which rejects GCE metadata JWTs when
+// OCTOGEE_REJECT_GCE_SIDECAR_BROKER is enabled. Other SidecarBrokerRoutes have
+// no VM-only proof yet and use reviewers.SidecarCompat so Builder VMs keep working.
 func NewBrokerRouteAuth(reviewers GatewayIdentityReviewers, opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
 	protect := func(reviewer Reviewer, header, audience string) http.Handler {
 		o := opts
 		o.Reviewer, o.TokenHeader, o.Audience = reviewer, header, audience
 		return NewGatewayCredentialAuthMiddleware(o, next)
 	}
+	sidecarCompatReviewer := reviewers.SidecarCompat
+	if sidecarCompatReviewer == nil {
+		sidecarCompatReviewer = reviewers.Sidecar
+	}
 	gateway := protect(reviewers.Gateway, k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience)
 	sidecar := protect(reviewers.Sidecar, k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience)
+	sidecarCompat := protect(sidecarCompatReviewer, k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience)
 	home := protect(reviewers.VMHome, vmHomeHeader, vmHomeAudience)
 	userIdentity := protect(reviewers.VMUserIdentity, vmUserIdentityHeader, vmUserIdentityAudience)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1161,8 +1168,12 @@ func NewBrokerRouteAuth(reviewers GatewayIdentityReviewers, opts GatewayCredenti
 			gateway.ServeHTTP(w, r)
 			return
 		}
-		if _, ok := SidecarBrokerRoutes[path]; ok || isHome {
+		if isHome || path == UserIdentityBrokerPath {
 			sidecar.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := SidecarBrokerRoutes[path]; ok {
+			sidecarCompat.ServeHTTP(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
