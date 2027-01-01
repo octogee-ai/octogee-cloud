@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -415,7 +416,7 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 			"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"], "User": c.Config["User"]},
 		}
 		if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
-			bodyMap["HostConfig"] = hc
+			bodyMap["HostConfig"] = maps.Clone(hc)
 		}
 		return &DockerResponse{
 			Status: 200,
