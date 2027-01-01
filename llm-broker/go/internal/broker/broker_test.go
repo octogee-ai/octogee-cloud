@@ -169,6 +169,10 @@ func TestHealthzAndCatalog(t *testing.T) {
 		t.Fatalf("unexpected healthz providers: %+v", provs)
 	}
 
+	if rec = brokerCall(h, "/v1/catalog", "bad-tok", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on invalid catalog token, got %d", rec.Code)
+	}
+
 	rec = brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 catalog, got %d (%s)", rec.Code, rec.Body.String())
