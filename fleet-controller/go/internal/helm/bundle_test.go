@@ -47,9 +47,33 @@ func TestVMRuntimeBundleFromGatewayChart(t *testing.T) {
 		if len(containers) != 2 && desktop == "x11" || len(containers) != 3 && desktop == "omarchy" {
 			t.Fatal("incorrect runtime container count")
 		}
+		const identity = "vm-user-identity-token"
+		found := false
+		for _, v := range bundle["volumes"].([]any) {
+			vol := v.(map[string]any)
+			if vol["name"] == identity {
+				found = vol["kind"] == "identityToken" && vol["audience"] == "octogee-api-vm-user-identity"
+			}
+		}
+		if !found {
+			t.Fatal("VM user identity projection missing")
+		}
 		for _, c := range containers {
 			item := c.(map[string]any)
 			env := item["env"].(map[string]any)
+			mounted := false
+			for _, v := range item["mounts"].([]any) {
+				m := v.(map[string]any)
+				if m["volume"] == identity {
+					mounted = true
+					if m["readOnly"] != true || env["OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH"] != fmt.Sprint(m["mountPath"])+"/token" {
+						t.Fatal("incorrect VM identity mount")
+					}
+				}
+			}
+			if mounted != (item["name"] == "gateway-edge") {
+				t.Fatal("only the VM edge should receive the user verification proof")
+			}
 			if env["OCTOGEE_HOME_STORAGE_ID"] != "123" {
 				t.Fatal("home storage missing")
 			}

@@ -812,6 +812,10 @@ spec:
               value: "/var/run/secrets/octogee-api/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
               value: "/var/run/secrets/octogee-gateway-credentials/token"
+            {{- if $vmRuntime }}
+            - name: OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH
+              value: "/var/run/secrets/octogee-vm-user-identity/token"
+            {{- end }}
             - name: OCTOGEE_SIDECAR_BROKER_TOKEN_PATH
               value: "/var/run/secrets/octogee-sidecar-broker/token"
             # NOTE: GCP_PROJECT_ID + GITEA_ORG are NOT set here — the
@@ -913,6 +917,11 @@ spec:
             - name: gateway-credential-sa-token
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
+            {{- if $vmRuntime }}
+            - name: vm-user-identity-token
+              mountPath: /var/run/secrets/octogee-vm-user-identity
+              readOnly: true
+            {{- end }}
             - name: sidecar-broker-sa-token
               mountPath: /var/run/secrets/octogee-sidecar-broker
               readOnly: true
@@ -1013,6 +1022,15 @@ spec:
                   path: token
                   audience: octogee-api-gateway-credentials
                   expirationSeconds: 3600
+        {{- if $vmRuntime }}
+        - name: vm-user-identity-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-api-vm-user-identity
+                  expirationSeconds: 3600
+        {{- end }}
         - name: sidecar-broker-sa-token
           projected:
             sources:

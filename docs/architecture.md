@@ -200,6 +200,14 @@ VM. The API still checks the owner and checkpoint state. Deploy the API before
 the updated VM agent. An older agent uses the sidecar audience and cannot
 restore or checkpoint when `OCTOGEE_REJECT_GCE_SIDECAR_BROKER` is enabled.
 
+For user verification the VM edge presents its tenant identity and a second
+instance identity with audience `octogee-api-vm-user-identity` to
+`POST /internal/user-identity/verify`. Only the VM edge mounts this projection.
+The API checks both identities against the same instance and gateway, then
+verifies the user. Native administrative scopes still determine computer
+access. Kubernetes edges keep using their projected sidecar token. Deploy
+the API before updating the VM bundle and edge together.
+
 The names under "Runs as" are what `kubectl` shows. Two of them,
 `glm-controller` and `octogee-api`, are from before the directories were
 renamed, and the images, service accounts and chart values keys of those two

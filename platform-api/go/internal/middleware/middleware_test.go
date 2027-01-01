@@ -257,7 +257,7 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 			capturedHeader = r.Header.Get(VerifiedTenantHeader)
 			capturedSig = r.Header.Get(VerifiedTenantSigHeader)
 			capturedPath = r.URL.Path
-			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == "" && r.Header.Get("x-octogee-vm-home-token") == ""
+			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == "" && r.Header.Get("x-octogee-vm-home-token") == "" && r.Header.Get("x-octogee-vm-user-identity-token") == ""
 			return &http.Response{
 				StatusCode: http.StatusCreated,
 				Header: http.Header{
@@ -281,6 +281,7 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	req.Header.Set("x-octogee-verified-tenant-spoof", "bad")
 	req.Header.Set(k8sauth.K8sSATokenHeader, "secret-jwt")
 	req.Header.Set("x-octogee-vm-home-token", "fixture")
+	req.Header.Set("x-octogee-vm-user-identity-token", "fixture")
 	ctx := WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Access-Control-Allow-Origin", "https://client.example")
@@ -1004,6 +1005,22 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	const connector = "/internal/connectors/access-token"
 	const runtime = "/internal/fleet/vm-runtime"
 	const restore = homePath + "download-url"
+	const identityHeader = "x-octogee-vm-user-identity-token"
+	const identityAudience = "octogee-api-vm-user-identity"
+	proof := strings.Join(sign(gceClaims(identityAudience)), ".")
+	other["aud"] = identityAudience
+	check(UserIdentityBrokerPath, gceTenantTok, 200, identityHeader, proof)
+	check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, strings.Join(sign(other), "."))
+	for _, bad := range []string{homeToken, gceGatewayTok, gceSidecarTok} {
+		check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, bad)
+	}
+	for _, header := range []string{homeHeader, identityHeader, k8sauth.SidecarBrokerTokenHeader, k8sauth.GatewayCredentialTokenHeader} {
+		check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, proof, header, proof)
+	}
+	check(UserIdentityBrokerPath, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	for _, route := range []string{connector, runtime, restore} {
+		check(route, gceTenantTok, 403, identityHeader, proof)
+	}
 	for _, op := range []string{"download-url", "checkpoint-url", "commit", "prune"} {
 		check(homePath+op, gceTenantTok, 200, homeHeader, homeToken)
 	}
@@ -1024,6 +1041,8 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)
 	}
 	check(connector, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+	check(UserIdentityBrokerPath, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+	check(UserIdentityBrokerPath, k8sTenantTok, 403, identityHeader, proof)
 
 	// During an API-first rollout, old agents still use the sidecar audience.
 	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "false")

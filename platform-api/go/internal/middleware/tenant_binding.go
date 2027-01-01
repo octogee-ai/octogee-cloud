@@ -84,8 +84,10 @@ var GatewayCredentialRoutes = map[string]struct{}{
 }
 
 const (
-	vmHomeHeader   = "x-octogee-vm-home-token"
-	vmHomeAudience = "octogee-api-vm-home"
+	vmHomeHeader           = "x-octogee-vm-home-token"
+	vmHomeAudience         = "octogee-api-vm-home"
+	vmUserIdentityHeader   = "x-octogee-vm-user-identity-token"
+	vmUserIdentityAudience = "octogee-api-vm-user-identity"
 )
 
 var computerHomeRoutes = map[string]struct{}{
@@ -1129,17 +1131,26 @@ func NewBrokerRouteAuth(reviewers GatewayIdentityReviewers, opts GatewayCredenti
 	gateway := protect(reviewers.Gateway, k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience)
 	sidecar := protect(reviewers.Sidecar, k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience)
 	home := protect(reviewers.VMHome, vmHomeHeader, vmHomeAudience)
+	userIdentity := protect(reviewers.VMUserIdentity, vmUserIdentityHeader, vmUserIdentityAudience)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := NormalizeTenantPolicyPath(r.URL.Path)
 		_, isHome := computerHomeRoutes[path]
-		if values := r.Header.Values(vmHomeHeader); len(values) > 0 {
-			if !isHome || r.Method != http.MethodPost || len(values) != 1 ||
+		homeProof, userProof := r.Header.Values(vmHomeHeader), r.Header.Values(vmUserIdentityHeader)
+		if len(homeProof)+len(userProof) > 0 {
+			if r.Method != http.MethodPost || len(homeProof)+len(userProof) != 1 ||
 				len(r.Header.Values(k8sauth.SidecarBrokerTokenHeader)) != 0 ||
 				len(r.Header.Values(k8sauth.GatewayCredentialTokenHeader)) != 0 {
 				server.WriteError(w, http.StatusForbidden, "forbidden")
 				return
 			}
-			home.ServeHTTP(w, r)
+			switch {
+			case isHome && len(homeProof) == 1:
+				home.ServeHTTP(w, r)
+			case path == UserIdentityBrokerPath && len(userProof) == 1:
+				userIdentity.ServeHTTP(w, r)
+			default:
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+			}
 			return
 		}
 		if _, ok := GatewayCredentialRoutes[path]; ok {

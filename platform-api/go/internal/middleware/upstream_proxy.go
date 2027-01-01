@@ -293,7 +293,7 @@ func NewInternalUpstreamProxyMiddleware(opts InternalUpstreamProxyOptions, next 
 			if _, hop := hopByHopHeaders[lk]; hop {
 				continue
 			}
-			if lk == "host" || lk == k8sauth.K8sSATokenHeader || lk == vmHomeHeader || strings.HasPrefix(lk, VerifiedTenantHeader) {
+			if lk == "host" || lk == k8sauth.K8sSATokenHeader || lk == vmHomeHeader || lk == vmUserIdentityHeader || strings.HasPrefix(lk, VerifiedTenantHeader) {
 				continue
 			}
 			outReq.Header[k] = slices.Clone(vals)
