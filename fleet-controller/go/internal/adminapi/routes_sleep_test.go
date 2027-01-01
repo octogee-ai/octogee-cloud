@@ -1506,9 +1506,10 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 			return 0, lost(platformstate.SleepStateAwake)
 		}, http.StatusOK, "already_awake", 33},
 	} {
-		// The gateway may have had an origin before it slept, and the supervisor is optional until the wake begins.
-		for _, wokeBefore := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, woke before %t", tc.name, wokeBefore), func(t *testing.T) {
+		// A gateway that woke before still has the origin of that wake, which may be the same one. The supervisor
+		// is optional until the wake begins.
+		for _, earlier := range []string{"", origin, "http://10.4.2.11:3001"} {
+			t.Run(fmt.Sprintf("%s, earlier origin %q", tc.name, earlier), func(t *testing.T) {
 				inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
 				store := &fakeSleepWakeStore{
 					precondition: &WakePreconditionState{
@@ -1518,9 +1519,8 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 						GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10,
 					},
 				}
-				if wokeBefore {
-					active := origin
-					store.sleepState.ActiveEndpointOrigin = &active
+				if earlier != "" {
+					store.sleepState.ActiveEndpointOrigin = &earlier
 				}
 				store.beginWakeFn = func(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
 					close(inBegin)
@@ -1531,10 +1531,10 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 					return tc.begin(store)
 				}
 				deps := SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}}
-				if tc.cancelInitiator || wokeBefore {
+				if tc.cancelInitiator || earlier != "" {
 					deps.Supervisor = &fakeSupervisorClient{}
 				}
-				if tc.cancelInitiator && !wokeBefore {
+				if tc.cancelInitiator && earlier == "" {
 					deps.Now = func() time.Time { return time.UnixMilli(1_798_220_000_000) }
 				}
 				orch := NewSleepWakeOrchestrator(deps)
