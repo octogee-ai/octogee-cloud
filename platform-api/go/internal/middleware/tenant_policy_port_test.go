@@ -251,6 +251,8 @@ func TestTenantEnforcementBindsGatewayCallersToTheirOwnGateway(t *testing.T) {
 		{"final reply for a foreign gateway", &walterTenant, "", "/internal/openclaw/notifications/final-reply", `{"gatewayId":"other"}`, 403},
 		{"voice archive custody", &walterTenant, "", "/internal/voice/archive", `{"voiceGrant":"` + strings.Repeat("g", 43) + `","sessionId":"native","truncated":false}`, 200},
 		{"voice archive naming a foreign gateway", &walterTenant, "", "/internal/voice/archive", `{"gatewayId":"other","sessionId":"native"}`, 403},
+		{"workspace access for own gateway", &walterTenant, "", "/internal/fleet/workspace-access", `{}`, 200},
+		{"workspace access for a foreign gateway", &walterTenant, "", "/internal/fleet/workspace-access", `{"gatewayId":"other"}`, 403},
 		{"stale slug eviction", &walterTenant, "", "/internal/fleet/uid-for-slug", `{"gatewayId":"walter","slug":"departed"}`, 200},
 		{"slug lookup for a foreign gateway", &walterTenant, "", "/internal/fleet/uid-for-slug", `{"gatewayId":"other","slug":"alice"}`, 403},
 		{"computer agent context", &walterTenant, "", "/internal/computer/agent-context", `{"agentId":"octogee-alice-coach"}`, 200},
@@ -312,6 +314,8 @@ func TestTenantEnforcementAdmitsOnlyUsersAssignedToTheBoundGateway(t *testing.T)
 		{"provisioned report for an assigned user", &walterTenant, "", "/internal/fleet/provisioned", `{"first":true,"gatewayId":"walter","uid":"alice"}`, 200},
 		{"provisioned report for a foreign user", &walterTenant, "", "/internal/fleet/provisioned", `{"first":true,"gatewayId":"walter","uid":"victim"}`, 403},
 		{"provisioned report for a foreign gateway", &walterTenant, "", "/internal/fleet/provisioned", `{"first":true,"gatewayId":"other","uid":"alice"}`, 403},
+		{"provisioning status of an assigned user", &walterTenant, "", "/internal/fleet/set-provisioning-status", `{"uid":"alice"}`, 200},
+		{"provisioning status of a foreign user", &walterTenant, "", "/internal/fleet/set-provisioning-status", `{"uid":"victim"}`, 403},
 		{"notification recipients on the gateway", &walterTenant, "", "/api/product-ingest", `{"gatewayId":"walter","targetUserIds":["alice"]}`, 200},
 		{"a foreign notification recipient", &walterTenant, "", "/api/product-ingest", `{"gatewayId":"walter","targetUserIds":["alice","victim"]}`, 403},
 		{"a user-targeted route naming no user", &walterTenant, "", "/api/product-ingest", `{"gatewayId":"walter"}`, 403},
@@ -730,7 +734,9 @@ func TestTenantBindingMapsAComputeInstanceToTheGatewayThatRecordedIt(t *testing.
 		{name: "retired gateway with a cleared checkpoint request", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": nil, "lastCheckpoint": nil}, result: "unknown_tenant"},
 		{name: "retired gateway with a checkpoint requested", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "lastCheckpoint": nil}, final: true, result: "ok"},
 		{name: "retired gateway with an older checkpoint completed", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "lastCheckpoint": map[string]any{"completedAt": float64(900)}}, final: true, result: "ok"},
+		{name: "retired gateway with only an older checkpoint completed and acknowledged", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "checkpointAcknowledgedAt": float64(1000), "lastCheckpoint": map[string]any{"completedAt": float64(900)}}, final: true, result: "ok"},
 		{name: "retired gateway with the checkpoint completed but not acknowledged", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "lastCheckpoint": map[string]any{"completedAt": float64(1000)}}, final: true, result: "ok"},
+		{name: "retired gateway with an acknowledgement older than the checkpoint", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "checkpointAcknowledgedAt": float64(900), "lastCheckpoint": map[string]any{"completedAt": float64(1000)}}, final: true, result: "ok"},
 		{name: "retired gateway with the checkpoint completed and acknowledged", recorded: true, root: retired, vmHome: map[string]any{"checkpointRequestedAt": float64(1000), "checkpointAcknowledgedAt": float64(1000), "lastCheckpoint": map[string]any{"completedAt": float64(1000)}}, result: "unknown_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
