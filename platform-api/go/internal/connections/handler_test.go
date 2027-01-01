@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +78,11 @@ func TestPostgresConnections(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	deps := Deps{Store: db, Client: client, Encryptor: enc, Getenv: func(k string) string { return env[k] }, Now: func() time.Time { return now }, VerifyToken: func(_ context.Context, token string) (middleware.AuthUser, error) {
+	var events []map[string]any
+	deps := Deps{ProductEvents: func(_ context.Context, event string, payload map[string]any) error {
+		events = append(events, map[string]any{event: payload})
+		return nil
+	}, Store: db, Client: client, Encryptor: enc, Getenv: func(k string) string { return env[k] }, Now: func() time.Time { return now }, VerifyToken: func(_ context.Context, token string) (middleware.AuthUser, error) {
 		return middleware.AuthUser{UID: token}, nil
 	}, identity: func(_ context.Context, in identityRequest) (providerIdentity, error) {
 		return providerIdentity{Label: "account"}, nil
@@ -141,7 +146,11 @@ func TestPostgresConnections(t *testing.T) {
 	}
 	call("fixture", "google/verify", "{}", 200)
 	call("fixture", "google/picked-files", `{"remove":["id"]}`, 200)
+	events = nil
 	call("fixture", "disconnect", `{"connector":"google"}`, 200)
+	if want := []map[string]any{{"connector.disconnected": map[string]any{"uid": "fixture", "connectorId": "google"}}}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("events after disconnecting %v, want %v", events, want)
+	}
 	call("fixture", "google/verify", "{}", 422)
 	call("fixture", "docker/fields", `{"fields":{"username":"name"}}`, 400)
 	call("fixture", "docker/fields", `{"fields":{"username":"name","token":"fixture-only"}}`, 200)

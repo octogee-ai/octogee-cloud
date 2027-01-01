@@ -156,6 +156,13 @@ func TestValidateKeyParity(t *testing.T) {
 		{"invalid baseUrl query", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1?foo=1"}, "", true},
 		{"invalid baseUrl fragment", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1#frag"}, "", true},
 		{"invalid baseUrl userinfo", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://user:pass@api.example.com/v1"}, "", true},
+		{"compat https baseUrl", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1"}, "gsk_x", false},
+		{"compat plain http baseUrl", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "http://api.example.com/v1"}, "", true},
+		{"anthropic with a baseUrl", "anthropic", map[string]any{"apiKey": validAnt, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"openai with a baseUrl", "openai", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"openrouter with a baseUrl", "openrouter", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"grok with a baseUrl", "grok", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"minimax with a baseUrl", "minimax", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
 	}
 
 	for _, tc := range cases {
