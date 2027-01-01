@@ -841,48 +841,6 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 		waitUntil(t, 2*time.Second, func() bool { return h.logs.contains("wall-clock jump") })
 		close(releaseMain)
 		<-done
-
-		hQ := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		var audMu sync.Mutex
-		var audiences []string
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		hQ.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
-			audMu.Lock()
-			audiences = append(audiences, aud)
-			n := len(audiences)
-			audMu.Unlock()
-			if n == 1 {
-				close(firstStarted)
-				<-releaseFirst
-			}
-			return "token-" + aud, nil
-		}
-		bundleA := bundleFixture()
-		bundleB := bundleFixture()
-		bundleB.Version = "v2"
-		bundleB.Volumes = append(bundleB.Volumes[:len(bundleB.Volumes)-2],
-			GatewayVmRuntimeVolume{Name: "gateway-broker-sa-token", Kind: "identityToken", Audience: "new-audience"},
-		)
-		refresher := CreateTokenRefresher(hQ.d)
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = refresher.Refresh(context.Background(), bundleA)
-		}()
-		<-firstStarted
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = refresher.Refresh(context.Background(), bundleB)
-		}()
-		time.Sleep(10 * time.Millisecond)
-		close(releaseFirst)
-		wg.Wait()
-		if got := hQ.afs.files["/srv/octogee/tokens/gateway-broker-sa-token/token"].content; got != "token-new-audience" {
-			t.Fatalf("token file = %q, audiences=%v", got, audiences)
-		}
 	})
 }
 
@@ -1030,6 +988,22 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 		}
 		if len(pulls) != 3 {
 			t.Fatalf("expected 3 pulls, got %d", len(pulls))
+		}
+		for path, auth := range pulls {
+			raw, err := base64.URLEncoding.DecodeString(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			switch {
+			case strings.Contains(path, "registry.example"):
+				want = `{"username":"robot","password":"s3cret","serveraddress":"registry.example:5000"}`
+			case strings.Contains(path, "pkg.dev"):
+				want = `{"username":"oauth2accesstoken","password":"access-1","serveraddress":"us-central1-docker.pkg.dev"}`
+			}
+			if string(raw) != want {
+				t.Errorf("pull %s signed in with %q, want %q", path, raw, want)
+			}
 		}
 
 		h404 := newAgentHarness(func() (int, any) { return runtimeReplyBody(credBundle, nil) }, newAtomicClock(1_000), nil, nil, nil, "registry.example:5000 secret-ref "+secretPath+"\n")
@@ -1985,29 +1959,24 @@ func TestWriteTokensAndEnsureSudoPrivilegeMode(t *testing.T) {
 	if err := WriteTokens(t.Context(), h.d, b); err != nil {
 		t.Fatalf("WriteTokens failed: %v", err)
 	}
-	lastChown := func(p string) (int, int, bool) {
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 
 	// k8s-api-token is mounted only by gateway-edge.
 	k8sDir := h.d.StateRoot + "/tokens/k8s-api-token"
 	k8sFile := k8sDir + "/token"
-	if uid, gid, ok := lastChown(k8sFile); !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[k8sFile] != 0o600 {
-		t.Fatalf("k8s-api-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[k8sFile], DesktopUID, DesktopGID)
+	wantOwner(t, h.afs, "1000:1000", k8sFile)
+	if mode := h.afs.chmods[k8sFile]; mode != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0o600", k8sFile, mode)
 	}
-	if uid, gid, ok := lastChown(k8sDir); !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[k8sDir] != 0o700 {
-		t.Fatalf("k8s-api-token dir owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0700", uid, gid, ok, h.afs.chmods[k8sDir], DesktopUID, DesktopGID)
+	wantOwner(t, h.afs, "1000:1000", k8sDir)
+	if mode := h.afs.chmods[k8sDir]; mode != 0o700 {
+		t.Fatalf("%s mode = %04o, want 0o700", k8sDir, mode)
 	}
 	// gateway-broker-sa-token is mounted only by gateway.
 	gwDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
 	gwFile := gwDir + "/token"
-	if uid, gid, ok := lastChown(gwFile); !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[gwFile] != 0o600 {
-		t.Fatalf("gateway-broker-sa-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[gwFile], DesktopUID, DesktopGID)
+	wantOwner(t, h.afs, "1000:1000", gwFile)
+	if mode := h.afs.chmods[gwFile]; mode != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0o600", gwFile, mode)
 	}
 
 	// EnsureSudoPrivilegeMode defaults to disabled (step-up required) and writes builder-identity.json.
@@ -2018,9 +1987,9 @@ func TestWriteTokensAndEnsureSudoPrivilegeMode(t *testing.T) {
 		t.Fatalf("sudo-mode default = (%v, %+v), want false", exists, got)
 	}
 	identFile, identExists := h.afs.files[h.d.BuilderIdentityFile]
-	uid, gid, hasIdentChown := lastChown(h.d.BuilderIdentityFile)
-	if !identExists || !hasIdentChown || uid != 0 || gid != 0 || h.afs.chmods[h.d.BuilderIdentityFile] != 0o644 {
-		t.Fatalf("builder-identity.json metadata unexpected: exists=%v chown=(%d:%d %v) mode=%o", identExists, uid, gid, hasIdentChown, h.afs.chmods[h.d.BuilderIdentityFile])
+	wantOwner(t, h.afs, "0:0", h.d.BuilderIdentityFile)
+	if !identExists || h.afs.chmods[h.d.BuilderIdentityFile] != 0o644 {
+		t.Fatalf("builder-identity.json metadata unexpected: exists=%v mode=%o", identExists, h.afs.chmods[h.d.BuilderIdentityFile])
 	}
 	var identDoc map[string]string
 	if err := json.Unmarshal([]byte(identFile.content), &identDoc); err != nil {
@@ -2036,9 +2005,9 @@ func TestWriteTokensAndEnsureSudoPrivilegeMode(t *testing.T) {
 		t.Fatalf("EnsureSudoPrivilegeMode(true): %v", err)
 	}
 	gotTrue, exists := h.afs.files[h.d.SudoModeFile]
-	modeUID, modeGID, hasModeChown := lastChown(h.d.SudoModeFile)
-	if !exists || gotTrue.content != "true\n" || !hasModeChown || modeUID != 0 || modeGID != 0 || h.afs.chmods[h.d.SudoModeFile] != 0o644 {
-		t.Fatalf("sudo-mode opt-in = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, modeUID, modeGID, h.afs.chmods[h.d.SudoModeFile], gotTrue.content)
+	wantOwner(t, h.afs, "0:0", h.d.SudoModeFile)
+	if !exists || gotTrue.content != "true\n" || h.afs.chmods[h.d.SudoModeFile] != 0o644 {
+		t.Fatalf("sudo-mode opt-in = (exists=%v mode=%o content=%q)", exists, h.afs.chmods[h.d.SudoModeFile], gotTrue.content)
 	}
 
 	// Toggling back to false flips mode back to false.
@@ -2317,21 +2286,6 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 		var mu sync.Mutex
 		var events []string
 		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
 			mu.Lock()
 			switch {
 			case method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?"):
@@ -2392,14 +2346,6 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 }
 
 func TestEnsureVolumesMigratesEmptyDir(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 
 	t.Run("migrates populated legacy 1000:1000 emptyDir to 999:999 without following symlinks", func(t *testing.T) {
 		h := newAgentHarness(nil, nil, nil, nil, nil, "")
@@ -2442,17 +2388,12 @@ func TestEnsureVolumesMigratesEmptyDir(t *testing.T) {
 		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
 			t.Fatalf("EnsureVolumes: %v", err)
 		}
-		for _, target := range []string{rootDir, subDir, privFile} {
-			uid, gid, ok := lastChownOf(h.afs, target)
-			if !ok || uid != DesktopUID || gid != DesktopGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, DesktopUID, DesktopGID)
-			}
-		}
+		wantOwner(t, h.afs, "1000:1000", rootDir, subDir, privFile)
 		if got := h.afs.chmods[rootDir]; got != 0o700 {
 			t.Fatalf("rootDir mode = %v, want 0700", got)
 		}
 		for _, untouched := range []string{linkPath, outsideFile} {
-			if _, _, ok := lastChownOf(h.afs, untouched); ok {
+			if lastOwner(h.afs, untouched) != "" {
 				t.Fatalf("expected symlink/outside path %s not to be chowned", untouched)
 			}
 		}
@@ -2493,50 +2434,7 @@ func TestEnsureVolumesMigratesEmptyDir(t *testing.T) {
 	})
 }
 
-func inspectWithUser(docker *fakeDocker) func(context.Context, string, string, any, map[string]string) (*DockerResponse, bool, error) {
-	return func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			parts := strings.Split(strings.TrimSuffix(reqPath, "/json"), "/")
-			if len(parts) == 3 {
-				name := parts[2]
-				docker.mu.Lock()
-				c, ok := docker.containers[name]
-				docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				cfg := map[string]any{
-					"Image":  c.Config["Image"],
-					"Labels": c.Config["Labels"],
-					"User":   c.Config["User"],
-				}
-				body := map[string]any{
-					"Id":     name,
-					"Image":  "sha256:" + repeatChar("b", 64),
-					"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-					"Config": cfg,
-				}
-				if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
-					body["HostConfig"] = hc
-				}
-				return &DockerResponse{Status: 200, Body: body}, true, nil
-			}
-		}
-		return nil, false, nil
-	}
-}
-
 func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		afs.mu.Lock()
-		defer afs.mu.Unlock()
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 	for _, tc := range []struct {
 		name        string
 		failStage   string
@@ -2572,7 +2470,6 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			failActive := true
 			var mu sync.Mutex
 			var events []string
-			baseInspect := inspectWithUser(h.docker)
 			h.docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
 				if failActive && tc.failStage == "pull" && method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create") {
 					return nil, true, errors.New("simulated pull failure")
@@ -2587,7 +2484,7 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 					events = append(events, "start:"+strings.TrimSuffix(strings.TrimPrefix(reqPath, "/containers/"), "/start"))
 					mu.Unlock()
 				}
-				return baseInspect(ctx, method, reqPath, body, headers)
+				return nil, false, nil
 			}
 			h.d.Fs = &hookedAgentFs{
 				AgentFs: h.afs,
@@ -2645,12 +2542,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			edgeTokDir := h.d.StateRoot + "/tokens/k8s-api-token"
 			edgeTokFile := edgeTokDir + "/token"
 			edgeCAFile := edgeTokDir + "/ca.crt"
-			for p, wantGID := range map[string]int{gwTokDir: 999, gwTokFile: 999, edgeTokDir: 998, edgeTokFile: 998, edgeCAFile: 998} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != 999 || gid != wantGID {
-					t.Fatalf("during %s failure, %s owner = (%d:%d ok=%v), want 999:%d", tc.failStage, p, uid, gid, ok, wantGID)
-				}
-			}
+			wantOwner(t, h.afs, "999:999", gwTokDir, gwTokFile)
+			wantOwner(t, h.afs, "999:998", edgeTokDir, edgeTokFile, edgeCAFile)
 			mu.Lock()
 			if len(events) != 0 {
 				t.Fatalf("expected zero container stops or token step-ups during %s failure, got %v", tc.failStage, events)
@@ -2668,18 +2561,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			if gotID, gotWrites := idTokenFetches.Load(), tokenFileWrites.Load(); gotID != idFetchesBeforeTick2 || gotWrites != tokenWritesBeforeTick2 {
 				t.Fatalf("tick 2 unexpectedly re-fetched/rewrote tokens (identity fetches %d->%d, token file writes %d->%d); want zero so reconcileTokenOwnership alone steps up ownership", idFetchesBeforeTick2, gotID, tokenWritesBeforeTick2, gotWrites)
 			}
-			for _, p := range []string{gwTokDir, gwTokFile} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != DesktopUID || gid != DesktopGID {
-					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-				}
-			}
-			for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != DesktopUID || gid != DesktopGID {
-					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-				}
-			}
+			wantOwner(t, h.afs, "1000:1000", gwTokDir, gwTokFile)
+			wantOwner(t, h.afs, "1000:1000", edgeTokDir, edgeTokFile, edgeCAFile)
 			mu.Lock()
 			gotEvents := append([]string(nil), events...)
 			mu.Unlock()
@@ -3057,21 +2940,6 @@ func TestEnsureVolumesRestartsQuiescedContainersOnLaterVolumeError(t *testing.T)
 			recordEvs bool
 		)
 		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
 			evMu.Lock()
 			if recordEvs {
 				if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?") {
@@ -3142,21 +3010,6 @@ func TestEnsureVolumesRestartsQuiescedContainersOnLaterVolumeError(t *testing.T)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 		failGatewayStart := false
 		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
 			if failGatewayStart && method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
 				return nil, true, errors.New("simulated gateway restart failure")
 			}
@@ -3213,16 +3066,6 @@ func TestEnsureVolumesRestartsQuiescedContainersOnLaterVolumeError(t *testing.T)
 }
 
 func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		afs.mu.Lock()
-		defer afs.mu.Unlock()
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 
 	t.Run("aborts stale WriteTokens without clobbering newer bundle transitioned concurrently", func(t *testing.T) {
 		// b1 uses X11 ownership (gateway=1000:1000) and CA-V1; b2 uses non-X11 (gateway=999:999, edge=999:998) and CA-V2.
@@ -3297,16 +3140,8 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 		if got := h.afs.files[edgeCAFile].content; got != "CA-V2" {
 			t.Fatalf("edge CA cert = %q, want CA-V2", got)
 		}
-		for _, p := range []string{gwTokDir, gwTokFile} {
-			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != DesktopUID || gid != DesktopGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-			}
-		}
-		for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
-			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != DesktopUID || gid != DesktopGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-			}
-		}
+		wantOwner(t, h.afs, "1000:1000", gwTokDir, gwTokFile)
+		wantOwner(t, h.afs, "1000:1000", edgeTokDir, edgeTokFile, edgeCAFile)
 	})
 
 	t.Run("commits successful independent identity tokens during repeated partial AccessToken failures while preserving existing access token", func(t *testing.T) {
@@ -3353,8 +3188,9 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 			if got := h.afs.files[edgeCAFile].content; got != "CA-PEM" {
 				t.Fatalf("attempt %d: existing CA cert mutated to %q", attempt, got)
 			}
-			if uid, gid, ok := lastChownOf(h.afs, edgeTokFile); !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[edgeTokFile] != 0o600 {
-				t.Fatalf("attempt %d: existing access token owner/mode = (%d:%d ok=%v mode=%04o), want %d:%d 0600", attempt, uid, gid, ok, h.afs.chmods[edgeTokFile], DesktopUID, DesktopGID)
+			wantOwner(t, h.afs, "1000:1000", edgeTokFile)
+			if mode := h.afs.chmods[edgeTokFile]; mode != 0o600 {
+				t.Fatalf("%s mode = %04o, want 0o600", edgeTokFile, mode)
 			}
 		}
 	})
@@ -3646,6 +3482,43 @@ func TestTokenRefresherMaintainsConsistentLockOrderWithActiveBundle(t *testing.T
 		}
 		if got := h.afs.files[h.d.StateRoot+"/tokens/k8s-api-token/ca.crt"].content; got != "CA-B" {
 			t.Fatalf("final CA cert = %q, want CA-B", got)
+		}
+	})
+
+	t.Run("a newer bundle replaces the one whose refresh is still running", func(t *testing.T) {
+		h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
+		started, release := make(chan struct{}), make(chan struct{})
+		var fetches atomic.Int32
+		h.meta.identityTokenFn = func(_ context.Context, audience string) (string, error) {
+			if fetches.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return "token-" + audience, nil
+		}
+		newer := bundleFixture()
+		newer.Volumes = []GatewayVmRuntimeVolume{{Name: "gateway-broker-sa-token", Kind: "identityToken", Audience: "new-audience"}}
+		refresher := CreateTokenRefresher(h.d)
+		done := make(chan error, 2)
+		refresh := func(b *GatewayVmRuntimeBundle) {
+			writtenAt, err := refresher.Refresh(t.Context(), b)
+			if err == nil && writtenAt == nil {
+				err = errors.New("refresh reported no write")
+			}
+			done <- err
+		}
+		go refresh(bundleFixture())
+		<-started
+		go refresh(newer)
+		waitUntil(t, 2*time.Second, func() bool { return refresher.LatestBundle() == newer })
+		close(release)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := h.afs.files[h.d.StateRoot+"/tokens/gateway-broker-sa-token/token"].content; got != "token-new-audience" {
+			t.Fatalf("token = %q, want the newer bundle's", got)
 		}
 	})
 
@@ -4152,14 +4025,13 @@ func TestConvergeOncePartialVolumeFailureStillStartsUnrelatedSelectedService(t *
 		t.Fatal(err)
 	}
 	initSpec := PlanInitSpec(plan)
-	// Both gateway and gateway-edge have stale specs and run as legacy 1000:1000, so WriteTokens
-	// initially sets gateway token ownership to 1000:1000 and DecideConvergence selects BOTH for applyServices.
+	// Both containers are stale and still run as an earlier version's user.
 	for _, svc := range plan.Services {
 		h.docker.containers[svc.Name] = &fakeContainerEntry{
 			Running: true,
 			Config: map[string]any{
 				"Image":      "old:v0",
-				"User":       "1000:1000",
+				"User":       "999:999",
 				"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-" + svc.Name, InitSpecLabel: initSpec},
 				"HostConfig": map[string]any{},
 			},
@@ -4186,23 +4058,6 @@ func TestConvergeOncePartialVolumeFailureStillStartsUnrelatedSelectedService(t *
 		},
 	}
 	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-				},
-			}, true, nil
-		}
 		if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
 			evMu.Lock()
 			events = append(events, "start:octogee-gateway")
@@ -4226,22 +4081,7 @@ func TestConvergeOncePartialVolumeFailureStillStartsUnrelatedSelectedService(t *
 	if edge := h.docker.containers["octogee-gateway-edge"]; edge != nil && edge.Running {
 		t.Fatalf("expected failed-volume service octogee-gateway-edge NOT to start, got %+v", edge)
 	}
-	// Token ownership must have stepped up from 1000:1000 to 999:999 strictly BEFORE starting octogee-gateway.
-	for _, p := range []string{tokDir, tokFile} {
-		var uid, gid int
-		var ok bool
-		h.afs.mu.Lock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				uid, gid, ok = h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-				break
-			}
-		}
-		h.afs.mu.Unlock()
-		if !ok || uid != DesktopUID || gid != DesktopGID {
-			t.Fatalf("%s final owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-		}
-	}
+	wantOwner(t, h.afs, "1000:1000", tokDir, tokFile)
 	evMu.Lock()
 	gotEvents := append([]string(nil), events...)
 	evMu.Unlock()
@@ -4374,7 +4214,7 @@ func TestEnsureSudoPrivilegeModeSerializesConcurrentEnableAndRevoke(t *testing.T
 
 func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *testing.T) {
 	b := homeBundleFixture()
-	// Share gateway-broker-sa-token across gateway (target 999) and gateway-edge (target 998).
+	// The gateway and the edge share one token.
 	b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{
 		Volume:    "gateway-broker-sa-token",
 		MountPath: "/var/run/secrets/shared-broker",
@@ -4389,12 +4229,12 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	initSpec := PlanInitSpec(plan)
 	edgeSpec := SpecVersion(plan.Services[1])
 
-	// gateway is stale (will be replaced at 999); gateway-edge matches spec but still runs as legacy 1000:1000.
+	// The gateway is about to be replaced. The edge matches the plan but still runs as an earlier version's user.
 	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
 		Running: true,
 		Config: map[string]any{
-			"Image":      "old-gw:1000",
-			"User":       "1000:1000",
+			"Image":      "old-gw:v0",
+			"User":       "999:999",
 			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-gw", InitSpecLabel: initSpec},
 			"HostConfig": map[string]any{},
 		},
@@ -4403,7 +4243,7 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 		Running: true,
 		Config: map[string]any{
 			"Image":      plan.Services[1].Config.Image,
-			"User":       "1000:1000",
+			"User":       "999:998",
 			"Labels":     map[string]string{BundleVersionLabel: "v1", ContainerSpecLabel: edgeSpec, InitSpecLabel: initSpec},
 			"HostConfig": map[string]any{},
 		},
@@ -4419,23 +4259,6 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	failGwStart := false
 
 	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-				},
-			}, true, nil
-		}
 		if method == http.MethodPost && strings.HasPrefix(reqPath, "/containers/create") && strings.Contains(reqPath, "name=octogee-gateway") {
 			createOnce.Do(func() {
 				close(gwCreateReached)
@@ -4451,15 +4274,12 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	refresher := CreateTokenRefresher(h.d)
 	tokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
 	tokFile := tokDir + "/token"
-	lastChown := func(p string) (int, int, bool) {
-		h.afs.mu.Lock()
-		defer h.afs.mu.Unlock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
+	wantToken := func(owner string, dirMode, fileMode os.FileMode) {
+		t.Helper()
+		wantOwner(t, h.afs, owner, tokDir, tokFile)
+		if dir, file := h.afs.chmods[tokDir], h.afs.chmods[tokFile]; dir != dirMode || file != fileMode {
+			t.Fatalf("token modes = %04o and %04o, want %04o and %04o", dir, file, dirMode, fileMode)
 		}
-		return 0, 0, false
 	}
 
 	convergeDone := make(chan error, 1)
@@ -4471,19 +4291,13 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	// Pause right between pre-start reconcileTokenOwnership and octogee-gateway container creation/start.
 	<-gwCreateReached
 
-	// Interleaved background token refresh while octogee-gateway (999) is stopped & pending start
-	// and legacy gateway-edge (1000) is running must KEEP 999:1000 (never clobber to 1000:998).
+	// The old edge and the gateway that is about to start must both be able to read the token.
 	if _, err := refresher.Refresh(t.Context(), nil); err != nil {
 		t.Fatalf("interleaved background Refresh: %v", err)
 	}
-	for _, p := range []string{tokDir, tokFile} {
-		uid, gid, ok := lastChown(p)
-		if !ok || uid != DesktopUID || gid != DesktopGID {
-			t.Fatalf("during pending gateway start, background refresh set %s = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-		}
-	}
+	wantToken("999:1000", 0o770, 0o640)
 
-	// Simulate gateway start failure: pending entry must be cleared so subsequent refresh sees only legacy edge 1000.
+	// The gateway did not start, so only the old edge needs the token.
 	failGwStart = true
 	release()
 	if err := <-convergeDone; err == nil || !strings.Contains(err.Error(), "simulated gateway start failure") {
@@ -4492,12 +4306,7 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	if _, err := refresher.Refresh(t.Context(), nil); err != nil {
 		t.Fatalf("post-failure Refresh: %v", err)
 	}
-	for _, p := range []string{tokDir, tokFile} {
-		uid, gid, ok := lastChown(p)
-		if !ok || uid != DesktopUID || gid != DesktopGID {
-			t.Fatalf("after failed gateway start cleared pending entry, %s = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-		}
-	}
+	wantToken("999:998", 0o700, 0o600)
 }
 
 func TestHostDirComplianceSharedGroupAllowsCoMounterUIDAcrossRestart(t *testing.T) {
@@ -4843,23 +4652,6 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway-edge?") {
 				return &DockerResponse{Status: 500, Body: map[string]any{"message": "simulated edge remove failure"}}, true, nil
 			}
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running},
-						"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-					},
-				}, true, nil
-			}
 			return nil, false, nil
 		}
 
@@ -4884,11 +4676,11 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Steady containers matching planned labels, but gateway still runs as legacy 1000:1000.
+		// Every container matches the plan, but the gateway still runs as an earlier version's user.
 		for _, svc := range plan.Services {
 			user := svc.Config.User
 			if svc.Name == "octogee-gateway" {
-				user = "1000:1000"
+				user = "999:999"
 			}
 			h.docker.containers[svc.Name] = &fakeContainerEntry{
 				Running: true,
@@ -4917,23 +4709,6 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 			},
 		}
 		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running},
-						"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-					},
-				}, true, nil
-			}
 			if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
 				evMu.Lock()
 				events = append(events, "start:octogee-gateway")

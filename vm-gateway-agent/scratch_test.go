@@ -256,20 +256,6 @@ func TestPrepareScratchVolumesCachesPermissionReadiness(t *testing.T) {
 	d := newFakeDocker()
 	createHelperCalls := 0
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			createHelperCalls++
 		}
@@ -311,20 +297,6 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 	d := newFakeDocker()
 	var helperConfigs []map[string]any
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 		}
@@ -536,20 +508,6 @@ func TestPrepareScratchVolumesFailsOnEarlierVolumeError(t *testing.T) {
 	helperRuns := 0
 	var lastEntrypoint []string
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperRuns++
 			lastEntrypoint = body.(map[string]any)["Entrypoint"].([]string)
@@ -828,20 +786,6 @@ func TestPrepareScratchVolumesInvalidatesCacheBeforeMigration(t *testing.T) {
 	helperRuns := 0
 	failNextWait := false
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperRuns++
 			return nil, false, nil
@@ -1188,20 +1132,6 @@ func TestPrepareScratchVolumesUndeclaredDefaultIsRootOnly(t *testing.T) {
 	d := newFakeDocker()
 	var helperConfigs []map[string]any
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 		}
@@ -1520,20 +1450,6 @@ func TestScratchMigrationPreservesModeSetgid(t *testing.T) {
 	d := newFakeDocker()
 	var helperConfigs []map[string]any
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 		}
@@ -1633,21 +1549,6 @@ func TestPrepareScratchVolumesSerializesConcurrentMigrations(t *testing.T) {
 	t.Cleanup(releaseA)
 
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			vol := map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Lock()
-			d.volumes[name] = vol
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: vol}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			if activeHelpers.Add(1) > 1 {
 				overlap.Store(true)
@@ -2363,23 +2264,8 @@ func TestPrepareScratchVolumesInvalidatesRecreatedVolumeOnLaterVolumeError(t *te
 			failPostCreateGetVolA = false
 			return &DockerResponse{Status: 500, Body: "transient post-create inspect error"}, true, nil
 		}
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			vol := map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Lock()
-			d.volumes[name] = vol
-			d.mu.Unlock()
-			if name == fullVolA {
-				createdVolA = true
-			}
-			return &DockerResponse{Status: 201, Body: vol}, true, nil
+		if method == http.MethodPost && reqPath == "/volumes/create" && body.(map[string]any)["Name"] == fullVolA {
+			createdVolA = true
 		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperRuns++
@@ -2558,20 +2444,6 @@ func TestMigrateScratchDirDetectsRootReplacementDuringTraversal(t *testing.T) {
 		helperRuns := 0
 		replaceOnFirstRun := true
 		d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				d.mu.Lock()
-				d.volumes[name] = map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				d.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-			}
 			if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 				helperRuns++
 				return nil, false, nil
@@ -2767,20 +2639,6 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 	d := newFakeDocker()
 	var helperConfigs []map[string]any
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 		}
@@ -2943,21 +2801,6 @@ func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T)
 	}())
 
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			vol := map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Lock()
-			d.volumes[name] = vol
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: vol}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, sumA) && strings.HasSuffix(reqPath, "/wait") {
 			closeInWaitA.Do(func() { close(inWaitA) })
 			<-releaseWaitA
@@ -3107,20 +2950,6 @@ func TestScratchMigrationPreservesModeSticky(t *testing.T) {
 	d := newFakeDocker()
 	var helperConfigs []map[string]any
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			d.mu.Lock()
-			d.volumes[name] = map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 		}
@@ -3586,21 +3415,6 @@ func TestPrepareScratchVolumesCrossCacheAndNilCacheInvalidation(t *testing.T) {
 		runSpecs []string
 	)
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			vol := map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Lock()
-			d.volumes[name] = vol
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: vol}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			ep := body.(map[string]any)["Entrypoint"].([]string)
 			mu.Lock()
@@ -3689,21 +3503,6 @@ func TestPrepareScratchVolumesRevertFromDeclaredOwnerReconcilesDescendants(t *te
 	uid, gid := os.Getuid(), os.Getgid()
 
 	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodPost && reqPath == "/volumes/create" {
-			m := body.(map[string]any)
-			name := m["Name"].(string)
-			vol := map[string]any{
-				"Name":       name,
-				"Driver":     m["Driver"],
-				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-				"Labels":     m["Labels"],
-				"Options":    map[string]any{},
-			}
-			d.mu.Lock()
-			d.volumes[name] = vol
-			d.mu.Unlock()
-			return &DockerResponse{Status: 201, Body: vol}, true, nil
-		}
 		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
 			helperConfigs = append(helperConfigs, body.(map[string]any))
 			return nil, false, nil
