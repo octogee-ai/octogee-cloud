@@ -339,8 +339,8 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid) VALUES ('alice','camp','u1'),('bob','sample','u10');
 		INSERT INTO $schema.workspace_members(workspace_slug,uid,role) SELECT 'bob',uid,'member' FROM $schema.users;
 		INSERT INTO $schema.workspace_project_members(workspace_slug,project_slug,uid,role) SELECT 'bob','sample',uid,'member' FROM $schema.users;
-		INSERT INTO $schema.project_membership_teams(team_id,chat_user_id,manage_team) VALUES ('team-alice','mm-u10',true),('team-bob','mm-u1',true),('team-bob','mm-u1-secret-only',false),('team-bob','mm-u1-identity-only',false),('team-bob','mm-u10',false);
-		INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id) VALUES ('chat','main','mm-u1-identity-only','user','u1');
+		INSERT INTO $schema.project_membership_teams(team_id,chat_user_id,manage_team) VALUES ('team-alice','mm-u10',true),('team-bob','mm-u1',true),('team-bob','mm-u1-secret-only',false),('team-bob','mm-u1-identity-only',false),('team-bob','mm-u10',false),('team-bob','mm-u10-secret-only',false),('team-bob','mm-u10-identity-only',false);
+		INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id) VALUES ('chat','main','mm-u1-identity-only','user','u1'),('chat','main','mm-u10-identity-only','user','u10');
 		INSERT INTO $schema.project_membership_grants(workspace_slug,project_slug,uid,id,chat_user_id,team_id,channel_id,repo,repo_id,git_username,manage_chat,manage_git) VALUES
  ('alice','camp','u10','g-alice','mm-u10','team-alice','ch-alice','alice-camp','r1','bob',true,true),
  ('bob','sample','u1','g-u1','mm-u1','team-bob','ch-bob','bob-sample','r2','alice',true,true),
@@ -361,7 +361,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.retired_project_stores(uid,store_id) SELECT uid,'11111111-aaaa-bbbb-cccc-dddddddddddd' FROM $schema.users;
 		INSERT INTO $schema.project_store_births(uid,agent_id) SELECT uid,'octogee-'||slug||'-proj-app-coach' FROM $schema.users;
 		INSERT INTO $schema.user_secrets(uid,secret_id,detail) SELECT uid,'connector','{}' FROM $schema.users;
-		INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,detail) VALUES ('u1','mattermost-orphan','mm-u1-secret-only','{}');
+		INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,detail) VALUES ('u1','mattermost-orphan','mm-u1-secret-only','{}'),('u10','mattermost-orphan','mm-u10-secret-only','{}');
 		INSERT INTO $schema.chat_artifact_jobs(artifact_id,owner_uid,workspace_slug,workspace_owner_uid,status,attempt,job,created_at,updated_at)
 		SELECT uid,uid,'bob','u10','queued',0,'{}','1','1' FROM $schema.users;
 		INSERT INTO $schema.model_broker_tokens(token_hash,gateway_id,owner_uid,provider,purpose,secret_name,created_at,rail_policy,revoked,revoked_at)
@@ -448,7 +448,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	count("model_broker_metering_holds", "owner_id='u10'", 1)
 	count("model_broker_metering_holds", "true", 1)
 	for _, table := range []string{
-		"users", "user_secrets", "user_agent_identities", "gateway_assignments", "retired_project_stores", "project_store_births",
+		"users", "user_agent_identities", "gateway_assignments", "retired_project_stores", "project_store_births",
 		"workspace_members", "workspace_project_members", "gateway_tickets",
 		"gateway_ticket_mint_log", "control_tickets", "control_sessions", "gateway_access_audit",
 	} {
@@ -469,8 +469,12 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		count(table, "workspace_slug='bob'", 1)
 		count(table, "true", 1)
 	}
-	count("project_membership_teams", "team_id='team-bob' AND chat_user_id='mm-u10'", 1)
-	count("project_membership_teams", "true", 1)
+	count("user_secrets", "uid='u10'", 2)
+	count("user_secrets", "true", 2)
+	count("channel_identities", "owner_id='u10'", 1)
+	count("channel_identities", "true", 1)
+	count("project_membership_teams", "team_id='team-bob' AND chat_user_id IN ('mm-u10','mm-u10-secret-only','mm-u10-identity-only')", 3)
+	count("project_membership_teams", "true", 3)
 	for _, table := range []string{"model_broker_usage_events", "model_broker_spend_periods"} {
 		count(table, "owner_key='u10'", 1)
 		count(table, "true", 1)
