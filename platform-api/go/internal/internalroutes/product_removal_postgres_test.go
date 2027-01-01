@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -18,41 +17,21 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 )
 
+// removalStore is a postgresStore that already holds u1, the workspace alice and the project app.
 func removalStore(t *testing.T) *platformstate.Store {
 	t.Helper()
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	settings, err := platformstate.SettingsFromOS()
-	must(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-project-removal-move-test")
-	must(err)
-	t.Cleanup(pool.Close)
-	schema := randomPlatformID("removal_move_test_")
-	t.Cleanup(func() {
-		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
-	must(err)
-	encryptor, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
-	must(err)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: encryptor})
+	return withProject(t, postgresStore(t))
+}
+
+func withProject(t *testing.T, db *platformstate.Store) *platformstate.Store {
+	t.Helper()
+	ctx, must := t.Context(), mustSucceed(t)
 	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: 1}))
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "giteaOrgName": "alice"}))
@@ -631,6 +610,7 @@ func agentToken(t *testing.T, db *platformstate.Store) string {
 }
 
 func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, answer string
 	}{
@@ -676,6 +656,7 @@ func TestPostgresNextAgentSetupRepairsTheToken(t *testing.T) {
 }
 
 func TestPostgresAgentSetupDuringOtherProjectChanges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, change string
 		chatFails    bool
@@ -750,6 +731,7 @@ func TestPostgresNextAgentSetupRevokesTokensThatACrashLeft(t *testing.T) {
 }
 
 func TestPostgresAgentSetupNeedsAnAccountOfItsOwn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, neighbor, creator string }{
 		{"another workspace could own the name", "alice-proj-app", "admin"},
 		{"no setup created the account", "alice-b", "someone"},
@@ -813,17 +795,21 @@ func (l lostClaim) RecordAgentSetup(ctx context.Context, p *platformstate.Worksp
 }
 
 func TestPostgresAgentSetupThatLosesItsClaimIsRecordedAsFailed(t *testing.T) {
+	t.Parallel()
 	for _, stored := range []bool{true, false} {
-		db, chat := chatProjectStore(t), newAgentChat()
-		setAgent(t, db, `{"enabled":true,"status":"provisioning"}`)
-		code := agentSetupOn(t, lostClaim{&FullPlatformStateAdapter{Store: db}, stored}, chat)()
-		if agent := projectAgent(t, db); code != 502 || agent["status"] != "error" || chat.issued != 0 {
-			t.Errorf("claim stored %t: setup returned %d and left the agent %v", stored, code, agent)
-		}
+		t.Run(fmt.Sprintf("claim stored %t", stored), func(t *testing.T) {
+			db, chat := chatProjectStore(t), newAgentChat()
+			setAgent(t, db, `{"enabled":true,"status":"provisioning"}`)
+			code := agentSetupOn(t, lostClaim{&FullPlatformStateAdapter{Store: db}, stored}, chat)()
+			if agent := projectAgent(t, db); code != 502 || agent["status"] != "error" || chat.issued != 0 {
+				t.Errorf("setup returned %d and left the agent %v", code, agent)
+			}
+		})
 	}
 }
 
 func TestPostgresRepeatThatFailsToClaimKeepsTheResultOfTheFinishedSetup(t *testing.T) {
+	t.Parallel()
 	for name, refuse := range map[string]bool{"claim fails": false, "move refuses the repeat": true} {
 		t.Run(name, func(t *testing.T) {
 			db, chat := chatProjectStore(t), newAgentChat()
@@ -863,6 +849,7 @@ func (f finishedMeanwhile) RecordAgentSetup(ctx context.Context, p *platformstat
 }
 
 func TestPostgresAgentSetupNeedsCleanupLookupsOnlyWithoutAWorkingToken(t *testing.T) {
+	t.Parallel()
 	for name, fail := range map[string]func(*agentChat, bool){
 		"list fails":  func(c *agentChat, on bool) { c.listFails = on },
 		"list hangs":  func(c *agentChat, on bool) { c.listHangs = on },
@@ -997,6 +984,7 @@ func checkOneAgentToken(t *testing.T, db *platformstate.Store, chat *agentChat, 
 }
 
 func TestPostgresNewerAgentSetupFinishesDuringAnOlderOne(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"before the claim", "after the claim", "join", "list", "issue"} {
 		t.Run(step, func(t *testing.T) {
 			db, chat := chatProjectStore(t), newAgentChat()
@@ -1020,6 +1008,7 @@ func TestPostgresNewerAgentSetupFinishesDuringAnOlderOne(t *testing.T) {
 }
 
 func TestPostgresOvertakenAgentSetupReportsTheFailureOfTheNewerOne(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"before the claim", "after the claim", "issue"} {
 		t.Run(step, func(t *testing.T) {
 			db, chat := chatProjectStore(t), newAgentChat()
@@ -1047,6 +1036,7 @@ func TestPostgresOvertakenAgentSetupReportsTheFailureOfTheNewerOne(t *testing.T)
 }
 
 func TestPostgresOlderAgentSetupFinishesDuringANewerOne(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"before the claim", "after the claim", "join", "list", "issue"} {
 		t.Run(step, func(t *testing.T) {
 			db, chat := chatProjectStore(t), newAgentChat()
@@ -1089,6 +1079,7 @@ func TestPostgresOlderAgentSetupFinishesDuringANewerOne(t *testing.T) {
 }
 
 func TestPostgresFailedAgentSetupRemovesAnErasedOwnersAccount(t *testing.T) {
+	t.Parallel()
 	for creator, removed := range map[string]bool{"admin": true, "someone": false} {
 		t.Run("created by "+creator, func(t *testing.T) {
 			ctx, db, chat := t.Context(), chatProjectStore(t), newAgentChat()
@@ -1110,6 +1101,7 @@ func TestPostgresFailedAgentSetupRemovesAnErasedOwnersAccount(t *testing.T) {
 }
 
 func TestPostgresAgentSetupThatAMoveOvertakesKeepsTheRoster(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, start string
 		token       string
@@ -1318,6 +1310,7 @@ func overtake(t *testing.T, db *platformstate.Store, uid string, late func(), ch
 }
 
 func TestPostgresSetupAgainLeavesAProjectThatChangedMeanwhile(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"tagline = 'New'", "owner_uid = 'u2'"} {
 		t.Run(change, func(t *testing.T) {
 			ctx, db := t.Context(), removalStore(t)
@@ -1391,6 +1384,7 @@ func TestPostgresPutsThatRaceForOneProjectCheckTheOwnerTheyFind(t *testing.T) {
 }
 
 func TestPostgresAgentSetupThatALifecycleChangeOvertakes(t *testing.T) {
+	t.Parallel()
 	const bot, tokenID = "abcdefghijklmnopqrstuvwxyz", "tokenidtokenidtokenidtoken"
 	closing := func(ctx context.Context, db *platformstate.Store) error {
 		_, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "u1", Actor: "fixture", Now: time.Now().UnixMilli()})
