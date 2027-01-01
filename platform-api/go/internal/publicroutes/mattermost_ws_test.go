@@ -517,12 +517,16 @@ func TestRelayCloseCode(t *testing.T) {
 }
 
 func TestMattermostWSUpstreamDialFailureClosesClientCleanly(t *testing.T) {
-	proxy := newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) {
-		deps.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
-		deps.UpstreamDialTimeout = 2 * time.Second
-	})
-	wantClose(t, dialWS(t, proxy, wsHeaders("")), 1001, "upstream_dial_failed")
-	waitProxyClose(t, proxy)
+	for name, timeout := range map[string]time.Duration{"default dial timeout": 0, "own dial timeout": 2 * time.Second} {
+		t.Run(name, func(t *testing.T) {
+			proxy := newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) {
+				deps.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+				deps.UpstreamDialTimeout = timeout
+			})
+			wantClose(t, dialWS(t, proxy, wsHeaders("")), 1001, "upstream_dial_failed")
+			waitProxyClose(t, proxy)
+		})
+	}
 }
 
 func TestMattermostWSShutdownClosesConnectionsWithoutLeaks(t *testing.T) {
