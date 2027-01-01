@@ -164,8 +164,9 @@ func TestFleetIndexUpgrade(t *testing.T) {
 	_, err := New(ctx, s.db, testRoutes())
 	requireOK(t, err)
 	var covers bool
-	requireOK(t, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_indexes WHERE schemaname='openshell_test' AND tablename='placements'
-        AND indexdef LIKE '%held%' AND indexdef LIKE '%reserved%' AND indexdef LIKE '%active%')`).Scan(&covers))
+	requireOK(t, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM (SELECT pg_get_indexdef(indexrelid) AS indexdef FROM pg_index
+        WHERE indrelid='openshell_test.placements'::regclass) AS own
+        WHERE indexdef LIKE '%held%' AND indexdef LIKE '%reserved%' AND indexdef LIKE '%active%')`).Scan(&covers))
 	if !covers {
 		t.Fatal("sweep index omits holds after upgrade")
 	}
