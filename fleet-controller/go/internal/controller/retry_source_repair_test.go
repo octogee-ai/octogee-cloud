@@ -96,6 +96,14 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	if r.commitDraining(ctx, wrongPod, health) == nil || read(rollID).Status != "pending" {
 		t.Fatal("old digest accepted")
 	}
+	// A heartbeat carries the database's time, which can be ahead of the controller's.
+	recordHeartbeatAt(t, db, gw, at+10_000, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
+	otherRoster := *health
+	otherRoster.MountedCustomers = []string{"back"}
+	if e := r.commitDraining(ctx, src, &otherRoster); e == nil || !strings.Contains(e.Error(), "mounted roster") {
+		t.Fatalf("heartbeat ahead of the controller: %v", e)
+	}
+	recordHeartbeatAt(t, db, gw, at, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
 	check(r.commitDraining(ctx, src, health))
 	live, e := db.Gateways.GetRoot(ctx, gw)
 	check(e)

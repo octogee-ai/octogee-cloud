@@ -3659,20 +3659,29 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 					}
 				})
-				drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
-					Client: newFakeKubeClient(t, k8sHandler, "prod"),
-					SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
-						gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
-						return nil
-					},
-				})
-				if err != nil {
-					t.Fatal(err)
+				newDriver := func() *GKEPodSnapshotDriver {
+					drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+						Client: newFakeKubeClient(t, k8sHandler, "prod"),
+						SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
+							gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
+							return nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return drv
 				}
-				// Go randomizes map iteration, so a choice that follows it needs several reads to show.
-				for range 16 {
+				kept := newDriver()
+				// Go randomizes map iteration, so a choice that follows it needs several reads to show,
+				// from one driver and from new ones.
+				for i := range 32 {
+					drv := kept
+					if i%2 == 1 {
+						drv = newDriver()
+					}
 					gcsDeletes = nil
-					err = drv.DeleteSnapshot(
+					err := drv.DeleteSnapshot(
 						context.Background(),
 						GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
 						SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},

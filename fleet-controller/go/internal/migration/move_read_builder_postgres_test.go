@@ -544,6 +544,7 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 		{name: "active-after-restore", stage: "restored", act: active(nil)},
 		{name: "active-before-commit", stage: "quiesced", want: builderReadScope, act: active(nil)},
 		{name: "active-before-the-commit-time", stage: "committed", want: builderReadScope, act: active(map[string]any{"activeAt": 1})},
+		{name: "active-just-before-the-commit-time", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) { active(map[string]any{"activeAt": c.now - 1})(c) }},
 		{name: "active-without-activation-claim", stage: "committed", want: builderReadScope, act: active(map[string]any{"activationOperationId": nil})},
 		{name: "active-for-another-activation", stage: "committed", want: builderReadScope, act: active(map[string]any{"activationOperationId": "other"})},
 		{name: "active-under-another-lease", stage: "committed", want: builderReadScope, act: active(map[string]any{"leaseId": "other"})},

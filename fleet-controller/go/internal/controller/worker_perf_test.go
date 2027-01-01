@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,6 +206,48 @@ func TestExecuteOperationsRunsConcurrentlyWithinBoundAndTracksInFlight(t *testin
 		if d.isOperationInFlight(op.ID) {
 			t.Fatalf("%s leaked in inFlightOps", op.ID)
 		}
+	}
+}
+
+func TestFourSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
+	ops := make([]platformstate.OperationRecord, 4)
+	for i := range ops {
+		uid := fmt.Sprintf("u%d", i)
+		gw := "shared-b"
+		ops[i] = platformstate.OperationRecord{
+			ID:        fmt.Sprintf("move-%d", i),
+			Kind:      "migrate-user",
+			Status:    "pending",
+			CreatedAt: int64(i + 1),
+			GatewayID: &gw,
+			InputUID:  &uid,
+			Input:     map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": "shared-a", "toGatewayId": "shared-b"},
+		}
+	}
+	selected := selectOperations(ops, 1000)
+	if len(selected) != 4 {
+		t.Fatalf("selected %d moves, want 4", len(selected))
+	}
+	var arrived atomic.Int32
+	ready := make(chan struct{})
+	var mu sync.Mutex
+	ran := []string{}
+	err := executeOperations(t.Context(), selected, maxConcurrentOperations, func(_ context.Context, op platformstate.OperationRecord) error {
+		if arrived.Add(1) == 4 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			return errors.New("four shared moves did not overlap")
+		}
+		mu.Lock()
+		ran = append(ran, op.ID)
+		mu.Unlock()
+		return nil
+	})
+	if err != nil || len(ran) != 4 {
+		t.Fatalf("err=%v ran=%v", err, ran)
 	}
 }
 

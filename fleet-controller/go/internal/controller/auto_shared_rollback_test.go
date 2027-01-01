@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -139,6 +140,13 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		return
 	}
 	retry("?dryRun=true", 200)
+	// A heartbeat carries the database's time, which can be ahead of the controller's.
+	ahead := d.now().Add(10 * time.Second)
+	recordSharedHeartbeat(t, db, from, slug, ahead)
+	recordSharedHeartbeat(t, db, to, "neighbor", ahead)
+	retry("?dryRun=true", 200)
+	heartbeat(from, slug)
+	heartbeat(to, "neighbor")
 	// Demand can arrive after rollback. Only an unallocated request matching
 	// the original source is eligible for the normal Shared drain.
 	request := recoveryMap{"status": "requested", "generation": 2, "leaseId": "retry-request", "sourceGatewayId": from, "sourceAssignmentEpoch": row.Epoch}
