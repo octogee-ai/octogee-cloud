@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { vmContext } from "../vm-client.js";
+import { verifyVmApproval, vmContext } from "../vm-client.js";
 
 const context = { gatewayId: "gateway", ownerUid: "owner", computerInstanceId: "gce-vm:123", agentAccountId: "alex-coach", ownerMattermostUserId: null };
 
@@ -47,5 +47,53 @@ describe("VM context broker", () => {
   it("does not expose an unrecognized broker error code", async () => {
     await expect(vmContext({ agentId: "agent", signal: new AbortController().signal, readTokenImpl: async () => "token", fetchImpl: async () => Response.json({ error: "private detail" }, { status: 409 }) }))
       .rejects.toThrow("VM context request failed (409)");
+  });
+});
+
+describe("VM approval verification", () => {
+  const request = {
+    agentId: "octogee-alex-coach", approvalId: "approval-1", toolName: "browser" as const, expectedComputerInstanceId: "gce-vm:123",
+  };
+  const verify = (fetchImpl: typeof fetch, extra: { requesterSenderId?: string; paramsHash?: string } = {}) => verifyVmApproval({
+    ...request, ...extra, signal: new AbortController().signal, brokerUrl: "http://broker/", readTokenImpl: async () => "token\n", fetchImpl,
+  });
+
+  it.each([
+    {},
+    { requesterSenderId: "a".repeat(26) },
+    { requesterSenderId: "a".repeat(26), paramsHash: "b".repeat(64) },
+  ])("asks the broker about exactly this approval with %j", async (extra) => {
+    const fetchImpl = vi.fn(async (_url: unknown, _init?: RequestInit) => Response.json({ authorized: true, ...context }));
+    await expect(verify(fetchImpl as never, extra)).resolves.toEqual({ authorized: true, ...context });
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("http://broker/internal/computer/verify-approval", {
+      method: "POST", headers: { "x-k8s-sa-token": "token", "content-type": "application/json" },
+      body: expect.any(String), signal: expect.any(AbortSignal),
+    });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]!.body))).toEqual({ ...request, ...extra });
+  });
+
+  it("returns the broker's refusal and its reason", async () => {
+    await expect(verify(async () => Response.json({ authorized: false, reason: "expired", ...context })))
+      .resolves.toEqual({ authorized: false, reason: "expired" });
+  });
+
+  it.each([400, 401, 403, 404, 409, 500])("refuses on HTTP %i even when the body authorizes", async (status) => {
+    await expect(verify(async () => Response.json({ authorized: true, ...context }, { status })))
+      .rejects.toThrow(`VM approval verification failed (${status})`);
+  });
+
+  it.each([
+    [null, "Invalid VM approval response"],
+    [[], "Invalid VM approval response"],
+    [{}, "Invalid VM approval response"],
+    [context, "Invalid VM approval response"],
+    [{ ...context, authorized: "true" }, "Invalid VM approval response"],
+    [{ authorized: false }, "Invalid VM approval response"],
+    [{ authorized: false, reason: "" }, "Invalid VM approval response"],
+    [{ authorized: true }, "Invalid VM context"],
+    [{ ...context, authorized: true, computerInstanceId: "wrong" }, "Invalid VM context"],
+    [{ ...context, authorized: true, ownerUid: "" }, "Invalid VM context"],
+  ])("refuses the malformed result %j", async (body, message) => {
+    await expect(verify(async () => Response.json(body))).rejects.toThrow(message);
   });
 });
