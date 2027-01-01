@@ -464,6 +464,33 @@ func TestConfigAdoptionReplacesOrphanedSecretsOnlyWhenTheCheckpointLands(t *test
 	})
 }
 
+// A refused checkpoint leaves nothing behind, so the same approval still holds.
+func TestConfigAdoptionCanBeRetriedWithTheSameApproval(t *testing.T) {
+	t.Parallel()
+	f := newAdoptionFixture(t)
+	hash := f.preview(t).ApprovalHash
+	apply := func(result SyncResult, err error) (AdoptionResult, error) {
+		return AdoptSystemConfig(f.opts(func(o *AdoptionOptions) {
+			approved(hash)(o)
+			o.ValidateConfig = nil
+			o.Checkpoint = func(string, SyncOptions) (SyncResult, error) { return result, err }
+		}))
+	}
+	var cpErr *AdoptionCheckpointError
+	if _, err := apply(SyncResult{}, &SystemConfigCheckpointError{Result: SyncResult{Rejected: true, ErrorCode: "validation-failed"}}); !errors.As(err, &cpErr) || cpErr.LocalState != "restored" {
+		t.Fatalf("err=%v", err)
+	}
+	if got, err := mmsecrets.ReadSecrets(f.openclawDir); err != nil || len(got) != 0 {
+		t.Fatalf("secrets after the refusal = %v, %v", got, err)
+	}
+	if result, err := apply(SyncResult{Committed: true, Pushed: true, AcceptedCommit: strings.Repeat("b", 40)}, nil); err != nil || !result.Applied {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if got := readAdoptionSecretsFile(t, f.secretsPath()); !reflect.DeepEqual(got, map[string]string{"fixture-coach": "walter-live-pat"}) {
+		t.Fatalf("secrets=%v", got)
+	}
+}
+
 func TestConfigAdoptionRollsBackOrReportsPendingByWhereTheCheckpointFailed(t *testing.T) {
 	t.Parallel()
 	t.Run("non-fast-forward before commit restores config and staged secrets", func(t *testing.T) {
