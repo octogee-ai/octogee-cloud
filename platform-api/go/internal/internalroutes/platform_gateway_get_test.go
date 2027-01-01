@@ -220,8 +220,13 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 		{name: "missing gateway", gateway: "gw-missing", body: body(true, "1"), want: 404, code: "not_found"},
 
 		{name: "no revision", stored: access{"allowPasswordlessSudo": false}, revision: "none", body: body(true, "1"), want: 409, code: "revision_required"},
+		{name: "no revision, without stored access", revision: "none", body: body(true, "1"), want: 409, code: "revision_required"},
 		{name: "blank revision", stored: access{"allowPasswordlessSudo": false}, revision: "   ", body: body(true, "1"), want: 409, code: "revision_required"},
+		{name: "blank revision, without stored access", revision: "   ", body: body(true, "1"), want: 409, code: "revision_required"},
 		{name: "ownership moves during the write", stored: access{"allowPasswordlessSudo": false}, body: body(true, "1"), beforePatch: func(root *platformstate.GatewayRoot, _ int) {
+			root.OwnerUID, root.Revision = new("u-bob"), "rev-2"
+		}, want: 403, code: "forbidden", fences: []string{"rev-1"}},
+		{name: "ownership moves during the write, without stored access", body: body(true, "1"), beforePatch: func(root *platformstate.GatewayRoot, _ int) {
 			root.OwnerUID, root.Revision = new("u-bob"), "rev-2"
 		}, want: 403, code: "forbidden", fences: []string{"rev-1"}},
 		{name: "an unrelated write lands first", stored: at(false, 0), body: body(true, "10"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
@@ -230,6 +235,9 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 			}
 		}, want: 200, after: written(true, 10), generation: 10, fences: []string{"rev-1", "rev-2"}},
 		{name: "other writes keep landing first", stored: access{"allowPasswordlessSudo": false}, body: body(true, "20"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
+			root.Revision = fmt.Sprintf("rev-%d", attempt+1)
+		}, want: 409, code: "conflict", fences: []string{"rev-1", "rev-2", "rev-3", "rev-4"}},
+		{name: "other writes keep landing first, without stored access", body: body(true, "20"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
 			root.Revision = fmt.Sprintf("rev-%d", attempt+1)
 		}, want: 409, code: "conflict", fences: []string{"rev-1", "rev-2", "rev-3", "rev-4"}},
 	} {

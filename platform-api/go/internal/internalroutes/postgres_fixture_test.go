@@ -127,9 +127,13 @@ func postgresStore(t *testing.T) *platformstate.Store {
 	return serialPostgresStore(t)
 }
 
-// withoutEncryptor is the same database through a store that holds no key.
-func withoutEncryptor(db *platformstate.Store) *platformstate.Store {
-	return platformstate.NewStore(platformstate.StoreOptions{Pool: db.Pool(), Schema: db.Schema()})
+// withAndWithoutEncryptor runs exercise on a store that holds a key and on one that holds none.
+func withAndWithoutEncryptor(t *testing.T, exercise func(*testing.T, *platformstate.Store)) {
+	t.Run("encryptor", func(t *testing.T) { exercise(t, postgresStore(t)) })
+	t.Run("no encryptor", func(t *testing.T) {
+		db := postgresStore(t)
+		exercise(t, platformstate.NewStore(platformstate.StoreOptions{Pool: db.Pool(), Schema: db.Schema()}))
+	})
 }
 
 func requirePostgres(t *testing.T) {

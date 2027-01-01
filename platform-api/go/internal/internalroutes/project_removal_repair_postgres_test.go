@@ -10,7 +10,11 @@ import (
 )
 
 func TestPostgresProjectRemovalWaitsForTheOwnersSourceRepair(t *testing.T) {
-	ctx, db, must := t.Context(), withoutEncryptor(postgresStore(t)), mustSucceed(t)
+	withAndWithoutEncryptor(t, exerciseProjectRemovalWaitsForTheOwnersSourceRepair)
+}
+
+func exerciseProjectRemovalWaitsForTheOwnersSourceRepair(t *testing.T, db *platformstate.Store) {
+	ctx, must := t.Context(), mustSucceed(t)
 	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: 1}))
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "giteaOrgName": "alice"}))

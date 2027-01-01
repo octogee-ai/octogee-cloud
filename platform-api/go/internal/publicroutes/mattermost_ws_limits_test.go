@@ -55,63 +55,71 @@ func TestMattermostWSConnectionCapsAndRelease(t *testing.T) {
 		{"per client", 2, 10, [2]string{"198.51.100.10", "198.51.100.10"}, "198.51.100.10", "203.0.113.5", http.StatusTooManyRequests},
 		{"in total", 5, 2, [2]string{"198.51.100.1", "198.51.100.2"}, "198.51.100.3", "", http.StatusServiceUnavailable},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				upstream := &fakeMattermost{}
-				proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
-					deps.MaxConnsPerIP, deps.MaxConnections = tc.perIP, tc.total
-					deps.UpgradeLimiter = middleware.NewRateLimiter(100, time.Minute, nil, nil)
+		for name, upgrades := range map[string]int{"default upgrade rate": 0, "own upgrade rate": 100} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					upstream := &fakeMattermost{}
+					proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
+						deps.MaxConnsPerIP, deps.MaxConnections = tc.perIP, tc.total
+						if upgrades > 0 {
+							deps.UpgradeLimiter = middleware.NewRateLimiter(upgrades, time.Minute, nil, nil)
+						}
+					})
+					handler := fromAddr(proxy, trusted)
+					first := dialWS(t, handler, viaProxy(tc.clients[0]))
+					dialWS(t, handler, viaProxy(tc.clients[1]))
+					synctest.Wait()
+					if got := wsUpgradeStatus(handler, http.MethodGet, viaProxy(tc.blocked)); got != tc.want {
+						t.Fatalf("status over the cap = %d, want %d", got, tc.want)
+					}
+					// A client that connects directly cannot pass for another one.
+					if got := wsUpgradeStatus(fromAddr(proxy, tc.blocked+":55555"), http.MethodGet, viaProxy("203.0.113.99")); got != tc.want {
+						t.Fatalf("status over the cap with a forged address = %d, want %d", got, tc.want)
+					}
+					upstream.wantDials(t, 2)
+					if tc.free != "" {
+						dialWS(t, handler, viaProxy(tc.free))
+					}
+					_ = first.WriteClose(1000, "done")
+					synctest.Wait()
+					dialWS(t, handler, viaProxy(tc.blocked))
 				})
-				handler := fromAddr(proxy, trusted)
-				first := dialWS(t, handler, viaProxy(tc.clients[0]))
-				dialWS(t, handler, viaProxy(tc.clients[1]))
-				synctest.Wait()
-				if got := wsUpgradeStatus(handler, http.MethodGet, viaProxy(tc.blocked)); got != tc.want {
-					t.Fatalf("status over the cap = %d, want %d", got, tc.want)
-				}
-				// A client that connects directly cannot pass for another one.
-				if got := wsUpgradeStatus(fromAddr(proxy, tc.blocked+":55555"), http.MethodGet, viaProxy("203.0.113.99")); got != tc.want {
-					t.Fatalf("status over the cap with a forged address = %d, want %d", got, tc.want)
-				}
-				upstream.wantDials(t, 2)
-				if tc.free != "" {
-					dialWS(t, handler, viaProxy(tc.free))
-				}
-				_ = first.WriteClose(1000, "done")
-				synctest.Wait()
-				dialWS(t, handler, viaProxy(tc.blocked))
 			})
-		})
+		}
 	}
 }
 
 func TestMattermostWSUpgradeRateLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		upstream := &fakeMattermost{}
-		proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
-			deps.UpgradeLimiter = middleware.NewRateLimiter(2, time.Minute, nil, nil)
-			deps.MaxConnsPerIP, deps.MaxConnections = 10, 20
+	for name, caps := range map[string][2]int{"default connection caps": {}, "own connection caps": {10, 20}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &fakeMattermost{}
+				proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
+					deps.UpgradeLimiter = middleware.NewRateLimiter(2, time.Minute, nil, nil)
+					deps.MaxConnsPerIP, deps.MaxConnections = caps[0], caps[1]
+				})
+				handler := fromAddr(proxy, "10.0.0.1:44321")
+				upgrade := func(client string) {
+					t.Helper()
+					_ = dialWS(t, handler, viaProxy(client)).WriteClose(1000, "done")
+					synctest.Wait()
+				}
+				upgrade("198.51.100.20")
+				upgrade("198.51.100.20")
+				for _, wait := range []time.Duration{0, time.Minute - time.Nanosecond} {
+					time.Sleep(wait)
+					rec := wsUpgradeResponse(handler, http.MethodGet, viaProxy("198.51.100.20"))
+					if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+						t.Fatalf("third upgrade after %s = %d with Retry-After %q, want 429", wait, rec.Code, rec.Header().Get("Retry-After"))
+					}
+				}
+				upstream.wantDials(t, 2)
+				upgrade("198.51.100.21")
+				time.Sleep(time.Nanosecond)
+				upgrade("198.51.100.20")
+			})
 		})
-		handler := fromAddr(proxy, "10.0.0.1:44321")
-		upgrade := func(client string) {
-			t.Helper()
-			_ = dialWS(t, handler, viaProxy(client)).WriteClose(1000, "done")
-			synctest.Wait()
-		}
-		upgrade("198.51.100.20")
-		upgrade("198.51.100.20")
-		for _, wait := range []time.Duration{0, time.Minute - time.Nanosecond} {
-			time.Sleep(wait)
-			rec := wsUpgradeResponse(handler, http.MethodGet, viaProxy("198.51.100.20"))
-			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
-				t.Fatalf("third upgrade after %s = %d with Retry-After %q, want 429", wait, rec.Code, rec.Header().Get("Retry-After"))
-			}
-		}
-		upstream.wantDials(t, 2)
-		upgrade("198.51.100.21")
-		time.Sleep(time.Nanosecond)
-		upgrade("198.51.100.20")
-	})
+	}
 }
 
 // Each way of signing in must leave both sides with a deadline of their own.
