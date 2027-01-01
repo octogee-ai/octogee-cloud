@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: '26.15.1'
           package-manager-cache: false
-      - uses: ceckert/cuttlecouncil/actions/coverage@25e80ecb516f70637ceceb8f7f934c31eadd377d
+      - uses: ceckert/cuttlecouncil/actions/coverage@e76ad35bbef5c54f93acadc9d5cb9b2fdf1e0dc9
         with:
           smoke-file: core/go/internal/jstext/jstext.go
           vitest-workspaces: shared scripts tests
