@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -25,12 +26,16 @@ func TestHomeSnapshotHelper(t *testing.T) {
 		fs := newMockHomeFs()
 		fs.existsFn = func(string) (bool, error) { return true, nil }
 		deletes := 0
+		// A request that timed out may still be running when the next one starts.
+		var mu sync.Mutex
 		f.deps = SnapshotDeps{
 			StateRoot: "/srv/octogee",
 			Fs:        fs,
 			Shell:     &mockShell{fn: func(string, ...string) (ShellResult, error) { return ShellResult{Code: 0}, nil }},
 			Engine: snapshotMockEngine(func(ctx context.Context, method, reqPath string, body any) (int, string, error) {
+				mu.Lock()
 				f.calls = append(f.calls, method+" "+reqPath)
+				mu.Unlock()
 				switch {
 				case strings.HasSuffix(reqPath, "/json"):
 					return 200, `{"Image":"sha256:agent-image"}`, nil
