@@ -629,7 +629,7 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 		// to write the isolated readiness marker, and wakes run under a new Pod UID.
 		// Release the surge-openclaw readiness gate for this Pod UID before boot.
 		if podUID := identity.CurrentPodUID(func(k string) string { return nextEnv[k] }); podUID != "" {
-			ocDir := strings.TrimSpace(nextEnv["OPENCLAW_DIR"])
+			ocDir := strings.TrimSpace(deps.Env["OPENCLAW_DIR"])
 			if ocDir == "" {
 				ocDir = strings.TrimSpace(deps.Paths.OpenClawDir)
 			}
