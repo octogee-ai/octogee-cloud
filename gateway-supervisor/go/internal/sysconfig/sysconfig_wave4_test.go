@@ -135,6 +135,22 @@ func TestUserRosterIsSeededInAConfigWithoutAgents(t *testing.T) {
 	}
 }
 
+func TestIsolatedBrowserDefaultsKeepWhatTheUserChose(t *testing.T) {
+	t.Parallel()
+	cfg := decodeJSON(t, `{"browser":{"headless":false},"plugins":{"allow":["mattermost"],"entries":{"browser":{"note":"kept"}}}}`).(map[string]any)
+	if !EnableIsolatedBrowser(cfg) {
+		t.Fatal("no change reported")
+	}
+	want := `{"browser":{"enabled":true,"defaultProfile":"openclaw","headless":false,"noSandbox":true,"evaluateEnabled":true,"executablePath":"/usr/bin/chromium"},
+		"plugins":{"allow":["mattermost","browser"],"entries":{"browser":{"note":"kept","enabled":true}}},"tools":{"alsoAllow":["browser"]}}`
+	if !JSONEqual(cfg, decodeJSON(t, want)) {
+		t.Fatalf("config = %v", cfg)
+	}
+	if EnableIsolatedBrowser(cfg) {
+		t.Fatal("a second run changed something")
+	}
+}
+
 func TestSystemConfigWatcherAndCommands(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
