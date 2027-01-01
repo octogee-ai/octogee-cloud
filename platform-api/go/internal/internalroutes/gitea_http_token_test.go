@@ -305,13 +305,11 @@ func TestGitHTTPTokenCacheDropsItsOldestEntryAtCapacity(t *testing.T) {
 	issue("oldest", "minted-1")
 	issue("second", "minted-2")
 	for i := 2; i < capacity; i++ {
-		// remember scans the whole cache, so filling through it would take seconds.
-		cache.serial++
-		cache.entries[fmt.Sprintf("filler-%d", i)] = scopedGitTokenEntry{token: &hosts.GiteaHTTPToken{ExpiresAt: now.UnixMilli() + fiveMinutesMs}, serial: cache.serial}
+		issue(fmt.Sprintf("filler-%d", i), fmt.Sprintf("minted-%d", i+1))
 	}
 	issue("oldest", "minted-1")
-	issue("newest", "minted-3")
+	issue("newest", fmt.Sprintf("minted-%d", capacity+1))
 	issue("second", "minted-2")
-	issue("newest", "minted-3")
-	issue("oldest", "minted-4")
+	issue("newest", fmt.Sprintf("minted-%d", capacity+1))
+	issue("oldest", fmt.Sprintf("minted-%d", capacity+2))
 }
