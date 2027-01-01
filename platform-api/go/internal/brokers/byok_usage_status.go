@@ -57,17 +57,6 @@ func roundCents(v float64) float64 {
 	return jsRound(v*100) / 100
 }
 
-func spendWindowPercentUsed(costUSD, budgetUSD float64) int {
-	if budgetUSD <= 0 {
-		return 100
-	}
-	pct := int(jsRound((costUSD / budgetUSD) * 100))
-	if pct > 100 {
-		return 100
-	}
-	return pct
-}
-
 func exhaustedSpendBudget(windowCost, windowBudget, weekCost, weekBudget float64) string {
 	if weekCost >= weekBudget {
 		return "week"
@@ -479,7 +468,7 @@ func spendReading(usedUSD, limitUSD float64, resetsAtMs int64) SpendMeterReading
 	return SpendMeterReading{
 		UsedUSD:     roundCents(usedUSD),
 		LimitUSD:    roundCents(limitUSD),
-		PercentUsed: spendWindowPercentUsed(usedUSD, limitUSD),
+		PercentUsed: usageledger.SpendPercentUsed(usedUSD, limitUSD),
 		ResetsAt:    formatISOMillis(resetsAtMs),
 	}
 }
@@ -497,7 +486,7 @@ func ownerSpendMeter(obs ownerSpendObservation) (meter any, kind string, bindPct
 			return map[string]any{"kind": "funded_budget_unavailable"}, "funded_budget_unavailable", 0
 		}
 		availableUSD := math.Min(budget.CapUSD, budget.HardCapUSD)
-		pct := spendWindowPercentUsed(obs.fundedLedger.ChargeUSD, availableUSD)
+		pct := usageledger.SpendPercentUsed(obs.fundedLedger.ChargeUSD, availableUSD)
 		var nextInc *string
 		if budget.NextCapIncreaseAtMs != nil {
 			s := formatISOMillis(*budget.NextCapIncreaseAtMs)

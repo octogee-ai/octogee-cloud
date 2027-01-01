@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -51,6 +52,35 @@ func TestDirectoryStanding(t *testing.T) {
 	r := directoryIdentity(platformstate.PlatformUserRecord{UID: "u", AccountLifecycle: &platformstate.AccountLifecycle{Status: "deletion_scheduled"}}, platformstate.UserAccountRecord{Email: "someone@example.test"})
 	if r.DisplayName != "someone" || r.AccountLifecycleStatus != "deletion_scheduled" || r.ProvisioningStatus != nil || r.CreatedAt != nil {
 		t.Fatal(r)
+	}
+}
+
+func TestDirectoryPercentAgreesWithTheExactLimit(t *testing.T) {
+	const windows = `{"rail":"spend_window","limits":{"spendWeekUsd":20,"spendWindowUsd":20},"policy":{"houseFallback":true}}`
+	const budget = `{"rail":"funded_budget","fundedBudget":{"ledgerKey":"a","ledgerBinding":{},"ownerUid":"u","capUsd":20,"hardCapUsd":40,"expiresAtMs":3000}}`
+	for _, tc := range []struct {
+		used, percent float64
+		attention     bool
+		limited       bool
+	}{
+		{9.99, 49, false, false},
+		{11.6, 58, false, false},
+		{15.99, 79, false, false},
+		{16, 80, true, false},
+		{19.9, 99, true, false},
+		{math.Nextafter(20, 0), 99, true, false},
+		{20, 100, true, true},
+		{25, 100, true, true},
+	} {
+		got := directoryObservation{rawGrant: []byte(windows), week: tc.used, window: tc.used}.standing(1200, true)
+		week, window := got.Meter["week"].(map[string]any)["percentUsed"], got.Meter["window"].(map[string]any)["percentUsed"]
+		if week != tc.percent || window != tc.percent || got.NeedsAttention != tc.attention || got.Throttle.Degraded != tc.limited {
+			t.Errorf("spend %v of a limit of 20: week %v%%, window %v%%, attention %v, throttle %+v; want %+v", tc.used, week, window, got.NeedsAttention, got.Throttle, tc)
+		}
+		got = directoryObservation{uid: "u", rawGrant: []byte(budget), funded: &tc.used}.standing(1200, true)
+		if got.Meter["percentUsed"] != tc.percent || got.NeedsAttention != tc.attention || got.Throttle.Blocked != tc.limited {
+			t.Errorf("spend %v of a budget of 20: %v%%, attention %v, throttle %+v; want %+v", tc.used, got.Meter["percentUsed"], got.NeedsAttention, got.Throttle, tc)
+		}
 	}
 }
 

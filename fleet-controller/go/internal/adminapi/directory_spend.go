@@ -46,13 +46,6 @@ func directoryTime(ms int64) string {
 
 func spendCents(n float64) float64 { return math.Floor(n*100+0.5) / 100 }
 
-func spendPercent(n, limit float64) float64 {
-	if limit <= 0 {
-		return 100
-	}
-	return min(100, math.Round(n/limit*100))
-}
-
 func unavailableSpend(cause string) directorySpend {
 	return directorySpend{Rail: "operator", Meter: map[string]any{"kind": "unavailable", "cause": cause}, NeedsAttention: cause == "read_failed"}
 }
@@ -107,14 +100,14 @@ func (o directoryObservation) standing(now int64, hasLedger bool) directorySpend
 	}
 	week, window := limit(grant.Limits.SpendWeekUSD), limit(grant.Limits.SpendWindowUSD)
 	reading := func(used, cap float64, reset int64) map[string]any {
-		return map[string]any{"usedUsd": spendCents(used), "limitUsd": spendCents(cap), "percentUsed": spendPercent(used, cap), "resetsAt": directoryTime(reset)}
+		return map[string]any{"usedUsd": spendCents(used), "limitUsd": spendCents(cap), "percentUsed": float64(usageledger.SpendPercentUsed(used, cap)), "resetsAt": directoryTime(reset)}
 	}
 	switch {
 	case metered && week > 0:
 		s.Meter = map[string]any{"kind": "spend_windows",
 			"week":   reading(o.week, week, usageledger.WeekWindowStartMs(now)+usageledger.ModelBrokerWeekWindowMs),
 			"window": reading(o.window, window, usageledger.UsageWindowStartMs(now)+usageledger.ModelBrokerUsageWindowMs)}
-		s.NeedsAttention = spendPercent(o.week, week) >= 80
+		s.NeedsAttention = usageledger.SpendPercentUsed(o.week, week) >= 80
 	case house && !metered || grant.Rail == "operator":
 		s.Meter = map[string]any{"kind": "unmetered"}
 	default:
@@ -180,9 +173,9 @@ func (o directoryObservation) fundedSpend(g directoryGrant, now int64) directory
 		next = nil
 	}
 	used := *o.funded
-	percent := spendPercent(used, capUSD)
+	percent := usageledger.SpendPercentUsed(used, capUSD)
 	s.Meter = map[string]any{"kind": "funded_budget", "usedUsd": spendCents(used), "availableUsd": spendCents(capUSD),
-		"hardCapUsd": spendCents(b.HardCapUSD), "percentUsed": percent, "nextIncreaseAt": directoryISO(next), "endsAt": directoryTime(b.ExpiresAtMs)}
+		"hardCapUsd": spendCents(b.HardCapUSD), "percentUsed": float64(percent), "nextIncreaseAt": directoryISO(next), "endsAt": directoryTime(b.ExpiresAtMs)}
 	if now >= b.ExpiresAtMs || used >= capUSD {
 		if o.balance > 0 {
 			v := spendCents(o.balance)

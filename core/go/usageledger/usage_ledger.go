@@ -35,6 +35,16 @@ func RateWindowStartMs(nowMs int64) int64 {
 	return (nowMs / ModelBrokerRateWindowMs) * ModelBrokerRateWindowMs
 }
 
+// SpendPercentUsed rounds down so that 100 always means the limit is reached.
+func SpendPercentUsed(usedUSD, limitUSD float64) int {
+	if usedUSD >= limitUSD || limitUSD <= 0 {
+		return 100
+	}
+	// Float division can land just below a whole percent, such as 57.999... for 58.
+	const tolerance = 1e-9
+	return min(99, int(math.Floor(usedUSD/limitUSD*100+tolerance)))
+}
+
 type SpendPeriod string
 
 const (
