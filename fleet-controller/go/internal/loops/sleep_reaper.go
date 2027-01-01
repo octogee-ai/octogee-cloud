@@ -208,8 +208,8 @@ func (s *PlatformSleepReaperStore) GuardWarmDiscard(ctx context.Context, id stri
 	return s.Store.GuardWarmDiscard(ctx, id, epoch, name, uid, ref, remove)
 }
 
-func (s *PlatformSleepReaperStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
-	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, owner, release, stop)
+func (s *PlatformSleepReaperStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, identity string, stop func(context.Context) error) error {
+	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, identity, stop)
 }
 
 func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
@@ -509,7 +509,35 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	if due {
 		return "deferred"
 	}
-	epoch, err := r.store.BeginSleepPrep(ctx, gwID, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
+	payloadHash := ""
+	if cand.Release != nil {
+		payloadHash = cand.Release.PayloadHash
+	}
+	podName, _ := cand.Root.EphemeralWriter["podName"].(string)
+	podUID, _ := cand.Root.EphemeralWriter["podUid"].(string)
+	prevOrigin := ""
+	if cand.SleepState.ActiveEndpointOrigin != nil {
+		prevOrigin = *cand.SleepState.ActiveEndpointOrigin
+	}
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:   gwID,
+		Namespace:   r.namespace,
+		PodName:     podName,
+		PodUID:      podUID,
+		Release:     int64(cand.Root.DesiredRelease),
+		PayloadHash: payloadHash,
+
+		WakeMode:       platformstate.WakeModeSnapshot,
+		PreviousOrigin: prevOrigin,
+		LastSeenPosts:  cand.SleepState.LastSeenPosts,
+	}
+
+	if err := sleepdriver.PinSleepDeployment(ctx, r.driver, &target, &cand.Root); err != nil {
+		r.warn("pin sleep deployment", gwID, err)
+		return "failed"
+	}
+	target.Preparation.Leader = r.ownerIdentity
+	epoch, err := r.store.BeginSleepPrep(ctx, gwID, target.Preparation.Identity(), nowMs, nowMs+r.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
@@ -528,38 +556,11 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	}
 
 	force := r.shouldForcePrepareSleep(gwID, cand.SleepState.LastActivityAt)
-	payloadHash := ""
-	if cand.Release != nil {
-		payloadHash = cand.Release.PayloadHash
-	}
-	podName, _ := cand.Root.EphemeralWriter["podName"].(string)
-	podUID, _ := cand.Root.EphemeralWriter["podUid"].(string)
-	prevOrigin := ""
-	if cand.SleepState.ActiveEndpointOrigin != nil {
-		prevOrigin = *cand.SleepState.ActiveEndpointOrigin
-	}
-	target := sleepdriver.GatewaySleepTarget{
-		GatewayID:      gwID,
-		Namespace:      r.namespace,
-		PodName:        podName,
-		PodUID:         podUID,
-		Release:        int64(cand.Root.DesiredRelease),
-		PayloadHash:    payloadHash,
-		SleepEpoch:     epoch,
-		WakeMode:       platformstate.WakeModeSnapshot,
-		PreviousOrigin: prevOrigin,
-		LastSeenPosts:  cand.SleepState.LastSeenPosts,
-	}
-
-	if err := sleepdriver.PinSleepDeployment(ctx, r.driver, &target, &cand.Root); err != nil {
-		abortPrep(err.Error())
-		r.warn("pin sleep deployment", gwID, err)
-		return "failed"
-	}
+	target.SleepEpoch = epoch
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, "", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
-			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
+			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: target.Preparation.Identity(), GatewayOwner: ownerUID}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, r.driver, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
 		})
 		if err != nil {

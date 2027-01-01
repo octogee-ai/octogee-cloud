@@ -315,17 +315,49 @@ func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int
 	})
 }
 
+// DeploymentPreparation is encoded in transition_owner, like cleanup-scale-down.
+// The lease and workload IDs are published atomically with the preparation epoch.
+type DeploymentPreparation struct {
+	Leader, OwnerUID, DeploymentUID, PodUID string
+	Release                                 int64
+}
+
+func (p DeploymentPreparation) Identity() string {
+	if p.DeploymentUID == "" {
+		return p.Leader
+	}
+	b, _ := json.Marshal(p)
+	return "deployment-prep:" + string(b)
+}
+
+func PreparedDeployment(owner *string) (DeploymentPreparation, bool) {
+	var p DeploymentPreparation
+	if owner == nil {
+		return p, false
+	}
+	raw, ok := strings.CutPrefix(*owner, "deployment-prep:")
+	if !ok || json.Unmarshal([]byte(raw), &p) != nil {
+		return p, false
+	}
+	return p, p.DeploymentUID != "" && p.PodUID != "" && p.OwnerUID != "" && p.Leader != ""
+}
+
+func (p DeploymentPreparation) Owns(root *GatewayRoot) bool {
+	return root.GatewayClass == "isolated" && root.SizingTier != nil && *root.SizingTier == "s" &&
+		root.DesiredStatus == "running" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil &&
+		root.EphemeralWriter == nil && root.OwnerUID != nil && *root.OwnerUID == p.OwnerUID &&
+		root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && int64(root.DesiredRelease) == p.Release
+}
+
 // GuardDeploymentFreeze covers the first sleep after migration from Shared.
 // The controller must separately verify the Deployment and Pod UIDs in stop.
 // Never use this path for a claimed slot, even if its binding is incomplete.
-func (s *Store) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
+func (s *Store) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, identity string, stop func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
-		if root.GatewayClass != "isolated" || root.SizingTier == nil || *root.SizingTier != "s" ||
-			root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-			root.EphemeralWriter != nil || owner == "" || root.OwnerUID == nil || *root.OwnerUID != owner ||
-			root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || int64(root.DesiredRelease) != release ||
+		pin, ok := PreparedDeployment(state.TransitionOwner)
+		if !ok || *state.TransitionOwner != identity || !pin.Owns(root) ||
 			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now || stop == nil {
 			return errors.New("deployment preparation or ownership changed")
 		}

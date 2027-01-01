@@ -730,8 +730,8 @@ func (s *PlatformSleepWakeStore) RelinkWarmHome(ctx context.Context, row platfor
 	return s.Store.SleepState.RelinkWarmHome(ctx, row, ref)
 }
 
-func (s *PlatformSleepWakeStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, owner string, release int64, stop func(context.Context) error) error {
-	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, owner, release, stop)
+func (s *PlatformSleepWakeStore) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epoch int64, identity string, stop func(context.Context) error) error {
+	return s.Store.GuardDeploymentFreeze(ctx, gatewayID, epoch, identity, stop)
 }
 
 func (s *PlatformSleepWakeStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
@@ -1208,27 +1208,6 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	if due {
 		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "busy", Message: "owner automation due or missing next run time"}
 	}
-	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.prepLeaseMs)
-	if err != nil {
-		var fence *platformstate.FenceMismatchError
-		if errors.As(err, &fence) {
-			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
-				Status:  http.StatusConflict,
-				Code:    "gateway_not_sleepable",
-				Message: err.Error(),
-			}
-		}
-		return SleepResponse{}, http.StatusInternalServerError, err
-	}
-
-	abortPrep := func(abortReason string) {
-		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if aErr := o.store.AbortSleepPrep(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortReason); aErr != nil {
-			o.log(fmt.Sprintf("[sleep-admin] AbortSleepPrep failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
-		}
-	}
-
 	payloadHash := ""
 	if pre.Release != nil {
 		payloadHash = pre.Release.PayloadHash
@@ -1249,22 +1228,44 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 	target := sleepdriver.GatewaySleepTarget{
-		GatewayID:      gatewayID,
-		Namespace:      o.namespace,
-		PodName:        podName,
-		PodUID:         podUID,
-		Release:        int64(pre.Root.DesiredRelease),
-		PayloadHash:    payloadHash,
-		SleepEpoch:     epoch,
+		GatewayID:   gatewayID,
+		Namespace:   o.namespace,
+		PodName:     podName,
+		PodUID:      podUID,
+		Release:     int64(pre.Root.DesiredRelease),
+		PayloadHash: payloadHash,
+
 		WakeMode:       platformstate.WakeModeSnapshot,
 		PreviousOrigin: prevOrigin,
 		LastSeenPosts:  prevLastSeen,
 	}
 
 	if err := sleepdriver.PinSleepDeployment(ctx, o.driver, &target, &pre.Root); err != nil {
-		abortPrep(err.Error())
 		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: err.Error()}
 	}
+	target.Preparation.Leader = o.ownerIdentity
+	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, target.Preparation.Identity(), nowMs, nowMs+o.prepLeaseMs)
+	if err != nil {
+		var fence *platformstate.FenceMismatchError
+		if errors.As(err, &fence) {
+			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
+				Status:  http.StatusConflict,
+				Code:    "gateway_not_sleepable",
+				Message: err.Error(),
+			}
+		}
+		return SleepResponse{}, http.StatusInternalServerError, err
+	}
+
+	abortPrep := func(abortReason string) {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if aErr := o.store.AbortSleepPrep(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortReason); aErr != nil {
+			o.log(fmt.Sprintf("[sleep-admin] AbortSleepPrep failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
+		}
+	}
+
+	target.SleepEpoch = epoch
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		live, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
@@ -1273,7 +1274,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			return
 		}
 		err = o.store.ResumePreparation(ctx, gatewayID, epoch, reason, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
-			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: state, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
+			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: state, Owner: target.Preparation.Identity(), GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, o.driver, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
 		})
 		if err != nil {

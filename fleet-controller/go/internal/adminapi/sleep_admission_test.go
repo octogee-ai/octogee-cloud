@@ -815,7 +815,7 @@ func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
 }
 
 func TestPostgresFirstDeploymentSleep(t *testing.T) {
-	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired"} {
+	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired", "expired changed IP", "expired unready replacement", "expired new deployment"} {
 		t.Run(change, func(t *testing.T) {
 			p := sleepAdmissionFixture(t)
 			ctx := t.Context()
@@ -826,11 +826,11 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			_, err = s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.1.0.3:3001", now)
 			p.check(err)
 			deadline := now + 60000
-			if change == "expired" {
+			if strings.HasPrefix(change, "expired") {
 				deadline = now
 			}
-			epoch, err := s.BeginSleepPrep(ctx, id, "owner", now, deadline)
-			p.check(err)
+			var epoch int64
+			version, ip := "8", "10.1.0.3"
 			quiesced := false
 			drainReads := 0
 			podUID, depUID := "pod1", "dep1"
@@ -838,13 +838,14 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
 				pod := fmt.Sprintf(`{"metadata":{"name":"gateway-pod","uid":"%s","labels":{"gateway-id":"builder-sleeptest","app":"octogee-gateway"},"ownerReferences":[{"controller":true,"kind":"ReplicaSet","name":"rs","uid":"rs1"}]},"status":{"phase":"Running","podIP":"10.1.0.3","conditions":[{"type":"Ready","status":"True"}]}}`, podUID)
+				pod = strings.Replace(pod, "10.1.0.3", ip, 1)
 				if quiesced {
 					pod = strings.Replace(pod, `"status":"True"`, `"status":"False"`, 1)
 				}
 				switch {
 				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
-					if deleted && drainReads > 3 {
-						drained = true
+					if deleted {
+						drained = drainReads > 3
 						rec.WriteString(`{"items":[]}`)
 						break
 					}
@@ -866,9 +867,10 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 						}
 						break
 					}
-					fmt.Fprintf(rec, `{"metadata":{"uid":"%s","resourceVersion":"9"},"spec":{"replicas":1}}`, depUID)
+					fmt.Fprintf(rec, `{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":{"replicas":1}}`, depUID, version)
 				case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 					uploaded = true
+					version = "9"
 					switch change {
 					case "pod":
 						podUID = "replacement"
@@ -910,19 +912,39 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			if target.PodUID != "pod1" || target.PreviousOrigin != "http://10.1.0.3:3001" {
 				t.Fatalf("prepare target: %+v", target)
 			}
+			target.Preparation.Leader = "owner"
+			epoch, err = s.BeginSleepPrep(ctx, id, target.Preparation.Identity(), now, deadline)
+			p.check(err)
+			target.SleepEpoch = epoch
+			quiesced = true
 			resumes := 0
 			sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, origin string, pinned sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				if origin != target.PreviousOrigin || pinned.PodUID != "pod1" || pinned.DeploymentUID != "dep1" || req.Epoch != epoch {
+				if origin != "http://"+ip+":3001" || pinned.PodUID != podUID || pinned.Preparation.DeploymentUID != "dep1" || req.Epoch != epoch {
 					t.Fatalf("unexpected resume %+v", pinned)
 				}
 				resumes++
 				quiesced = false
 				return sleepdriver.PostWakeResponse{Ready: true, PodUID: pinned.PodUID, Epoch: req.Epoch}, nil
 			}}
-			if change == "expired" {
-				quiesced = true
+			if strings.HasPrefix(change, "expired") {
+				switch change {
+				case "expired changed IP":
+					podUID, ip, quiesced = "replacement", "10.1.0.4", false
+				case "expired unready replacement":
+					podUID = "replacement"
+				case "expired new deployment":
+					depUID = "replacement"
+				}
 				reaper := loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Supervisor: sup})
 				_, err = reaper.RunExpiredTransitionReaperTick(ctx)
+				if change == "expired unready replacement" || change == "expired new deployment" {
+					row, readErr := s.Get(ctx, id)
+					p.check(readErr)
+					if resumes != 0 || deleted || row.SleepState != platformstate.SleepStateSleepingPrep {
+						t.Fatal("resumed unverified replacement")
+					}
+					return
+				}
 				p.check(err)
 			} else {
 				_, err = sleepdriver.FreezePrepared(ctx, driver, p.db, target)
@@ -934,23 +956,26 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 					return
 				}
 				p.check(p.db.ResumePreparation(ctx, id, epoch, "delete conflict", func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
-					lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: "owner", GatewayOwner: "uid-sleeptest", ReplayThroughMs: through}
+					lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: target.Preparation.Identity(), GatewayOwner: "uid-sleeptest", ReplayThroughMs: through}
 					return sleepdriver.ResumeAfterFailedSleep(ctx, driver, sup, target, lease, through, nil)
 				}))
 			}
 			row, err := s.Get(ctx, id)
 			p.check(err)
-			if row.SleepState != platformstate.SleepStateAwake || resumes != 1 || deleted {
+			if row.SleepState != platformstate.SleepStateAwake || resumes != 1 || deleted || ptrStringValue(row.ActiveEndpointOrigin) != "http://"+ip+":3001" {
 				t.Fatalf("failed resume: %+v", row)
 			}
 			change = "none"
 			uploaded = false
-			target.SleepEpoch, err = s.BeginSleepPrep(ctx, id, "owner", now+1, now+60001)
+			target.Preparation = platformstate.DeploymentPreparation{}
+			p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
+			target.Preparation.Leader = "owner"
+			target.SleepEpoch, err = s.BeginSleepPrep(ctx, id, target.Preparation.Identity(), now+1, now+60001)
 			p.check(err)
 			if target.SleepEpoch <= epoch {
 				t.Fatal("reused epoch")
 			}
-			p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
+			quiesced = true
 			ref, err := sleepdriver.FreezePrepared(ctx, driver, p.db, target)
 			p.check(err)
 			p.check(s.CommitSleeping(ctx, id, target.SleepEpoch, ref.ID, "hash", 1, nil, nil, now+2))

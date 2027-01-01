@@ -15,7 +15,7 @@ import (
 var ErrSleepUnsupported = errors.New("sandbox sleep driver does not support freeze")
 
 type GatewaySleepTarget struct {
-	DeploymentUID                 string // Set only for the first Deployment-backed warm sleep.
+	Preparation                   platformstate.DeploymentPreparation // First Deployment-backed warm sleep only.
 	GatewayID                     string
 	Namespace                     string
 	PodName                       string
@@ -295,7 +295,7 @@ func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.D
 		return 0
 	}
 	uid, _ := r.EphemeralWriter["podUid"].(string)
-	if target.DeploymentUID != "" {
+	if target.Preparation.DeploymentUID != "" {
 		if r.EphemeralWriter != nil || target.PodUID == "" || target.OwnerUID != l.GatewayOwner {
 			return 0
 		}
@@ -317,15 +317,15 @@ func ResumeAfterFailedSleep(ctx context.Context, driver SandboxSleepDriver, supe
 		return errors.New("sleep preparation no longer owned or gateway no longer running")
 	}
 	if supervisor == nil {
-		if target.DeploymentUID != "" {
+		if target.Preparation.DeploymentUID != "" {
 			return errors.New("deployment sleep supervisor unavailable")
 		}
 		return nil
 	}
 	recovery, cancel := context.WithTimeout(ctx, min(remaining, 30*time.Second))
 	defer cancel()
-	if target.DeploymentUID != "" {
-		d, ok := driver.(*WarmPoolGCSDriver)
+	d, ok := driver.(*WarmPoolGCSDriver)
+	if target.Preparation.DeploymentUID != "" {
 		if !ok {
 			return errors.New("deployment sleep driver unavailable")
 		}
@@ -340,8 +340,13 @@ func ResumeAfterFailedSleep(ctx context.Context, driver SandboxSleepDriver, supe
 	if err != nil {
 		return err
 	}
-	if !result.Ready || result.Epoch != target.SleepEpoch || (target.DeploymentUID != "" && result.PodUID != target.PodUID) {
+	if !result.Ready || result.Epoch != target.SleepEpoch || (target.Preparation.DeploymentUID != "" && result.PodUID != target.PodUID) {
 		return errors.New("supervisor did not confirm recovery of this sleep attempt")
+	}
+	if target.Preparation.DeploymentUID != "" {
+		if err := d.VerifySleepDeployment(recovery, target); err != nil {
+			return err
+		}
 	}
 	return recovery.Err()
 }

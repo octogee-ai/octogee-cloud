@@ -265,11 +265,13 @@ func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformsta
 		target := sleepdriver.GatewaySleepTarget{GatewayID: row.GatewayID, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, SleepEpoch: row.SleepEpoch, WakeMode: platformstate.WakeModeSnapshot, LastSeenPosts: live.LastSeenPosts}
 		if deploymentUID != "" {
 			d, ok := r.driver.(*sleepdriver.WarmPoolGCSDriver)
-			if !ok || root.EphemeralWriter != nil || root.OwnerUID == nil || root.GatewayClass != "isolated" || root.SizingTier == nil || *root.SizingTier != "s" ||
-				root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || (live.ActiveEndpointOrigin != nil && *live.ActiveEndpointOrigin != "" && *live.ActiveEndpointOrigin != pod.Origin) {
+			pin, pinned := platformstate.PreparedDeployment(live.TransitionOwner)
+			if !ok || !pinned || pin.DeploymentUID != deploymentUID || !pin.Owns(root) {
 				return errors.New("deployment changed before preparation resume")
 			}
-			target.DeploymentUID, target.PreviousOrigin = deploymentUID, pod.Origin
+			// A paused original may be unready. A replacement must already be
+			// ready on the same persistent home. Replay only, never freeze it.
+			target.Preparation, target.PreviousOrigin = pin, pod.Origin
 			if err := d.VerifySleepDeployment(ctx, target); err != nil {
 				return err
 			}
