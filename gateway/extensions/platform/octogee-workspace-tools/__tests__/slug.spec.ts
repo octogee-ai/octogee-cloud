@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { WorkspaceToolError } from "../errors.js";
 import { extractSlug, resolveLane, resolveSlug } from "../slug.js";
 
 describe("workspace lane of an agent", () => {
@@ -22,7 +23,10 @@ describe("workspace lane of an agent", () => {
     [42, "no-agent"],
   ])("reads %j as %j", (agentId, expected) => {
     if (typeof expected === "string") {
-      expect(() => resolveLane({ agentId })).toThrow(expect.objectContaining({ code: expected }));
+      for (const resolve of [resolveLane, resolveSlug]) {
+        expect(() => resolve({ agentId })).toThrow(WorkspaceToolError);
+        expect(() => resolve({ agentId })).toThrow(expect.objectContaining({ code: expected }));
+      }
       expect(extractSlug(agentId as string)).toBeNull();
       return;
     }
