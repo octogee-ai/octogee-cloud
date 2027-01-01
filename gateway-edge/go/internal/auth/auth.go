@@ -277,6 +277,7 @@ func ReloadProjectedTokens(getenv func(string) string) int {
 		DefaultProjectedAPITokenPath,
 		strings.TrimSpace(getenv("OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH")),
 		DefaultGatewayCredTokenPath,
+		strings.TrimSpace(getenv("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH")),
 		strings.TrimSpace(getenv("OCTOGEE_SIDECAR_BROKER_TOKEN_PATH")),
 		DefaultSidecarBrokerTokenPath,
 		DefaultK8sSATokenPath,
@@ -350,7 +351,18 @@ func NewBrokeredUserIdentityProvider(opts BrokeredUserIdentityOptions) (*Brokere
 	credFn := opts.CredentialHeaders
 	if credFn == nil {
 		credFn = func() (http.Header, error) {
-			return SidecarBrokerHeaders("", getenv)
+			if getenv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
+				return SidecarBrokerHeaders("", getenv)
+			}
+			// The VM agent refreshes this projection separately from the
+			// tenant token. Never substitute the general sidecar credential.
+			proof := readTokenFile(strings.TrimSpace(getenv("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH")))
+			if proof == "" {
+				return nil, errors.New("VM user identity proof unavailable")
+			}
+			h := make(http.Header)
+			h.Set("x-octogee-vm-user-identity-token", proof)
+			return h, nil
 		}
 	}
 	ttl := opts.AnswerTTL
@@ -364,10 +376,17 @@ func NewBrokeredUserIdentityProvider(opts BrokeredUserIdentityOptions) (*Brokere
 	if ttl <= 0 {
 		ttl = DefaultUserIdentityCacheTTL
 	}
+	// The user and workload proofs belong solely to the configured broker.
+	client := opts.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	identityClient := *client
+	identityClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &BrokeredUserIdentityProvider{
 		brokerURL:         strings.TrimRight(opts.BrokerURL, "/"),
 		gatewayID:         opts.GatewayID,
-		client:            opts.Client,
+		client:            &identityClient,
 		tokenPath:         opts.TokenPath,
 		credentialHeaders: credFn,
 		now:               now,
@@ -394,10 +413,11 @@ func (p *BrokeredUserIdentityProvider) ask(ctx context.Context, token string) (V
 	}
 	payload, _ := json.Marshal(map[string]string{"gatewayId": p.gatewayID})
 	resp, err := InternalFetch(ctx, http.MethodPost, p.brokerURL+UserIdentityBrokerPath, hdr, payload, InternalFetchOptions{
-		Client:    p.client,
-		TokenPath: p.tokenPath,
-		Timeout:   UserIdentityBrokerTimeout,
-		Getenv:    p.getenv,
+		Client:                p.client,
+		TokenPath:             p.tokenPath,
+		RequireProjectedToken: p.getenv("GATEWAY_RUNTIME_KIND") == "gce-vm",
+		Timeout:               UserIdentityBrokerTimeout,
+		Getenv:                p.getenv,
 	})
 	if err != nil {
 		return VerifiedUser{}, err

@@ -42,6 +42,63 @@ func TestIsValidGatewayIDAndTrustedBrokerURL(t *testing.T) {
 	}
 }
 
+func TestUserVerificationUsesCurrentRuntimeProjection(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"GATEWAY_RUNTIME_KIND": "gce-vm", "OCTOGEE_API_SA_TOKEN_PATH": filepath.Join(dir, "tenant"), "OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH": filepath.Join(dir, "verify"), "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH": filepath.Join(dir, "sidecar")}
+	write := func(key, value string) {
+		t.Helper()
+		if err := os.WriteFile(env[key], []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("OCTOGEE_SIDECAR_BROKER_TOKEN_PATH", "pod")
+	const header = "x-octogee-vm-user-identity-token"
+	var sent []string
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001", GatewayID: "gw-1", Getenv: func(k string) string { return env[k] },
+		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sent = append(sent, r.Header.Get(GatewayK8sSATokenHeader)+"/"+r.Header.Get(header)+"/"+r.Header.Get(SidecarBrokerTokenHeader))
+			rec := httptest.NewRecorder()
+			if r.Header.Get("Authorization") == "Bearer redirect" {
+				rec.Header().Set("Location", "/elsewhere")
+				rec.WriteHeader(http.StatusTemporaryRedirect)
+			} else {
+				_ = json.NewEncoder(rec).Encode(map[string]string{"uid": "owner"})
+			}
+			return rec.Result(), nil
+		})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(id string, ok bool) {
+		t.Helper()
+		if _, err := provider.VerifyBearer(t.Context(), id); (err == nil) != ok {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	// Retry the same user as each projection becomes available.
+	verify("user1", false)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "tenant")
+	verify("user1", false)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "")
+	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "first")
+	verify("user1", false)
+	if len(sent) != 0 {
+		t.Fatal("incomplete projections reached the broker")
+	}
+	write("OCTOGEE_API_SA_TOKEN_PATH", "tenant")
+	verify("user1", true)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "rotated")
+	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "second")
+	verify("user2", true)
+	verify("redirect", false)
+	env["GATEWAY_RUNTIME_KIND"] = "cluster"
+	verify("pod-user", true)
+	if strings.Join(sent, ",") != "tenant/first/,rotated/second/,rotated/second/,rotated//pod" {
+		t.Fatalf("unexpected identity selection %v", sent)
+	}
+}
+
 func TestBrokeredUserIdentityProviderAndMiddleware(t *testing.T) {
 	dir := t.TempDir()
 	sidecarTokPath := filepath.Join(dir, "sidecar")

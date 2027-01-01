@@ -120,6 +120,10 @@ func TestGatewayCredentialsReachOnlyTheirContainer(t *testing.T) {
 	for _, variant := range gatewayVariants {
 		workload := deployment(t, gateway(variant.values), gatewayName)
 		volumes := charttest.List(charttest.PodSpec(workload), "volumes")
+		vm := variant.values["runtimeKind"] == "gce-vm"
+		if (charttest.Lookup(volumes, "vm-user-identity-token") != nil) != vm {
+			t.Errorf("%s: unexpected VM identity projection", variant.name)
+		}
 		for name, audience := range tokens {
 			volume := charttest.Named(t, volumes, name)
 			if got := charttest.Text(volume, "projected.sources.0.serviceAccountToken.audience"); got != audience {
@@ -145,6 +149,9 @@ func TestGatewayCredentialsReachOnlyTheirContainer(t *testing.T) {
 				}
 			}
 			charttest.WantEnv(t, label, container, want)
+			if (charttest.Lookup(charttest.List(container, "volumeMounts"), "vm-user-identity-token") != nil) != (vm && name == "gateway-edge") {
+				t.Errorf("%s: unexpected VM identity mount", label)
+			}
 			var mounted []string
 			for _, mount := range charttest.List(container, "volumeMounts") {
 				volume := charttest.Text(mount, "name")

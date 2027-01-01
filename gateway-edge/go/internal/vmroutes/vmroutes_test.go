@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,86 @@ func (m *memEgressStore) Write(_ context.Context, mode egress.Mode) (egress.VmEg
 	return st, nil
 }
 
+func bootEgressFixture(t *testing.T) *egress.VmEgressService {
+	t.Helper()
+	sockLn := ws.NewPipeListener()
+	t.Cleanup(func() { _ = sockLn.Close() })
+	svc := egress.NewVmEgressService(egress.ServiceOptions{
+		Store:    &memEgressStore{state: &egress.VmEgressState{Mode: egress.ModeDesktop, UpdatedAt: 100}},
+		ListenFn: func(string, string) (net.Listener, error) { return sockLn, nil },
+	})
+	if _, err := svc.Boot(context.Background(), egress.BootOptions{BaseDelay: 5 * time.Millisecond}); err != nil {
+		t.Fatalf("boot egress: %v", err)
+	}
+	t.Cleanup(func() { svc.Stop() })
+	return svc
+}
+
+func TestVMUserIdentityBeforeNativeAdminDenial(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"GATEWAY_ID": "gw-vm-1", "GATEWAY_CLASS": "isolated", "GATEWAY_RUNTIME_KIND": "gce-vm"}
+	for key, fixture := range map[string]string{"OCTOGEE_API_SA_TOKEN_PATH": "tenant", "OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH": "verify-user", "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH": "pod-only"} {
+		env[key] = filepath.Join(dir, key)
+		if err := os.WriteFile(env[key], []byte(fixture), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getenv := func(k string) string { return env[k] }
+	var verified, attempts atomic.Int32
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		var body struct {
+			GatewayID string `json:"gatewayId"`
+		}
+		if r.Method != "POST" || r.URL.Path != "/internal/user-identity/verify" || r.Header.Get("x-k8s-sa-token") != "tenant" || r.Header.Get("x-octogee-vm-user-identity-token") != "verify-user" || r.Header.Get(auth.SidecarBrokerTokenHeader) != "" || json.NewDecoder(r.Body).Decode(&body) != nil || body.GatewayID != env["GATEWAY_ID"] {
+			w.WriteHeader(403)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			w.WriteHeader(401)
+			return
+		}
+		verified.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{"uid": "owner"})
+	}))
+	defer broker.Close()
+	provider, err := auth.NewBrokeredUserIdentityProvider(auth.BrokeredUserIdentityOptions{GatewayID: env["GATEWAY_ID"], BrokerURL: broker.URL, Getenv: getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeChecks := 0
+	router := NewVMEgressRouter(EgressRouterOptions{
+		Service: bootEgressFixture(t), Getenv: getenv,
+		AuthMW: func(next http.Handler) http.Handler { return auth.RequireAuthenticatedUID(provider, next) },
+		ResolveAccess: func(ctx context.Context, id, hdr string) (NativeAdminAccessOutcome, error) {
+			nativeChecks++
+			if uid, ok := auth.UIDFromContext(ctx); !ok || uid != "owner" || verified.Load() != 1 || id != env["GATEWAY_ID"] || hdr != "Bearer fixture" {
+				t.Fatal("native access checked before user verification")
+			}
+			return NativeAdminAccessOutcome{Kind: "forbidden"}, nil
+		},
+	})
+	handler := router.Handler(func(*http.Request) string { return env["GATEWAY_ID"] })
+	check := func(token string, status int, denial string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/egress", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status || strings.TrimSpace(rec.Body.String()) != denial {
+			t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	check("rejected", 401, `{"error":"Invalid token"}`)
+	if nativeChecks != 0 || attempts.Load() != 1 || verified.Load() != 0 {
+		t.Fatal("rejected user reached native authorization")
+	}
+	check("fixture", 403, `{"error":"forbidden"}`)
+	if nativeChecks != 1 || attempts.Load() != 2 || verified.Load() != 1 {
+		t.Fatal("expected exactly one verified user and native check")
+	}
+}
+
 func TestVMEgressAndPasskeysHTTPRoutesAndWS(t *testing.T) {
 	envMap := map[string]string{
 		"GATEWAY_ID":           "gw-vm-1",
@@ -55,16 +136,7 @@ func TestVMEgressAndPasskeysHTTPRoutesAndWS(t *testing.T) {
 		t.Fatalf("expected IsGatewayVM true")
 	}
 
-	sockLn := ws.NewPipeListener()
-	defer sockLn.Close()
-	svc := egress.NewVmEgressService(egress.ServiceOptions{
-		Store:    &memEgressStore{state: &egress.VmEgressState{Mode: egress.ModeDesktop, UpdatedAt: 100}},
-		ListenFn: func(string, string) (net.Listener, error) { return sockLn, nil },
-	})
-	if _, err := svc.Boot(context.Background(), egress.BootOptions{BaseDelay: 5 * time.Millisecond}); err != nil {
-		t.Fatalf("boot egress: %v", err)
-	}
-	defer svc.Stop()
+	svc := bootEgressFixture(t)
 
 	passHost := webauthn.NewPasskeyLinkHost(webauthn.PasskeyLinkHostOptions{Timeout: time.Second})
 	adminOK := func(_ context.Context, gwID, authHdr string) (NativeAdminAccessOutcome, error) {
