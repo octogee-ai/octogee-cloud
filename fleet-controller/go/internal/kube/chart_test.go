@@ -269,6 +269,37 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 		t.Fatal("legacy gateway-turn-capability must remain while a second Deployment still references it")
 	}
 
+	// A controller without its Deployment, or a Pod without any controller, still mounts the key.
+	template := depRef("", "gateway-turn-capability")["spec"].(map[string]any)["template"].(map[string]any)
+	replicaSet := func(replicas int, status map[string]any) map[string]any {
+		return map[string]any{"metadata": map[string]any{"name": "octogee-gateway-gw-2-rs"}, "spec": map[string]any{"replicas": replicas, "template": template}, "status": status}
+	}
+	pod := func(phase string) map[string]any {
+		return map[string]any{"metadata": map[string]any{"name": "octogee-gateway-gw-2-pod"}, "spec": template["spec"], "status": map[string]any{"phase": phase}}
+	}
+	for _, tc := range []struct {
+		name              string
+		replicaSets, pods []map[string]any
+		keep              bool
+	}{
+		{"ReplicaSet that wants a replica", []map[string]any{replicaSet(1, nil)}, nil, true},
+		{"ReplicaSet scaled to zero with a ready replica", []map[string]any{replicaSet(0, map[string]any{"readyReplicas": 1})}, nil, true},
+		{"running Pod", nil, []map[string]any{pod("Running")}, true},
+		{"succeeded Pod", nil, []map[string]any{pod("Succeeded")}, false},
+	} {
+		listDeployments = []map[string]any{depRef("octogee-gateway-gw-1", "gateway-turn-capability-gw-1")}
+		listReplicaSets, listPods = tc.replicaSets, tc.pods
+		seedLegacy("glm-controller", "legacy-uid-in-use", nextRV())
+		if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+			t.Fatalf("cleanup beside a %s: %v", tc.name, err)
+		}
+		if _, kept := projected[legacyPath]; kept != tc.keep {
+			t.Fatalf("%s: legacy signing key kept = %t, want %t", tc.name, kept, tc.keep)
+		}
+	}
+	listReplicaSets, listPods = nil, nil
+	seedLegacy("glm-controller", "legacy-uid-list-error", nextRV())
+
 	// Workload list errors must fail closed and preserve the legacy secret.
 	listDeployments = []map[string]any{depRef("octogee-gateway-gw-1", "gateway-turn-capability-gw-1")}
 	failListPath = "/api/v1/namespaces/control-plane-gateways/pods"
