@@ -430,11 +430,20 @@ func TestStandbyClaimFailedSnapshotLeavesHomePristineForNextGateway(t *testing.T
 }
 
 func TestStandbyClaimRejectsInvalidIdentifiersAndPreservesProtectedEnv(t *testing.T) {
+	for name, download := range map[string]func(*http.Request) []byte{
+		"own HTTP client": func(*http.Request) []byte { return nil },
+		"no HTTP client":  nil,
+	} {
+		t.Run(name, func(t *testing.T) { testStandbyRejectsInvalidIdentifiers(t, download) })
+	}
+}
+
+func testStandbyRejectsInvalidIdentifiers(t *testing.T, download func(*http.Request) []byte) {
 	home := t.TempDir()
 	ctx, cancel := context.WithCancel(t.Context())
 	standby := startStandby(t, ctx, home, map[string]string{
 		"PATH": "/usr/bin:/bin", "CLAUDE_BIN": "/usr/local/bin/claude", "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
-	}, nil)
+	}, download)
 	for name, body := range map[string]string{
 		"traversal in the gateway": `{"gatewayId":"../evil","openclawGatewayToken":"tok"}`,
 		"slash in the revision":    `{"gatewayId":"gw-ok","revisionId":"rev/1","openclawGatewayToken":"tok"}`,
