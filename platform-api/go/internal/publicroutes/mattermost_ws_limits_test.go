@@ -293,7 +293,15 @@ func TestMattermostWSSignInDeadline(t *testing.T) {
 	})
 	t.Run("a shorter idle timeout does not cut it short", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			client := dialWS(t, newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) { deps.ReadIdleTimeout = 5 * time.Second }), wsHeaders(""))
+			client := dialWS(t, newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) {
+				deps.ReadIdleTimeout = 5 * time.Second
+				// Mattermost's own deadline starts once it is connected. Keep it from falling on the same instant.
+				dial := deps.DialContext
+				deps.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					time.Sleep(time.Second)
+					return dial(ctx, network, addr)
+				}
+			}), wsHeaders(""))
 			_ = client.SetReadDeadline(time.Time{})
 			start := time.Now()
 			wantClose(t, client, wsClosePolicyViolation, "auth_timeout")
