@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,11 +70,21 @@ func TestVMUserIdentityBeforeNativeAdminDenial(t *testing.T) {
 		}
 	}
 	getenv := func(k string) string { return env[k] }
+	var verified, attempts atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/internal/user-identity/verify" || r.Header.Get("x-k8s-sa-token") != "tenant" || r.Header.Get("x-octogee-vm-user-identity-token") != "verify-user" || r.Header.Get(auth.SidecarBrokerTokenHeader) != "" || r.Header.Get("Authorization") != "Bearer fixture" {
+		attempts.Add(1)
+		var body struct {
+			GatewayID string `json:"gatewayId"`
+		}
+		if r.Method != "POST" || r.URL.Path != "/internal/user-identity/verify" || r.Header.Get("x-k8s-sa-token") != "tenant" || r.Header.Get("x-octogee-vm-user-identity-token") != "verify-user" || r.Header.Get(auth.SidecarBrokerTokenHeader) != "" || json.NewDecoder(r.Body).Decode(&body) != nil || body.GatewayID != env["GATEWAY_ID"] {
 			w.WriteHeader(403)
 			return
 		}
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			w.WriteHeader(401)
+			return
+		}
+		verified.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]string{"uid": "owner"})
 	}))
 	defer broker.Close()
@@ -81,22 +92,36 @@ func TestVMUserIdentityBeforeNativeAdminDenial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reached := false
+	nativeChecks := 0
 	router := NewVMEgressRouter(EgressRouterOptions{
-		Service: bootEgressFixture(t),
-		Getenv:  getenv,
-		AuthMW:  func(next http.Handler) http.Handler { return auth.RequireAuthenticatedUID(provider, next) },
-		ResolveAccess: func(_ context.Context, id, hdr string) (NativeAdminAccessOutcome, error) {
-			reached = true
+		Service: bootEgressFixture(t), Getenv: getenv,
+		AuthMW: func(next http.Handler) http.Handler { return auth.RequireAuthenticatedUID(provider, next) },
+		ResolveAccess: func(ctx context.Context, id, hdr string) (NativeAdminAccessOutcome, error) {
+			nativeChecks++
+			if uid, ok := auth.UIDFromContext(ctx); !ok || uid != "owner" || verified.Load() != 1 || id != env["GATEWAY_ID"] || hdr != "Bearer fixture" {
+				t.Fatal("native access checked before user verification")
+			}
 			return NativeAdminAccessOutcome{Kind: "forbidden"}, nil
 		},
 	})
-	req := httptest.NewRequest(http.MethodGet, "/egress", nil)
-	req.Header.Set("Authorization", "Bearer fixture")
-	rec := httptest.NewRecorder()
-	router.Handler(func(*http.Request) string { return env["GATEWAY_ID"] }).ServeHTTP(rec, req)
-	if !reached || rec.Code != 403 || strings.TrimSpace(rec.Body.String()) != `{"error":"forbidden"}` {
-		t.Fatalf("native access reached=%v, got %d %s", reached, rec.Code, rec.Body.String())
+	handler := router.Handler(func(*http.Request) string { return env["GATEWAY_ID"] })
+	check := func(token string, status int, denial string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/egress", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status || strings.TrimSpace(rec.Body.String()) != denial {
+			t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	check("rejected", 401, `{"error":"Invalid token"}`)
+	if nativeChecks != 0 || attempts.Load() != 1 || verified.Load() != 0 {
+		t.Fatal("rejected user reached native authorization")
+	}
+	check("fixture", 403, `{"error":"forbidden"}`)
+	if nativeChecks != 1 || attempts.Load() != 2 || verified.Load() != 1 {
+		t.Fatal("expected exactly one verified user and native check")
 	}
 }
 

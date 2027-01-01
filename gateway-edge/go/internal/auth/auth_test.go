@@ -56,7 +56,7 @@ func TestUserVerificationUsesCurrentRuntimeProjection(t *testing.T) {
 	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
 		BrokerURL: "http://localhost:3001", GatewayID: "gw-1", Getenv: func(k string) string { return env[k] },
 		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			sent = append(sent, r.Header.Get(header)+"/"+r.Header.Get(SidecarBrokerTokenHeader))
+			sent = append(sent, r.Header.Get(GatewayK8sSATokenHeader)+"/"+r.Header.Get(header)+"/"+r.Header.Get(SidecarBrokerTokenHeader))
 			rec := httptest.NewRecorder()
 			if r.Header.Get("Authorization") == "Bearer redirect" {
 				rec.Header().Set("Location", "/elsewhere")
@@ -77,16 +77,23 @@ func TestUserVerificationUsesCurrentRuntimeProjection(t *testing.T) {
 	}
 	// Retry the same user as each projection becomes available.
 	verify("user1", false)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "tenant")
+	verify("user1", false)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "")
 	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "first")
 	verify("user1", false)
+	if len(sent) != 0 {
+		t.Fatal("incomplete projections reached the broker")
+	}
 	write("OCTOGEE_API_SA_TOKEN_PATH", "tenant")
 	verify("user1", true)
+	write("OCTOGEE_API_SA_TOKEN_PATH", "rotated")
 	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "second")
 	verify("user2", true)
 	verify("redirect", false)
 	env["GATEWAY_RUNTIME_KIND"] = "cluster"
 	verify("pod-user", true)
-	if strings.Join(sent, ",") != "first/,second/,second/,/pod" {
+	if strings.Join(sent, ",") != "tenant/first/,rotated/second/,rotated/second/,rotated//pod" {
 		t.Fatalf("unexpected identity selection %v", sent)
 	}
 }
