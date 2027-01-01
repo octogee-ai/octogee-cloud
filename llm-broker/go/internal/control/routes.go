@@ -704,10 +704,16 @@ func (h *Handler) requireFinancialMutation(w http.ResponseWriter, principal cont
 	return true
 }
 
-var logSanitizer = strings.NewReplacer("\r", "", "\n", "")
-
 func sanitizeAuditString(raw string) string {
-	return logSanitizer.Replace(raw)
+	cleaned := strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", "")
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for i := 0; i < len(cleaned); i++ {
+		if c := cleaned[i]; c >= 0x20 && c <= 0x7e {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func (h *Handler) auditFinancialMutation(principal controlPrincipal, ownerUID string, action string, extra map[string]any) {
@@ -726,7 +732,7 @@ func (h *Handler) auditFinancialMutation(principal controlPrincipal, ownerUID st
 			fields[k] = v
 		}
 	}
-	h.deps.Logger.Info("llm-broker control financial mutation", fields) // lgtm[go/clear-text-logging]
+	h.deps.Logger.Info("llm-broker control financial mutation", fields)
 }
 
 func (h *Handler) handlePutGrant(w http.ResponseWriter, r *http.Request, uid string, principal controlPrincipal) {
