@@ -363,10 +363,12 @@ func TestPrepareFreshIsolatedPostgresStatePassesMarkConvergedOnlyWhenRequested(t
 	for _, tc := range []struct {
 		name          string
 		markConverged bool
+		pending       bool
 		wantFlag      bool
 	}{
 		{name: "brand new home marks converged", markConverged: true, wantFlag: true},
-		{name: "migrating user omits mark converged", markConverged: false, wantFlag: false},
+		{name: "migrating user omits mark converged"},
+		{name: "interrupted preparation runs upgrade", pending: true, markConverged: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -420,6 +422,11 @@ printf '{"ok":true,"status":"prepared","storeId":"%%s","namespace":"%%s","path":
 				}
 			}
 
+			if tc.pending {
+				if err := publishPreparationReceipt(filepath.Join(stateDir, ".native-postgres-prepare"), expectedPostgresAnchor(newUUIDv4())); err != nil {
+					t.Fatal(err)
+				}
+			}
 			prepared, err := PrepareFreshIsolatedPostgresState(context.Background(), ops, stateDir, lookup, true, tc.markConverged, nil)
 			if err != nil || !prepared {
 				t.Fatalf("PrepareFreshIsolatedPostgresState prepared=%v err=%v", prepared, err)
