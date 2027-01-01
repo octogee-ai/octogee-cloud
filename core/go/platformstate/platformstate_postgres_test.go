@@ -399,7 +399,7 @@ func TestPostgresTurnCapabilityKeyWritesRace(t *testing.T) {
 		// The write has read the gateway but not yet stored a key that
 		// would hold it through the foreign key.
 		store, holder, written := race(t, "platform_state_turn_key_lock_test", "LOCK TABLE $schema.gateway_turn_capability_keys IN ACCESS EXCLUSIVE MODE", 6000)
-		if _, err := store.Pool().Exec(t.Context(), Qualify("SELECT 1 FROM $schema.gateways FOR UPDATE NOWAIT", store.Schema())); SQLState(err) != "55P03" {
+		if _, err := store.Pool().Exec(t.Context(), Qualify("SELECT 1 FROM $schema.gateways FOR NO KEY UPDATE NOWAIT", store.Schema())); SQLState(err) != "55P03" {
 			t.Errorf("the gateway was free during a key write: %v", err)
 		}
 		if err := holder.Rollback(t.Context()); err != nil {
