@@ -22,6 +22,7 @@ func (h longLease) CheckWorkspace(ctx context.Context, _ pool.Placement) error {
 }
 
 func TestCapBeforeWorkspacePreflight(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	p.ExpiresAt = time.Now().Add(24 * time.Hour)
 	q := Request{PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: p.WorkspaceID, TenantID: p.TenantID, BuilderID: p.BuilderID, WorkloadID: "work", SessionID: "session"}
@@ -45,6 +46,7 @@ func (h fenceThenLag) Placement(ctx context.Context, _ string, _ uint64, n int64
 }
 
 func TestCachedFenceUsesOriginalOpeningTime(t *testing.T) {
+	t.Parallel()
 	_, p := concurrentOwner(t)
 	h := &witnessHistory{History: fenceThenLag{completionAuthority{p}}, expected: p, opening: p.ConfirmedAt}
 	read := func(n int64) (pool.Placement, error) { return h.Placement(t.Context(), p.PlacementID, p.Epoch, n) }
@@ -84,6 +86,7 @@ func (h *fenceOnStop) Placement(ctx context.Context, _ string, _ uint64, n int64
 }
 
 func TestPlacementHeldUntilStopConfirmed(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	h := &fenceOnStop{completionAuthority: completionAuthority{p}}
 	a := Request{PlacementID: p.PlacementID, Epoch: p.Epoch, WorkspaceID: p.WorkspaceID, TenantID: p.TenantID, BuilderID: p.BuilderID, WorkloadID: "first", SessionID: "session"}

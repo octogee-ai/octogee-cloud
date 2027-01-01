@@ -24,6 +24,7 @@ func (g *watchedGrant) CheckWorkspace(ctx context.Context, p pool.Placement) err
 }
 
 func TestLiveProviderWithdrawal(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	grant := &watchedGrant{authority: h}
 	err := live.Run(t.Context(), c, grant, func(ctx context.Context, r *live.Runtime) error {
@@ -44,6 +45,7 @@ func TestLiveProviderWithdrawal(t *testing.T) {
 }
 
 func TestCallbackAndStopFailuresSurvive(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	operation := errors.New("failed operation")
 	receipt := errors.New("stop not confirmed")
@@ -66,6 +68,7 @@ func TestCallbackAndStopFailuresSurvive(t *testing.T) {
 }
 
 func TestExpiryKeepsCallbackError(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	h.lease.ExpiresAt = time.Now().Add(time.Second)
 	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
@@ -78,6 +81,7 @@ func TestExpiryKeepsCallbackError(t *testing.T) {
 }
 
 func TestTransientControllerLookup(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	var attempts []int64
 	h.lookup = func(seq int64) error {

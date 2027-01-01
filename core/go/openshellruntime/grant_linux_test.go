@@ -42,6 +42,7 @@ func (h *revokingGrant) Admit(ctx context.Context, id string, epoch uint64) (poo
 }
 
 func TestWithdrawGrantDuringFinalRead(t *testing.T) {
+	t.Parallel()
 	cfg, source, q := setupRuntime(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

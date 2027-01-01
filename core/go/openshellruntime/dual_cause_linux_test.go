@@ -11,8 +11,10 @@ import (
 )
 
 func TestIndependentCancellationsDuringCleanup(t *testing.T) {
+	t.Parallel()
 	for _, first := range []string{"worker", "caller"} {
 		t.Run(first, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			caller, shutdown := errors.New("caller withdrew"), errors.New("worker stopped")
 			checkCompletion(t, cfg, p, func(_ context.Context, r *Runtime, q Request) error {
@@ -58,6 +60,7 @@ func (m *withdrawingMonitor) Admit(ctx context.Context, id string, epoch uint64)
 }
 
 func TestMonitorDetectsWithdrawalDuringFinalRead(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := pool.Placement{WorkerID: "worker", Realm: "realm", Phase: "active", ConfirmedAt: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute), PlacementID: "one", Epoch: 1}
 		h := &withdrawingMonitor{completionAuthority: completionAuthority{p}}

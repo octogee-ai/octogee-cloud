@@ -13,8 +13,10 @@ import (
 )
 
 func TestIndependentCallerTimer(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"confirmation", "work"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()

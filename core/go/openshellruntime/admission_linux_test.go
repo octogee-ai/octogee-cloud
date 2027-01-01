@@ -30,6 +30,7 @@ func (a cancelAdmission) CheckWorkspace(ctx context.Context, p pool.Placement) e
 }
 
 func TestAdmissionKeepsCancellationCause(t *testing.T) {
+	t.Parallel()
 	for _, provider := range []bool{false, true} {
 		cfg, p := concurrentOwner(t)
 		job, cancel := context.WithCancelCause(t.Context())
@@ -51,6 +52,7 @@ func TestAdmissionKeepsCancellationCause(t *testing.T) {
 }
 
 func TestDispatchRespectsEarlierDeadline(t *testing.T) {
+	t.Parallel()
 	w := worker{ctx: t.Context()}
 	called := false
 	job := unsignaledDeadline{t.Context(), time.Now().Add(-time.Millisecond)}

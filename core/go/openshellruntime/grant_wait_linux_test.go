@@ -30,6 +30,7 @@ func (h confirmingFence) Placement(ctx context.Context, id string, epoch uint64,
 }
 
 func TestConfirmationCancelsRunningJob(t *testing.T) {
+	t.Parallel()
 	cfg, source, q := setupRuntime(t)
 	h := confirmingFence{inventory{q.PlacementID: source.lease}, make(chan struct{})}
 	err := live.Run(t.Context(), cfg, h, func(ctx context.Context, r *live.Runtime) error {
@@ -102,8 +103,10 @@ func (h *grantWhileQueued) Admit(ctx context.Context, id string, epoch uint64) (
 }
 
 func TestGrantWithdrawalDuringWriterWait(t *testing.T) {
+	t.Parallel()
 	for _, fence := range []bool{false, true} {
 		t.Run(map[bool]string{false: "grant", true: "fence"}[fence], func(t *testing.T) {
+			t.Parallel()
 			cfg, source, a := setupRuntime(t)
 			b := a
 			b.PlacementID, b.WorkspaceID = "queued", "space-b"

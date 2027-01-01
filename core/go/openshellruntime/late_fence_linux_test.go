@@ -27,6 +27,7 @@ func (h *expiringFence) Placement(ctx context.Context, _ string, _ uint64, _ int
 }
 
 func TestFenceAtReadDeadline(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := pool.Placement{PlacementID: "one", Epoch: 1, Phase: "active", ConfirmedAt: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute)}
 		h := &expiringFence{completionAuthority: completionAuthority{p}}
