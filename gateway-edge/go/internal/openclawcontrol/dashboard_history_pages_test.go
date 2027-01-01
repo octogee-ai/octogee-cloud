@@ -54,6 +54,7 @@ func mattermostPage(rows []map[string]any, q url.Values) string {
 
 type historyChannel struct {
 	t             *testing.T
+	ctx           context.Context
 	posts         []map[string]any
 	native        []any
 	id            string
@@ -69,7 +70,7 @@ type historyChannel struct {
 }
 
 func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
-	c := &historyChannel{t: t, posts: posts, budget: 3 << 20, patience: time.Minute}
+	c := &historyChannel{t: t, ctx: t.Context(), posts: posts, budget: 3 << 20}
 	c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
 	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := http.StatusOK, ""
@@ -151,8 +152,12 @@ func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, 
 	if len(c.native) > refreshLimit {
 		payloadIn["hasMore"] = true
 	}
-	ctx, cancel := context.WithTimeout(c.t.Context(), c.patience)
-	defer cancel()
+	ctx := c.ctx
+	if c.patience != 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.patience)
+		defer cancel()
+	}
 	out := c.socket.restore(ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": payloadIn})
 	if out["ok"] != true {
 		return nil, nil, false
@@ -393,21 +398,26 @@ func TestDashboardHistoryReplacesAMessageLargerThanTheResponseBudget(t *testing.
 }
 
 func TestDashboardHistoryDropsAnAnswerWhosePartIsDeletedDuringTheScan(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		root := postID("d")
-		c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1),
-			fixtureReply(postID("f"), root, dashboardAgent, "answer", 80), fixtureReceipt(postID("g"), root, root, "run-1", 81, postID("f")))
-		c.addActivity(60, 0, root, 2)
-		cursor := c.open(nativeTurn(100, ""))
-		c.reply = func(q url.Values) string {
-			page := mattermostPage(c.posts, q)
-			if q.Get("per_page") == "50" {
-				c.posts[1]["delete_at"] = 90
-			}
-			return page
-		}
-		c.expect(c.all(cursor, 100), "question")
-	})
+	for name, activityBytes := range map[string]int{"small thread": 0, "large thread": 40 << 10} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := postID("d")
+				c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1),
+					fixtureReply(postID("f"), root, dashboardAgent, "answer", 80), fixtureReceipt(postID("g"), root, root, "run-1", 81, postID("f")))
+				c.addActivity(60, 0, root, 2)
+				c.activityBytes = activityBytes
+				cursor := c.open(nativeTurn(100, ""))
+				c.reply = func(q url.Values) string {
+					page := mattermostPage(c.posts, q)
+					if q.Get("per_page") == "50" {
+						c.posts[1]["delete_at"] = 90
+					}
+					return page
+				}
+				c.expect(c.all(cursor, 100), "question")
+			})
+		})
+	}
 }
 
 func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
@@ -535,7 +545,7 @@ func TestDashboardHistoryContinuesAfterRunningOutOfTimeInAnOversizedThread(t *te
 				if took := time.Since(started); took > c.patience/2+pageTime {
 					t.Fatalf("read for %s of a %s request", took, c.patience)
 				}
-				c.patience = time.Minute
+				c.patience = 0
 				c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
 				c.expect(c.all(next, 100), "question")
 			})
@@ -747,7 +757,12 @@ func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
 		"oversized": func(c *historyChannel) {
 			c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) + strings.Repeat(" ", 8<<20) }
 		},
-		"out of time": func(c *historyChannel) { c.patience = 0 },
+		"out of time": func(c *historyChannel) { c.patience = -time.Second },
+		"canceled": func(c *historyChannel) {
+			ctx, cancel := context.WithCancel(c.ctx)
+			cancel()
+			c.ctx = ctx
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
