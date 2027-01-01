@@ -27,8 +27,7 @@ func checkObservation(t *testing.T, superseded bool, err error) {
 }
 
 func TestPostgresWakeCoach(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()

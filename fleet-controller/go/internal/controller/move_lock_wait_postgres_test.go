@@ -29,8 +29,7 @@ func TestPostgresMoveWaitsForAnotherMoveOnTheSameGateways(t *testing.T) {
 		schema string
 	}
 	setup := func(t *testing.T, n int) *fixture {
-		db, closeStore := openWakeTestStore(t)
-		t.Cleanup(closeStore)
+		db := testStore(t)
 		ctx := t.Context()
 		check := func(err error) {
 			t.Helper()

@@ -373,8 +373,7 @@ func TestReconcileTickCancelsWithoutSemaphoreDeadlock(t *testing.T) {
 }
 
 func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
-	store, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	store := testStore(t)
 
 	ctx := t.Context()
 	gwID := "alice-s-prebind1"
@@ -571,8 +570,7 @@ func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriv
 }
 
 func TestPostgresResolveCurrentWarmPoolImagesPrefersNewestLiveSharedRelease(t *testing.T) {
-	store, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	store := testStore(t)
 
 	ctx := t.Context()
 	createShared := func(gwID string, createdAt int64, isoTag, edgeTag string) {

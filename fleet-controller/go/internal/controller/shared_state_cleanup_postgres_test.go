@@ -17,10 +17,6 @@ import (
 )
 
 func TestPostgresSharedStateCleanup(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -28,17 +24,9 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
 	suffix := fmt.Sprint(time.Now().UnixNano())
-	platformSchema := "go_fleet_state_" + suffix
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: platformSchema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+platformSchema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: platformSchema})
+	db, pool, platformSchema := testDatabase(t)
+	dsn := testDSN(t)
 	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal("test database unavailable")

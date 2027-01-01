@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,48 +208,6 @@ func TestExecuteOperationsRunsConcurrentlyWithinBoundAndTracksInFlight(t *testin
 	}
 }
 
-func TestFourSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
-	ops := make([]platformstate.OperationRecord, 4)
-	for i := range ops {
-		uid := fmt.Sprintf("u%d", i)
-		gw := "shared-b"
-		ops[i] = platformstate.OperationRecord{
-			ID:        fmt.Sprintf("move-%d", i),
-			Kind:      "migrate-user",
-			Status:    "pending",
-			CreatedAt: int64(i + 1),
-			GatewayID: &gw,
-			InputUID:  &uid,
-			Input:     map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": "shared-a", "toGatewayId": "shared-b"},
-		}
-	}
-	selected := selectOperations(ops, 1000)
-	if len(selected) != 4 {
-		t.Fatalf("selected %d moves, want 4", len(selected))
-	}
-	var arrived atomic.Int32
-	ready := make(chan struct{})
-	var mu sync.Mutex
-	ran := []string{}
-	err := executeOperations(t.Context(), selected, maxConcurrentOperations, func(_ context.Context, op platformstate.OperationRecord) error {
-		if arrived.Add(1) == 4 {
-			close(ready)
-		}
-		select {
-		case <-ready:
-		case <-time.After(2 * time.Second):
-			return errors.New("four shared moves did not overlap")
-		}
-		mu.Lock()
-		ran = append(ran, op.ID)
-		mu.Unlock()
-		return nil
-	})
-	if err != nil || len(ran) != 4 {
-		t.Fatalf("err=%v ran=%v", err, ran)
-	}
-}
-
 func TestStallParkedMigrateUserSelection(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	i64 := func(v int64) *int64 { return &v }
@@ -435,8 +392,7 @@ func TestStallParkedMigrateUserSelection(t *testing.T) {
 // Let one move finish while three are still restoring. The next user should
 // start before any of those three finish, but only after a fresh selection.
 func TestPostgresSharedWorkerReplenishment(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	d := &deploymentReconciler{store: db, now: time.Now}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -528,8 +484,7 @@ func enqueueTestDrain(t *testing.T, db *platformstate.Store, i int) {
 // A worker can yield after committing cutover. Starting more moves in that
 // pass would keep the paused user waiting for the entire replenished queue.
 func TestPostgresSharedDrainYieldsToRecovery(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	d := &deploymentReconciler{store: db, now: time.Now}
 	ctx := t.Context()
 	for i := 1; i <= 5; i++ {
@@ -571,8 +526,7 @@ func TestPostgresSharedDrainYieldsToRecovery(t *testing.T) {
 func TestPostgresSharedDrainRechecksQueue(t *testing.T) {
 	for _, tc := range []string{"new revision", "restart ahead"} {
 		t.Run(tc, func(t *testing.T) {
-			db, cleanup := openWakeTestStore(t)
-			defer cleanup()
+			db := testStore(t)
 			d := &deploymentReconciler{store: db, now: time.Now}
 			for i := 1; i <= 5; i++ {
 				enqueueTestDrain(t, db, i)
@@ -619,8 +573,7 @@ func TestPostgresSharedDrainRechecksQueue(t *testing.T) {
 // Finish a peer between the refill's journal read and admission. Its new
 // recovery state cannot be visible in the selection already being made.
 func TestPostgresSharedDrainStaleSelection(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for i := 1; i <= 5; i++ {

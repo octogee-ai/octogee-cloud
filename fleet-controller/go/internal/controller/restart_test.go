@@ -143,10 +143,6 @@ func TestRestartManagementDriver(t *testing.T) {
 }
 
 func TestPostgresRestartWithPendingAndRunningMigrateUser(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -154,26 +150,6 @@ func TestPostgresRestartWithPendingAndRunningMigrateUser(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-restart-test")
-	check(err)
-	defer pool.Close()
-
-	newStore := func(t *testing.T, suffix string) *platformstate.Store {
-		t.Helper()
-		schema := fmt.Sprintf("go_restart_%s_%d", suffix, time.Now().UnixNano())
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-		check(err)
-		t.Cleanup(func() {
-			_, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-			if err != nil {
-				t.Logf("drop schema %s: %v", schema, err)
-			}
-		})
-		return platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
-	}
-
 	setup := func(t *testing.T, db *platformstate.Store, gw string) (*deploymentReconciler, string, string, *string) {
 		t.Helper()
 		now := time.Now()
@@ -244,7 +220,7 @@ fi
 		{"pending-migrate-before-restart", -1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := newStore(t, strings.ReplaceAll(tc.name, "-", "_"))
+			db := testStore(t)
 			const gw = "shared-restart"
 			d, restartID, sends, _ := setup(t, db, gw)
 			restartOp, err := db.Journal.GetOperation(ctx, restartID)
@@ -286,7 +262,7 @@ fi
 	}
 
 	t.Run("running-migrate-blocks-restart", func(t *testing.T) {
-		db := newStore(t, "running_blocks")
+		db := testStore(t)
 		const gw = "shared-restart"
 		d, restartID, sends, _ := setup(t, db, gw)
 		now := d.now().UnixMilli()
@@ -314,7 +290,7 @@ fi
 	})
 
 	t.Run("pending-migrate-with-user-fence-blocks-restart", func(t *testing.T) {
-		db := newStore(t, "fence_blocks")
+		db := testStore(t)
 		const gw, uid = "shared-restart", "u-fenced"
 		d, restartID, sends, _ := setup(t, db, gw)
 		now := d.now().UnixMilli()

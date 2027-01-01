@@ -205,10 +205,6 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 
 func testParkedDeploy(t *testing.T, unclaimed bool) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -220,16 +216,7 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 	}
 	type rec = map[string]any
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-parked-activation-deploy-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_parked_deploy_%t_%d", unclaimed, time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db, dsn := testStore(t), testDSN(t)
 
 	dir := t.TempDir()
 	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
@@ -1338,10 +1325,6 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 
 func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -1349,16 +1332,7 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rebind-guards-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_rebind_guards_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	digest1 := "sha256:" + strings.Repeat("1", 64)
 	digest2 := "sha256:" + strings.Repeat("2", 64)

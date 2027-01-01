@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -30,10 +29,6 @@ import (
 
 func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -41,16 +36,7 @@ func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-pods-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_pods_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	const gw = "shared-a"
 	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
@@ -174,10 +160,6 @@ func TestPostgresSharedReadinessChartDiffAndSafety(t *testing.T) {
 
 func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(t *testing.T, err error) {
 		t.Helper()
 		if err != nil {
@@ -185,11 +167,6 @@ func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(t, err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-dead-surge-test")
-	check(t, err)
-	defer pool.Close()
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	check(t, err)
@@ -225,11 +202,7 @@ func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
 
 	newFixture := func(t *testing.T, partialForward bool) fixture {
 		t.Helper()
-		schema := fmt.Sprintf("go_fleet_dead_surge_%d", time.Now().UnixNano())
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-		check(t, err)
-		t.Cleanup(func() { _, _ = pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") })
-		db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+		db := testStore(t)
 
 		check(t, db.Gateways.CreateRoot(ctx, map[string]any{
 			"gatewayId": gw, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture",
@@ -517,10 +490,6 @@ func TestPostgresSharedReadinessDeadSurgeOwnerRecovery(t *testing.T) {
 
 func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(t *testing.T, err error) {
 		t.Helper()
 		if err != nil {
@@ -528,11 +497,6 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(t, err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-dead-surge-standby-test")
-	check(t, err)
-	defer pool.Close()
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	check(t, err)
@@ -540,6 +504,10 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 	check(t, err)
 	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
 
+	dsn := testDSN(t)
+	pool, err := openFixturePool(ctx)
+	check(t, err)
+	defer pool.Close()
 	gw := fmt.Sprintf("shared-%x", time.Now().UnixNano())
 	scope := pool.Config().ConnConfig.Database
 	env := map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/" + scope}
@@ -596,11 +564,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 
 	newFixture := func(t *testing.T, sourceReady, freshHeartbeat, partialForward bool) fixture {
 		t.Helper()
-		schema := fmt.Sprintf("go_fleet_dead_standby_%d", time.Now().UnixNano())
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-		check(t, err)
-		t.Cleanup(func() { _, _ = pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") })
-		db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+		db := testStore(t)
 
 		check(t, db.Gateways.CreateRoot(ctx, map[string]any{
 			"gatewayId": gw, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture",

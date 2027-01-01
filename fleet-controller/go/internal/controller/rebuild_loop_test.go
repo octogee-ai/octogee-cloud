@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -204,10 +203,6 @@ func TestBoundedPhaseLoopStopsOnWaitErrorCancelParkAndLimit(t *testing.T) {
 
 func TestPostgresDisklessReturnCompletesInSingleOperationTick(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	type obj = map[string]any
 	ctx := t.Context()
 	check := func(err error) {
@@ -216,16 +211,7 @@ func TestPostgresDisklessReturnCompletesInSingleOperationTick(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_diskless_single_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	const uid, slug, from, to, agent = "u1", "alice", "gw-alice", "shared-a", "octogee-alice-coach"
 	const id = "builder-return-gw-alice-g2"
@@ -262,7 +248,7 @@ func TestPostgresDisklessReturnCompletesInSingleOperationTick(t *testing.T) {
 	gen, gw := 2, from
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, Generation: &gen, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_old", RecordedAt: 1}))
 	m := adminapi.PlacementMove{UID: uid, Slug: slug, From: from, To: to, Source: "builder-activation-lease", ID: id, DurableRecovery: true}
-	_, err = m.Enqueue(ctx, db, now, false)
+	_, err := m.Enqueue(ctx, db, now, false)
 	check(err)
 
 	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {

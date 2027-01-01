@@ -37,7 +37,22 @@ func addSpareSharedGateway(t *testing.T, db *platformstate.Store, like, id strin
 
 func recordSharedHeartbeat(t *testing.T, db *platformstate.Store, id, member string, now time.Time) {
 	t.Helper()
-	if err := db.FleetRegistry.RecordHeartbeat(t.Context(), id, map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{member}}); err != nil {
+	recordHeartbeatAt(t, db, id, now.UnixMilli(), map[string]any{"status": "ready", "mountedCustomers": []string{member}})
+}
+
+// recordHeartbeatAt is for a test with a fixed time. RecordHeartbeat stamps the database's clock, which
+// is too far ahead of that time once the test has run for 15 seconds.
+func recordHeartbeatAt(t *testing.T, db *platformstate.Store, id string, at int64, heartbeat map[string]any) {
+	t.Helper()
+	if err := db.FleetRegistry.RecordHeartbeat(t.Context(), id, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := db.FleetRegistry.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Heartbeat["lastHeartbeatAt"] = at
+	if err := db.FleetRegistry.Patch(t.Context(), id, map[string]any{"heartbeat": rt.Heartbeat}, nil); err != nil {
 		t.Fatal(err)
 	}
 }

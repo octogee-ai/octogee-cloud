@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,10 +12,6 @@ import (
 
 func TestPostgresRolloutLanesFollowTheGatewayRuntime(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	ctx := context.Background()
 	check := func(err error) {
 		t.Helper()
@@ -25,16 +19,7 @@ func TestPostgresRolloutLanesFollowTheGatewayRuntime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rollout-lanes-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_lanes_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	type rec = map[string]any
 	now := time.UnixMilli(10_000_000_000)

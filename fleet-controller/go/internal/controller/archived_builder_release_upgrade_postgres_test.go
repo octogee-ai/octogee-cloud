@@ -155,10 +155,6 @@ func guestContainerChecks(repoPrefix, tag, digest string) []any {
 }
 
 func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -169,19 +165,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-archived-upgrade")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_arch_up_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() {
-		_, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-		check(err)
-	}()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db, pool, schema := testDatabase(t)
 
 	const (
 		legacyRepo  = "us-central1-docker.pkg.dev/octogee/octogee"

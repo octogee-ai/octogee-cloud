@@ -125,8 +125,7 @@ func newClosingFixture(t *testing.T) *closingFixture {
 }
 
 func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
-	db, cleanup := openWakeTestStore(t)
-	t.Cleanup(cleanup)
+	db := testStore(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("versions") {
 			_, _ = w.Write([]byte(`<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>`))

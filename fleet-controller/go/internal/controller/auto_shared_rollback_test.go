@@ -129,9 +129,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		check(json.Unmarshal(rec.Body.Bytes(), &reply))
 		return textField(reply, "retryOperationId")
 	}
-	heartbeat := func(id string, mounted ...string) {
-		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
-	}
+	heartbeat := func(id, member string) { recordSharedHeartbeat(t, db, id, member, d.now()) }
 	heartbeat(from, slug)
 	heartbeat(to, slug)
 	retry("", 409)

@@ -571,10 +571,6 @@ func (v *retirePausedVM) VerifiedGuestDisks(context.Context, compute.VmDescripti
 
 func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -582,11 +578,6 @@ func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-retire-paused-test")
-	check(err)
-	defer pool.Close()
 
 	for _, tc := range []struct {
 		name         string
@@ -602,13 +593,7 @@ func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
 		{"paused-isolated-gce-vm-one-pod-refused", "isolated", "gce-vm", 1, false, "ambiguous gateway pods before retirement"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := fmt.Sprintf("go_retire_p_%s_%d", strings.ReplaceAll(tc.name, "-", "_"), time.Now().UnixNano())
-			_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-			check(err)
-			t.Cleanup(func() {
-				_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-			})
-			db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+			db, dsn := testStore(t), testDSN(t)
 			now := time.Now().UnixMilli()
 			id := "gw-iso-diskless"
 			if tc.gatewayClass == "shared" {

@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -188,12 +187,8 @@ type sourceRecoveryFixture struct {
 	call      func(string) (int, recoveryMap)
 }
 
-func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecoveryFixture {
+func newSourceRecoveryFixture(t *testing.T) *sourceRecoveryFixture {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -201,21 +196,7 @@ func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecovery
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("%s_%d", schemaPrefix, time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	t.Cleanup(func() {
-		_, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
-		if err != nil {
-			t.Errorf("drop schema %s: %v", schema, err)
-		}
-	})
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	const gw, uid, slug, peer = "shared-recovery", "recover-user", "recover", "shared-recovery-peer"
 	epoch := 7
@@ -411,7 +392,7 @@ func (f *sourceRecoveryFixture) read(t *testing.T, id string) (*platformstate.Op
 }
 
 func TestPostgresSourceRecoveryTimeoutAndSupersedeInCrashLoop(t *testing.T) {
-	f := newSourceRecoveryFixture(t, "go_fleet_src_timeout")
+	f := newSourceRecoveryFixture(t)
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -504,7 +485,7 @@ func TestPostgresSourceRecoveryTimeoutAndSupersedeInCrashLoop(t *testing.T) {
 
 func TestPostgresSourceRecoveryTimeoutEdgeCases(t *testing.T) {
 	t.Run("does not fail when doctor never started", func(t *testing.T) {
-		f := newSourceRecoveryFixture(t, "go_fleet_src_nodoctor")
+		f := newSourceRecoveryFixture(t)
 		code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
 		if code != 202 {
 			t.Fatalf("recover-source: %d %v", code, out)
@@ -523,7 +504,7 @@ func TestPostgresSourceRecoveryTimeoutEdgeCases(t *testing.T) {
 	})
 
 	t.Run("fails 20m after doctor completed if pod never ready and validates image digests on supersede", func(t *testing.T) {
-		f := newSourceRecoveryFixture(t, "go_fleet_src_docdone")
+		f := newSourceRecoveryFixture(t)
 		code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
 		if code != 202 {
 			t.Fatalf("recover-source: %d %v", code, out)
@@ -683,7 +664,7 @@ func multiReleaseRegistry(t *testing.T, specs []fixtureReleaseSpec) *registryAut
 }
 
 func TestPostgresSourceRecoverySupersedeHealthyOpenClawBuildAndImagePull(t *testing.T) {
-	f := newSourceRecoveryFixture(t, "go_fleet_src_healthy")
+	f := newSourceRecoveryFixture(t)
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -833,7 +814,7 @@ func TestPostgresSourceRecoverySupersedeHealthyOpenClawBuildAndImagePull(t *test
 }
 
 func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *testing.T) {
-	f := newSourceRecoveryFixture(t, "go_fleet_src_healthy_done")
+	f := newSourceRecoveryFixture(t)
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -890,7 +871,7 @@ func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *
 }
 
 func TestPostgresSourceRecoveryUndeclaredDirectory(t *testing.T) {
-	f := newSourceRecoveryFixture(t, "go_fleet_src_undeclared")
+	f := newSourceRecoveryFixture(t)
 	code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
 	if code != 202 {
 		t.Fatalf("recover-source: %d %v", code, out)
@@ -977,7 +958,7 @@ func TestPostgresSourceRecoveryEndsWhenItsRosterIsOutdated(t *testing.T) {
 		{name: "the restart was dispatched", touched: true, change: addAgent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newSourceRecoveryFixture(t, "go_fleet_src_outdated")
+			f := newSourceRecoveryFixture(t)
 			runnable := func() []string {
 				t.Helper()
 				ops, err := f.db.Journal.ListOperationsByStatus(f.ctx, []string{"pending", "running"})
