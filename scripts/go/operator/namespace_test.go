@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 // bounded is a registry whose TEST target has a network boundary, and therefore a namespace security boundary.
@@ -108,7 +109,7 @@ func TestNamespaceSecurityLabels(t *testing.T) {
 				return reply{}
 			}
 			result := scripttest.Script{Path: "scripts/ensure-namespace-security.sh", Args: strings.Fields(tc.args),
-				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": targets}, Tools: tools{"go": goBuild(t), "kubectl": kubectl}}.Run(t)
+				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": targets}, Tools: tools{"go": targettest.Go(t), "kubectl": kubectl}}.Run(t)
 			if tc.reason == "" {
 				result.Succeeded(t)
 			} else {

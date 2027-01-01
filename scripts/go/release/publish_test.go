@@ -42,6 +42,7 @@ func packRelease(t *testing.T, tag string, manifest object, module string) (scri
 }
 
 func TestPacksAPackageThatInstallsOutsideThisRepository(t *testing.T) {
+	t.Parallel()
 	shared := manifest()
 	shared["dependencies"] = object{"yaml": "^2.0.0"}
 	result, out := packRelease(t, "v0.4.0", shared, `import "node:fs"; import "yaml/util"; import "@octogee/shared"; import "./other.js";`)
@@ -83,6 +84,7 @@ func TestPacksAPackageThatInstallsOutsideThisRepository(t *testing.T) {
 		"undeclared import": {"v0.4.0", `import x from "yaml";`, manifest(), "dist/index.js imports yaml"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			result, _ := packRelease(t, test.tag, test.manifest, test.module)
 			result.Refused(t, test.reason)
 		})
@@ -90,6 +92,7 @@ func TestPacksAPackageThatInstallsOutsideThisRepository(t *testing.T) {
 }
 
 func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
+	t.Parallel()
 	packages, charts := t.TempDir(), t.TempDir()
 	for name, out := range map[string]string{"packages.json": packages, "charts.json": charts} {
 		nodetest.Write(t, filepath.Join(out, name), `[{"name":"first","version":"0.4.0","tarball":"first.tgz","archive":"first.tgz"},{"name":"second","version":"0.4.0","tarball":"second.tgz","archive":"second.tgz"},{"name":"third","version":"0.4.0","tarball":"third.tgz","archive":"third.tgz"}]`, 0o600)
@@ -105,6 +108,7 @@ func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
 		"charts":  {chartsTool, "helm", charts, "ghcr.io/octogee-ai/octogee-cloud/charts/second:0.4.0: not found", "denied: requested access to the resource is denied", "show", "push", "oci://ghcr.io/octogee-ai/octogee-cloud/charts", nil},
 	} {
 		t.Run(registry, func(t *testing.T) {
+			t.Parallel()
 			held := map[string]bool{"first": true}
 			publish := func(lookup, interrupted string) scripttest.Result {
 				return nodetest.Tool(t, test.tool, scripttest.Script{
@@ -145,6 +149,7 @@ func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
 }
 
 func TestPackagedChartsInstallTheImagesOfTheRelease(t *testing.T) {
+	t.Parallel()
 	out := t.TempDir()
 	placeholder := nodetest.Tool(t, chartsTool, scripttest.Script{Args: []string{"placeholder-manifest"}}).Succeeded(t).Stdout
 	release := nodetest.Decode[struct {

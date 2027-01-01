@@ -143,7 +143,9 @@ func TestDefaultDenyIsOptInAndNeedsItsNetworks(t *testing.T) {
 	})
 	upgrade := umbrella()
 	upgrade.Upgrade = true
-	upgrade.Objects(t)
+	if upgrade.Objects(t).Find("NetworkPolicy", "namespace-default-deny") != nil {
+		t.Error("an upgrade turns default deny on")
+	}
 	umbrella(set{"networkPolicy.enforceDefaultDeny": "true"}).Refused(t, "networkPolicy.", "Cidr is required")
 }
 

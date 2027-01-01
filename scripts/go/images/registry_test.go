@@ -34,6 +34,7 @@ func untouched(scripttest.Call) scripttest.Reply { return scripttest.Fail("no re
 func everyImage() []string { return append([]string{builder}, everyArch...) }
 
 func TestRecordsTheDigestOfEveryPushedImage(t *testing.T) {
+	t.Parallel()
 	metadata := map[string]any{}
 	want := map[string]string{}
 	for _, name := range everyImage() {
@@ -53,6 +54,7 @@ func TestRecordsTheDigestOfEveryPushedImage(t *testing.T) {
 }
 
 func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
+	t.Parallel()
 	digests := map[string]string{}
 	for _, name := range everyImage() {
 		digests[name] = digest("1")
@@ -93,6 +95,7 @@ func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
 }
 
 func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
+	t.Parallel()
 	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/build-main-images.yml"))
 	var lanes [][]string
 	for _, line := range strings.Split(workflow, "\n") {
@@ -148,6 +151,7 @@ func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
 }
 
 func TestInstallsThePublishedImagesOfACommit(t *testing.T) {
+	t.Parallel()
 	index := `{"manifests":[{"digest":"` + digest("3") + `","platform":{"os":"linux","architecture":"amd64"}}]}`
 	from := func(command, answer, failure string, args ...string) scripttest.Result {
 		return cloud(t, func(call scripttest.Call) scripttest.Reply {
@@ -204,6 +208,7 @@ func archive(t *testing.T, paths []string) string {
 }
 
 func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, path := range []string{"shared/types/user.ts", "platform-api/project-home/index.html", "gateway/extensions/platform/octogee-chat-tools"} {
 		nodetest.Write(t, filepath.Join(root, path), "", 0o600)
@@ -219,6 +224,7 @@ func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
 	}
 	for _, listing := range []string{"export", "buildkit"} {
 		t.Run(listing, func(t *testing.T) {
+			t.Parallel()
 			check := func(paths []string, fail string) scripttest.Result {
 				args := []string{"tripwire", "--registry=" + registry, "--digests=" + digests, "--root=" + root}
 				if listing == "buildkit" {
@@ -263,6 +269,7 @@ func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
 }
 
 func TestWaitsForTheRegistryToShowWhatWasJustPushed(t *testing.T) {
+	t.Parallel()
 	image := registry + "/octogee-api"
 	digests := nodetest.File(t, "digests.json", nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"octogee-api": digest("1")}}))
 	pushed := t.TempDir()
@@ -378,6 +385,7 @@ func TestAFailedImageStopsTheRestAndLeavesNoContainer(t *testing.T) {
 }
 
 func TestListsAnImageWithoutFollowingItsLinks(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	root := filepath.Join(directory, "image")
 	nodetest.Write(t, filepath.Join(root, "app/main.js"), "", 0o600)
@@ -393,6 +401,7 @@ func TestListsAnImageWithoutFollowingItsLinks(t *testing.T) {
 }
 
 func TestCleanupDeletesOnlyOldUntaggedImages(t *testing.T) {
+	t.Parallel()
 	text, err := os.ReadFile(scripttest.Path("scripts/ops/ar-cleanup-policy.json"))
 	if err != nil {
 		t.Fatal(err)

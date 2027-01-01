@@ -52,6 +52,7 @@ func sources(t *testing.T, extension string) map[string]string {
 }
 
 func TestThePluginTypesDescribeThePinnedOpenClaw(t *testing.T) {
+	t.Parallel()
 	provenance := nodetest.Decode[struct {
 		OpenclawVersion, SourceSha string
 		Subpaths                   []string
@@ -99,9 +100,11 @@ func keys(entries map[string]string) []string {
 }
 
 func TestEveryExtensionPassesTheStrictTypeCheck(t *testing.T) {
+	t.Parallel()
 	directive := regexp.MustCompile(`@ts-(?:expect-error|ignore|nocheck)\b`)
 	for _, extension := range extensions(t) {
 		t.Run(filepath.Base(extension), func(t *testing.T) {
+			t.Parallel()
 			for file, source := range sources(t, extension) {
 				if directive.MatchString(source) {
 					t.Errorf("%s silences the type checker", file)
@@ -117,6 +120,7 @@ func TestEveryExtensionPassesTheStrictTypeCheck(t *testing.T) {
 }
 
 func TestEveryExtensionShipsAsOneBundleOpenClawCanLoad(t *testing.T) {
+	t.Parallel()
 	staged, installed := t.TempDir(), []string(nil)
 	for _, extension := range extensions(t) {
 		root := t.TempDir()
@@ -157,6 +161,7 @@ func TestEveryExtensionShipsAsOneBundleOpenClawCanLoad(t *testing.T) {
 }
 
 func TestBundlesADependencyWithoutRunningItsInstallScript(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -179,6 +184,7 @@ func TestBundlesADependencyWithoutRunningItsInstallScript(t *testing.T) {
 }
 
 func TestPublishesAPluginFromItsCommittedSource(t *testing.T) {
+	t.Parallel()
 	const plugin = "octogee-broker-tools"
 	path := "gateway/extensions/platform/" + plugin
 	declared := nodetest.Decode[struct{ Name, Version string }](t, nodetest.Git(t, scripttest.Path(), "show", "HEAD:"+path+"/package.json"))
@@ -220,11 +226,13 @@ func TestPublishesAPluginFromItsCommittedSource(t *testing.T) {
 }
 
 func TestRefusesAnExtensionThatIsNotOneLoadableBundle(t *testing.T) {
+	t.Parallel()
 	const working = `import { definePluginEntry } from "openclaw/plugin-sdk/core"; export default definePluginEntry({ id: "probe" });`
 	native := t.TempDir()
 	nodetest.Write(t, filepath.Join(native, "package.json"), `{"name":"openclaw","type":"module","exports":{"./plugin-sdk/core":"./core.js"}}`, 0o600)
 	nodetest.Write(t, filepath.Join(native, "core.js"), "export const definePluginEntry = entry => entry;", 0o600)
-	verify := func(files map[string]string) scripttest.Result {
+	verify := func(t *testing.T, files map[string]string) scripttest.Result {
+		t.Helper()
 		root := t.TempDir()
 		for file, content := range files {
 			nodetest.Write(t, filepath.Join(root, "octogee-probe-tools", file), content, 0o600)
@@ -236,7 +244,7 @@ func TestRefusesAnExtensionThatIsNotOneLoadableBundle(t *testing.T) {
 		maps.Copy(files, changes)
 		return files
 	}
-	verify(bundle(nil)).Succeeded(t)
+	verify(t, bundle(nil)).Succeeded(t)
 	for name, test := range map[string]struct {
 		changes map[string]string
 		reason  string
@@ -251,15 +259,17 @@ func TestRefusesAnExtensionThatIsNotOneLoadableBundle(t *testing.T) {
 		"function OpenClaw lacks": {map[string]string{"index.js": `import { absent } from "openclaw/plugin-sdk/core"; export default { absent };`}, "absent"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			verify(bundle(test.changes)).Refused(t, "FAILED octogee-probe-tools: ", test.reason)
+			t.Parallel()
+			verify(t, bundle(test.changes)).Refused(t, "FAILED octogee-probe-tools: ", test.reason)
 		})
 	}
 	withoutEntry := bundle(nil)
 	delete(withoutEntry, "index.js")
-	verify(withoutEntry).Refused(t, "index.js is missing")
+	verify(t, withoutEntry).Refused(t, "index.js is missing")
 }
 
 func TestBuildsNoExtensionFromUnlockedDependencies(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for file, content := range map[string]string{
 		"openclaw.plugin.json": "{}", "package.json": `{"type":"module","dependencies":{"left-pad":"^1"}}`, "index.ts": `import pad from "left-pad"; export default { pad };`,

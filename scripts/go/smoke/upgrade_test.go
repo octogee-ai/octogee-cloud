@@ -19,6 +19,7 @@ func (c *cluster) upgrade(phase string, args ...string) scripttest.Result {
 }
 
 func TestTheUpgradeSmokeProvesThatUsersSurviveTheRoll(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.upgrade("seed", "--model="+model).Succeeded(t)
 	if last := c.changes[len(c.changes)-2:]; !slices.Equal(last, []string{"ada asked on b-ada-1", "gateway park b-ada-1"}) {
@@ -39,6 +40,7 @@ func TestTheUpgradeSmokeProvesThatUsersSurviveTheRoll(t *testing.T) {
 }
 
 func TestTheUpgradeSmokeNamesTheBrokenStepAndBothBuilds(t *testing.T) {
+	t.Parallel()
 	const resumes = `step "parked isolated gateway b-ada-1 resumes with its home and replies"`
 	for name, broken := range map[string]struct {
 		faults func(*cluster)

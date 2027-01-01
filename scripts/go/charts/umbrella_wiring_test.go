@@ -331,7 +331,10 @@ func TestSandboxQualificationSettings(t *testing.T) {
 		{"cleanup over HTTP", merge(clean, set{cleanup + "gatewayEndpoint": "http://workers.example:8443"}), "HTTPS endpoint"},
 		{"cleanup without a certificate", merge(clean, set{cleanup + "clientTlsSecretName": ""}), "clientTlsSecretName"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { umbrella(tc.values).Refused(t, tc.reason) })
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			umbrella(tc.values).Refused(t, tc.reason)
+		})
 	}
 }
 

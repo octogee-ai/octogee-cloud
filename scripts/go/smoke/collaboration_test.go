@@ -6,6 +6,7 @@ import (
 )
 
 func TestATeammateHasProjectAccessOnlyWhileInvited(t *testing.T) {
+	t.Parallel()
 	open := func(kind string, afterRemoval bool) func(*cluster) {
 		return func(c *cluster) {
 			c.open = func(resource string, revoked bool) bool {
@@ -59,6 +60,7 @@ func TestATeammateHasProjectAccessOnlyWhileInvited(t *testing.T) {
 }
 
 func TestTheOwnersWriteSurvivesOnlyAConcurrentPush(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		write  func(attempt int) (int, bool)
 		writes int

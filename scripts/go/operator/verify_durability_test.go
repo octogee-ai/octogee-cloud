@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 // durable is what verify-active-target-durability.sh reads: one claim, volume and disk for each database, and the alert policies.
@@ -298,7 +299,7 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "targets.json")
 			write(t, file, string(targets))
 			commands := d.tools(t, cluster)
-			commands["go"] = goBuild(t)
+			commands["go"] = targettest.Go(t)
 			result := scripttest.Script{Path: "scripts/ops/reconcile-pvc-snapshot-schedules.sh", Args: append([]string{"--target=" + selected}, strings.Fields(tc.args)...),
 				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": file, "SOURCE_SHA": releaseSHA}, Tools: commands}.Run(t)
 			if tc.reason != "" {

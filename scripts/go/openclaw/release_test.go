@@ -116,6 +116,7 @@ func carryPatches(t *testing.T) map[string]string {
 }
 
 func TestThePinnedBuildCarriesThePatchesOfThisCheckout(t *testing.T) {
+	t.Parallel()
 	pin := nodetest.Decode[struct{ AotCarryPatches map[string]string }](t, nodetest.Read(t, scripttest.Path(pinFile)))
 	if got, want := nodetest.JSON(t, pin.AotCarryPatches), nodetest.JSON(t, carryPatches(t)); got != want {
 		t.Errorf("the pinned build carries %s, this checkout %s", got, want)
@@ -252,6 +253,7 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 }
 
 func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
+	t.Parallel()
 	aot := func(_ *build, remote *cloud) { remote.args = []string{"--runtime-mode=bun-aot"} }
 	published := publish(t, aot)
 	published.Succeeded(t)
@@ -298,6 +300,7 @@ func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
 }
 
 func TestReportsAModelCatalogFailureAfterPinning(t *testing.T) {
+	t.Parallel()
 	failed := publish(t, func(_ *build, remote *cloud) { remote.catalog = "echo offline >&2; exit 1" })
 	failed.Refused(t, "model catalog refresh failed")
 	if failed.pin == "" || !strings.Contains(failed.Stdout, failed.files["root"]) {
@@ -310,6 +313,7 @@ func TestReportsAModelCatalogFailureAfterPinning(t *testing.T) {
 }
 
 func TestPinsNothingItCouldNotProve(t *testing.T) {
+	t.Parallel()
 	other := strings.Repeat("b", 40)
 	for name, test := range map[string]struct {
 		change func(*build, *cloud)
@@ -333,6 +337,7 @@ func TestPinsNothingItCouldNotProve(t *testing.T) {
 		"release already final":   {func(_ *build, c *cloud) { c.existing = `{"targetCommitish":"COMMIT","isPrerelease":false}` }, "is not a prerelease", true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			result := publish(t, test.change)
 			result.Refused(t, test.reason)
 			if result.pin != "" {
@@ -357,8 +362,9 @@ func TestARefusedPublicationEndsTheOthersBeforeItReports(t *testing.T) {
 }
 
 func TestStagesOnlyTheReleaseThePinNames(t *testing.T) {
+	t.Parallel()
 	contents := map[string]string{"openclaw": "node package", "mattermost": "plugin package", "aot": "native package"}
-	stage := func(runtime string, change func(object, map[string]string)) (scripttest.Result, string) {
+	stage := func(t *testing.T, runtime string, change func(object, map[string]string)) (scripttest.Result, string) {
 		pin, served := object{"releaseRepository": "ceckert/openclaw", "releaseTag": "gateway-test"}, map[string]string{}
 		for kind, content := range contents {
 			pin[kind+"Object"], pin[kind+"Sha256"] = kind+"-"+hash(content)[:8]+".tgz", hash(content)
@@ -378,7 +384,7 @@ func TestStagesOnlyTheReleaseThePinNames(t *testing.T) {
 	unchanged := func(object, map[string]string) {}
 	files := map[string]string{"openclaw": "openclaw-fork.tgz", "mattermost": "openclaw-mattermost-fork.tgz", "aot": "openclaw-aot.tgz"}
 	kinds := []string{"openclaw", "mattermost", "aot"}
-	result, out := stage("bun-aot", unchanged)
+	result, out := stage(t, "bun-aot", unchanged)
 	result.Succeeded(t)
 	if entries, _ := os.ReadDir(out); len(entries) != len(kinds) {
 		t.Errorf("bun-aot staged %v", entries)
@@ -404,7 +410,8 @@ func TestStagesOnlyTheReleaseThePinNames(t *testing.T) {
 		"unknown runtime":       {"deno", unchanged, "Unsupported OpenClaw runtime mode"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			result, out := stage(test.runtime, test.change)
+			t.Parallel()
+			result, out := stage(t, test.runtime, test.change)
 			result.Refused(t, test.reason)
 			if exists(filepath.Join(out, files["aot"])) || name == "replaced asset" && exists(filepath.Join(out, files["openclaw"])) {
 				t.Error("an unproven archive was staged")

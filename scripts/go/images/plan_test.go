@@ -53,11 +53,13 @@ func plan(t *testing.T, args ...string) bake {
 func sorted(names []string) []string { return slices.Sorted(slices.Values(names)) }
 
 func TestPublishesEveryImageByDigestFromThisRepositoryAlone(t *testing.T) {
+	t.Parallel()
 	for platform, images := range map[string][]string{
 		"linux/arm64": everyArch,
 		"linux/amd64": append([]string{builder}, everyArch...),
 	} {
 		t.Run(platform, func(t *testing.T) {
+			t.Parallel()
 			build := plan(t, "--platform="+platform)
 			if got := sorted(build.Group.Default.Targets); !slices.Equal(got, sorted(images)) {
 				t.Fatalf("the run builds %q, want %q", got, sorted(images))
@@ -91,6 +93,7 @@ func TestPublishesEveryImageByDigestFromThisRepositoryAlone(t *testing.T) {
 }
 
 func TestBuildsTheIsolatedGatewayFromItsPinnedToolchain(t *testing.T) {
+	t.Parallel()
 	build := plan(t, "--platform=linux/amd64", "--images="+builder)
 	if want := []string{builder}; !slices.Equal(build.Group.Default.Targets, want) {
 		t.Fatalf("the run builds %q, want %q", build.Group.Default.Targets, want)
@@ -109,6 +112,7 @@ func TestBuildsTheIsolatedGatewayFromItsPinnedToolchain(t *testing.T) {
 }
 
 func TestBuildsTheRuntimeThePinNames(t *testing.T) {
+	t.Parallel()
 	pin := nodetest.Decode[struct{ RuntimeMode string }](t, nodetest.Read(t, scripttest.Path("gateway/openclaw-tarball/current.json")))
 	if pin.RuntimeMode != "bun-aot" {
 		t.Fatalf("current.json pins runtimeMode=%q, want bun-aot", pin.RuntimeMode)
@@ -128,6 +132,7 @@ func TestBuildsTheRuntimeThePinNames(t *testing.T) {
 }
 
 func TestCachesSharedLayersButNotTheIsolatedImages(t *testing.T) {
+	t.Parallel()
 	github := plan(t, "--platform=linux/amd64", "--cache=gha")
 	for name, image := range github.Target {
 		scope := "type=gha,scope=octogee-cloud-" + name + "-linux-amd64"
@@ -161,6 +166,7 @@ func TestCachesSharedLayersButNotTheIsolatedImages(t *testing.T) {
 }
 
 func TestTagsImagesForALocalOrQualificationInstall(t *testing.T) {
+	t.Parallel()
 	base := "inputs-aot-" + strings.Repeat("b", 64)
 	isolated := base + "-builder-" + strings.Repeat("c", 12)
 	loaded := plan(t, "--platform=linux/arm64", "--images=octogee-api", "--load", "--tag-prefix=localhost:5001/")
@@ -179,6 +185,7 @@ func TestTagsImagesForALocalOrQualificationInstall(t *testing.T) {
 }
 
 func TestRefusesAPlanItCannotPublish(t *testing.T) {
+	t.Parallel()
 	base := "inputs-aot-" + strings.Repeat("b", 64)
 	push := []string{"--platform=linux/amd64", "--push", "--tag-prefix=registry.example/"}
 	for name, test := range map[string]struct {
@@ -200,11 +207,15 @@ func TestRefusesAPlanItCannotPublish(t *testing.T) {
 		"base outside the run":   {append(slices.Clone(push), "--images=octogee-api", "--base-tag="+base), "not in this build plan"},
 		"base tag without push":  {[]string{"--platform=linux/amd64", "--base-tag=" + base}, "require load or push"},
 	} {
-		t.Run(name, func(t *testing.T) { planned(t, test.args...).Refused(t, test.reason) })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			planned(t, test.args...).Refused(t, test.reason)
+		})
 	}
 }
 
 func TestRefusesADockerfileThatNeedsFilesFromElsewhere(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	nodetest.Write(t, root+"/product/README.md", "", 0o600)
 	nodetest.Write(t, root+"/llm-broker/Dockerfile", "FROM scratch\nCOPY --from=product / /\n", 0o600)

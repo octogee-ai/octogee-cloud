@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 	"gopkg.in/yaml.v3"
 )
 
@@ -53,7 +54,7 @@ func newProvisioning(t *testing.T) *provisioning {
 		p.target.FirebaseProjectID + "/agent-store-postgres-" + scratch + "-admin-dsn":  postgresDSN,
 		p.target.FirebaseProjectID + "/agent-store-postgres-" + scratch + "-client-dsn": postgresDSN,
 	})
-	p.tools = tools{"go": goBuild(t), "kubectl": p.kubectl(t)}
+	p.tools = tools{"go": targettest.Go(t), "kubectl": p.kubectl(t)}
 	for name, answer := range map[string]func(call) reply{
 		"gcloud": manager.gcloud(t), "helm": nil, "terraform": nil, "psql": nil, "cloud-sql-proxy": nil, "sleep": nil,
 		"release-values": nil, "setup-secrets": nil, "setup-mattermost": nil, "setup-gitea": nil,
@@ -240,6 +241,7 @@ func TestNamespaceProvisioningRefusals(t *testing.T) {
 		"unreadable Gitea password":      {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access latest --secret=gitea-db-password", reason: "The Gitea DB password is unreadable; nothing has been deleted"},
 		"no Terraform root":              {args: scratch + " --yes" + sha, noTerraform: true, reason: "nothing has been deleted"},
 		"declined":                       {args: scratch + sha, declined: true},
+		"longest name":                   {args: strings.Repeat("a", 63) + " --yes" + sha, reason: "Prepare non-empty agent-store-postgres-" + strings.Repeat("a", 63)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

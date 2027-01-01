@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 	"gopkg.in/yaml.v3"
 )
 
@@ -77,7 +78,7 @@ func newLive(t *testing.T) *live {
 		functions: map[string]string{"onSignup": "GEN_2", "legacyTrigger": "GEN_1", "octogee-chat-proxy": "GEN_2", "onAlert": "GEN_2"},
 		objects:   true, documents: true, reports: map[string]string{},
 	}
-	l.tools = tools{"go": goBuild(t)}
+	l.tools = tools{"go": targettest.Go(t)}
 	for name, answer := range map[string]func(call) reply{
 		"gcloud": l.gcloud(t), "kubectl": l.kubectl(t), "helm": l.helm(t), "firebase": l.firebase(t),
 		"product": func(call) reply { return reply{} }, "sleep": func(call) reply { return reply{} },
@@ -270,7 +271,7 @@ func (l *live) gcloud(t *testing.T) func(call) reply {
 			return reply{}
 		case line == "secrets list":
 			var found []string
-			for key := range l.keys {
+			for _, key := range slices.Sorted(maps.Keys(l.keys)) {
 				if strings.HasPrefix(key, "byok-") {
 					found = append(found, key)
 				}

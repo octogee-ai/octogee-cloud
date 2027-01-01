@@ -139,43 +139,41 @@ const cronConfig = `{"agents": {"list": [{"id": "` + coach + `"}, {"id": "octoge
 
 func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 	t.Parallel()
-	for _, class := range []string{"shared", "isolated", "operator"} {
-		h := newHome(t, class, cronConfig)
-		kept, reasons := h.seedJobs()
-		documents := map[any]any{}
-		for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id, job_json FROM cron_jobs") {
-			documents[row["job_id"]] = row["job_json"]
+	h := newHome(t, "shared", cronConfig)
+	kept, reasons := h.seedJobs()
+	documents := map[any]any{}
+	for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id, job_json FROM cron_jobs") {
+		documents[row["job_id"]] = row["job_json"]
+	}
+	h.run("quarantine-user-cron-jobs").Succeeded(t)
+	for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
+		var left []string
+		for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id FROM "+table+" ORDER BY job_id") {
+			left = append(left, row["job_id"].(string))
 		}
-		h.run("quarantine-user-cron-jobs").Succeeded(t)
-		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
-			var left []string
-			for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id FROM "+table+" ORDER BY job_id") {
-				left = append(left, row["job_id"].(string))
-			}
-			if !slices.Equal(left, kept) {
-				t.Errorf("%s: %s holds %v, want %v", class, table, left, kept)
-			}
+		if !slices.Equal(left, kept) {
+			t.Errorf("%s holds %v, want %v", table, left, kept)
 		}
-		recorded := map[string]string{}
-		for _, job := range decode[object](t, h.read(quarantineFile))["jobs"].([]any) {
-			recorded[at(job, "jobId").(string)] = at(job, "reason").(string)
-			if at(job, "jobJson") != documents[at(job, "jobId")] {
-				t.Errorf("%s cannot be restored", at(job, "jobId"))
-			}
+	}
+	recorded := map[string]string{}
+	for _, job := range decode[object](t, h.read(quarantineFile))["jobs"].([]any) {
+		recorded[at(job, "jobId").(string)] = at(job, "reason").(string)
+		if at(job, "jobJson") != documents[at(job, "jobId")] {
+			t.Errorf("%s cannot be restored", at(job, "jobId"))
 		}
-		for id, reason := range reasons {
-			if recorded[id] != reason {
-				t.Errorf("%s: recorded %q, want %q", id, recorded[id], reason)
-			}
+	}
+	for id, reason := range reasons {
+		if recorded[id] != reason {
+			t.Errorf("%s: recorded %q, want %q", id, recorded[id], reason)
 		}
-		if len(recorded) != len(reasons) {
-			t.Errorf("recorded %d jobs, want %d", len(recorded), len(reasons))
-		}
-		h.mode(quarantineFile, 0o600)
-		before := h.read(quarantineFile)
-		if again := h.run("quarantine-user-cron-jobs").Succeeded(t); again.Stdout != "" || h.read(quarantineFile) != before {
-			t.Errorf("a second run changed something: %s", again.Stdout)
-		}
+	}
+	if len(recorded) != len(reasons) {
+		t.Errorf("recorded %d jobs, want %d", len(recorded), len(reasons))
+	}
+	h.mode(quarantineFile, 0o600)
+	before := h.read(quarantineFile)
+	if again := h.run("quarantine-user-cron-jobs").Succeeded(t); again.Stdout != "" || h.read(quarantineFile) != before {
+		t.Errorf("a second run changed something: %s", again.Stdout)
 	}
 }
 
@@ -208,7 +206,7 @@ func TestQuarantineStopsStartupWhenItCannotJudgeJobs(t *testing.T) {
 
 func TestQuarantineKeepsEarlierRecords(t *testing.T) {
 	t.Parallel()
-	h := newHome(t, "shared", `{"agents": {"entries": {"`+coach+`": {}}}, "channels": {"mattermost": {"accounts": {"alice-coach": {}}}}}`)
+	h := newHome(t, "isolated", `{"agents": {"entries": {"`+coach+`": {}}}, "channels": {"mattermost": {"accounts": {"alice-coach": {}}}}}`)
 	const earlier = `{"storeKey": "jobs", "jobId": "earlier", "reason": "trigger-script", "jobJson": "{}"}`
 	h.write(quarantineFile, `{"version": 1, "jobs": [`+earlier+`]}`)
 	h.seedJobs()
@@ -222,7 +220,7 @@ func TestQuarantineKeepsEarlierRecords(t *testing.T) {
 // The gateway image runs this supervisor command standalone without Node or npm packages.
 func TestQuarantineNeedsNoInstalledPackages(t *testing.T) {
 	t.Parallel()
-	h := newHome(t, "shared", cronConfig)
+	h := newHome(t, "operator", cronConfig)
 	h.seedJobs()
 	alone := t.TempDir()
 	content, err := os.ReadFile(supervisorBinary(t))

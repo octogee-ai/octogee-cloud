@@ -9,6 +9,7 @@ import (
 )
 
 func TestReadsAControlPlaneDefaultOnlyWhenItIsOneString(t *testing.T) {
+	t.Parallel()
 	file := nodetest.File(t, "variables.tf", `variable "project_id" {
   type    = string
   default = "acme-central"

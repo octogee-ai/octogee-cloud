@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 const centralProject = "octogee"
@@ -87,7 +88,7 @@ func (i *installation) script(t *testing.T, script string, args ...string) scrip
 	return scripttest.Script{
 		Path: filepath.Join(i.root, "scripts", script), Args: args, Dir: i.root,
 		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": filepath.Join(i.root, "deployment-targets.json")},
-		Tools: tools{"go": goBuild(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
+		Tools: tools{"go": targettest.Go(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
 			"curl": func(call) reply { return scripttest.Out(i.openAI) }},
 	}
 }
@@ -240,6 +241,11 @@ func TestProviderKeysComeFromTheirSourceOfTruth(t *testing.T) {
 		"GITHUB_CLIENT_ID":   {"github-oauth", "client_id", ""},
 		"GOOGLE_CLIENT_ID":   {"google-oauth", "client_id", ""},
 	}
+	// Setup makes these itself and never reads them from the env file.
+	bearers := map[string]struct{ secret, key string }{
+		"GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN": {"gateway-model-key-issuer", "bearer_token"},
+		"SOCIAL_NOTIFICATION_BEARER_TOKEN":      {"social-notification-bearer", "bearer-token"},
+	}
 	for _, tc := range []struct {
 		name, namespace        string
 		inManager, inNamespace bool
@@ -274,7 +280,24 @@ func TestProviderKeysComeFromTheirSourceOfTruth(t *testing.T) {
 					install.cluster.secrets[field.secret][field.key] = "namespace " + name
 				}
 			}
+			for name, bearer := range bearers {
+				if tc.inManager {
+					install.manager.secrets[stored(name)] = []secretVersion{{"ENABLED", "managed " + name}}
+				}
+				if tc.inNamespace {
+					install.cluster.secrets[bearer.secret] = map[string]string{bearer.key: "namespace " + name}
+				}
+			}
 			result := install.run(t, "setup-secrets.sh", args...).Succeeded(t)
+			for name, bearer := range bearers {
+				want := "managed " + name
+				if !tc.inManager {
+					want = "namespace " + name
+				}
+				if got, kept := install.cluster.secrets[bearer.secret][bearer.key], install.manager.latest(stored(name)); got != want || kept != want {
+					t.Errorf("%s is %q in the namespace and %q in Secret Manager, want %q", name, got, kept, want)
+				}
+			}
 			for name, field := range fields {
 				want := tc.want + " " + name
 				if tc.want == "env" {
@@ -318,6 +341,8 @@ func TestSecretSetupRefusals(t *testing.T) {
 		"unreadable Secret Manager": {arrange: func(i *installation, _ map[string]string) { i.manager.fail = "secrets list" }, reason: "ANTHROPIC_API_KEY", unwanted: "octogee-anthropic"},
 		"no GitHub pair anywhere":   {arrange: func(_ *installation, env map[string]string) { delete(env, "GITHUB_CLIENT_SECRET") }, reason: "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required for test-central", unwanted: "github-oauth"},
 		"placeholder provider key":  {arrange: func(_ *installation, env map[string]string) { env["OPENROUTER_API_KEY"] = "placeholder" }, reason: "OPENROUTER_API_KEY not found", unwanted: "octogee-openrouter"},
+		"another provider's key":    {arrange: func(_ *installation, env map[string]string) { env["META_MODEL_API_KEY"] = "sk-other" }, reason: "META_MODEL_API_KEY is not a Meta Model API key", unwanted: "octogee-meta"},
+		"namespace too long":        {args: []string{"--env=custom", "--namespace=" + strings.Repeat("a", 64)}, reason: "Namespace too long (max 63)", unwanted: "gitea-ssh-key"},
 		"rejected OpenAI key":       {arrange: func(i *installation, _ map[string]string) { i.openAI = "401" }, reason: "HTTP 401", unwanted: "octogee-openai"},
 		"picker shares the client":  {arrange: func(_ *installation, env map[string]string) { env["GOOGLE_PICKER_CLIENT_ID"] = env["GOOGLE_CLIENT_ID"] }, reason: "must be a dedicated browser client", unwanted: "google-oauth"},
 		"no database password": {arrange: func(i *installation, _ map[string]string) {

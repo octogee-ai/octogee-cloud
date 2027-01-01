@@ -58,6 +58,7 @@ func TestRootGrowsToTheBootDisk(t *testing.T) {
 		"larger disk":         {imageSize, 100 * gib, "", "", 0, []string{partition, "partx --update --nr 2 /dev/sda", mapping, "btrfs filesystem resize max /"}},
 		"uneven disk":         {imageSize, 100*gib + 300<<10 + 512, "", "", 0, []string{partition, "partx --update --nr 2 /dev/sda", mapping, "btrfs filesystem resize max /"}},
 		"already filled":      {filled, 100 * gib, "", "", 0, []string{mapping, "btrfs filesystem resize max /"}},
+		"smaller disk":        {filled, 40 * gib, "", "", 0, []string{mapping, "btrfs filesystem resize max /"}},
 		"table not written":   {imageSize, 100 * gib, "", "sfdisk", 3, []string{partition}},
 		"key does not unlock": {filled, 100 * gib, "", "cryptsetup", 3, []string{mapping}},
 		"not encrypted":       {imageSize, 100 * gib, "/dev/sda2", "", 1, nil},

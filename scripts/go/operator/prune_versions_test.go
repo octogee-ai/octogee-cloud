@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 func TestSecretVersionPruning(t *testing.T) {
@@ -66,7 +67,7 @@ func TestSecretVersionPruning(t *testing.T) {
 			}
 			result := scripttest.Script{Path: "scripts/ops/prune-secret-manager-versions.sh", Args: append([]string{"--project=" + tc.project}, strings.Fields(tc.args)...),
 				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("scripts/go/testdata/deployment-targets.json")},
-				Tools: tools{"go": goBuild(t), "gcloud": manager.gcloud(t), "git": func(c call) reply {
+				Tools: tools{"go": targettest.Go(t), "gcloud": manager.gcloud(t), "git": func(c call) reply {
 					switch {
 					case c.Has("status --porcelain"):
 						return scripttest.Out(tc.status)

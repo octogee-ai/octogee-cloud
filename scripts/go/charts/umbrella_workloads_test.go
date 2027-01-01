@@ -71,25 +71,34 @@ func TestServersHaveReadOnlyRootsAndScratch(t *testing.T) {
 
 func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 	t.Parallel()
+	installed := merge(vms, provisioning, cloudSQL)
 	workloads := []struct {
 		name, replicas, autoscaling string
-		values                      set
 		minGraceSeconds             int
+		counts                      [4]int // differs from every other workload's, so that a count read from another workload shows
 	}{
-		{"octogee-api", "octogee-api.replicas", "octogee-api.autoscaling", nil, 45},
-		{"gateway-router", "gateway-edge.router.replicas", "gateway-edge.router.autoscaling", nil, 45},
-		{"llm-broker", "llmBroker.replicas", "llmBroker.autoscaling", nil, 60},
-		{"octogee-vm-bridge", "vmBridge.replicas", "vmBridge.autoscaling", vms, 45},
-		{"glm-controller", "glm-controller.replicaCount", "", nil, 30},
-		{"mattermost-callback-router", "mattermostCallbackRouter.replicas", "", nil, 0},
-		{"provisioning-service", "provisioningService.replicas", "", provisioning, 0},
-		{"cloud-sql-proxy", "cloud-sql-proxy.replicas", "", cloudSQL, 0},
+		{"octogee-api", "octogee-api.replicas", "octogee-api.autoscaling", 45, [4]int{0, 1, 2, 3}},
+		{"gateway-router", "gateway-edge.router.replicas", "gateway-edge.router.autoscaling", 45, [4]int{1, 2, 3, 0}},
+		{"llm-broker", "llmBroker.replicas", "llmBroker.autoscaling", 60, [4]int{2, 3, 0, 1}},
+		{"octogee-vm-bridge", "vmBridge.replicas", "vmBridge.autoscaling", 45, [4]int{3, 0, 1, 2}},
+		{"glm-controller", "glm-controller.replicaCount", "", 30, [4]int{0, 2, 1, 3}},
+		{"mattermost-callback-router", "mattermostCallbackRouter.replicas", "", 0, [4]int{1, 3, 2, 0}},
+		{"provisioning-service", "provisioningService.replicas", "", 0, [4]int{2, 0, 3, 1}},
+		{"cloud-sql-proxy", "cloud-sql-proxy.replicas", "", 0, [4]int{3, 1, 0, 2}},
+	}
+	var counted [4]charttest.Render
+	for i := range counted {
+		replicas := set{}
+		for _, workload := range workloads {
+			replicas[workload.replicas] = strconv.Itoa(workload.counts[i])
+		}
+		counted[i] = umbrella(installed, replicas)
 	}
 	for _, workload := range workloads {
 		t.Run(workload.name, func(t *testing.T) {
 			t.Parallel()
-			for _, replicas := range []int{0, 1, 2, 3} {
-				objects := umbrella(workload.values, set{workload.replicas: strconv.Itoa(replicas)}).Objects(t)
+			for at, replicas := range workload.counts {
+				objects := counted[at].Objects(t)
 				running := objects.Get(t, "Deployment", workload.name)
 				if got := charttest.At(running, "spec.replicas"); got != replicas {
 					t.Errorf("replicas = %v, want %d", got, replicas)
@@ -106,7 +115,8 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 				}
 				charttest.Includes(t, "budget selector", []any{charttest.At(budget, "spec.selector")}, "matchLabels: "+flow(charttest.At(running, "spec.selector.matchLabels")))
 			}
-			spec := charttest.PodSpec(umbrella(workload.values).Objects(t).Get(t, "Deployment", workload.name))
+			defaults := umbrella(installed).Objects(t)
+			spec := charttest.PodSpec(defaults.Get(t, "Deployment", workload.name))
 			if grace, _ := charttest.At(spec, "terminationGracePeriodSeconds").(int); grace < workload.minGraceSeconds {
 				t.Errorf("terminationGracePeriodSeconds = %d, want at least %d", grace, workload.minGraceSeconds)
 			}
@@ -117,13 +127,13 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 			if workload.autoscaling == "" {
 				return
 			}
-			if umbrella(workload.values).Objects(t).Find("HorizontalPodAutoscaler", workload.name) != nil {
+			if defaults.Find("HorizontalPodAutoscaler", workload.name) != nil {
 				t.Error("autoscaling is on by default")
 			}
-			scaled := umbrella(workload.values, set{workload.autoscaling + ".enabled": "true", workload.autoscaling + ".minReplicas": "2", workload.autoscaling + ".maxReplicas": "6"}).Objects(t)
+			scaled := umbrella(installed, set{workload.autoscaling + ".enabled": "true", workload.autoscaling + ".minReplicas": "3", workload.autoscaling + ".maxReplicas": "7"}).Objects(t)
 			scaler := scaled.Get(t, "HorizontalPodAutoscaler", workload.name)
 			charttest.Equal(t, "scale target", charttest.At(scaler, "spec.scaleTargetRef"), "{apiVersion: apps/v1, kind: Deployment, name: "+workload.name+"}")
-			if charttest.At(scaler, "spec.minReplicas") != 2 || charttest.At(scaler, "spec.maxReplicas") != 6 {
+			if charttest.At(scaler, "spec.minReplicas") != 3 || charttest.At(scaler, "spec.maxReplicas") != 7 {
 				t.Errorf("autoscaler bounds = %v", charttest.At(scaler, "spec"))
 			}
 			if got := charttest.At(scaled.Get(t, "Deployment", workload.name), "spec.replicas"); got != nil {
@@ -131,6 +141,11 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 			}
 			if scaled.Find("PodDisruptionBudget", workload.name) == nil {
 				t.Error("autoscaled workload has no disruption budget")
+			}
+			for _, other := range workloads {
+				if other.name != workload.name && (scaled.Find("HorizontalPodAutoscaler", other.name) != nil || charttest.At(scaled.Get(t, "Deployment", other.name), "spec.replicas") == nil) {
+					t.Errorf("autoscaling %s also changes %s", workload.name, other.name)
+				}
 			}
 		})
 	}
@@ -230,7 +245,10 @@ func TestImagesArePinned(t *testing.T) {
 	} {
 		for _, field := range release.fields {
 			key := release.image + ".image." + field
-			umbrella(release.values, set{key: ""}).Refused(t, key+" is required")
+			t.Run(key, func(t *testing.T) {
+				t.Parallel()
+				umbrella(release.values, set{key: ""}).Refused(t, key+" is required")
+			})
 		}
 	}
 }

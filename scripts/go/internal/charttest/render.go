@@ -43,6 +43,7 @@ func Root() string {
 type result struct {
 	stdout, stderr string
 	err            error
+	objects        func() (Objects, error)
 }
 
 var renders sync.Map
@@ -83,7 +84,7 @@ func (r Render) run(t testing.TB) result {
 		cmd := exec.Command("helm", args...)
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err = cmd.Run()
-		return result{stdout.String(), stderr.String(), err}
+		return result{stdout.String(), stderr.String(), err, sync.OnceValues(func() (Objects, error) { return parse(stdout.String()) })}
 	}))
 	out := once.(func() result)()
 	var exit *exec.ExitError
@@ -103,9 +104,19 @@ func (r Render) Text(t testing.TB) string {
 	return out.stdout
 }
 
+// Objects returns the rendered objects, which the caller may change.
 func (r Render) Objects(t testing.TB) Objects {
 	t.Helper()
-	return Parse(t, r.Text(t))
+	r.Text(t)
+	parsed, err := r.run(t).objects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := make(Objects, len(parsed))
+	for i, object := range parsed {
+		objects[i] = plain(object).(map[string]any)
+	}
+	return objects
 }
 
 // Refused checks that the chart does not render and that the reason names every given text.
@@ -125,20 +136,28 @@ func (r Render) Refused(t testing.TB, reasons ...string) {
 
 func Parse(t testing.TB, manifests string) Objects {
 	t.Helper()
+	objects, err := parse(manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return objects
+}
+
+func parse(manifests string) (Objects, error) {
 	var objects Objects
 	decoder := yaml.NewDecoder(strings.NewReader(manifests))
 	for {
 		var document yaml.Node
 		err := decoder.Decode(&document)
 		if errors.Is(err, io.EOF) {
-			return objects
+			return objects, nil
 		}
 		if err != nil {
-			t.Fatalf("parse manifests: %v", err)
+			return nil, fmt.Errorf("parse manifests: %w", err)
 		}
 		value, err := decode(&document)
 		if err != nil {
-			t.Fatalf("parse manifests: %v", err)
+			return nil, fmt.Errorf("parse manifests: %w", err)
 		}
 		if object, ok := value.(map[string]any); ok {
 			objects = append(objects, object)

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -17,7 +16,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
 
@@ -78,36 +76,6 @@ func target(t testing.TB, id string) deploymentTarget {
 		t.Fatalf("no deployment target %s", id)
 	}
 	return found
-}
-
-var buildTargetCommand = sync.OnceValues(func() ([]byte, error) {
-	directory, err := os.MkdirTemp("", "deployment-target")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = os.RemoveAll(directory) }()
-	binary := filepath.Join(directory, "deployment-target")
-	command := exec.Command("go", "-C", scripttest.Path("core/go"), "build", "-buildvcs=false", "-o", binary, "./cmd/deployment-target")
-	if out, err := command.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("%w\n%s", err, out)
-	}
-	return os.ReadFile(binary)
-})
-
-// goBuild answers the scripts' own build of the target command with one binary built for the whole package.
-func goBuild(t testing.TB) func(call) reply {
-	return func(c call) reply {
-		if !c.Has("build", "./cmd/deployment-target") {
-			return scripttest.Fail("unexpected go " + c.String())
-		}
-		binary, err := buildTargetCommand()
-		if err != nil {
-			t.Error(err)
-			return scripttest.Fail(err.Error())
-		}
-		nodetest.Write(t, c.Flag("-o"), string(binary), 0o700)
-		return reply{}
-	}
 }
 
 // checkout links the repository into a new directory. The root, scripts and every parent of a given file
