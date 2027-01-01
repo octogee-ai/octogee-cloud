@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,36 @@ func loginAdminFixture(t *testing.T) (gatewayStore, *pgx.Conn) {
 	return gatewayStore{id: fmt.Sprintf("fixture-%d", time.Now().UnixNano()), admin: dsn, scope: conn.Config().Database, owner: "shared"}, conn
 }
 
+// activeCaller can end the first context derived from it, as that context's own deadline would, without
+// waiting for it. Done never closes, so work that uses the caller's context directly goes on.
+type activeCaller struct {
+	context.Context
+	limits  chan func()
+	expired atomic.Bool
+}
+
+func (c *activeCaller) AfterFunc(end func()) func() bool {
+	select {
+	case c.limits <- end:
+	default:
+	}
+	return func() bool { return true }
+}
+
+func (c *activeCaller) Done() <-chan struct{} { return make(chan struct{}) }
+
+func (c *activeCaller) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *activeCaller) expireLimit() {
+	c.expired.Store(true)
+	(<-c.limits)()
+}
+
 func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 	t.Parallel()
 	s, blocker := loginAdminFixture(t)
@@ -41,12 +72,11 @@ func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
 		t.Fatal(err)
 	}
-	// The deadline ends a wait for another controller's lock. Cancel in its place once the wait has begun.
-	bounded, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// The store's own limit must end a wait for another controller's lock while the caller is still active.
+	caller := &activeCaller{Context: ctx, limits: make(chan func(), 1)}
 	issued := make(chan error, 1)
 	go func() {
-		issued <- s.provision(bounded, "fixture", func() error { return nil })
+		issued <- s.provision(caller, "fixture", func() error { return nil })
 	}()
 	for waiting := false; !waiting; {
 		select {
@@ -58,11 +88,11 @@ func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cancel()
+	caller.expireLimit()
 	select {
 	case err := <-issued:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("store administration failed with %v, want the cancellation", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("store administration failed with %v, want its deadline", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("store administration outlived its deadline")
