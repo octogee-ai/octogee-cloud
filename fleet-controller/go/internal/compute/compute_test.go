@@ -2,14 +2,18 @@ package compute
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +64,8 @@ func TestTokenProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	const oauthEndpoint = "https://oauth2.googleapis.com/token"
+	now := time.Unix(1_800_000_000, 0)
 	saCalls := 0
 	saProvider := &ServiceAccountTokenProvider{
 		Creds: ServiceAccountCredentials{
@@ -67,8 +73,19 @@ func TestTokenProviders(t *testing.T) {
 			PrivateKey:   pemStr,
 			PrivateKeyID: "kid-1",
 		},
+		Now: func() time.Time { return now },
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			saCalls++
+			if req.Method != http.MethodPost || req.URL.String() != oauthEndpoint || req.FormValue("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
+				t.Errorf("token request = %s %s %v", req.Method, req.URL, req.Form)
+			}
+			header, claims := verifyAssertion(t, &privKey.PublicKey, req.FormValue("assertion"))
+			if want := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "kid-1"}; !reflect.DeepEqual(header, want) {
+				t.Errorf("assertion header = %v, want %v", header, want)
+			}
+			if want := map[string]any{"iss": "fleet-ctrl@example.invalid", "aud": oauthEndpoint, "scope": "https://www.googleapis.com/auth/compute", "iat": float64(now.Unix()), "exp": float64(now.Add(time.Hour).Unix())}; !reflect.DeepEqual(claims, want) {
+				t.Errorf("assertion claims = %v, want %v", claims, want)
+			}
 			return jsonResp(200, map[string]any{"access_token": "sa-oauth-tok", "expires_in": 3600}), nil
 		}),
 	}
@@ -76,6 +93,34 @@ func TestTokenProviders(t *testing.T) {
 	if err != nil || saTok != "sa-oauth-tok" || saCalls != 1 {
 		t.Fatalf("unexpected SA token: %q calls=%d err=%v", saTok, saCalls, err)
 	}
+}
+
+// verifyAssertion checks the signature the way the token endpoint does, over the encoded text it received.
+func verifyAssertion(t *testing.T, key *rsa.PublicKey, assertion string) (header, claims map[string]any) {
+	t.Helper()
+	parts := strings.Split(assertion, ".")
+	if len(parts) != 3 {
+		t.Fatalf("assertion has %d parts, want 3", len(parts))
+	}
+	decoded := make([][]byte, len(parts))
+	for i, part := range parts {
+		raw, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded[i] = raw
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], decoded[2]); err != nil {
+		t.Errorf("assertion is not signed by the service account key: %v", err)
+	}
+	if err := json.Unmarshal(decoded[0], &header); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(decoded[1], &claims); err != nil {
+		t.Fatal(err)
+	}
+	return header, claims
 }
 
 func TestVmPlacementStockoutFallbackAndClaim(t *testing.T) {
