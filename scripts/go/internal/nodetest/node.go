@@ -3,7 +3,6 @@ package nodetest
 
 import (
 	"encoding/json"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,10 +34,7 @@ func Tool(t testing.TB, path string, run scripttest.Script) scripttest.Result {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A race build sleeps a second before it exits, and every fake command is one.
-	environment := map[string]string{"GORACE": "atexit_sleep_ms=0"}
-	maps.Copy(environment, run.Env)
-	run.Path, run.Env, run.Args = Binary(t), environment, append([]string{entrypoint}, run.Args...)
+	run.Path, run.Args = Binary(t), append([]string{entrypoint}, run.Args...)
 	return run.Run(t)
 }
 

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -186,7 +187,6 @@ func Path(elements ...string) string {
 }
 
 // Run executes the script with an environment that holds only PATH, HOME, TMPDIR and the given variables.
-// GORACE removes the second that every fake command would otherwise wait at exit under the race detector.
 func (s Script) Run(t testing.TB) Result {
 	t.Helper()
 	bin := t.TempDir()
@@ -206,7 +206,7 @@ func (s Script) Run(t testing.TB) Result {
 	if command.Dir == "" {
 		command.Dir = Path()
 	}
-	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C", "GORACE": "atexit_sleep_ms=0"}
+	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C"}
 	for name, value := range s.Env {
 		if name == "PATH" {
 			value = bin + ":" + value
@@ -236,6 +236,17 @@ func (s Script) Run(t testing.TB) Result {
 	return Result{Stdout: stdout.String(), Stderr: stderr.String(), Exit: command.ProcessState.ExitCode(), Calls: calls()}
 }
 
+// relayBinary is built without the race detector and kept in the Go build cache, so a fake command starts as fast as a real small one.
+var relayBinary = sync.OnceValues(func() (string, error) {
+	command := exec.Command("go", "-C", Path("scripts/go"), "tool", "-n", "relay")
+	command.Stderr = os.Stderr
+	out, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("build the relay: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+})
+
 func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() []Call {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -243,7 +254,7 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	executable, err := os.Executable()
+	executable, err := relayBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,21 +304,18 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 	}
 }
 
-// A fake command is a link to the test binary. It drains stdin, as a real remote command does, then asks the test for its reply.
+// Relay is the whole of a fake command. It drains stdin, as a real remote command does, then asks the test for its reply.
 // It leaves the script's own stdin alone, because that holds the operator's answers to later questions.
-func init() {
-	if strings.HasSuffix(os.Args[0], ".test") {
-		return
-	}
+func Relay() int {
 	command, err := exec.LookPath(os.Args[0])
 	if err != nil {
-		os.Exit(126)
+		return 126
 	}
 	address, err := os.ReadFile(filepath.Join(filepath.Dir(command), addressFile))
 	if err != nil {
-		os.Exit(126)
+		return 126
 	}
-	os.Exit(relay(command, string(address)))
+	return relay(command, string(address))
 }
 
 func relay(command, address string) int {
