@@ -6,10 +6,15 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
-	ctx, db, must := t.Context(), withoutEncryptor(postgresStore(t)), mustSucceed(t)
+	withAndWithoutEncryptor(t, exerciseRawProjectMemberDeletionRevokesTrackedAccess)
+}
+
+func exerciseRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T, db *platformstate.Store) {
+	ctx, must := t.Context(), mustSucceed(t)
 	pool, schema := db.Pool(), db.Schema()
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "mattermostTeamId": "team1", "giteaOrgName": "alice"}))
 	_, err := pool.Exec(ctx, "UPDATE "+schema+".workspaces SET channel_host_team_id='team1' WHERE slug='alice'")
