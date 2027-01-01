@@ -677,7 +677,6 @@ func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepStat
 	}
 	// Every new PUT gets a unique object key. A late previous upload
 	// cannot replace this attempt, even after the writer is removed.
-	owner := "reaper:warm-prep"
 	next := row.SleepEpoch + 1
 	reason := "retrying paused warm preparation"
 	if missing {
@@ -698,13 +697,13 @@ func (s *Store) RecoverWarmPreparation(ctx context.Context, row GatewaySleepStat
 		fenced := tx.SleepState.session
 		tag, err := fenced.Exec(ctx, "sleepState.recoverWarmPreparation", key,
 			`UPDATE $schema.gateway_sleep_state
-			 SET sleep_state='sleeping_prep', sleep_epoch=$3, transition_owner=$4,
-			     snapshot_release=CASE WHEN sleep_state='waking' THEN $10::bigint ELSE snapshot_release END,
+			 SET sleep_state='sleeping_prep', sleep_epoch=$3, transition_owner='reaper:warm-prep',
+			     snapshot_release=CASE WHEN sleep_state='waking' THEN $4::bigint ELSE snapshot_release END,
 			     transition_started_at=$5, transition_deadline_at=$6, last_sleep_error=$7
 			 WHERE gateway_id=$1 AND sleep_epoch=$2 AND sleep_state=$9
 			   AND sleep_driver='warm-pool-gcs' AND transition_deadline_at=$8
 			   AND transition_deadline_at <= $5
-			 RETURNING revision`, row.GatewayID, row.SleepEpoch, next, owner, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt, row.SleepState, release)
+			 RETURNING revision`, row.GatewayID, row.SleepEpoch, next, release, nowMs, deadlineMs, reason, *row.TransitionDeadlineAt, row.SleepState)
 		if err != nil {
 			return err
 		}
