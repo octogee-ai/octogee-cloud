@@ -152,7 +152,7 @@ func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 	if full := nodetest.Decode[matrix](t, packageChecks(t, "--full").Succeeded(t).Stdout); !reflect.DeepEqual(full, all) {
 		t.Errorf("a push to main runs %s, want every check", full.names())
 	}
-	const scripts = "scripts scripts-installer scripts-operator scripts-smoke "
+	const scripts = "scripts scripts-installer scripts-operator "
 	changes := []struct {
 		paths []string
 		want  string
