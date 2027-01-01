@@ -3,15 +3,14 @@ package voice
 import (
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
-func readyNativeRun(t *testing.T) (*fallbackRun, *ws.Conn) {
+func readyNativeRun(t *testing.T, script nativeScript) (*fallbackRun, *ws.Conn) {
 	t.Helper()
-	run := startFallbackRunWith(t, newFallbackBroker(), true, true, silentNative, sessionStart(""))
+	run := startFallbackRunWith(t, newFallbackBroker(), true, true, script, sessionStart(""))
 	run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
 	return run, <-run.native
 }
@@ -31,26 +30,28 @@ func TestNativeVoiceFailsTheSessionOnAMalformedNativeFrame(t *testing.T) {
 		"a turn id that is not text":         `{"type":"event","event":"talk.event","payload":{"relaySessionId":"relay-1","type":"ready","talkEvent":{"turnId":42}}}`,
 		"a talk event that is not an object": `{"type":"event","event":"talk.event","payload":{"relaySessionId":"relay-1","type":"ready","talkEvent":[]}}`,
 	} {
-		t.Run(name, func(t *testing.T) {
-			run, native := readyNativeRun(t)
-			_ = native.WriteText(frame)
-			failed := run.waitFor(t, isFatalError)
-			if msg, _ := failed["message"].(string); !strings.Contains(msg, "malformed") || failed["code"] != "internal" {
-				t.Fatalf("%v", failed)
-			}
-			select {
-			case <-run.broker.ended:
-			case <-time.After(3 * time.Second):
-				t.Fatal("the failed session kept its grant")
-			}
-		})
+		for side, script := range nativeSides {
+			t.Run(name+" from a native side that "+side, func(t *testing.T) {
+				run, native := readyNativeRun(t, script)
+				_ = native.WriteText(frame)
+				failed := run.waitFor(t, isFatalError)
+				if msg, _ := failed["message"].(string); !strings.Contains(msg, "malformed") || failed["code"] != "internal" {
+					t.Fatalf("%v", failed)
+				}
+				select {
+				case <-run.broker.ended:
+				case <-time.After(3 * time.Second):
+					t.Fatal("the failed session kept its grant")
+				}
+			})
+		}
 	}
 }
 
 func TestNativeVoiceIgnoresValidResponsesAndUnrelatedEvents(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	withEachNative(t, func(t *testing.T, native nativeScript) {
 		waitOutSilentNative(t)
-		run, native := readyNativeRun(t)
+		run, conn := readyNativeRun(t, native)
 		for _, frame := range []string{
 			`{"type":"res","id":"r1","ok":true,"payload":{"sessionId":"relay-1"}}`,
 			`{"type":"res","id":"r2","ok":false,"error":{"code":"UNAVAILABLE","message":"request failed"}}`,
@@ -58,14 +59,14 @@ func TestNativeVoiceIgnoresValidResponsesAndUnrelatedEvents(t *testing.T) {
 			`{"type":"event","event":"presence","payload":[]}`,
 			`{"type":"event","event":"talk.event","payload":{"relaySessionId":"relay-other","type":"ready"}}`,
 		} {
-			_ = native.WriteText(frame)
+			_ = conn.WriteText(frame)
 		}
 		run.none(t, func(ev map[string]any) bool { return ev["type"] == "error" })
 	})
 }
 
 func TestNativeVoiceFailsWhenStartupEventsOverflowBeforeBinding(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	withEachNative(t, func(t *testing.T, native nativeScript) {
 		waitOutSilentNative(t)
 		run := startFallbackRunWith(t, newFallbackBroker(), true, true, func(conn *ws.Conn, reqID, method string) {
 			if method == "talk.session.create" {
@@ -73,7 +74,9 @@ func TestNativeVoiceFailsWhenStartupEventsOverflowBeforeBinding(t *testing.T) {
 					talkEvent(conn, `"type":"ready"`)
 				}
 				createdOK(conn, reqID)
+				return
 			}
+			native(conn, reqID, method)
 		}, sessionStart(""))
 		failed := run.waitFor(t, isFatalError)
 		if msg, _ := failed["message"].(string); !strings.Contains(msg, "startup event limit") {

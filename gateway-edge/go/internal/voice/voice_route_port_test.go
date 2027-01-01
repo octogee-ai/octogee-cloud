@@ -27,6 +27,17 @@ func silentNative(conn *ws.Conn, reqID, method string) {
 	}
 }
 
+var nativeSides = map[string]nativeScript{"answers": okNative, "stays silent": silentNative}
+
+func withEachNative(t *testing.T, test func(*testing.T, nativeScript)) {
+	t.Helper()
+	for name, native := range nativeSides {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { test(t, native) })
+		})
+	}
+}
+
 func waitOutSilentNative(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() { time.Sleep(30 * time.Second) })
