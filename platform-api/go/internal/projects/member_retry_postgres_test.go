@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -18,15 +17,6 @@ const (
 	leaveChannel    = "DELETE /api/v4/channels/room/members/mm-bob"
 	leaveTeam       = "DELETE /api/v4/teams/team/members/mm-bob"
 )
-
-func retryFixture(t *testing.T) *teamMembershipFixture {
-	t.Helper()
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	t.Setenv("PROJECT_HOME_ENABLED", "true")
-	return newTeamMembershipFixture(t)
-}
 
 // reportAgent changes the project the way a gateway does when its agent starts.
 func (f *teamMembershipFixture) reportAgent(t *testing.T) {
@@ -106,7 +96,7 @@ func (f *teamMembershipFixture) exec(t *testing.T, sql ...string) {
 const joinUntracked = "INSERT INTO $schema.workspace_project_members(workspace_slug,project_slug,uid,role,joined_at) VALUES('alice','demo','guest','member',1)"
 
 func TestPostgresAddSurvivesAnAgentReport(t *testing.T) {
-	f := retryFixture(t)
+	f := newTeamMembershipFixture(t)
 	f.once(grantRepository, func() { f.reportAgent(t) })
 	if got := f.send("owner", "POST", "members", `{"slug":"bob"}`); got.Code != 200 {
 		t.Fatalf("add returned %d %s", got.Code, got.Body)
@@ -118,7 +108,7 @@ func TestPostgresAddSurvivesAnAgentReport(t *testing.T) {
 }
 
 func TestPostgresRemovalSurvivesAnAgentReport(t *testing.T) {
-	f := retryFixture(t)
+	f := newTeamMembershipFixture(t)
 	if got := f.call(t, "owner", "POST", "members"); got != 200 {
 		t.Fatalf("add returned %d", got)
 	}
@@ -130,7 +120,7 @@ func TestPostgresRemovalSurvivesAnAgentReport(t *testing.T) {
 }
 
 func TestPostgresAddDoesNotRestoreATeammateRemovedMeanwhile(t *testing.T) {
-	f := retryFixture(t)
+	f := newTeamMembershipFixture(t)
 	ctx := context.Background()
 	removed, locked := make(chan *httptest.ResponseRecorder, 1), make(chan error, 1)
 	release := make(chan struct{})
@@ -174,7 +164,7 @@ func TestPostgresAddDoesNotRestoreATeammateRemovedMeanwhile(t *testing.T) {
 
 // The teammate joins while the first attempt waits, so only the second finds them.
 func TestPostgresRemovalOfATeammateWhoJustJoinedIsNotReportedAsAbsent(t *testing.T) {
-	f := retryFixture(t)
+	f := newTeamMembershipFixture(t)
 	ctx := context.Background()
 	f.host.chat, f.host.git = true, true
 	joining, err := f.db.Pool().Begin(ctx)
@@ -204,7 +194,7 @@ func TestPostgresRemovalOfATeammateWhoJustJoinedIsNotReportedAsAbsent(t *testing
 // The first attempt finds a membership without a grant, the second a grant that
 // says the repository access is not the project's.
 func TestPostgresRemovalKeepsRepositoryAccessItDoesNotOwn(t *testing.T) {
-	f := retryFixture(t)
+	f := newTeamMembershipFixture(t)
 	f.host.team, f.host.chat, f.host.git = true, true, true
 	f.exec(t, joinUntracked)
 	f.once(leaveChannel, func() {
@@ -224,12 +214,13 @@ func TestPostgresRemovalKeepsRepositoryAccessItDoesNotOwn(t *testing.T) {
 }
 
 func TestPostgresFailedProjectAccessChangeIsLogged(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ action, method, path string }{
 		{"add", "POST", "members"},
 		{"remove", "DELETE", "members/guest"},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
-			f := retryFixture(t)
+			f := newTeamMembershipFixture(t)
 			if tc.action == "remove" {
 				if got := f.call(t, "owner", "POST", "members"); got != 200 {
 					t.Fatalf("add returned %d", got)

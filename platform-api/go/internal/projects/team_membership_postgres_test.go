@@ -3,15 +3,17 @@ package projects
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -38,8 +40,30 @@ type teamMembershipFixture struct {
 	log    *bytes.Buffer
 }
 
+const maxParallelFixtures = 8
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	parallel := flag.Lookup("test.parallel").Value
+	if n, err := strconv.Atoi(parallel.String()); err == nil && n > maxParallelFixtures {
+		if err := parallel.Set(strconv.Itoa(maxParallelFixtures)); err != nil {
+			panic(err)
+		}
+	}
+	// Parallel tests cannot set the environment themselves.
+	if err := os.Setenv("PROJECT_HOME_ENABLED", "true"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+// newTeamMembershipFixture gives the test a schema of its own and marks the test parallel.
 func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	t.Helper()
+	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	t.Parallel()
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
@@ -49,10 +73,12 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	}
 	settings, err := platformstate.SettingsFromOS()
 	must(err)
+	// The server allows 100 connections for every package that uses it.
+	settings.PoolMax = 5
 	pool, err := platformstate.NewPool(ctx, settings, "team-membership-test")
 	must(err)
 	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("team_membership_test_%d", time.Now().UnixNano())
+	schema := "team_membership_test_" + strings.ToLower(rand.Text())
 	t.Cleanup(func() {
 		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 			t.Error(err)
@@ -181,10 +207,7 @@ func (f *teamMembershipFixture) rows(t *testing.T, table string) int {
 }
 
 func TestPostgresProjectTeamMembershipFollowsIndependentAccess(t *testing.T) {
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	t.Setenv("PROJECT_HOME_ENABLED", "true")
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		before   func(*testing.T, *teamMembershipFixture)
