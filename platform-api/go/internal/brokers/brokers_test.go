@@ -567,6 +567,9 @@ func TestSharedGatewayBrokersRequireServingAssignment(t *testing.T) {
 	checkAll := func(state string, want int) {
 		t.Helper()
 		store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: state}
+		if state == "" {
+			delete(store.assignments, "shared-a:u1")
+		}
 
 		for _, tc := range []struct {
 			handler http.Handler
@@ -625,27 +628,7 @@ func TestSharedGatewayBrokersRequireServingAssignment(t *testing.T) {
 	checkAll("migrating", http.StatusForbidden)
 
 	// Missing assignment (nil) MUST fail closed (403) even when user.Gateway mirror still points to shared-a!
-	delete(store.assignments, "shared-a:u1")
-	for _, tc := range []struct {
-		handler http.Handler
-		path    string
-		body    string
-	}{
-		{byokH, "/agent-model-token", `{"agentId":"octogee-alice-coach","provider":"anthropic","purpose":"chat"}`},
-		{byokH, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`},
-		{byokH, "/byosub-user", `{"uid":"u1"}`},
-		{byokH, "/byosub-flow", `{"agentId":"octogee-alice-coach","flowId":"flow_shared_123","provider":"claude-max"}`},
-		{rtH, "/activity/agent-identity", `{"agentId":"octogee-alice-coach"}`},
-		{rtH, "/users/gateway-id", `{"uid":"u1"}`},
-		{rtH, "/activity/user-by-mm", `{"mmUserId":"` + mmID + `"}`},
-	} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)).WithContext(sharedCtx)
-		tc.handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("nil assignment %s: got %d, want 403 (%s)", tc.path, rec.Code, rec.Body.String())
-		}
-	}
+	checkAll("", http.StatusForbidden)
 
 	// Store that does not implement GetAssignment MUST also fail closed (403) on Shared gateways!
 	rtNoAssignmentReader := NewOpenClawRuntimeHandler(OpenClawRuntimeDeps{Store: storeWithoutAssignmentReader{OpenClawRuntimeStore: store}})
