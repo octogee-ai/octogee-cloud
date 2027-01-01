@@ -109,7 +109,7 @@ type sharedProjects struct {
 
 func newSharedProjects(t *testing.T) sharedProjects {
 	t.Helper()
-	ctx, db := t.Context(), removalStore(t)
+	ctx, db := t.Context(), withProject(t, serialPostgresStore(t))
 	must := func(err error) {
 		t.Helper()
 		if err != nil {

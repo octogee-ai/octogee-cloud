@@ -467,32 +467,8 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 }
 
 func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) {
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := t.Context()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	settings, err := platformstate.SettingsFromOS()
-	must(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-receipt-missing-assignment-test")
-	must(err)
-	defer pool.Close()
-
-	schema := randomPlatformID("receipt_assign_")
-	defer func() {
-		if _, err := pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	}()
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
-	must(err)
-
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	ctx, db, must := t.Context(), postgresStore(t), mustSucceed(t)
+	pool, schema := db.Pool(), db.Schema()
 	must(db.Gateways.CreateRoot(ctx, map[string]any{
 		"gatewayId": "shared-gw", "gatewayClass": "shared",
 		"createdAt": 1000, "createdBy": "op", "updatedAt": 1000, "updatedBy": "op",
@@ -506,7 +482,7 @@ func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) 
 	}))
 	// Drop the mirror constraint in this isolated throwaway schema to simulate a corrupted/stale
 	// users.gateway_id mirror with zero gateway_assignments rows.
-	_, err = pool.Exec(ctx, "ALTER TABLE "+schema+".users DROP CONSTRAINT users_assignment_fk")
+	_, err := pool.Exec(ctx, "ALTER TABLE "+schema+".users DROP CONSTRAINT users_assignment_fk")
 	must(err)
 	must(db.Users.SetGatewayMirror(ctx, "u-orphan-mirror", map[string]any{"gatewayId": "shared-gw", "gatewayAssignedAt": 1000}, nil))
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "orphanmirror", "id": "ws-orphan", "ownerUid": "u-orphan-mirror", "ownerActive": true}))
@@ -516,7 +492,8 @@ func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) 
 
 	h := brokers.NewOpenClawRuntimeHandler(brokers.OpenClawRuntimeDeps{DB: db})
 	key := strings.Repeat("a", 64)
-	callReceipt := func(action string) *httptest.ResponseRecorder {
+	shared := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-gw"}
+	callReceipt := func(bound middleware.BoundTenant, action string) *httptest.ResponseRecorder {
 		payload := map[string]any{"channelDocPath": "workspaces/orphanmirror/channels/general", "eventKey": key}
 		if action == "claim" {
 			payload["input"] = map[string]any{
@@ -527,14 +504,14 @@ func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) 
 		raw, _ := json.Marshal(payload)
 		req := httptest.NewRequest("POST", "/activity/write-receipts/"+action, bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-gw"}))
+		req = req.WithContext(middleware.WithBoundTenant(ctx, bound))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
 	}
 
 	for _, action := range []string{"read", "claim"} {
-		if rec := callReceipt(action); rec.Code != http.StatusForbidden {
+		if rec := callReceipt(shared, action); rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 on %s when gateway_assignments row is missing despite stale mirror, got %d %s", action, rec.Code, rec.Body.String())
 		}
 	}
@@ -543,7 +520,13 @@ func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) 
 		UID: "u-orphan-mirror", Slug: "orphanmirror", GatewayID: "shared-gw",
 		State: "serving", Source: "onboarding", Epoch: 1, CreatedAt: 1000, UpdatedAt: 1000,
 	}))
-	if rec := callReceipt("read"); rec.Code != http.StatusNotFound {
+	if rec := callReceipt(shared, "read"); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 not_found once serving assignment exists, got %d %s", rec.Code, rec.Body.String())
+	}
+	isolated := middleware.BoundTenant{Kind: "gateway", GatewayID: "isolated-gw", OwnerUID: "u-other"}
+	for _, action := range []string{"read", "claim"} {
+		if rec := callReceipt(isolated, action); rec.Code != http.StatusForbidden {
+			t.Fatalf("isolated gateway on %s of another gateway's user: %d %s, want 403", action, rec.Code, rec.Body.String())
+		}
 	}
 }

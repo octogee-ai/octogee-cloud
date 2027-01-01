@@ -188,20 +188,17 @@ func TestTenantBindingSleepStateGate(t *testing.T) {
 	}
 	freshFail.Store(false)
 
-	// 6. Recently woke awake gateway (within 60s window) -> forces Fresh: true TokenReview.
-	recentWoke := now.UnixMilli() - 5_000
-	store.sleepStates["gw1"] = &platformstate.GatewaySleepState{
-		GatewayID:  "gw1",
-		SleepState: platformstate.SleepStateAwake,
-		LastWokeAt: &recentWoke,
-	}
-	beforeFresh := freshCalls.Load()
-	rec = callGateway()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("recently woke: status = %d, want 200", rec.Code)
-	}
-	if freshCalls.Load() != beforeFresh+1 {
-		t.Fatalf("recently woke: expected Fresh:true TokenReview, got delta=%d", freshCalls.Load()-beforeFresh)
+	// 6. For a minute after it woke, an awake gateway's token is reviewed afresh.
+	for _, woke := range []struct {
+		agoMs int64
+		fresh int32
+	}{{5_000, 1}, {60_000, 1}, {60_001, 0}} {
+		at := now.UnixMilli() - woke.agoMs
+		store.sleepStates["gw1"] = &platformstate.GatewaySleepState{GatewayID: "gw1", SleepState: platformstate.SleepStateAwake, LastWokeAt: &at}
+		before := freshCalls.Load()
+		if rec := callGateway(); rec.Code != http.StatusOK || freshCalls.Load()-before != woke.fresh {
+			t.Fatalf("woke %d ms ago: status %d with %d fresh reviews, want 200 with %d", woke.agoMs, rec.Code, freshCalls.Load()-before, woke.fresh)
+		}
 	}
 
 	// 7. Sleep state store error -> fails closed with 503 gateway_sleeping.

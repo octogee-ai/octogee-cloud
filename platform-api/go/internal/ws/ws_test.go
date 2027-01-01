@@ -176,44 +176,6 @@ func (p *pipeHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return p.conn, bufio.NewReadWriter(p.br, bufio.NewWriter(p.conn)), nil
 }
 
-func TestWriteCloseReappliesDeadlineAfterInterruptingStalledWriter(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	// Never read from c2 so every write on c1 blocks until its write deadline fires.
-	conn := NewConn(c1, true, DefaultMaxPayload)
-
-	writeDone := make(chan error, 1)
-	go func() {
-		writeDone <- conn.WriteText(bytes.Repeat([]byte("a"), 32*1024))
-	}()
-
-	// Allow the writer goroutine to acquire writeMu and block on the unread pipe.
-	time.Sleep(30 * time.Millisecond)
-
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- conn.WriteClose(1001, "shutting down")
-	}()
-
-	timeout := closeWriteTimeout*2 + 2*time.Second
-	select {
-	case err := <-writeDone:
-		if err == nil {
-			t.Fatal("expected stalled WriteText to fail when interrupted by WriteClose")
-		}
-	case <-time.After(timeout):
-		t.Fatalf("stalled WriteText did not unblock within %v", timeout)
-	}
-
-	select {
-	case <-closeDone:
-	case <-time.After(timeout):
-		t.Fatalf("WriteClose hung on stalled peer after writer cleared deadline (exceeded %v)", timeout)
-	}
-}
-
 type recordingDeadlineConn struct {
 	net.Conn
 	mu           sync.Mutex
@@ -244,6 +206,7 @@ func (r *recordingDeadlineConn) Write(p []byte) (int, error) {
 }
 
 func TestWriteFramePreservesCallerWriteDeadlineAndRespectsClosingCap(t *testing.T) {
+	t.Parallel()
 	t.Run("preserves caller SetWriteDeadline across WriteText", func(t *testing.T) {
 		c1, c2 := net.Pipe()
 		defer c1.Close()
@@ -313,7 +276,10 @@ func TestWriteFramePreservesCallerWriteDeadlineAndRespectsClosingCap(t *testing.
 
 		timeout := closeWriteTimeout*2 + 2*time.Second
 		select {
-		case <-writeDone:
+		case err := <-writeDone:
+			if err == nil {
+				t.Fatal("stalled WriteText reported success")
+			}
 		case <-time.After(timeout):
 			t.Fatalf("stalled WriteText did not exit within %v", timeout)
 		}

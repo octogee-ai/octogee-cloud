@@ -103,7 +103,7 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 	}
 }
 
-func TestReturnURLParity(t *testing.T) {
+func TestReturnURL(t *testing.T) {
 	d := Deps{Getenv: func(string) string { return "https://app.example.com" }}
 	cases := []struct {
 		raw  string
@@ -118,7 +118,11 @@ func TestReturnURLParity(t *testing.T) {
 		{"/\\evil.com", "https://app.example.com/dashboard"},
 		{"/\\\\evil.com", "https://app.example.com/dashboard"},
 		{"https://evil.com/phish", "https://app.example.com/dashboard"},
-		{"http://app.example.com/dashboard", "https://app.example.com/dashboard"},
+		{"http://app.example.com/settings", "https://app.example.com/dashboard"},
+		{"https://app.example.com@evil.example", "https://app.example.com/dashboard"},
+		{"javascript:bad", "https://app.example.com/dashboard"},
+		{"/%2Fevil.com", "https://app.example.com/dashboard"},
+		{"https://app.example.com:81/settings", "https://app.example.com/dashboard"},
 	}
 	for _, tc := range cases {
 		if got := d.returnURL(tc.raw).String(); got != tc.want {
@@ -156,6 +160,13 @@ func TestValidateKeyParity(t *testing.T) {
 		{"invalid baseUrl query", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1?foo=1"}, "", true},
 		{"invalid baseUrl fragment", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1#frag"}, "", true},
 		{"invalid baseUrl userinfo", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://user:pass@api.example.com/v1"}, "", true},
+		{"compat https baseUrl", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "https://api.example.com/v1"}, "gsk_x", false},
+		{"compat plain http baseUrl", "openai-compatible", map[string]any{"apiKey": "gsk_x", "baseUrl": "http://api.example.com/v1"}, "", true},
+		{"anthropic with a baseUrl", "anthropic", map[string]any{"apiKey": validAnt, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"openai with a baseUrl", "openai", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"openrouter with a baseUrl", "openrouter", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"grok with a baseUrl", "grok", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
+		{"minimax with a baseUrl", "minimax", map[string]any{"apiKey": validOpenAI, "baseUrl": "https://api.example.com/v1"}, "", true},
 	}
 
 	for _, tc := range cases {

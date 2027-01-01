@@ -122,6 +122,7 @@ func (f *reportedRemoval) agents() []string {
 }
 
 func TestPostgresGatewayReportCannotBringBackADeletedProjectsAgent(t *testing.T) {
+	t.Parallel()
 	overlaps := map[string]func(*reportedRemoval){
 		"report after the removal": func(f *reportedRemoval) {
 			f.delete()

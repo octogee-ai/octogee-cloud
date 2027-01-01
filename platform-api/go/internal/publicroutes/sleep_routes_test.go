@@ -2,6 +2,7 @@ package publicroutes
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,6 +11,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -45,221 +48,103 @@ func (s *fakeSleepTicketStore) GetControlTicket(_ context.Context, ticketHash st
 	return s.ctrlTickets[ticketHash], nil
 }
 
-func TestSleepEdgeTicketVerifyAuthAndNonConsumingValidation(t *testing.T) {
+func TestSleepEdgeTicketVerify(t *testing.T) {
 	now := time.UnixMilli(1_798_220_000_000).UTC()
-	redeemedAt := now.Add(-time.Second).UnixMilli()
-
-	const (
-		validWSTicket        = "ws-ticket-valid-0123456789abcdef"
-		validVoiceTicket     = "voice-ticket-valid-0123456789abcd"
-		expiredWSTicket      = "ws-ticket-expired-0123456789abcd"
-		consumedWSTicket     = "ws-ticket-consumed-0123456789abc"
-		scheduleLedgerTicket = "schedule-ledger-ticket-012345678"
-		validLaunchTicket    = "launch-ticket-opaque-0123456789abcdef012345"
-		redeemedLaunchTicket = "launch-ticket-redeemed-0123456789abcdef0123"
-		expiredLaunchTicket  = "launch-ticket-expired-0123456789abcdef01234"
-	)
-
-	store := &fakeSleepTicketStore{
-		gwTickets: map[string]*platformstate.GatewayTicket{
-			validWSTicket: {
-				TicketID:  validWSTicket,
-				UID:       "u1",
-				GatewayID: "gw-1",
-				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
-				Grant:     map[string]any{"purpose": "openclaw-ws"},
-			},
-			validVoiceTicket: {
-				TicketID:  validVoiceTicket,
-				UID:       "u1",
-				GatewayID: "gw-1",
-				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
-				Grant:     map[string]any{"purpose": "voice-ws"},
-			},
-			expiredWSTicket: {
-				TicketID:  expiredWSTicket,
-				UID:       "u1",
-				GatewayID: "gw-1",
-				ExpiresAt: now.Add(-time.Second).UnixMilli(),
-				Grant:     map[string]any{"purpose": "openclaw-ws"},
-			},
-			consumedWSTicket: {
-				TicketID:  consumedWSTicket,
-				UID:       "u1",
-				GatewayID: "gw-1",
-				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
-				Grant:     map[string]any{"purpose": "openclaw-ws", "consumedAt": redeemedAt},
-			},
-			scheduleLedgerTicket: {
-				TicketID:  scheduleLedgerTicket,
-				UID:       "u1",
-				GatewayID: "gw-1",
-				ExpiresAt: now.Add(24 * time.Hour).UnixMilli(),
-				Grant:     map[string]any{"registeredAt": now.UnixMilli(), "version": 1},
-			},
-		},
-		ctrlTickets: map[string]*platformstate.ControlTicket{
-			sha256HexString(validLaunchTicket): {
-				TicketHash: sha256HexString(validLaunchTicket),
-				GatewayID:  "gw-1",
-				UID:        "u1",
-				CreatedAt:  now.UnixMilli(),
-				ExpiresAt:  now.Add(2 * time.Minute).UnixMilli(),
-			},
-			sha256HexString(redeemedLaunchTicket): {
-				TicketHash: sha256HexString(redeemedLaunchTicket),
-				GatewayID:  "gw-1",
-				UID:        "u1",
-				CreatedAt:  now.UnixMilli(),
-				ExpiresAt:  now.Add(2 * time.Minute).UnixMilli(),
-				RedeemedAt: &redeemedAt,
-			},
-			sha256HexString(expiredLaunchTicket): {
-				TicketHash: sha256HexString(expiredLaunchTicket),
-				GatewayID:  "gw-1",
-				UID:        "u1",
-				CreatedAt:  now.Add(-5 * time.Minute).UnixMilli(),
-				ExpiresAt:  now.Add(-time.Second).UnixMilli(),
-			},
-		},
+	redeemed := now.Add(-time.Second).UnixMilli()
+	live, expired := now.UnixMilli()+1, now.UnixMilli()
+	gatewayTicket := func(expires int64, grant map[string]any) *platformstate.GatewayTicket {
+		return &platformstate.GatewayTicket{UID: "u1", GatewayID: "gw-1", ExpiresAt: expires, Grant: grant}
 	}
-
-	reviewResult := k8sauth.ReviewResult{
-		Authenticated: true,
-		SAName:        "gateway-router",
-		Namespace:     "octogee",
-		Audiences:     []string{sleepwake.Audience},
+	launchTicket := func(expires int64, redeemedAt *int64) *platformstate.ControlTicket {
+		return &platformstate.ControlTicket{UID: "u1", GatewayID: "gw-1", ExpiresAt: expires, RedeemedAt: redeemedAt}
 	}
-	var reviewErr error
-
-	h := NewSleepEdgeTicketVerifyHandler(SleepEdgeTicketVerifyDeps{
-		Store: store,
-		Review: func(context.Context, string) (k8sauth.ReviewResult, error) {
-			return reviewResult, reviewErr
-		},
-		Namespace:  "octogee",
-		AllowedSAs: []string{"gateway-router"},
-		Now:        func() time.Time { return now },
-	})
-
-	call := func(authHeader, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/verify-edge-ticket", strings.NewReader(body))
-		if authHeader != "" {
-			req.Header.Set("Authorization", authHeader)
+	tickets := map[string]*platformstate.GatewayTicket{
+		"ws":       gatewayTicket(live, map[string]any{"purpose": "openclaw-ws"}),
+		"voice":    gatewayTicket(live, map[string]any{"purpose": "voice-ws"}),
+		"expired":  gatewayTicket(expired, map[string]any{"purpose": "openclaw-ws"}),
+		"consumed": gatewayTicket(live, map[string]any{"purpose": "openclaw-ws", "consumedAt": redeemed}),
+		"schedule": gatewayTicket(live, map[string]any{"registeredAt": now.UnixMilli(), "version": 1}),
+	}
+	launches := map[string]*platformstate.ControlTicket{
+		sha256HexString("launch"):          launchTicket(live, nil),
+		sha256HexString("launch-redeemed"): launchTicket(live, &redeemed),
+		sha256HexString("launch-expired"):  launchTicket(expired, nil),
+	}
+	reviewed := func(change func(*k8sauth.ReviewResult)) func() (k8sauth.ReviewResult, error) {
+		res := k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "octogee", Audiences: []string{sleepwake.Audience}}
+		if change != nil {
+			change(&res)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return func() (k8sauth.ReviewResult, error) { return res, nil }
+	}
+	ask := func(gateway, ticket string) string {
+		return `{"gatewayId":"` + gateway + `","ticket":"` + ticket + `"}`
 	}
 
-	// Valid WS, voice, and Control UI launch tickets return 200 {"valid": true} WITHOUT consuming.
-	for _, ticket := range []string{validWSTicket, validVoiceTicket, validLaunchTicket} {
-		for attempt := 1; attempt <= 2; attempt++ {
-			rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+ticket+`"}`)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("ticket %q attempt %d: status=%d body=%s, want 200", ticket, attempt, rec.Code, rec.Body.String())
-			}
-			var out map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["valid"] != true {
-				t.Fatalf("ticket %q attempt %d: unexpected body %s", ticket, attempt, rec.Body.String())
-			}
-		}
-	}
-	if store.ctrlTickets[sha256HexString(validLaunchTicket)].RedeemedAt != nil {
-		t.Fatal("control ticket must NOT be marked redeemed by verify-edge-ticket")
-	}
-
-	// Invalid, expired, consumed, redeemed, schedule-ledger, and cross-gateway tickets return 401 {"valid": false}.
-	invalidCases := []struct {
-		name      string
-		gatewayID string
-		ticket    string
+	for _, tc := range []struct {
+		name               string
+		method, auth, body string
+		review             func() (k8sauth.ReviewResult, error)
+		gwErr, ctrlErr     error
+		want               int
 	}{
-		{"unknown", "gw-1", "does-not-exist"},
-		{"wrong gateway ws", "gw-2", validWSTicket},
-		{"wrong gateway launch", "gw-2", validLaunchTicket},
-		{"expired ws", "gw-1", expiredWSTicket},
-		{"consumed ws", "gw-1", consumedWSTicket},
-		{"schedule ledger record", "gw-1", scheduleLedgerTicket},
-		{"redeemed launch", "gw-1", redeemedLaunchTicket},
-		{"expired launch", "gw-1", expiredLaunchTicket},
-	}
-	for _, tc := range invalidCases {
+		{name: "workspace socket ticket", want: 200},
+		{name: "voice ticket", body: ask("gw-1", "voice"), want: 200},
+		{name: "launch ticket", body: ask("gw-1", "launch"), want: 200},
+		{name: "unknown ticket", body: ask("gw-1", "does-not-exist"), want: 401},
+		{name: "ticket for another gateway", body: ask("gw-2", "ws"), want: 401},
+		{name: "launch ticket for another gateway", body: ask("gw-2", "launch"), want: 401},
+		{name: "ticket at its expiry", body: ask("gw-1", "expired"), want: 401},
+		{name: "consumed ticket", body: ask("gw-1", "consumed"), want: 401},
+		{name: "schedule ledger record", body: ask("gw-1", "schedule"), want: 401},
+		{name: "redeemed launch ticket", body: ask("gw-1", "launch-redeemed"), want: 401},
+		{name: "launch ticket at its expiry", body: ask("gw-1", "launch-expired"), want: 401},
+
+		{name: "no caller token", auth: "none", want: 401},
+		{name: "caller token is not a JWT", auth: "Bearer not-a-jwt", want: 401},
+		{name: "unauthenticated caller", review: reviewed(func(r *k8sauth.ReviewResult) { r.Authenticated = false }), want: 401},
+		{name: "another audience", review: reviewed(func(r *k8sauth.ReviewResult) { r.Audiences = []string{"wrong-aud"} }), want: 403},
+		{name: "another account", review: reviewed(func(r *k8sauth.ReviewResult) { r.SAName = "octogee-gateway" }), want: 403},
+		{name: "another namespace", review: reviewed(func(r *k8sauth.ReviewResult) { r.Namespace = "other-ns" }), want: 403},
+		{name: "review unavailable", review: func() (k8sauth.ReviewResult, error) {
+			return k8sauth.ReviewResult{}, errors.New("apiserver unavailable")
+		}, want: 503},
+
+		{name: "GET", method: http.MethodGet, want: 405},
+		{name: "unknown field", body: `{"gatewayId":"gw-1","ticket":"ws","extra":true}`, want: 400},
+		{name: "malformed gateway", body: ask("../bad", "ws"), want: 400},
+		{name: "oversized body", body: ask("gw-1", strings.Repeat("a", maxVerifyEdgeTicketBodyBytes)), want: 413},
+		{name: "gateway tickets unavailable", gwErr: errors.New("postgres down"), want: 503},
+		{name: "launch tickets unavailable", body: ask("gw-1", "launch"), ctrlErr: errors.New("postgres down"), want: 503},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"`+tc.gatewayID+`","ticket":"`+tc.ticket+`"}`)
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status=%d body=%s, want 401", rec.Code, rec.Body.String())
+			if tc.review == nil {
+				tc.review = reviewed(nil)
 			}
-			var out map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["valid"] != false {
-				t.Fatalf("unexpected body %s", rec.Body.String())
+			h := NewSleepEdgeTicketVerifyHandler(SleepEdgeTicketVerifyDeps{
+				Store:      &fakeSleepTicketStore{gwTickets: tickets, ctrlTickets: launches, gwErr: tc.gwErr, ctrlErr: tc.ctrlErr},
+				Review:     func(context.Context, string) (k8sauth.ReviewResult, error) { return tc.review() },
+				Namespace:  "octogee",
+				AllowedSAs: []string{"gateway-router"},
+				Now:        func() time.Time { return now },
+			})
+			for attempt := range 2 {
+				req := httptest.NewRequest(cmp.Or(tc.method, http.MethodPost), "/internal/sleep/verify-edge-ticket", strings.NewReader(cmp.Or(tc.body, ask("gw-1", "ws"))))
+				if tc.auth != "none" {
+					req.Header.Set("Authorization", cmp.Or(tc.auth, "Bearer "+testSleepSAJWT))
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				var out map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != tc.want || out["valid"] != (tc.want == http.StatusOK) {
+					t.Fatalf("attempt %d: %d %s, want %d", attempt+1, rec.Code, rec.Body.String(), tc.want)
+				}
 			}
 		})
 	}
-
-	// Auth failure modes (fail-closed).
-	t.Run("auth failures", func(t *testing.T) {
-		if rec := call("", `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("missing bearer: got %d, want 401", rec.Code)
-		}
-		if rec := call("Bearer not-a-jwt", `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("malformed jwt: got %d, want 401", rec.Code)
-		}
-
-		reviewResult = k8sauth.ReviewResult{Authenticated: false}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("unauthenticated review: got %d, want 401", rec.Code)
-		}
-
-		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "octogee", Audiences: []string{"wrong-aud"}}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
-			t.Fatalf("wrong audience: got %d, want 403", rec.Code)
-		}
-
-		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "octogee-gateway", Namespace: "octogee", Audiences: []string{sleepwake.Audience}}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
-			t.Fatalf("disallowed SA: got %d, want 403", rec.Code)
-		}
-
-		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "other-ns", Audiences: []string{sleepwake.Audience}}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
-			t.Fatalf("wrong namespace: got %d, want 403", rec.Code)
-		}
-
-		reviewErr = errors.New("apiserver unavailable")
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("reviewer error: got %d, want 503", rec.Code)
-		}
-		reviewErr = nil
-		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "octogee", Audiences: []string{sleepwake.Audience}}
-	})
-
-	// Strict payload validation and method enforcement.
-	t.Run("method and payload validation", func(t *testing.T) {
-		getRec := httptest.NewRecorder()
-		h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/internal/sleep/verify-edge-ticket", nil))
-		if getRec.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("GET status=%d, want 405", getRec.Code)
-		}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"x","extra":true}`); rec.Code != http.StatusBadRequest {
-			t.Fatalf("unknown field: got %d, want 400", rec.Code)
-		}
-		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"../bad","ticket":"x"}`); rec.Code != http.StatusBadRequest {
-			t.Fatalf("bad gatewayId: got %d, want 400", rec.Code)
-		}
-		oversized := `{"gatewayId":"gw-1","ticket":"` + strings.Repeat("a", maxVerifyEdgeTicketBodyBytes) + `"}`
-		if rec := call("Bearer "+testSleepSAJWT, oversized); rec.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized body: got %d, want 413", rec.Code)
-		}
-	})
-
-	// Store error fails closed with 503.
-	store.gwErr = errors.New("postgres down")
-	if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("store error: got %d, want 503", rec.Code)
+	if launches[sha256HexString("launch")].RedeemedAt != nil {
+		t.Fatal("checking a launch ticket redeemed it")
 	}
-	store.gwErr = nil
 }
 
 func signMattermostWakeTest(secret, ts string, body []byte) string {
@@ -330,99 +215,276 @@ func (s *overlappingWebhookStore) RecordMattermostWebhook(_ context.Context, _ s
 	return 0, context.DeadlineExceeded
 }
 
-func TestSleepMattermostWebhookReceiver(t *testing.T) {
-	const (
-		secret   = "octogee-wake-hmac-test-secret-0123456789"
-		chID     = "chan1234567890123456789012"
-		postID   = "post1234567890123456789012"
-		gwID     = "gw-builder-1"
-		ownerUID = "u-owner-1"
-	)
-	now := time.UnixMilli(1_798_217_000_456).UTC()
-	slug := "alice"
-	chIDCopy := chID
+const (
+	webhookSecret  = "octogee-wake-hmac-test-secret-0123456789"
+	webhookChannel = "chan1234567890123456789012"
+	webhookGateway = "gw-builder-1"
+	// The database clock runs ahead of this replica by this many milliseconds.
+	webhookDatabaseOffset = 17
+)
 
+// webhookFixture is one sleeping gateway whose owner's channel the webhook names.
+type webhookFixture struct {
+	store *sleepWakeProxyFakeStore
+	waker *recordingWaker
+	now   time.Time
+}
+
+func newWebhookFixture() *webhookFixture {
+	slug, channel := "alice", webhookChannel
 	base := newFakePublicStore()
-	base.users[ownerUID] = &platformstate.PlatformUserRecord{
-		UID:     ownerUID,
-		Slug:    &slug,
-		Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: gwID},
-	}
-	base.workspaces[slug] = &platformstate.WorkspaceRecord{
-		Slug:     slug,
-		OwnerUID: ownerUID,
-	}
-	store := &sleepWakeProxyFakeStore{
-		fakePublicStore: base,
+	base.users["u1"] = &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: webhookGateway}}
+	base.workspaces[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: "u1"}
+	f := &webhookFixture{now: time.UnixMilli(1_798_217_000_456).UTC(), waker: newRecordingWaker(), store: &sleepWakeProxyFakeStore{
+		fakePublicStore: base, durableOffset: webhookDatabaseOffset, sleepStates: map[string]*platformstate.GatewaySleepState{},
 		channelsByMMID: map[string]*platformstate.WorkspaceChannel{
-			chID: {
-				Scope:               platformstate.WorkspaceChannelScope{WorkspaceSlug: slug},
-				ChannelID:           "coach-dm",
-				MattermostChannelID: &chIDCopy,
-			},
+			channel: {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, ChannelID: "coach-dm", MattermostChannelID: &channel},
 		},
-		sleepStates: map[string]*platformstate.GatewaySleepState{
-			gwID: {GatewayID: gwID, SleepState: platformstate.SleepStateSleeping},
-		},
-	}
+	}}
+	f.setState(platformstate.SleepStateSleeping, time.Time{})
+	return f
+}
 
-	// 1. Fail closed when OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET is unset.
-	t.Run("disabled when secret unset", func(t *testing.T) {
-		waker := newRecordingWaker()
-		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{
-			Store:      store,
-			SleepWaker: waker,
-			Secret:     "   ",
-			Now:        func() time.Time { return now },
+// setState puts the gateway in a sleep state whose replay boundary is from, if set.
+func (f *webhookFixture) setState(state string, from time.Time) {
+	record := &platformstate.GatewaySleepState{GatewayID: webhookGateway, SleepState: state}
+	if !from.IsZero() {
+		ms := from.UnixMilli()
+		record.ReplayFromMs = &ms
+	}
+	f.store.setSleepState(webhookGateway, record)
+}
+
+func (f *webhookFixture) replica(change func(*SleepMattermostWebhookDeps)) http.Handler {
+	deps := SleepMattermostWebhookDeps{Store: f.store, SleepWaker: f.waker, Secret: webhookSecret, Now: func() time.Time { return f.now }}
+	if change != nil {
+		change(&deps)
+	}
+	return NewSleepMattermostWebhookHandler(deps)
+}
+
+func (f *webhookFixture) event() mattermostWakeWebhookPayload {
+	return mattermostWakeWebhookPayload{ChannelID: webhookChannel, PostID: "post1234567890123456789012", Event: "posted", OccurredAtMs: f.now.UnixMilli()}
+}
+
+func webhookBody(t *testing.T, event mattermostWakeWebhookPayload) []byte {
+	t.Helper()
+	body, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func sendWebhook(h http.Handler, body []byte, signedAt time.Time) *httptest.ResponseRecorder {
+	ts := strconv.FormatInt(signedAt.UnixMilli(), 10)
+	return sendSignedWebhook(h, body, ts, signMattermostWakeTest(webhookSecret, ts, body))
+}
+
+func sendSignedWebhook(h http.Handler, body []byte, ts, signature string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
+	req.Header.Set(SleepWakeTimestampHeader, ts)
+	req.Header.Set(SleepWakeSignatureHeader, signature)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSleepMattermostWebhookRefusals(t *testing.T) {
+	f := newWebhookFixture()
+	h := f.replica(nil)
+	event := f.event()
+	valid := webhookBody(t, event)
+	unknownChannel := event
+	unknownChannel.ChannelID = "unknownchannel123456789012"
+	deleted := event
+	deleted.Event = "deleted"
+	at := func(skew time.Duration) string { return strconv.FormatInt(f.now.Add(skew).UnixMilli(), 10) }
+
+	for _, tc := range []struct {
+		name         string
+		body, signed []byte
+		ts, secret   string
+		signature    string
+		handler      http.Handler
+		want         int
+	}{
+		{name: "no secret configured", handler: f.replica(func(d *SleepMattermostWebhookDeps) { d.Secret = "   " }), want: 503},
+		{name: "unknown channel", body: webhookBody(t, unknownChannel), want: 202},
+		{name: "signed five minutes ago", body: webhookBody(t, unknownChannel), ts: at(-5 * time.Minute), want: 202},
+		{name: "signed over five minutes ago", ts: at(-5*time.Minute - time.Millisecond), want: 401},
+		{name: "signed five minutes ahead", body: webhookBody(t, unknownChannel), ts: at(5 * time.Minute), want: 202},
+		{name: "signed over five minutes ahead", ts: at(5*time.Minute + time.Millisecond), want: 401},
+		{name: "another secret", secret: "wrong-secret", want: 401},
+		{name: "another signature scheme", signature: "md5=deadbeef", want: 401},
+		{name: "body changed after signing", body: append(slices.Clone(valid), ' '), signed: valid, want: 401},
+		{name: "a field that could carry the message", body: append(valid[:len(valid)-1:len(valid)-1], `,"message":"secret"}`...), want: 400},
+		{name: "another event", body: webhookBody(t, deleted), want: 400},
+		{name: "oversized body", body: bytes.Repeat([]byte("a"), maxMattermostWebhookBytes+1), want: 413},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.handler == nil {
+				tc.handler = h
+			}
+			if tc.body == nil {
+				tc.body = valid
+			}
+			if tc.signed == nil {
+				tc.signed = tc.body
+			}
+			ts := cmp.Or(tc.ts, at(0))
+			signature := cmp.Or(tc.signature, signMattermostWakeTest(cmp.Or(tc.secret, webhookSecret), ts, tc.signed))
+			if rec := sendSignedWebhook(tc.handler, tc.body, ts, signature); rec.Code != tc.want || f.waker.count() != 0 {
+				t.Fatalf("status %d with %d wakes, want %d with none: %s", rec.Code, f.waker.count(), tc.want, rec.Body.String())
+			}
 		})
-		body := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("unset secret status=%d, want 503", rec.Code)
-		}
-		if waker.count() != 0 {
-			t.Fatalf("expected 0 wakes when disabled, got %d", waker.count())
-		}
-	})
+	}
+}
 
-	waker := newRecordingWaker()
-	h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{
-		Store:      store,
-		SleepWaker: waker,
-		Secret:     "  " + secret + "\n",
-		Now:        func() time.Time { return now },
-	})
+func TestSleepMattermostWebhookWakesOnlyASleepingGateway(t *testing.T) {
+	type obj = mattermostWakeWebhookPayload
+	older := func(e *obj) { e.OccurredAtMs -= 1000 }
+	for _, tc := range []struct {
+		name    string
+		change  func(*obj)
+		setup   func(*webhookFixture)
+		deps    func(*webhookFixture, *SleepMattermostWebhookDeps)
+		skew    time.Duration
+		want    int
+		wakes   int
+		wakeAge time.Duration
+	}{
+		{name: "post", want: 202, wakes: 1},
+		{name: "edit", change: func(e *obj) { e.Event = "post_edited" }, want: 202, wakes: 1},
+		{name: "reaction", change: func(e *obj) { e.Event = "reaction_added" }, want: 202, wakes: 1},
+		{name: "secret with surrounding space", deps: func(_ *webhookFixture, d *SleepMattermostWebhookDeps) { d.Secret = "  " + webhookSecret + "\n" }, want: 202, wakes: 1},
+		{name: "a second old", change: older, want: 202, wakes: 1, wakeAge: time.Second},
+		{name: "awake gateway", setup: func(f *webhookFixture) { f.setState(platformstate.SleepStateAwake, time.Time{}) }, want: 202},
+		{name: "sleep state unavailable", deps: func(f *webhookFixture, d *SleepMattermostWebhookDeps) { d.Store = &unavailableSleepLookup{f.store} }, want: 202},
+		{name: "wake not recorded but its receipt is", setup: func(f *webhookFixture) { f.store.recordErr = context.DeadlineExceeded }, want: 503, wakes: 1},
+		{name: "older than this sleep", change: older, setup: func(f *webhookFixture) {
+			f.setState(platformstate.SleepStateSleeping, f.now.Add(-100*time.Millisecond))
+		}, want: 202},
+		{name: "producer clock one second behind", change: older, skew: -time.Second, setup: func(f *webhookFixture) {
+			f.setState(platformstate.SleepStateSleeping, f.now.Add(-100*time.Millisecond))
+		}, want: 202, wakes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebhookFixture()
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			event := f.event()
+			if tc.change != nil {
+				tc.change(&event)
+			}
+			h := f.replica(func(d *SleepMattermostWebhookDeps) {
+				if tc.deps != nil {
+					tc.deps(f, d)
+				}
+			})
+			rec := sendWebhook(h, webhookBody(t, event), f.now.Add(tc.skew))
+			var want []wakeCall
+			if tc.wakes == 1 {
+				want = []wakeCall{{GatewayID: webhookGateway, Reason: sleepwake.ReasonMattermostPost, OccurredAtMs: f.now.Add(-tc.wakeAge).UnixMilli() + webhookDatabaseOffset}}
+			}
+			if rec.Code != tc.want || !reflect.DeepEqual(f.waker.calls, want) {
+				t.Fatalf("status %d, wakes %+v, want %d, %+v: %s", rec.Code, f.waker.calls, tc.want, want, rec.Body.String())
+			}
+			if !slices.Equal(f.store.recorded, []string{webhookGateway}) {
+				t.Fatalf("recorded wakes for %v", f.store.recorded)
+			}
+		})
+	}
+}
 
-	sendSigned := func(body []byte, ts string, sig string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if ts != "" {
-			req.Header.Set(SleepWakeTimestampHeader, ts)
+// A delivery that is retried after the gateway began another sleep still belongs to the first one.
+func TestSleepMattermostWebhookRetriesKeepTheirFirstObservation(t *testing.T) {
+	outage := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name                  string
+		recordErr, receiptErr error
+		lookup                string
+		observationsFull      bool
+		otherReplica, resign  bool
+		first                 int
+	}{
+		{name: "accepted the first time", first: 202},
+		{name: "nothing saved", recordErr: outage, receiptErr: outage, first: 503},
+		{name: "nothing saved, freshly signed for another replica", recordErr: outage, receiptErr: outage, otherReplica: true, resign: true, first: 503},
+		{name: "receipt saved, another replica", recordErr: outage, otherReplica: true, first: 503},
+		{name: "channel lookup failed", lookup: "channel", first: 503},
+		{name: "channel lookup failed while the replica tracks no more posts", lookup: "channel", observationsFull: true, first: 503},
+		{name: "workspace lookup failed", lookup: "workspace", first: 503},
+		{name: "user lookup failed", lookup: "user", first: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebhookFixture()
+			lookup := &failingWakeLookup{f.store, tc.lookup}
+			observations := &MattermostWakeObservations{}
+			if tc.observationsFull {
+				for i := range 1024 {
+					_, finish := observations.reserve(sha256.Sum256([]byte(strconv.Itoa(i))), f.now, f.now)
+					finish(time.Time{}, true)
+				}
+			}
+			h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.WakeObservations = lookup, observations })
+			initial, body := f.now, webhookBody(t, f.event())
+
+			f.setState(platformstate.SleepStateAwake, time.Time{})
+			f.store.recordErr, f.store.receiptErr = tc.recordErr, tc.receiptErr
+			first := sendWebhook(h, body, initial)
+			if first.Code != tc.first || (first.Header().Get("Retry-After") != "") != (tc.first == http.StatusServiceUnavailable) {
+				t.Fatalf("first delivery: %d, Retry-After %q, want %d", first.Code, first.Header().Get("Retry-After"), tc.first)
+			}
+
+			f.store.recordErr, f.store.receiptErr, lookup.fail = nil, nil, ""
+			f.now = initial.Add(2 * time.Second)
+			f.setState(platformstate.SleepStateSleepingPrep, initial.Add(time.Second))
+			signedAt := initial
+			if tc.resign {
+				signedAt = f.now
+			}
+			if tc.otherReplica {
+				h = f.replica(nil)
+			}
+			f.store.lastAttempt = 0
+			retry := sendWebhook(h, body, signedAt)
+			if want := initial.UnixMilli() + webhookDatabaseOffset; retry.Code != http.StatusAccepted || f.waker.count() != 0 || f.store.lastAttempt != want || f.store.scheduledAt != 0 {
+				t.Fatalf("retry: %d with %d wakes, recorded at %d and scheduled at %d, want 202 with none, %d and 0", retry.Code, f.waker.count(), f.store.lastAttempt, f.store.scheduledAt, want)
+			}
+		})
+	}
+}
+
+func TestSleepMattermostWebhookOverlappingDeliveriesShareTheEarliestObservation(t *testing.T) {
+	// start sends a delivery that stops in the channel lookup until release is closed.
+	start := func(t *testing.T, f *webhookFixture, h http.Handler, blocked *blockedChannelStore, body []byte) <-chan int {
+		t.Helper()
+		done, signedAt := make(chan int, 1), f.now
+		go func() { done <- sendWebhook(h, body, signedAt).Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
 		}
-		if sig != "" {
-			req.Header.Set(SleepWakeSignatureHeader, sig)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return done
+	}
+	blockedReplica := func(f *webhookFixture, observations *MattermostWakeObservations) (*blockedChannelStore, http.Handler) {
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: f.store, entered: make(chan struct{}), release: make(chan struct{})}
+		return blocked, f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.WakeObservations = blocked, observations })
 	}
 
-	tsNow := strconv.FormatInt(now.UnixMilli(), 10)
-
-	t.Run("overlapping signed retry keeps the first observation", func(t *testing.T) {
-		blocked := &overlappingWebhookStore{store, make(chan time.Time, 2), make(chan struct{})}
-		original := h
-		received := now
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, Secret: secret, Now: func() time.Time { return received }})
-		body := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-		sig := signMattermostWakeTest(secret, tsNow, body)
+	t.Run("neither is saved", func(t *testing.T) {
+		f := newWebhookFixture()
+		blocked := &overlappingWebhookStore{f.store, make(chan time.Time, 2), make(chan struct{})}
+		h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store = blocked })
+		initial, body := f.now, webhookBody(t, f.event())
 		done := make(chan int, 2)
-		send := func() { done <- sendSigned(body, tsNow, sig).Code }
+		send := func() { done <- sendWebhook(h, body, initial).Code }
 		go send()
 		first := <-blocked.observations
-		received = now.Add(time.Second)
+		f.now = initial.Add(time.Second)
 		go send()
 		second := <-blocked.observations
 		close(blocked.release)
@@ -431,333 +493,66 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 				t.Errorf("status %d", code)
 			}
 		}
-		h = original
-		if !first.Equal(now) || !second.Equal(first) {
-			t.Errorf("observations %v and %v", first, second)
+		if !first.Equal(initial) || !second.Equal(initial) {
+			t.Errorf("observations %v and %v, want %v", first, second, initial)
 		}
 	})
-
-	store.durableOffset = 17
-	// 2. Valid metadata-only events wake sleeping / sleeping_prep / waking gateways.
-	for _, ev := range []string{"posted", "post_edited", "reaction_added"} {
-		body, _ := json.Marshal(map[string]any{
-			"channelId":    chID,
-			"postId":       postID,
-			"event":        ev,
-			"occurredAtMs": now.UnixMilli(),
-		})
-		rec := sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body))
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("event %q status=%d body=%s, want 202", ev, rec.Code, rec.Body.String())
-		}
-		select {
-		case got := <-waker.ch:
-			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost || got.OccurredAtMs != now.UnixMilli()+store.durableOffset {
-				t.Fatalf("event %q wake=%+v, want {%s %s}", ev, got, gwID, sleepwake.ReasonMattermostPost)
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("event %q did not trigger WakeAsync", ev)
-		}
-	}
-
-	if len(store.recorded) != 3 || store.recorded[0] != gwID {
-		t.Errorf("durable wake requests for webhook events = %v", store.recorded)
-	}
-	beforeFailure := waker.count()
-	store.recordErr = context.DeadlineExceeded
-	retryBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798216999456}`)
-	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("webhook acknowledged failed wake write, status = %d", rec.Code)
-	}
-	store.recordErr = nil
-	t.Run("pinned wake on schedule failure", func(t *testing.T) {
-		if waker.count() != beforeFailure+1 {
-			t.Errorf("missed immediate fallback on a durable receipt")
-		}
-	})
-
-	// 3. Awake gateway returns 202 without waking.
-	wakesBefore := waker.count()
-	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateAwake})
-	bodyAwake := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-	recAwake := sendSigned(bodyAwake, tsNow, signMattermostWakeTest(secret, tsNow, bodyAwake))
-	if recAwake.Code != http.StatusAccepted {
-		t.Fatalf("awake status=%d, want 202", recAwake.Code)
-	}
-	if waker.count() != wakesBefore {
-		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
-	}
-
-	t.Run("failed delivery retried during a later preparation", func(t *testing.T) {
-		store.receiptErr = context.DeadlineExceeded
-		defer func() { store.receiptErr = nil }()
-		initial := now
-		defer func() { now = initial }()
-		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789013"))
-		sig := signMattermostWakeTest(secret, tsNow, failed)
-		store.recordErr = context.DeadlineExceeded
-		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
-			t.Fatal(rec.Code)
-		}
-		store.recordErr, store.receiptErr = nil, nil
-		now = now.Add(2 * time.Second)
-		cutoff := initial.Add(time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
-			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
-		}
-	})
-	t.Run("failed delivery retried through another replica", func(t *testing.T) {
-		initial := now
-		defer func() { now = initial }()
-		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789014"))
-		sig := signMattermostWakeTest(secret, tsNow, failed)
-		store.recordErr = context.DeadlineExceeded
-		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
-			t.Fatal(rec.Code)
-		}
-		store.recordErr = nil
-		original := h
-		defer func() { h = original }()
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: store, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
-		now = now.Add(2 * time.Second)
-		cutoff := initial.Add(time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
-			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
-		}
-	})
-	t.Run("retry retains earlier cutoff after partial receipt failure", func(t *testing.T) {
-		old := h
-		defer func() { h = old; store.receiptErr = nil }()
-		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
-		obs := &MattermostWakeObservations{}
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: obs, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
-		event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: "post1234567890123456789058", Event: "posted", OccurredAtMs: now.UnixMilli()}
-		body, _ := json.Marshal(event)
-		sig := signMattermostWakeTest(secret, tsNow, body)
-		cutoff := now.Add(-time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		before := waker.count()
-		done := make(chan int, 1)
-		go func() { done <- sendSigned(body, tsNow, sig).Code }()
-		select {
-		case <-blocked.entered:
-		case code := <-done:
-			t.Fatalf("lookup skipped: %d", code)
-		}
-		// Only the later webhook time made it to storage before the outage.
-		earlier := now.Add(-2 * time.Second)
-		store.receiptErr = context.DeadlineExceeded
-		// A concurrent delivery of the same post reports a two-second age.
-		laterSignature := strconv.FormatInt(now.Add(2*time.Second).UnixMilli(), 10)
-		second := sendSigned(body, laterSignature, signMattermostWakeTest(secret, laterSignature, body))
+	t.Run("the later one reports an earlier post and only the first receipt is saved", func(t *testing.T) {
+		f := newWebhookFixture()
+		blocked, h := blockedReplica(f, nil)
+		body, earlier := webhookBody(t, f.event()), f.now.Add(-2*time.Second)
+		f.setState(platformstate.SleepStateSleepingPrep, f.now.Add(-time.Second))
+		done := start(t, f, h, blocked, body)
+		f.store.receiptErr = context.DeadlineExceeded
+		second := sendWebhook(h, body, f.now.Add(2*time.Second))
 		close(blocked.release)
 		if code := <-done; code != http.StatusServiceUnavailable || second.Code != http.StatusServiceUnavailable {
 			t.Fatalf("outage responses = %d, %d", code, second.Code)
 		}
-		store.receiptErr = nil
-		rec := sendSigned(body, tsNow, sig)
-		if rec.Code != http.StatusAccepted || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
-			t.Errorf("retry crossed sleep boundary: status=%d wakes=%d observed=%d want=%d", rec.Code, waker.count()-before, store.lastAttempt, earlier.UnixMilli()+store.durableOffset)
+		f.store.receiptErr = nil
+		rec := sendWebhook(h, body, f.now)
+		if want := earlier.UnixMilli() + webhookDatabaseOffset; rec.Code != http.StatusAccepted || f.waker.count() != 0 || f.store.lastAttempt != want {
+			t.Errorf("retry: %d with %d wakes, recorded at %d, want %d", rec.Code, f.waker.count(), f.store.lastAttempt, want)
 		}
 	})
-	t.Run("earlier REST observation during webhook lookup", func(t *testing.T) {
-		old := h
-		defer func() { h = old }()
-		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
-		obs := &MattermostWakeObservations{}
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: obs, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
-		event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: "post1234567890123456789040", Event: "posted", OccurredAtMs: now.UnixMilli()}
-		body, _ := json.Marshal(event)
-		cutoff := now.Add(-time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		before := waker.count()
-		done := make(chan int, 1)
-		go func() { done <- sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body)).Code }()
-		select {
-		case <-blocked.entered:
-		case code := <-done:
-			t.Fatalf("lookup skipped: %d", code)
-		}
-		earlier := now.Add(-2 * time.Second)
-		_, finish := obs.reserve(event.fingerprint(), earlier, earlier)
+	t.Run("a REST response reports an earlier post during the lookup", func(t *testing.T) {
+		f := newWebhookFixture()
+		observations := &MattermostWakeObservations{}
+		blocked, h := blockedReplica(f, observations)
+		event, earlier := f.event(), f.now.Add(-2*time.Second)
+		f.setState(platformstate.SleepStateSleepingPrep, f.now.Add(-time.Second))
+		done := start(t, f, h, blocked, webhookBody(t, event))
+		_, finish := observations.reserve(event.fingerprint(), earlier, earlier)
 		close(blocked.release)
 		code := <-done
 		finish(time.Time{}, false)
-		if code != 202 || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
-			t.Errorf("status=%d wakes=%d scheduled with %d", code, waker.count()-before, store.lastAttempt)
+		if want := earlier.UnixMilli() + webhookDatabaseOffset; code != http.StatusAccepted || f.waker.count() != 0 || f.store.lastAttempt != want {
+			t.Errorf("%d with %d wakes, recorded at %d, want %d", code, f.waker.count(), f.store.lastAttempt, want)
 		}
 	})
-	for i, stage := range []string{"channel", "workspace", "user"} {
-		t.Run("retry after lookup error "+stage, func(t *testing.T) {
-			old, initial := h, now
-			defer func() { h, now = old, initial }()
-			lookup := &failingWakeLookup{store, stage}
-			obs := &MattermostWakeObservations{}
-			if stage == "channel" {
-				for j := range 1024 {
-					_, finish := obs.reserve(sha256.Sum256([]byte(strconv.Itoa(j))), now, now)
-					finish(time.Time{}, true)
-				}
-			}
-			h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{WakeObservations: obs, Store: lookup, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
-			body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post123456789012345678903"+strconv.Itoa(i)))
-			sig := signMattermostWakeTest(secret, tsNow, body)
-			first := sendSigned(body, tsNow, sig)
-			if first.Code != http.StatusServiceUnavailable || first.Header().Get("Retry-After") == "" {
-				t.Fatalf("acknowledged failed %s lookup: %d", stage, first.Code)
-			}
-			lookup.fail = ""
-			now = initial.Add(2 * time.Second)
-			cutoff := initial.Add(time.Second).UnixMilli()
-			store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-			if rec := sendSigned(body, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
-				t.Errorf("retry crossed into later sleep: status=%d wakes=%d", rec.Code, waker.count()-wakesBefore)
-			}
-		})
-	}
-	t.Run("retry overtakes channel lookup after unknown channels", func(t *testing.T) {
-		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
-		before := waker.count()
-		old, initial := h, now
-		defer func() { h, now = old, initial }()
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+	t.Run("a retry overtakes the lookup after 1,024 posts in unknown channels", func(t *testing.T) {
+		f := newWebhookFixture()
+		blocked, h := blockedReplica(f, nil)
 		blocked.first.Store(true)
-		for i := 0; i < 1024; i++ {
-			unknown := bytes.ReplaceAll(bodyAwake, []byte(chID), []byte("unknownchannel123456789012"))
-			unknown = bytes.ReplaceAll(unknown, []byte(postID), []byte("post123456789012345678"+strconv.Itoa(1000+i)))
-			if rec := sendSigned(unknown, tsNow, signMattermostWakeTest(secret, tsNow, unknown)); rec.Code != http.StatusAccepted {
+		unknown := f.event()
+		unknown.ChannelID = "unknownchannel123456789012"
+		for i := range 1024 {
+			unknown.PostID = "post" + strconv.Itoa(i)
+			if rec := sendWebhook(h, webhookBody(t, unknown), f.now); rec.Code != http.StatusAccepted {
 				t.Fatal(rec.Code)
 			}
 		}
 		blocked.first.Store(false)
-		body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789015"))
-		sig := signMattermostWakeTest(secret, tsNow, body)
-		cutoff := initial.Add(time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		done := make(chan int, 1)
-		go func() { done <- sendSigned(body, tsNow, sig).Code }()
-		<-blocked.entered
-		now = now.Add(2 * time.Second)
-		retry := sendSigned(body, tsNow, sig)
+		initial, body := f.now, webhookBody(t, f.event())
+		f.setState(platformstate.SleepStateSleepingPrep, initial.Add(time.Second))
+		done := start(t, f, h, blocked, body)
+		f.now = initial.Add(2 * time.Second)
+		retry := sendWebhook(h, body, initial)
 		close(blocked.release)
-		if code := <-done; code != 202 || retry.Code != 202 || waker.count() != before {
-			t.Errorf("lookup race: %d %d wakes=%d", code, retry.Code, waker.count()-before)
+		if code := <-done; code != http.StatusAccepted || retry.Code != http.StatusAccepted || f.waker.count() != 0 {
+			t.Errorf("lookup race: %d %d with %d wakes", code, retry.Code, f.waker.count())
 		}
 	})
-	t.Run("freshly signed failover after both writes fail", func(t *testing.T) {
-		before := waker.count()
-		old, initial := h, now
-		defer func() { h, now = old, initial }()
-		body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789016"))
-		store.recordErr, store.receiptErr = context.DeadlineExceeded, context.DeadlineExceeded
-		first := sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body))
-		store.recordErr, store.receiptErr = nil, nil
-		now = now.Add(2 * time.Second)
-		cutoff := initial.Add(time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: store, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
-		retryAt := strconv.FormatInt(now.UnixMilli(), 10)
-		retry := sendSigned(body, retryAt, signMattermostWakeTest(secret, retryAt, body))
-		if first.Code != 503 || retry.Code != 202 || waker.count() != before {
-			t.Errorf("failover: %d %d wakes=%d", first.Code, retry.Code, waker.count()-before)
-		}
-	})
-	wakesBefore = waker.count()
-	t.Run("same signed delivery after new preparation", func(t *testing.T) {
-		initial := now
-		defer func() { now = initial }()
-		now = now.Add(2 * time.Second)
-		cutoff := initial.Add(time.Second).UnixMilli()
-		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
-		store.scheduledAt = 0
-		if rec := sendSigned(bodyAwake, tsNow, signMattermostWakeTest(secret, tsNow, bodyAwake)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
-			t.Errorf("repeat delivery crossed into new preparation: %d %d", rec.Code, waker.count())
-		}
-		if store.lastAttempt != initial.UnixMilli()+store.durableOffset || store.scheduledAt != 0 {
-			t.Errorf("attempt=%d scheduled=%d", store.lastAttempt, store.scheduledAt)
-		}
-	})
-	wakesBefore = waker.count()
-	// A retry still belongs to the previous cycle even with a fresh signature.
-	boundary := now.UnixMilli() - 100
-	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping, ReplayFromMs: &boundary})
-	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
-		t.Fatal("retried webhook woke a later sleep cycle", rec.Code, waker.count())
-	}
-
-	t.Run("lookup failure cannot bypass the durable boundary", func(t *testing.T) {
-		unavailable := newRecordingWaker()
-		handler := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: &unavailableSleepLookup{store}, SleepWaker: unavailable, Secret: secret, Now: func() time.Time { return now }})
-		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(retryBody))
-		req.Header.Set(SleepWakeTimestampHeader, tsNow)
-		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, tsNow, retryBody))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusAccepted || unavailable.count() != 0 {
-			t.Fatalf("unverified dispatch: code=%d count=%d", rec.Code, unavailable.count())
-		}
-	})
-	t.Run("slow producer sends a current event", func(t *testing.T) {
-		at := strconv.FormatInt(now.UnixMilli()-1000, 10)
-		before := waker.count()
-		currentBody := bytes.ReplaceAll(retryBody, []byte("posted"), []byte("post_edited"))
-		if rec := sendSigned(currentBody, at, signMattermostWakeTest(secret, at, currentBody)); rec.Code != http.StatusAccepted || waker.count() != before+1 {
-			t.Errorf("current event lost to producer clock skew: code=%d count=%d", rec.Code, waker.count())
-		}
-	})
-	wakesBefore = waker.count()
-	// 4. Unknown channel returns 202 without waking.
-	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
-	bodyUnknownCh := []byte(`{"channelId":"unknownchannel123456789012","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-	recUnknown := sendSigned(bodyUnknownCh, tsNow, signMattermostWakeTest(secret, tsNow, bodyUnknownCh))
-	if recUnknown.Code != http.StatusAccepted {
-		t.Fatalf("unknown channel status=%d, want 202", recUnknown.Code)
-	}
-
-	// 5. Replay window (±5m), bad signature, tampered body, unknown fields, bad event, oversized body.
-	validBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-	tsExpired := strconv.FormatInt(now.Add(-5*time.Minute-time.Second).UnixMilli(), 10)
-	tsFuture := strconv.FormatInt(now.Add(5*time.Minute+time.Second).UnixMilli(), 10)
-
-	if rec := sendSigned(validBody, tsExpired, signMattermostWakeTest(secret, tsExpired, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expired ts status=%d, want 401", rec.Code)
-	}
-	if rec := sendSigned(validBody, tsFuture, signMattermostWakeTest(secret, tsFuture, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("future ts status=%d, want 401", rec.Code)
-	}
-	if rec := sendSigned(validBody, tsNow, signMattermostWakeTest("wrong-secret", tsNow, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("wrong secret status=%d, want 401", rec.Code)
-	}
-	if rec := sendSigned(validBody, tsNow, "md5=deadbeef"); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("bad sig prefix status=%d, want 401", rec.Code)
-	}
-	if rec := sendSigned([]byte(string(validBody)+" "), tsNow, signMattermostWakeTest(secret, tsNow, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("tampered body status=%d, want 401", rec.Code)
-	}
-
-	// Unknown JSON field (e.g. accidental PII leak) must be rejected with 400.
-	piiBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456,"message":"secret"}`)
-	if rec := sendSigned(piiBody, tsNow, signMattermostWakeTest(secret, tsNow, piiBody)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("unknown field status=%d, want 400", rec.Code)
-	}
-
-	// Disallowed event must be rejected with 400.
-	badEvBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"deleted","occurredAtMs":1798217000456}`)
-	if rec := sendSigned(badEvBody, tsNow, signMattermostWakeTest(secret, tsNow, badEvBody)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("bad event status=%d, want 400", rec.Code)
-	}
-
-	// Oversized body must be rejected with 413.
-	bigBody := bytes.Repeat([]byte("a"), maxMattermostWebhookBytes+10)
-	if rec := sendSigned(bigBody, tsNow, signMattermostWakeTest(secret, tsNow, bigBody)); rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized status=%d, want 413", rec.Code)
-	}
-
-	if waker.count() != wakesBefore {
-		t.Fatalf("expected no extra wakes from rejected/unknown webhook calls, got %d", waker.count()-wakesBefore)
-	}
 }
 
 func TestInternalSleepRoutesPassTenantEnforcementSelfAuth(t *testing.T) {

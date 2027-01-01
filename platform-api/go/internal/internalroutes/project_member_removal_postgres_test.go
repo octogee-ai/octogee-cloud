@@ -1,43 +1,18 @@
 package internalroutes
 
 import (
-	"context"
 	"net/http"
-	"os"
 	"sync"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
-	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	settings, err := platformstate.SettingsFromOS()
-	must(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-project-member-removal-test")
-	must(err)
-	defer pool.Close()
-	schema := randomPlatformID("member_removal_test_")
-	defer func() {
-		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	}()
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
-	must(err)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	ctx, db, must := t.Context(), postgresStore(t), mustSucceed(t)
+	pool, schema := db.Pool(), db.Schema()
 	must(db.Workspaces.Put(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true, "mattermostTeamId": "team1", "giteaOrgName": "alice"}))
-	_, err = pool.Exec(ctx, "UPDATE "+schema+".workspaces SET channel_host_team_id='team1' WHERE slug='alice'")
+	_, err := pool.Exec(ctx, "UPDATE "+schema+".workspaces SET channel_host_team_id='team1' WHERE slug='alice'")
 	must(err)
 	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "app", "ownerUid": "u1", "ownerActive": true, "giteaRepoName": "app", "visibility": "private", "provisioningState": "active"}))
 	for _, uid := range []string{"u2", "u3"} {
