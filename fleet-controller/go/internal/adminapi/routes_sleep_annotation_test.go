@@ -156,7 +156,9 @@ func (c *fakeSnapshotCluster) serve(r *http.Request) (int, any) {
 		metadata["uid"], metadata["resourceVersion"] = "trig-uid", "trig-rv-1"
 		return http.StatusCreated, c.trigger
 	case c.trigger != nil && strings.HasPrefix(route, "PATCH "+snapshots+"podsnapshotmanualtriggers/"):
-		var patch struct{ Metadata struct{ UID, ResourceVersion string } }
+		var patch struct {
+			Metadata struct{ UID, ResourceVersion string }
+		}
 		if json.NewDecoder(r.Body).Decode(&patch) != nil {
 			return http.StatusBadRequest, nil
 		}
