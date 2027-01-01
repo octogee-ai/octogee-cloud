@@ -467,7 +467,7 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 }
 
 func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) {
-	ctx, db, must := t.Context(), postgresStore(t), mustSucceed(t)
+	ctx, db, must := t.Context(), withoutEncryptor(postgresStore(t)), mustSucceed(t)
 	pool, schema := db.Pool(), db.Schema()
 	must(db.Gateways.CreateRoot(ctx, map[string]any{
 		"gatewayId": "shared-gw", "gatewayClass": "shared",
