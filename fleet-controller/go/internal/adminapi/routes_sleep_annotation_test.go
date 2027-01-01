@@ -34,6 +34,8 @@ func (f sleepTestRoundTripperFunc) RoundTrip(r *http.Request) (*http.Response, e
 type fakeSnapshotCluster struct {
 	gatewayID    string
 	nextSnapshot string
+	// unowned serves the pod without an owner and has no ReplicaSet.
+	unowned bool
 	// beforePatch runs without the lock, so it can hold a patch back. A status other than 0 is the response.
 	beforePatch func(change string) int
 
@@ -130,19 +132,23 @@ func (c *fakeSnapshotCluster) serve(r *http.Request) (int, any) {
 			"metadata": object{"name": name, "uid": "dep-uid", "resourceVersion": strconv.Itoa(c.version)},
 			"spec":     object{"replicas": c.replicas, "template": object{"metadata": object{"annotations": maps.Clone(c.annotations)}}},
 		}
-	case route == "GET "+apps+"replicasets/"+name+"-rs":
+	case !c.unowned && route == "GET "+apps+"replicasets/"+name+"-rs":
 		return http.StatusOK, object{"metadata": object{"name": name + "-rs", "uid": "rs-uid", "ownerReferences": owner("Deployment", name, "dep-uid")}}
 	case route == "GET /api/v1/namespaces/default/pods":
 		pods := []any{}
 		if c.replicas > 0 {
+			metadata := object{"name": name + "-pod", "uid": c.podUID()}
+			if !c.unowned {
+				metadata["ownerReferences"] = owner("ReplicaSet", name+"-rs", "rs-uid")
+			}
 			pods = append(pods, object{
-				"metadata": object{"name": name + "-pod", "uid": c.podUID(), "ownerReferences": owner("ReplicaSet", name+"-rs", "rs-uid")},
+				"metadata": metadata,
 				"spec":     object{"nodeName": "gke-node-1"},
 				"status":   object{"phase": "Running", "podIP": "10.4.2.33", "conditions": []any{object{"type": "Ready", "status": "True"}}},
 			})
 		}
 		return http.StatusOK, object{"items": pods}
-	case route == "POST "+snapshots+"podsnapshotmanualtriggers":
+	case c.nextSnapshot != "" && route == "POST "+snapshots+"podsnapshotmanualtriggers":
 		if json.NewDecoder(r.Body).Decode(&c.trigger) != nil {
 			return http.StatusBadRequest, nil
 		}
@@ -150,6 +156,8 @@ func (c *fakeSnapshotCluster) serve(r *http.Request) (int, any) {
 		metadata["uid"], metadata["resourceVersion"] = "trig-uid", "trig-rv-1"
 		return http.StatusCreated, c.trigger
 	case c.trigger != nil && strings.HasPrefix(route, "PATCH "+snapshots+"podsnapshotmanualtriggers/"):
+		metadata, _ := c.trigger["metadata"].(object)
+		metadata["resourceVersion"] = asString(metadata["resourceVersion"]) + "1"
 		return http.StatusOK, c.trigger
 	case c.trigger != nil && strings.HasPrefix(route, "GET "+snapshots+"podsnapshotmanualtriggers/"):
 		trigger := maps.Clone(c.trigger)
@@ -189,12 +197,13 @@ func (c *fakeSnapshotCluster) ready(_ context.Context, _ string, _ sleepdriver.G
 	return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: c.podUID()}, nil
 }
 
+// sleepingSnapshotStore knows no payload for the release that the snapshot came from.
 func sleepingSnapshotStore(id string, epoch int64, mode, snapshotRef string) *fakeSleepWakeStore {
 	hash, release, live := "hash-1", int64(1), 1
 	root := isolatedRootFixture(id, "running")
 	root.DesiredRelease, root.LiveRelease = 1, &live
 	return &fakeSleepWakeStore{
-		precondition: &WakePreconditionState{Root: root, Release: &platformstate.GatewayRelease{PayloadHash: hash}},
+		precondition: &WakePreconditionState{Root: root},
 		sleepState: &platformstate.GatewaySleepState{
 			GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverGKEPodSnapshot, SleepEpoch: epoch,
 			WakeMode: mode, SnapshotRef: &snapshotRef, SnapshotPayloadHash: &hash, SnapshotRelease: &release,
@@ -228,6 +237,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		cluster := &fakeSnapshotCluster{gatewayID: gwID, nextSnapshot: "ps-iso-wake-preserve-13"}
 		driver := cluster.driver(t)
 		store := sleepingSnapshotStore(gwID, 11, platformstate.WakeModeSnapshot, snapID)
+		store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
 		store.precondition.Root.EphemeralWriter = map[string]any{"podName": "octogee-gateway-" + gwID + "-pod", "podUid": cluster.podUID()}
 		srv := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{postWakeFn: cluster.ready}, nil, nil)
 
@@ -405,6 +415,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 		driver := cluster.driver(t)
 		store := sleepingSnapshotStore(gwID, 15, platformstate.WakeModeSnapshot, snapID)
+		store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
 		srv := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{
 			postWakeFn: func(ctx context.Context, origin string, target sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 				if postWakeFails.Load() {
@@ -575,6 +586,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 		driver := cluster.driver(t)
 		store := sleepingSnapshotStore(gwID, 19, platformstate.WakeModeSnapshot, snapID)
+		store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
 		srv1 := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{
 			postWakeFn: func(context.Context, string, sleepdriver.GatewaySleepTarget, sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 				pauseNextScaleZero.Store(true)
@@ -628,14 +640,15 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 
 	t.Run("CommitAwake persists awake then returns error leaves healthy workload running without scale-down", func(t *testing.T) {
 		const gwID = "iso-commit-uncertain"
-		cluster := &fakeSnapshotCluster{gatewayID: gwID}
+		cluster := &fakeSnapshotCluster{gatewayID: gwID, unowned: true}
 		driver := cluster.driver(t)
 		store := sleepingSnapshotStore(gwID, 22, platformstate.WakeModeSnapshot, "ps-iso-commit-uncertain-22")
+		store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
 		srv := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{postWakeFn: cluster.ready}, nil, nil)
 		srv.deps.SleepOrchestrator.store = &commitAwakeErrAfterPersistStore{fakeSleepWakeStore: store, commitErr: context.DeadlineExceeded}
 
 		expectAdminSleep(t, srv, gwID, "wake", http.StatusOK)
-		if got := cluster.deployment(); got.replicas != 1 || strings.Contains(strings.Join(got.accepted, " "), "scale:0") {
+		if got := cluster.deployment(); got.replicas != 1 || strings.Contains(strings.Join(append(got.accepted, got.refused...), " "), "scale:0") {
 			t.Fatalf("healthy woken Deployment was scaled down: %+v", got)
 		}
 		store.mu.Lock()
