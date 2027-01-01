@@ -181,4 +181,16 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 			t.Fatalf("expected 409 stale-source-revision for u-erased rev %d after PruneChangeLog, got %v", staleRev, err)
 		}
 	}
+
+	if err := provStore.Delete(ctx, "u-unseen", 3); err != nil {
+		t.Fatalf("deleting a user that was never stored: %v", err)
+	}
+	var announced int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM "go_integration_test"."deletions" WHERE uid = 'u-unseen'`).Scan(&announced); err != nil || announced != 0 {
+		t.Fatalf("deleting a user that was never stored announced %d deletions, err=%v", announced, err)
+	}
+	var late *apierr.APIError
+	if _, _, err := provStore.Put(ctx, "u-unseen", erasedSpec, 2, nil); !errors.As(err, &late) || late.Status != 409 || late.Code != "stale-source-revision" {
+		t.Fatalf("a create older than the deletion returned %v, want 409 stale-source-revision", err)
+	}
 }
