@@ -30,6 +30,7 @@ func step(job any, use string) charttest.Object {
 }
 
 func TestKindSmokeTestsTheImagesOfTheCommitItIsNamedAfter(t *testing.T) {
+	t.Parallel()
 	smoke := workflow(t, "kind-smoke.yml")
 	charttest.Equal(t, "trigger", charttest.At(smoke, "on.workflow_run"), "{workflows: [Build main], types: [completed], branches: [main]}")
 	condition := strings.Join(strings.Fields(charttest.Text(smoke, "jobs.build.if")), " ")
@@ -62,6 +63,7 @@ func TestKindSmokeTestsTheImagesOfTheCommitItIsNamedAfter(t *testing.T) {
 }
 
 func TestEverySmokeAndGuideInstallsOneFleetCommit(t *testing.T) {
+	t.Parallel()
 	smoke := workflow(t, "kind-smoke.yml")
 	pinned := charttest.Text(smoke, "env.OCTOGEE_FLEET_COMMIT")
 	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(pinned) || !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(charttest.Text(smoke, "env.OCTOGEE_FLEET_VERSION")) {
@@ -98,6 +100,7 @@ func TestEverySmokeAndGuideInstallsOneFleetCommit(t *testing.T) {
 }
 
 func TestTheNativeProvisionerCheckCannotQualifyARelease(t *testing.T) {
+	t.Parallel()
 	native := workflow(t, "kind-native.yml")
 	if triggers, _ := charttest.At(native, "on").(map[string]any); len(triggers) != 1 || triggers["workflow_dispatch"] == nil {
 		t.Errorf("the native check starts on %v, want only by hand", triggers)
@@ -114,6 +117,7 @@ func TestTheNativeProvisionerCheckCannotQualifyARelease(t *testing.T) {
 }
 
 func TestANewPushNeverStopsARunningPublish(t *testing.T) {
+	t.Parallel()
 	build := workflow(t, "build-main.yml")
 	groups := map[string]bool{}
 	for _, job := range []string{"images", "publish"} {

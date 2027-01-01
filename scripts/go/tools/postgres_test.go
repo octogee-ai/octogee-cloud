@@ -136,6 +136,7 @@ func writeCheckout(t *testing.T, root, scheduler string) {
 }
 
 func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
+	t.Parallel()
 	run := checkDatabase(t, func(*database) {})
 	run.Succeeded(t)
 	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "go test -race", "octogee_ci_pin_roll", "^TestNativeState")
@@ -176,6 +177,7 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 }
 
 func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
+	t.Parallel()
 	others := []string{"core/go", "gateway-supervisor/go", "llm-broker/go", "platform-api/go"}
 	for only, want := range map[string]struct {
 		suites    []string
@@ -189,49 +191,53 @@ func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
 		"go-fleet-other":      {[]string{"fleet-controller/go"}, []string{"./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"}, true, false},
 		"go-other":            {others, nil, false, false},
 	} {
-		run := checkDatabase(t, func(d *database) { d.args = []string{"--only=" + only} })
-		run.Succeeded(t)
-		var got []string
-		calls := run.Matching("go test -race")
-		fleetIdx := -1
-		for i, call := range calls {
-			suite := strings.TrimPrefix(call.Dir, scripttest.Path()+"/")
-			got = append(got, suite)
-			if suite == "fleet-controller/go" {
-				fleetIdx = i
-			}
-		}
-		slices.Sort(got)
-		wantSuites := slices.Clone(want.suites)
-		slices.Sort(wantSuites)
-		if rolls := len(run.Matching("go test", "^TestNativeState")); (rolls == 1) != want.pinRoll {
-			t.Errorf("--only=%s ran the state roll %d times, want pinRoll=%v", only, rolls, want.pinRoll)
-		}
-		if resets := len(run.Matching("createdb", "octogee_ci_reset")); (resets == 1) != want.resetDB {
-			t.Errorf("--only=%s created octogee_ci_reset %d times, want resetDB=%v", only, resets, want.resetDB)
-		}
-		if !slices.Equal(got, wantSuites) {
-			t.Errorf("--only=%s ran the suites of %q, want %q", only, got, wantSuites)
-		}
-		if want.fleetPkgs != nil {
-			if fleetIdx < 0 {
-				t.Fatalf("--only=%s did not invoke fleet-controller/go", only)
-			}
-			fleetCall := calls[fleetIdx]
-			for _, pkg := range []string{"./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"} {
-				if fleetCall.Has(pkg) != slices.Contains(want.fleetPkgs, pkg) {
-					t.Errorf("--only=%s fleet call %s has %s=%v, want %v", only, fleetCall, pkg, fleetCall.Has(pkg), slices.Contains(want.fleetPkgs, pkg))
+		t.Run(only, func(t *testing.T) {
+			t.Parallel()
+			run := checkDatabase(t, func(d *database) { d.args = []string{"--only=" + only} })
+			run.Succeeded(t)
+			var got []string
+			calls := run.Matching("go test -race")
+			fleetIdx := -1
+			for i, call := range calls {
+				suite := strings.TrimPrefix(call.Dir, scripttest.Path()+"/")
+				got = append(got, suite)
+				if suite == "fleet-controller/go" {
+					fleetIdx = i
 				}
 			}
-			if (fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST") != "") != want.resetDB {
-				t.Errorf("--only=%s set OCTOGEE_TEST_RESET_HOST=%q, want resetDB=%v", only, fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST"), want.resetDB)
+			slices.Sort(got)
+			wantSuites := slices.Clone(want.suites)
+			slices.Sort(wantSuites)
+			if rolls := len(run.Matching("go test", "^TestNativeState")); (rolls == 1) != want.pinRoll {
+				t.Errorf("--only=%s ran the state roll %d times, want pinRoll=%v", only, rolls, want.pinRoll)
 			}
-		}
+			if resets := len(run.Matching("createdb", "octogee_ci_reset")); (resets == 1) != want.resetDB {
+				t.Errorf("--only=%s created octogee_ci_reset %d times, want resetDB=%v", only, resets, want.resetDB)
+			}
+			if !slices.Equal(got, wantSuites) {
+				t.Errorf("--only=%s ran the suites of %q, want %q", only, got, wantSuites)
+			}
+			if want.fleetPkgs != nil {
+				if fleetIdx < 0 {
+					t.Fatalf("--only=%s did not invoke fleet-controller/go", only)
+				}
+				fleetCall := calls[fleetIdx]
+				for _, pkg := range []string{"./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"} {
+					if fleetCall.Has(pkg) != slices.Contains(want.fleetPkgs, pkg) {
+						t.Errorf("--only=%s fleet call %s has %s=%v, want %v", only, fleetCall, pkg, fleetCall.Has(pkg), slices.Contains(want.fleetPkgs, pkg))
+					}
+				}
+				if (fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST") != "") != want.resetDB {
+					t.Errorf("--only=%s set OCTOGEE_TEST_RESET_HOST=%q, want resetDB=%v", only, fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST"), want.resetDB)
+				}
+			}
+		})
 	}
 	nodetest.Tool(t, "scripts/ci/core-postgres.mjs", scripttest.Script{Args: []string{"--only=none"}}).Refused(t, "Unsupported core-postgres mode: none")
 }
 
 func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
+	t.Parallel()
 	for name, test := range map[string]struct {
 		change func(*database)
 		reason string
@@ -245,6 +251,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 		"pin roll failure":  {func(d *database) { d.fails = "^TestNativeState" }, "PostgreSQL state pin-roll failed", true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			run := checkDatabase(t, test.change)
 			run.Refused(t, test.reason)
 			want := 0
@@ -262,6 +269,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 }
 
 func TestShowsLockWaitsOnlyForTheFailedSuite(t *testing.T) {
+	t.Parallel()
 	const at = "2026-01-02 03:04:05.678 UTC "
 	log := at + "[6] STATEMENT:  SELECT unrelated\n\t\n" + at + "[7] LOG:  process 7 still waiting for ShareLock on transaction 9 after 1000.1 ms\n" +
 		at + "[7] DETAIL:  Process holding the lock: 8. Wait queue: 7.\n" +
@@ -292,6 +300,7 @@ func TestShowsLockWaitsOnlyForTheFailedSuite(t *testing.T) {
 }
 
 func TestStartsTheServerAsPostgresWhenRunByRoot(t *testing.T) {
+	t.Parallel()
 	run := checkDatabase(t, func(d *database) { d.user = "0" })
 	run.Succeeded(t)
 	if servers := run.Matching("runuser -u postgres -- /usr/lib/postgresql/16/bin/"); len(servers) != 3 {
@@ -301,6 +310,7 @@ func TestStartsTheServerAsPostgresWhenRunByRoot(t *testing.T) {
 }
 
 func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
+	t.Parallel()
 	pin := nodetest.Decode[struct{ SourceSha string }](t, nodetest.Read(t, scripttest.Path("gateway/openclaw-tarball/current.json")))
 	cache := t.TempDir()
 	cached := func(d *database) { d.cache, d.args = cache, []string{"--only=go-fleet"} }
@@ -334,6 +344,7 @@ func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 }
 
 func TestControllerJobsPartitionThePostgresSuite(t *testing.T) {
+	t.Parallel()
 	type matrix struct{ Include []struct{ Name, Run string } }
 	jobs := nodetest.Decode[matrix](t, nodetest.Read(t, scripttest.Path(".github/check-packages.json")))
 	counts := map[string]int{"TestPostgres": 0, "TestPostgres_new": 0, "TestPostgres123": 0, "TestPostgresΩ": 0}

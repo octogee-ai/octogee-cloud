@@ -35,7 +35,17 @@ func checked(t *testing.T, paths ...string) matrix {
 	return nodetest.Decode[matrix](t, packageChecks(t, changed).Succeeded(t).Stdout)
 }
 
+// checkedEach is checked for several pull requests in one process.
+func checkedEach(t *testing.T, changes [][]string) []matrix {
+	t.Helper()
+	source := fmt.Sprintf(`import { readFileSync } from "node:fs"; import { checkPackages } from %q;
+console.log(JSON.stringify(JSON.parse(readFileSync(process.argv[1], "utf8")).map(paths => checkPackages(paths))));`, scripttest.Path("scripts/ci/check-packages.mjs"))
+	script := scripttest.Script{Path: nodetest.Binary(t), Args: []string{"--input-type=module", "-e", source, nodetest.File(t, "changes.json", nodetest.JSON(t, changes))}}
+	return nodetest.Decode[[]matrix](t, script.Run(t).Succeeded(t).Stdout)
+}
+
 func TestPullRequestUsesTheBaseOfTheTestedMerge(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	git := func(args ...string) string { return nodetest.Git(t, dir, args...) }
 	git("init", "-b", "main")
@@ -97,6 +107,7 @@ func TestPullRequestUsesTheBaseOfTheTestedMerge(t *testing.T) {
 }
 
 func TestScriptShardsRunEveryPackageOnceWithRaceDetection(t *testing.T) {
+	t.Parallel()
 	list := exec.Command("go", "list", "-race", "./...")
 	list.Dir = scripttest.Path("scripts/go")
 	output, err := list.Output()
@@ -136,18 +147,18 @@ func TestScriptShardsRunEveryPackageOnceWithRaceDetection(t *testing.T) {
 }
 
 func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
+	t.Parallel()
 	all := nodetest.Decode[matrix](t, nodetest.Read(t, scripttest.Path(".github/check-packages.json")))
 	if full := nodetest.Decode[matrix](t, packageChecks(t, "--full").Succeeded(t).Stdout); !reflect.DeepEqual(full, all) {
 		t.Errorf("a push to main runs %s, want every check", full.names())
 	}
 	const scripts = "scripts scripts-installer scripts-operator scripts-smoke "
-	for _, change := range []struct {
+	changes := []struct {
 		paths []string
 		want  string
 	}{
 		{[]string{"docs/kind.md", "README.md"}, scripts + "release-artifacts"},
 		{[]string{"platform-api/src/routes/index.ts"}, scripts + "platform-api release-artifacts"},
-		{[]string{"platform-api/src/a\n'b.ts"}, scripts + "platform-api release-artifacts"},
 		{[]string{"gateway-edge/go/old.go", "platform-api/src/new.ts"}, scripts + "builder-users gateway-edge platform-api release-artifacts"},
 		{[]string{"vm-gateway-agent/agent.go"}, scripts + "vm-gateway-agent builder-users release-artifacts"},
 		{[]string{"fleet-controller/go/main.go"}, scripts + "go-postgres-fleet-controller go-postgres-fleet-controller-g-r go-postgres-fleet-controller-rest go-postgres-fleet-other fleet-controller release-artifacts"},
@@ -159,8 +170,13 @@ func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 		{[]string{"charts/octogee/values.yaml"}, scripts + "builder-users gateway-edge fleet-controller release-artifacts"},
 		{[]string{"terraform/modules/gke/main.tf"}, scripts + "release-artifacts"},
 		{[]string{"vm-bridge/Dockerfile"}, scripts + "release-artifacts"},
-	} {
-		selected := checked(t, change.paths...)
+	}
+	var partial [][]string
+	for _, change := range changes {
+		partial = append(partial, change.paths)
+	}
+	for i, selected := range checkedEach(t, partial) {
+		change := changes[i]
 		if selected.names() != change.want {
 			t.Errorf("%q runs %s\nwant %s", change.paths, selected.names(), change.want)
 		}
@@ -170,17 +186,22 @@ func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 			}
 		}
 	}
-	for _, paths := range [][]string{
+	if odd := checked(t, "platform-api/src/a\n'b.ts"); odd.names() != scripts+"platform-api release-artifacts" {
+		t.Errorf("a path with a line break runs %s", odd.names())
+	}
+	unknown := [][]string{
 		{}, {"new-component/main.go"}, {"templates/shared/AGENTS.md"}, {"core/go/store.go"}, {"shared/types/user.ts"}, {"scripts/setup-secrets.sh"},
 		{".github/workflows/checks.yml"}, {"gateway/Dockerfile"}, {"platform-api/package.json"}, {"docs/kind.md", "pnpm-lock.yaml"}, {"pnpm-workspace.yaml"},
-	} {
-		if selected := checked(t, paths...); !reflect.DeepEqual(selected, all) {
-			t.Errorf("%q runs only %s", paths, selected.names())
+	}
+	for i, selected := range checkedEach(t, unknown) {
+		if !reflect.DeepEqual(selected, all) {
+			t.Errorf("%q runs only %s", unknown[i], selected.names())
 		}
 	}
 }
 
 func TestAPackageCheckRunsOnlyByItsName(t *testing.T) {
+	t.Parallel()
 	injected := filepath.Join(t.TempDir(), "injected")
 	packageChecks(t, "--run", "scripts; touch "+injected).Refused(t, "Unknown package check: scripts; touch")
 	if matches, _ := filepath.Glob(injected); matches != nil {

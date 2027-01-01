@@ -9,6 +9,7 @@ import (
 const isolatedSmoke = "kind-isolated-gateway"
 
 func TestTheIsolatedSmokePassesOnAWorkingPlatform(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.smoke(isolatedSmoke, "--model="+model).Succeeded(t)
 	active := c.projects[1].slug
@@ -40,6 +41,7 @@ func TestTheIsolatedSmokePassesOnAWorkingPlatform(t *testing.T) {
 }
 
 func TestTheIsolatedSmokeStopsAtTheFirstBrokenStep(t *testing.T) {
+	t.Parallel()
 	failed := func(id, step, message string) func(*cluster) {
 		return func(c *cluster) {
 			c.ends = map[string]operation{id: {status: "failed", steps: []object{{"name": step, "status": "failed", "error": message}}, err: message}}
@@ -95,6 +97,7 @@ func TestTheIsolatedSmokeStopsAtTheFirstBrokenStep(t *testing.T) {
 }
 
 func TestAFailureDescribesItsOwnGatewayWithoutSecrets(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.speed = 60
 	c.ends = map[string]operation{"op-1": {status: "failed"}}
@@ -137,6 +140,7 @@ func TestAFailureDescribesItsOwnGatewayWithoutSecrets(t *testing.T) {
 }
 
 func TestDiagnosticsNeverHideTheFailure(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.speed, c.noDiagnostics = 60, true
 	c.ends = map[string]operation{"op-1": {status: "failed", err: "no capacity"}}

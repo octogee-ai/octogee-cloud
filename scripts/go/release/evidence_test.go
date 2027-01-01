@@ -2,7 +2,6 @@ package release
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -30,6 +29,7 @@ func github(t *testing.T, tool string, gh func(scripttest.Call) scripttest.Reply
 }
 
 func TestReleasesOnlyACommitWhoseSmokesPassed(t *testing.T) {
+	t.Parallel()
 	type jobs map[string]string
 	passed := jobs{shared: "success", isolated: "success"}
 	run := func(id int, title string) map[string]any {
@@ -52,6 +52,7 @@ func TestReleasesOnlyACommitWhoseSmokesPassed(t *testing.T) {
 		"short commit":           {"abc1234", nil, nil, "", []string{"full 40-character SHA"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			runs := []map[string]any{}
 			for i, title := range test.titles {
 				runs = append(runs, run(i+1, title))
@@ -74,18 +75,10 @@ func TestReleasesOnlyACommitWhoseSmokesPassed(t *testing.T) {
 			}
 		})
 	}
-	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/kind-smoke.yml"))
-	if !regexp.MustCompile(`(?m)^run-name: Kind smoke at \$\{\{ github\.event\.workflow_run\.head_sha \|\| inputs\.sha \}\}\$\{\{ inputs\.luna_diagnostic && ' \(Luna diagnostic\)' \|\| '' \}\}$`).MatchString(workflow) {
-		t.Error("the Kind smoke workflow does not name its runs as the release looks them up")
-	}
-	for _, name := range []string{shared, isolated} {
-		if !strings.Contains(workflow, "\n    name: "+name+"\n") {
-			t.Errorf("the Kind smoke workflow has no %q job", name)
-		}
-	}
 }
 
 func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
+	t.Parallel()
 	newest := strings.Repeat("d", 40)
 	builds := []string{commit, newest, older, oldest}
 	type state struct {
@@ -94,10 +87,10 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 		expired, down bool
 		outdated      string
 	}
-	asked := map[string]int{}
-	find := func(s state) scripttest.Result {
-		clear(asked)
-		return github(t, "scripts/ci/previous-build.mjs", func(call scripttest.Call) scripttest.Reply {
+	find := func(t *testing.T, s state) (scripttest.Result, int) {
+		t.Helper()
+		asked := map[string]int{}
+		result := github(t, "scripts/ci/previous-build.mjs", func(call scripttest.Call) scripttest.Reply {
 			for _, workflow := range []string{"build-main.yml", "kind-smoke.yml"} {
 				if !call.Has("--workflow=" + workflow) {
 					continue
@@ -130,6 +123,7 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 			}
 			return scripttest.Reply{}
 		}, "--candidate="+s.candidate, "--pause=0")
+		return result, asked["build-main.yml"]
 	}
 	for name, test := range map[string]struct {
 		state   state
@@ -148,20 +142,22 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 		"short candidate": {state{candidate: "abc1234"}, "", []string{"full 40-character SHA"}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			result := find(test.state)
+			t.Parallel()
+			result, asked := find(t, test.state)
 			if test.refusal != nil {
 				result.Refused(t, test.refusal...)
 			} else if result.Succeeded(t); result.Stdout != test.want {
 				t.Errorf("printed %q, want %q", result.Stdout, test.want)
 			}
-			if asked["build-main.yml"] != test.asked {
-				t.Errorf("searched %d times, want %d", asked["build-main.yml"], test.asked)
+			if asked != test.asked {
+				t.Errorf("searched %d times, want %d", asked, test.asked)
 			}
 		})
 	}
 }
 
 func TestWritesReleaseNotesFromTheImagesAndTheTag(t *testing.T) {
+	t.Parallel()
 	digest := "sha256:" + strings.Repeat("1", 64)
 	write := func(tag, fleet, sha, digest, message string) scripttest.Result {
 		manifest := map[string]any{"sha": sha, "registry": "registry.example/octogee", "images": map[string]any{

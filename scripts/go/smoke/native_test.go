@@ -55,6 +55,7 @@ func overlaid(t *testing.T) *cluster {
 }
 
 func TestTheNativeCheckProvesTheBuiltProvisionerServesBothGatewayKinds(t *testing.T) {
+	t.Parallel()
 	c := overlaid(t)
 	images := nodetest.Decode[digests](t, nodetest.Read(t, filepath.Join(c.state, "digests.json"))).Images
 	if images["octogee-gateway"] != digest("4") || images["octogee-gateway-builder"] != digest("5") || images["api"] != digest("3") {
@@ -75,6 +76,7 @@ func TestTheNativeCheckProvesTheBuiltProvisionerServesBothGatewayKinds(t *testin
 }
 
 func TestTheNativeCheckRejectsAnotherProvisioner(t *testing.T) {
+	t.Parallel()
 	for want, broken := range map[string]func(*cluster){
 		"Missing or mismatched native provisioner on shared-a":  func(c *cluster) { c.supervisor = "" },
 		"Missing or mismatched native provisioner on shared-a ": func(c *cluster) { c.supervisor = strings.Repeat("0", 64) },
@@ -87,6 +89,7 @@ func TestTheNativeCheckRejectsAnotherProvisioner(t *testing.T) {
 }
 
 func TestTheNativeOverlayNeedsBothImagesOfThisCommit(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(*digests){
 		"another platform":  func(d *digests) { d.Platform = "linux/arm64" },
 		"another commit":    func(d *digests) { d.SHA = strings.Repeat("d", 40) },

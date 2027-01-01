@@ -10,6 +10,7 @@ import (
 )
 
 func TestAppliesCarryPatchesInOrderAndOnlyOnce(t *testing.T) {
+	t.Parallel()
 	source := map[string]string{"a.txt": "a\n", "b.txt": "b\n"}
 	patch := func(file, to string) string {
 		root, _ := repository(t, source)
@@ -54,9 +55,11 @@ type native struct {
 }
 
 func TestAcceptsOnlyAnIntactNativeArchive(t *testing.T) {
+	t.Parallel()
 	const compiler = "323303f7f3d43ff465f76d452a6a3a4a95c1493f76a4441b3f819f9a4e197f63"
 	commit := strings.Repeat("a", 40)
-	verify := func(change func(*native)) scripttest.Result {
+	verify := func(t *testing.T, change func(*native)) scripttest.Result {
+		t.Helper()
 		executable, entry := "#!/bin/sh\n", "export const ok = true;\n"
 		build := func() object {
 			return object{"id": hash("1"), "pluginSetSha256": hash("2"), "moduleGraphSha256": hash("3")}
@@ -96,7 +99,7 @@ func TestAcceptsOnlyAnIntactNativeArchive(t *testing.T) {
 			"--dir=" + directory, "--plugins-file=" + nodetest.File(t, "plugins.txt", "# closure\nmattermost\ncodex\n"), "--source-sha=" + commit, "--bun-sha256=" + compiler,
 		}, fixture.args...)})
 	}
-	verify(func(*native) {}).Succeeded(t)
+	verify(t, func(*native) {}).Succeeded(t)
 	for name, test := range map[string]struct {
 		change func(*native)
 		reason string
@@ -115,6 +118,9 @@ func TestAcceptsOnlyAnIntactNativeArchive(t *testing.T) {
 		"not executable":      {func(n *native) { n.members[0].mode = 0o644 }, "not executable"},
 		"other runtime total": {func(n *native) { n.manifest["runtime"].(object)["sha256"] = hash("other") }, "runtime tree SHA-256 mismatch"},
 	} {
-		t.Run(name, func(t *testing.T) { verify(test.change).Refused(t, test.reason) })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			verify(t, test.change).Refused(t, test.reason)
+		})
 	}
 }

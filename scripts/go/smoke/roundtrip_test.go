@@ -7,6 +7,7 @@ import (
 )
 
 func TestTheRoundTripPassesOnAWorkingPlatform(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	first := c.smoke("kind-agent-round-trip", "--model="+model)
 	first.Succeeded(t)
@@ -29,6 +30,7 @@ func TestTheRoundTripPassesOnAWorkingPlatform(t *testing.T) {
 }
 
 func TestOnlyTheAgentsAnswerToThisPromptCounts(t *testing.T) {
+	t.Parallel()
 	const noReply = "Timed out after 300s waiting for a reply from lin-coach"
 	reply := func(fields object) func(object) []object {
 		return func(prompt object) []object {
@@ -75,6 +77,7 @@ func TestOnlyTheAgentsAnswerToThisPromptCounts(t *testing.T) {
 }
 
 func TestActivityMustShowTheRunOfThisPrompt(t *testing.T) {
+	t.Parallel()
 	start, end := object{"phase": "start"}, object{"phase": "end"}
 	run := func(session, id string, first int) []object {
 		return []object{lifecycle(session, id, first, start), lifecycle(session, id, first+1, end)}
@@ -148,6 +151,7 @@ func TestActivityMustShowTheRunOfThisPrompt(t *testing.T) {
 }
 
 func TestSmokesRefuseUnusableArguments(t *testing.T) {
+	t.Parallel()
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	builds := []string{"--previous=" + a, "--candidate=" + b}
 	for _, invalid := range []struct {
@@ -179,6 +183,7 @@ func TestSmokesRefuseUnusableArguments(t *testing.T) {
 }
 
 func TestFleetOutputThatIsNotJSONIsNotRepeated(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.garbled = "user issue-passwords"
 	result := c.smoke("kind-agent-round-trip")

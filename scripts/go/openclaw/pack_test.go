@@ -149,6 +149,7 @@ func (p packing) pack(t *testing.T, reject string, tools map[string]func(scriptt
 }
 
 func TestPacksAnOpenClawThatInstallsWithoutARegistry(t *testing.T) {
+	t.Parallel()
 	p := packable(t, func(*packing) {})
 	nodetest.Write(t, filepath.Join(p.out, "openclaw-2025.1.1.tgz"), "an earlier build", 0o600)
 	result := p.pack(t, "", nil).Succeeded(t)
@@ -200,6 +201,7 @@ console.log(JSON.stringify([load("@openclaw/ai"), load("devtools"), createRequir
 }
 
 func TestPacksNothingItCannotTrustAndLeavesTheCheckoutAsItWas(t *testing.T) {
+	t.Parallel()
 	failing := func(tool string, when func(scripttest.Call) bool) map[string]func(scripttest.Call) scripttest.Reply {
 		return map[string]func(scripttest.Call) scripttest.Reply{tool: func(call scripttest.Call) scripttest.Reply {
 			if when(call) {
@@ -263,6 +265,7 @@ func TestPacksNothingItCannotTrustAndLeavesTheCheckoutAsItWas(t *testing.T) {
 }
 
 func TestPacksOnlyACleanCheckout(t *testing.T) {
+	t.Parallel()
 	for file, reason := range map[string]string{"CHANGELOG.md": "OpenClaw source must be clean", "vendor/kept": "pre-existing ignored vendor path"} {
 		p := packable(t, func(*packing) {})
 		nodetest.Write(t, filepath.Join(p.fork, file), "work in progress", 0o600)
@@ -276,6 +279,7 @@ func TestPacksOnlyACleanCheckout(t *testing.T) {
 }
 
 func TestReportsACheckoutItCouldNotPutBack(t *testing.T) {
+	t.Parallel()
 	p := packable(t, func(*packing) {})
 	if result := p.pack(t, "restore", nil).Refused(t, "cannot put it back"); result.Stdout != "" {
 		t.Errorf("reported %q as packed", result.Stdout)

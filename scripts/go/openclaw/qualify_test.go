@@ -57,6 +57,7 @@ type submission struct {
 }
 
 func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
+	t.Parallel()
 	q := qualifying(t)
 	postgres := []string{"postgres", "--checkout=" + q.checkout, "--source-sha=" + q.commit, "--previous-object=openclaw-fork-12345678.tgz#42", "--previous-sha=" + strings.Repeat("c", 40)}
 	installer := []string{"installer", "--from-pin", "--version=" + version, "--source-sha=" + q.commit}
@@ -114,6 +115,7 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 }
 
 func TestRefusesToQualifyAnotherBuild(t *testing.T) {
+	t.Parallel()
 	q := qualifying(t)
 	other := strings.Repeat("b", 40)
 	built := func(commit string) string {
@@ -139,6 +141,7 @@ func TestRefusesToQualifyAnotherBuild(t *testing.T) {
 }
 
 func TestReportsHowAQualificationEnded(t *testing.T) {
+	t.Parallel()
 	q := qualifying(t)
 	installer := []string{"installer", "--from-pin", "--version=" + version, "--source-sha=" + q.commit}
 	if result := q.run(t, append(installer, "--async")...).Succeeded(t); !strings.Contains(result.Stdout, `"id": "build-1"`) || len(result.Matching("builds submit", "--async")) != 1 {

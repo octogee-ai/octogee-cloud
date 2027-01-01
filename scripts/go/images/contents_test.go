@@ -23,6 +23,7 @@ func symlink(t *testing.T, to, path string) {
 func hash(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
 
 func TestScansEveryPublishedImageByDigest(t *testing.T) {
+	t.Parallel()
 	type options struct {
 		commit, platform, missing, fail string
 	}
@@ -41,7 +42,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 		reports, summary := filepath.Join(directory, "reports"), filepath.Join(directory, "summary")
 		manifest := nodetest.File(t, "manifest.json", nodetest.JSON(t, map[string]any{"registry": registry, "sha": o.commit, "images": images}))
 		result := scripttest.Script{
-			Path: "scripts/ci/scan-cloud-images.sh", Args: []string{manifest, commit, o.platform, reports}, Env: map[string]string{"GITHUB_STEP_SUMMARY": summary, "GORACE": "atexit_sleep_ms=0"},
+			Path: "scripts/ci/scan-cloud-images.sh", Args: []string{manifest, commit, o.platform, reports}, Env: map[string]string{"GITHUB_STEP_SUMMARY": summary},
 			Tools: map[string]func(scripttest.Call) scripttest.Reply{"trivy": func(call scripttest.Call) scripttest.Reply {
 				if o.fail != "" && strings.Contains(call.String(), o.fail) {
 					return scripttest.Fail("trivy stopped")
@@ -62,6 +63,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 		digest string
 	}{"linux/arm64": {everyArch, digest("1")}, "linux/amd64": {everyImage(), digest("2")}} {
 		t.Run(platform, func(t *testing.T) {
+			t.Parallel()
 			result, summary, reports := scan(t, options{commit: commit, platform: platform})
 			result.Succeeded(t)
 			for _, name := range test.images {
@@ -92,6 +94,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 		"image without a digest":     {options{commit: commit, platform: "linux/amd64", missing: builder}, builder + " has no valid linux/amd64 digest"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			result, _, _ := scan(t, test.options)
 			result.Refused(t, test.reason).Never(t, "trivy")
 		})
@@ -104,6 +107,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 		"adjusted scan fails": {"--vex", []string{"octogee-gateway.trivy.json", "octogee-gateway.cdx.json"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			result, _, reports := scan(t, options{commit: commit, platform: "linux/arm64", fail: test.fail})
 			result.Refused(t, "could not finish")
 			for _, report := range test.kept {
@@ -117,6 +121,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 }
 
 func TestNamesTheSharedNodeBaseByItsInputs(t *testing.T) {
+	t.Parallel()
 	context := t.TempDir()
 	dockerfile := "FROM node AS base\nCOPY --from=other /a /b\nCOPY --chown=node npm.patch package.json /app/\n"
 	files := map[string]string{"docker/octogee-node-base/Dockerfile": dockerfile, ".dockerignore": "x", "npm.patch": "patch", "package.json": "{}"}
@@ -160,6 +165,7 @@ console.log(JSON.stringify({ ...built, calls }));`, scripttest.Path("scripts/dis
 }
 
 func TestStagesTheNpmPackedInsideTheOpenClawArchive(t *testing.T) {
+	t.Parallel()
 	stage := func(member, content string) (scripttest.Result, string) {
 		directory := t.TempDir()
 		nodetest.Write(t, filepath.Join(directory, member), content, 0o600)
@@ -185,6 +191,7 @@ func TestStagesTheNpmPackedInsideTheOpenClawArchive(t *testing.T) {
 }
 
 func TestPreparesOnlyThePinnedIsolatedToolchain(t *testing.T) {
+	t.Parallel()
 	lock, groups := `{"lockfileVersion":3}`, `{"groups":[{"enabled":true,"delivery":"npm","commands":["codex","chromium"]},{"enabled":false,"delivery":"npm","commands":["other"]}]}`
 	prepare := func(lockPin, groupsPin string) (scripttest.Result, string) {
 		root := t.TempDir()
@@ -217,6 +224,7 @@ func TestPreparesOnlyThePinnedIsolatedToolchain(t *testing.T) {
 }
 
 func TestPacksLocalModulesOverTheirInstalledDependencies(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source, installed := filepath.Join(root, "core"), filepath.Join(root, "installed/@octogee/core")
 	nodetest.Write(t, filepath.Join(source, "package.json"), `{"name":"@octogee/core","version":"1.0.0","files":["dist"],"main":"dist/index.js"}`, 0o600)
@@ -236,6 +244,7 @@ func TestPacksLocalModulesOverTheirInstalledDependencies(t *testing.T) {
 }
 
 func TestIdentifiesAGatewayAndItsEdgeAsOneRelease(t *testing.T) {
+	t.Parallel()
 	identify := func(gateway, edge string) scripttest.Result {
 		return scripttest.Script{Path: "scripts/lib/gateway-image-bundle.sh", Args: []string{gateway, edge}}.Run(t)
 	}
