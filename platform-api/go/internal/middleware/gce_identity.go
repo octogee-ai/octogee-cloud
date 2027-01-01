@@ -85,6 +85,18 @@ func RejectGCESidecarBrokerFromEnv(getenv func(string) string) bool {
 	return v == "true" || v == "1"
 }
 
+// AllowGCEUnmigratedSidecarRoutesFromEnv reports whether
+// OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES explicitly allows verified GCE
+// instance-identity JWTs on SidecarBroker routes that do not yet have a
+// dedicated VM-only proof when OCTOGEE_REJECT_GCE_SIDECAR_BROKER is enabled.
+func AllowGCEUnmigratedSidecarRoutesFromEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	v := strings.ToLower(strings.TrimSpace(getenv("OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES")))
+	return v == "true" || v == "1"
+}
+
 func JWTIssuer(token string) string {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -518,6 +530,7 @@ type GatewayIdentityReviewers struct {
 
 func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
 	rejectGCESidecar := RejectGCESidecarBrokerFromEnv(os.Getenv) || (vm != nil && vm.DisableSidecarBroker)
+	allowUnmigratedGCE := AllowGCEUnmigratedSidecarRoutesFromEnv(os.Getenv)
 	forAudience := func(audience string, disallowGCE bool) Reviewer {
 		settings := kube
 		settings.Audience = audience
@@ -541,10 +554,10 @@ func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm
 		opts.Audience = audience
 		return NewGCEIdentityReviewer(opts)
 	}
-	sidecarCompat := forAudience(k8sauth.SidecarBrokerTokenAudience, false)
-	sidecar := sidecarCompat
-	if rejectGCESidecar {
-		sidecar = forAudience(k8sauth.SidecarBrokerTokenAudience, true)
+	sidecar := forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar)
+	sidecarCompat := sidecar
+	if rejectGCESidecar && allowUnmigratedGCE {
+		sidecarCompat = forAudience(k8sauth.SidecarBrokerTokenAudience, false)
 	}
 	return GatewayIdentityReviewers{
 		VMHome:         vmOnly(vmHomeAudience),

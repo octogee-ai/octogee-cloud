@@ -276,24 +276,33 @@ class SleepFailureTest(SessionHarness, unittest.TestCase):
         (self.root / 'supervisors').mkdir()
         (self.root / '.config/octogee-chromium').mkdir(parents=True)
         real_sleep = shutil.which('sleep')
-        counter = self.root / 'sleep-failures'
+        remaining = self.root / 'sleep-fail-remaining'
+        recovered = self.root / 'sleep-recovered'
         sleep_stub = binary / 'sleep'
         sleep_stub.write_text(
             f'#!{sys.executable}\n'
             'from pathlib import Path\n'
             'import os, sys\n'
-            f'counter = Path({str(counter)!r})\n'
-            'count = int(counter.read_text()) if counter.exists() else 0\n'
-            'if (Path(os.environ["HOME"]) / "fail-sleep").exists() and sys.argv[1:] == ["0.1"] and count < 2:\n'
-            '    counter.write_text(str(count + 1))\n'
-            '    sys.exit(127)\n'
+            f'remaining = Path({str(remaining)!r})\n'
+            f'recovered = Path({str(recovered)!r})\n'
+            'if sys.argv[1:] == ["0.1"] and remaining.exists():\n'
+            '    count = int(remaining.read_text())\n'
+            '    if count > 0:\n'
+            '        remaining.write_text(str(count - 1))\n'
+            '        sys.exit(127)\n'
+            '    remaining.unlink(missing_ok=True)\n'
+            '    recovered.write_text(str((int(recovered.read_text()) if recovered.exists() else 0) + 1))\n'
             f'os.execv({real_sleep!r}, [{real_sleep!r}, *sys.argv[1:]])\n'
         )
         sleep_stub.chmod(0o755)
         self._launch_stubbed_session(binary)
-        (self.root / 'fail-sleep').touch()
+        remaining.write_text('2')
+        self.wait_for(lambda: recovered.exists() and int(recovered.read_text()) >= 1)
         self.wait_for(lambda: 'WARNING sleep failed (status=127, attempt=2/5)' in self.output())
-        time.sleep(0.25)
+        remaining.write_text('3')
+        self.wait_for(lambda: recovered.exists() and int(recovered.read_text()) >= 2)
+        self.wait_for(lambda: self.output().count('WARNING sleep failed (status=127, attempt=1/5)') == 2)
+        self.wait_for(lambda: 'WARNING sleep failed (status=127, attempt=3/5)' in self.output())
         self.assert_services_running()
 
     def test_repeated_sleep_failures_shut_down_cleanly_with_status_127(self):
