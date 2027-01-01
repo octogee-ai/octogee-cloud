@@ -539,10 +539,8 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 	for _, b := range []struct {
 		name, stage, want string
 		act               func(*builderCutoverCase)
-		retired           bool
 	}{
 		{name: "active-after-commit", stage: "committed", act: active(nil)},
-		{name: "active-after-commit-with-pinned-retirement", stage: "committed", act: active(nil), retired: true},
 		{name: "active-after-restore", stage: "restored", act: active(nil)},
 		{name: "active-before-commit", stage: "quiesced", want: builderReadScope, act: active(nil)},
 		{name: "active-before-the-commit-time", stage: "committed", want: builderReadScope, act: active(map[string]any{"activeAt": 1})},
@@ -582,26 +580,23 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 			c.spec.Ack["transferAttemptId"] = "unrelated"
 			c.patchOp(map[string]any{"schedulerHandoff": c.spec.Handoff})
 		}},
-		{name: "active-with-unrelated-acknowledgment-and-pinned-retirement", stage: "committed", want: "builder final delivery is not acknowledged", retired: true, act: func(c *builderCutoverCase) {
-			active(nil)(c)
-			c.spec.Ack["transferAttemptId"] = "unrelated"
-			c.patchOp(map[string]any{"schedulerHandoff": c.spec.Handoff})
-		}},
 		{name: "activating-assignment-not-from-commit", stage: "committed", act: func(c *builderCutoverCase) {
 			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
 		}},
 	} {
-		t.Run(b.name, func(t *testing.T) {
-			c := f.build(t, "activate", "lease", "", func(_ *builderCutoverCase, s *builderCutoverSpec) {
-				s.Retirement, s.PinRetirement = b.retired, b.retired
+		for name, pinned := range map[string]bool{b.name: false, b.name + "-with-pinned-retirement": true} {
+			t.Run(name, func(t *testing.T) {
+				c := f.build(t, "activate", "lease", "", func(_ *builderCutoverCase, s *builderCutoverSpec) {
+					s.Retirement, s.PinRetirement = pinned, pinned
+				})
+				c.stageTo(b.stage)
+				b.act(c)
+				if b.want == "" {
+					c.readAccepts(t)
+				} else {
+					c.readRefuses(t, b.want)
+				}
 			})
-			c.stageTo(b.stage)
-			b.act(c)
-			if b.want == "" {
-				c.readAccepts(t)
-			} else {
-				c.readRefuses(t, b.want)
-			}
-		})
+		}
 	}
 }
