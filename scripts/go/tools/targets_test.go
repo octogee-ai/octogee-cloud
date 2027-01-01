@@ -21,15 +21,7 @@ const (
 // resolved runs the resolver with a prebuilt target command.
 func resolved(t *testing.T, path string) string {
 	t.Helper()
-	return scripttest.Script{Path: path, Args: []string{"--target=test-central"}, Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path(registry)}, Tools: map[string]func(scripttest.Call) scripttest.Reply{
-		"go": func(call scripttest.Call) scripttest.Reply {
-			source, err := filepath.EvalSymlinks(call.Flag("-C"))
-			if want, _ := filepath.EvalSymlinks(scripttest.Path("core/go")); err != nil || source != want {
-				return scripttest.Fail("builds from " + call.Flag("-C"))
-			}
-			return targettest.Go(t)(call)
-		},
-	}}.Run(t).Succeeded(t).Stdout
+	return scripttest.Script{Path: path, Args: []string{"--target=test-central"}, Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path(registry)}, Tools: map[string]func(scripttest.Call) scripttest.Reply{"go": targettest.Go(t)}}.Run(t).Succeeded(t).Stdout
 }
 
 func sourced(t *testing.T, library, commands string, tools map[string]func(scripttest.Call) scripttest.Reply) scripttest.Result {

@@ -27,11 +27,15 @@ var build = sync.OnceValues(func() ([]byte, error) {
 	return os.ReadFile(binary)
 })
 
-// Go is a fake "go" that answers a script's own build of the target command and refuses every other call.
+// Go is a fake "go" that answers a script's own build of the target command from core/go and refuses every other call.
 func Go(t testing.TB) func(scripttest.Call) scripttest.Reply {
 	return func(c scripttest.Call) scripttest.Reply {
 		if !c.Has("build", "./cmd/deployment-target") {
 			return scripttest.Fail("unexpected go " + c.String())
+		}
+		source, err := filepath.EvalSymlinks(c.Flag("-C"))
+		if want, _ := filepath.EvalSymlinks(scripttest.Path("core/go")); err != nil || source != want {
+			return scripttest.Fail("builds from " + c.Flag("-C"))
 		}
 		binary, err := build()
 		if err != nil {
