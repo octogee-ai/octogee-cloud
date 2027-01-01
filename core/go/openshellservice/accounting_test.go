@@ -19,6 +19,7 @@ import (
 )
 
 func TestUsageArchiveCorrections(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
@@ -126,6 +127,7 @@ func TestUsageArchiveCorrections(t *testing.T) {
 }
 
 func TestUsageArchiveRetention(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, _ := journal(t)
 	a := UsageArchive{DB: s.db}
@@ -180,6 +182,7 @@ func TestUsageArchiveRetention(t *testing.T) {
 }
 
 func TestUsageArchiveIndexedHistory(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, _ := journal(t)
 	a := UsageArchive{DB: s.db}
@@ -254,6 +257,7 @@ func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
 }
 
 func TestUsageArchiveUnrelatedProofs(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, _ := journal(t)
 	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
@@ -306,6 +310,7 @@ func (c cancelReplay) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.TraceQ
 }
 
 func TestUsageArchiveCanceledReplay(t *testing.T) {
+	t.Parallel()
 	s, q, _ := journal(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -339,6 +344,7 @@ func TestUsageArchiveCanceledReplay(t *testing.T) {
 }
 
 func TestUsageArchiveDisconnectedWriter(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	s, q, _ := journal(t)
@@ -391,6 +397,7 @@ func TestUsageArchiveDisconnectedWriter(t *testing.T) {
 }
 
 func TestScheduledReconciliation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -476,6 +483,7 @@ func TestMonitorUTCOffsetBoundaries(t *testing.T) {
 }
 
 func TestUsageArchiveReplayLegacyCorrections(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := legacyCorrectionFixture(t)
 	history, err := a.Read(ctx, q, true)
@@ -518,6 +526,7 @@ func TestUsageArchiveReplayLegacyCorrections(t *testing.T) {
 }
 
 func TestUsageArchiveReplayAcrossEmptySet(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
 	revisions := [][]ClockProof{samples, nil, samples[:1]}
@@ -548,6 +557,7 @@ func TestUsageArchiveReplayAcrossEmptySet(t *testing.T) {
 }
 
 func TestUsageArchiveRefusesCorrectionGap(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
 	for i, proofs := range [][]ClockProof{samples, samples[:1], samples, samples[:1]} {

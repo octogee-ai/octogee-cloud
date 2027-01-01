@@ -1,10 +1,15 @@
 package openshellservice
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -31,8 +37,34 @@ func (s *Service) mustExec(t testing.TB, ctx context.Context, sql string, args .
 	}
 }
 
-// Claim a fresh schema on a disposable database. Never adopt or drop a
-// pre-existing schema. Core CI uses an unprivileged owner without CREATEDB.
+// A server allows 100 connections by default, and each test uses several.
+func TestMain(m *testing.M) {
+	flag.Parse()
+	parallel := flag.Lookup("test.parallel").Value
+	if n, err := strconv.Atoi(parallel.String()); err == nil && n > 8 {
+		if err := parallel.Set("8"); err != nil {
+			panic(err)
+		}
+	}
+	m.Run()
+}
+
+// Production SQL names the schema openshell_test and takes advisory locks that
+// span the database. fixtureWriter sends both to one test's own schema. Each
+// replacement keeps its length, so protocol messages keep their framing.
+type fixtureWriter struct {
+	io.Writer
+	schema string
+}
+
+func (w fixtureWriter) Write(b []byte) (int, error) {
+	b = bytes.ReplaceAll(b, []byte("openshell_test"), []byte(w.schema))
+	return w.Writer.Write(bytes.ReplaceAll(b, []byte("hashtextextended("), []byte(w.schema+".h(")))
+}
+
+// fixture gives a test its own schema on a disposable database. Core CI uses
+// an unprivileged owner without CREATEDB. Pools made from the service's
+// configuration reach the same schema.
 func fixture(t testing.TB) *Service {
 	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
@@ -40,20 +72,19 @@ func fixture(t testing.TB) *Service {
 		t.Skip("set OCTOGEE_TEST_POSTGRES_DSN to a disposable Postgres database")
 	}
 	ctx := context.Background()
-	db, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	requireOK(t, err)
+	cfg.MaxConns = 4
+	schema := "os_" + strings.ToLower(rand.Text()[:11])
+	cfg.ConnConfig.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
+		return pgproto3.NewFrontend(r, fixtureWriter{w, schema})
+	}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	requireOK(t, err)
 	t.Cleanup(db.Close)
-	// Hold fixture ownership through DROP, outside the four-connection
-	// pool whose capacity is part of the contract under test.
-	setup, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	owner, err := pgx.ConnectConfig(setup, db.Config().ConnConfig.Copy())
-	requireOK(t, err)
-	t.Cleanup(func() { owner.Close(ctx) })
-	if _, err = owner.Exec(setup, "SELECT pg_advisory_lock(1629, 1630)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec(ctx, "CREATE SCHEMA openshell_test"); err != nil {
+	if _, err = db.Exec(ctx, `CREATE SCHEMA openshell_test;
+ CREATE FUNCTION openshell_test.h(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE
+ AS $$ SELECT pg_catalog.hashtextextended ('openshell_test' || $1, $2) & 9223372036854775807 $$`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -87,6 +118,7 @@ func configured(t testing.TB) *Service {
 }
 
 func TestConcurrentReservationAndOfflineWorker(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	winner := make(chan *pool.Placement, 16)
@@ -149,6 +181,7 @@ func BenchmarkReservationReplay(b *testing.B) {
 }
 
 func TestRouteIdentitySurvivesRestart(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://replacement.invalid:17670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err == nil {
@@ -160,6 +193,7 @@ func TestRouteIdentitySurvivesRestart(t *testing.T) {
 }
 
 func TestDrainKeepsQueueAndQuarantinesHistoricalLease(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	s.mustCommand(t, ctx, request(1))
@@ -219,6 +253,7 @@ func awaitDBTime(t *testing.T, ctx context.Context, s *Service, target time.Time
 }
 
 func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
+	t.Parallel()
 	s, proof, e := removedPlacement(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{e}))
@@ -233,6 +268,7 @@ func TestReceiptCannotInvalidateAcceptedHistory(t *testing.T) {
 }
 
 func TestRoutePreservesAbsoluteDNS(t *testing.T) {
+	t.Parallel()
 	s := fixture(t)
 	ctx := t.Context()
 	c := testRoutes()["node"]
@@ -256,6 +292,7 @@ func TestRoutePreservesAbsoluteDNS(t *testing.T) {
 }
 
 func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
+	t.Parallel()
 	s := fixture(t)
 	c := worker.Config{Realm: "realm", Binary: "/bin/false", Gateway: "openshell", Endpoint: "https://WORKER.invalid:017670", ClientTLSDir: "/unused", AdminSubject: "admin", AdminRole: "admin", IdentityProvider: "mtls", SentinelName: "inventory-sentinel", SentinelID: "marker"}
 	if _, err := New(t.Context(), s.db, map[string]worker.Config{"node": c}); err != nil {
@@ -285,8 +322,10 @@ func TestRouteAuthorityUniqueAcrossSpellingsAndRestarts(t *testing.T) {
 }
 
 func TestReceiptCoversBothDisputedStops(t *testing.T) {
+	t.Parallel()
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse-%t", reverse), func(t *testing.T) {
+			t.Parallel()
 			s, proof, late := removedPlacement(t)
 			ctx := t.Context()
 			early := late
@@ -312,6 +351,7 @@ func TestReceiptCoversBothDisputedStops(t *testing.T) {
 }
 
 func TestReceiptCoversSubsequentDisputesAfterRestart(t *testing.T) {
+	t.Parallel()
 	s, proof, stop := removedPlacement(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{stop}))
@@ -398,6 +438,7 @@ func waitingOn(t *testing.T, ctx context.Context, s *Service, pid int) int {
 }
 
 func TestStartupWhileReserving(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -421,8 +462,10 @@ func TestStartupWhileReserving(t *testing.T) {
 }
 
 func TestFenceWaitsForCollector(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"release", "drain", "sweep"} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			s := configured(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -487,6 +530,7 @@ func (p *pauseCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 func (*pauseCommit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestStartupDuringRemoval(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 1, 0)
 	ctx := t.Context()
 	token, _, err := s.guardWrite(ctx, "p0")
@@ -505,6 +549,7 @@ func TestStartupDuringRemoval(t *testing.T) {
 }
 
 func TestRenewalAdmissionReplyLost(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	c := confirmedLease(t, s)
 	lost := errors.New("lost reply")
@@ -538,6 +583,7 @@ func (c cancelIntentDelete) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pg
 }
 
 func TestCanceledBeforeRenewalCommit(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	c := confirmedLease(t, s)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -557,6 +603,7 @@ func TestCanceledBeforeRenewalCommit(t *testing.T) {
 }
 
 func TestGuardInsertCommitReplyLost(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 2)
 	ctx := t.Context()
 	lost := errors.New("lost commit response")
@@ -581,6 +628,7 @@ func TestGuardInsertCommitReplyLost(t *testing.T) {
 }
 
 func TestReservedRealmConflictDoesNotObserveExpiry(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 2)
 	ctx := t.Context()
 	s.routes["node"] = route{"realm", &heldCleanup{}}
@@ -645,6 +693,7 @@ func TestRenewDuringBlockedInitialReleases(t *testing.T) {
 }
 
 func TestSlowReleaseRetryDoesNotBlockUnrelatedCleanup(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 2, 1)
 	ctx := t.Context()
 	// Hold one removal while retrying a creation whose guard takes
@@ -677,6 +726,7 @@ func TestSlowReleaseRetryDoesNotBlockUnrelatedCleanup(t *testing.T) {
 }
 
 func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 2)
 	ctx := t.Context()
 	token, _, err := s.guardWrite(ctx, "p0")
@@ -702,6 +752,7 @@ func TestGuardCleanupRecoveredWithoutReleasingNewOwner(t *testing.T) {
 }
 
 func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	token, _, err := s.guardWrite(ctx, "p0")
@@ -726,6 +777,7 @@ func TestGuardAdmissionWaitsForConfirmation(t *testing.T) {
 }
 
 func TestAmbiguousConfirmationCannotReviveReservation(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	ctx := t.Context()
 	s.mustCommand(t, ctx, request(0))
@@ -750,6 +802,7 @@ func TestAmbiguousConfirmationCannotReviveReservation(t *testing.T) {
 }
 
 func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	ctx := t.Context()
 	c := confirmedLease(t, s)
@@ -778,6 +831,7 @@ func TestAmbiguousRenewalCannotReviveRolledBackLease(t *testing.T) {
 }
 
 func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	// Simulate the server crossing the expiry at commit only.
@@ -794,6 +848,7 @@ func TestClockRollbackAfterDeferredExpiry(t *testing.T) {
 }
 
 func TestServerRejectsConfirmationWhenCommitArrivesAfterExpiry(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	// The transition uses a fixed, valid sample. The trigger uses
@@ -844,6 +899,7 @@ func TestLeaseDeadlineFollowsConfirmationThroughCommit(t *testing.T) {
 }
 
 func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
+	t.Parallel()
 	s, proof, _ := removedPlacement(t)
 	ctx := t.Context()
 	st, err := s.Inspect(ctx, proof.PlacementID)
@@ -874,6 +930,7 @@ func TestRecheckRollbackWithdrawsOldProof(t *testing.T) {
 }
 
 func TestRecheckGenerationExhaustion(t *testing.T) {
+	t.Parallel()
 	s, proof, _ := removedPlacement(t)
 	ctx := t.Context()
 	if _, err := s.db.Exec(ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{removalGeneration}','9223372036854775807') WHERE id=$1`, proof.PlacementID); err != nil {
@@ -889,8 +946,10 @@ func TestRecheckGenerationExhaustion(t *testing.T) {
 }
 
 func TestCommittedStartCannotBeBackdated(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"release", "drain"} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			s := configured(t)
 			ctx := t.Context()
 			r, err := s.Command(ctx, request(1))
@@ -953,8 +1012,10 @@ func TestExpiredObservationBlockedByControlLock(t *testing.T) {
 }
 
 func TestExpiredDuringCheckLosesObservation(t *testing.T) {
+	t.Parallel()
 	for _, timing := range []string{"BEFORE", "DEFERRED"} {
 		t.Run(timing, func(t *testing.T) {
+			t.Parallel()
 			s := processService(t)
 			ctx := t.Context()
 			c := confirmedLease(t, s)
@@ -1047,6 +1108,7 @@ func TestLeaseDeadlineIncludesControlWait(t *testing.T) {
 }
 
 func TestCancellationRollsBackInPlace(t *testing.T) {
+	t.Parallel()
 	s := fixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1055,9 +1117,14 @@ func TestCancellationRollsBackInPlace(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || s.db.Stat().IdleConns() != before || s.db.Ping(t.Context()) != nil {
 		t.Fatal(err, s.db.Stat())
 	}
+	err = s.lifecycleTx(ctx, func(*lifecycleTransaction) error { t.Error("ran after cancellation"); return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("began after cancellation", err)
+	}
 }
 
 func TestCheckWaitsForUncommittedFence(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	c := confirmedLease(t, s)
 	ctx := t.Context()
@@ -1080,6 +1147,7 @@ func TestCheckWaitsForUncommittedFence(t *testing.T) {
 }
 
 func TestRenewalRetriesAfterActiveObservation(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
@@ -1159,6 +1227,7 @@ func TestExpiredObserverReturningAfterClockRollback(t *testing.T) {
 }
 
 func TestObservationAdmittedDuringRenewal(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	original := route{"realm", &heldCleanup{}}
 	s.routes["node"] = original
@@ -1178,6 +1247,7 @@ func TestObservationAdmittedDuringRenewal(t *testing.T) {
 }
 
 func TestCompetingRenewalDoesNotSampleExpiry(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
@@ -1254,6 +1324,7 @@ func (b *unreportedWorkspace) Remove(_ context.Context, target worker.Target) er
 }
 
 func TestUnreportedWorkspacePinnedOnRejectedConfirmation(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	b := &unreportedWorkspace{after: func(ctx context.Context) error {
 		_, err := s.Command(ctx, pool.Command{Op: "release", PlacementID: "p0", WorkerID: "node", Realm: "realm", Epoch: 1})
@@ -1270,6 +1341,7 @@ func TestUnreportedWorkspacePinnedOnRejectedConfirmation(t *testing.T) {
 }
 
 func TestDefiniteCommitRejectionAllowsRetry(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
@@ -1300,6 +1372,7 @@ func TestForegroundAdmissionDuringDrain(t *testing.T) {
 }
 
 func TestRenewalDuringObservationAdmission(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)
@@ -1320,6 +1393,7 @@ func TestRenewalDuringObservationAdmission(t *testing.T) {
 }
 
 func TestLostObservationDoesNotReopenLease(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	s.routes["node"] = route{"realm", &heldCleanup{}}
 	c := confirmedLease(t, s)

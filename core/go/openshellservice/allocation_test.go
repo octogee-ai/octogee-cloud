@@ -12,6 +12,7 @@ import (
 )
 
 func TestControllerAllocationLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	base := configured(t)
 	s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
@@ -104,6 +105,7 @@ func completedAllocations(t *testing.T) (*Service, Status, Status) {
 // Invalid evidence for one placement must not hide unrelated valid usage
 // in the same owner's window.
 func TestInvalidAllocationEvidence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, first, second := completedAllocations(t)
 	p := first.Placement
@@ -144,6 +146,7 @@ func TestInvalidAllocationEvidence(t *testing.T) {
 // A legacy worker shares one sequence across allocation and session facts.
 // Admit legacy evidence for ordering even when the controller owns duration.
 func TestLegacyAllocationSequence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, session := journal(t)
 	start := session[0]
@@ -208,6 +211,7 @@ func TestLegacyAllocationSequence(t *testing.T) {
 // Two successive reservations belong to one Builder. A downlevel collector
 // persisted a second clock for only the first of them.
 func TestAllocationLegacyConflictWindow(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, first, second := completedAllocations(t)
 	p := first.Placement
@@ -237,6 +241,7 @@ func TestAllocationLegacyConflictWindow(t *testing.T) {
 }
 
 func TestAllocationOptInNeverReassignsLegacyPlacement(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	c := request(1)
 	ctx := t.Context()
@@ -260,8 +265,10 @@ func TestAllocationOptInNeverReassignsLegacyPlacement(t *testing.T) {
 // Ambiguous provider retries and implausible removal clocks must not turn
 // later observations of an empty inventory into retained runtime.
 func TestAllocationUncertainRemoval(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"clock", "retry", "retry-clock", "identity", "reservation-after-stop", "reservation-after-confirmation", "reservation-missing"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			base := configured(t)
 			s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
@@ -419,8 +426,10 @@ func TestAllocationSharesReportLimit(t *testing.T) {
 // CLI. A downlevel writer knows nothing about allocations, even when another
 // replica opted in at reservation time.
 func TestAllocationMixedVersion(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"legacy-confirm", "lost-removal", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			base := configured(t)
 			s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
@@ -508,6 +517,7 @@ func TestAllocationMixedVersion(t *testing.T) {
 // the AFTER trigger updates allocations. A restarting replica must let the
 // trigger finish before taking any conflicting lock on allocations.
 func TestStartupDuringAllocationGuard(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	base := configured(t)

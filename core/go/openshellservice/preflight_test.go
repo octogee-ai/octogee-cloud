@@ -11,6 +11,7 @@ import (
 )
 
 func TestWorkloadPreflightChecksExistingGrantWithoutRenewing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := processServiceAt(t, dir)
 	s.meterAllocations = true
@@ -44,6 +45,7 @@ func TestWorkloadPreflightChecksExistingGrantWithoutRenewing(t *testing.T) {
 }
 
 func TestWorkloadPreflightNeverCleansUpDuringFence(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	s.meterAllocations = true
 	c := confirmedLease(t, s)

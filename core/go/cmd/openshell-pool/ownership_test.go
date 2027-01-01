@@ -50,7 +50,7 @@ func ownershipFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 	admin, err := pgx.ConnectConfig(ctx, opts.ConnConfig.Copy())
 	requireOK(t, err)
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	// Match the service package's exclusive disposable schema lease.
+	// The controller's own locks and schema are shared by the whole database.
 	_, err = admin.Exec(ctx, "SELECT pg_advisory_lock(1629,1630)")
 	requireOK(t, err)
 	_, err = admin.Exec(ctx, "CREATE SCHEMA openshell_test")

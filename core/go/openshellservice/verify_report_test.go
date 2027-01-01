@@ -15,6 +15,7 @@ import (
 const auditBoot = "d0a0a1b4-7f51-4d2e-9004-01b178e175ce"
 
 func TestWitnessReport(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	pub, priv, err := ed25519.GenerateKey(nil)

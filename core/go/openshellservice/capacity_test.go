@@ -38,8 +38,10 @@ func TestDatabaseBudgetForRenewal(t *testing.T) {
 }
 
 func TestObservedExpirySurvivesDatabaseRollback(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"renew", "reconcile", "reserve"} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			s := configured(t)
 			s.routes["node"] = route{"realm", &heldCleanup{}}
 			c := confirmedLease(t, s)

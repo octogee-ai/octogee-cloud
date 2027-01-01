@@ -8,6 +8,7 @@ import (
 )
 
 func TestFleetClaimFencesLateReservation(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	c := request(1)
@@ -59,6 +60,7 @@ func TestFleetClaimFencesLateReservation(t *testing.T) {
 }
 
 func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	ctx := t.Context()
 	c := request(2)
@@ -132,6 +134,7 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 }
 
 func TestFleetVacancyOwnership(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	c := request(3)
@@ -151,6 +154,7 @@ func TestFleetVacancyOwnership(t *testing.T) {
 }
 
 func TestFleetIndexUpgrade(t *testing.T) {
+	t.Parallel()
 	s := fixture(t)
 	ctx := t.Context()
 	s.mustExec(t, ctx, `DROP INDEX IF EXISTS openshell_test.os_leased_with_holds;
