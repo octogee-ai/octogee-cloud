@@ -59,7 +59,7 @@ func TestGateRefusesEveryStepThatIsNotAllowed(t *testing.T) {
 			normalHeld: {normalHeld, normalHeld}, normalRunning: {normalRunning, normalRunning}, released: {released, released}, targetHeld: {heldReleased, ""},
 		}},
 		"resume source": {migration((*Gate).ResumeSource), map[string][2]string{
-			sourceHeld: {"source/permitted/starting", "-"}, sourceRunning: {sourceRunning, "-"},
+			sourceHeld: {"source/permitted/starting", ""}, sourceRunning: {sourceRunning, ""},
 		}},
 		"hold normal": {own((*Gate).HoldNormal), map[string][2]string{
 			normalHeld: {normalHeld, normalHeld}, normalRunning: {"normal/held/stopping", "normal/held/stopping"}, released: {"normal/held/stopping released", "normal/held/stopping released"},
@@ -88,7 +88,7 @@ func TestGateRefusesEveryStepThatIsNotAllowed(t *testing.T) {
 				other := MigrationRequest{MigrationID: "mig-2", Slug: "bob", TargetPodUID: "pod-a"}
 				for i, by := range []MigrationRequest{owner, other} {
 					want := tc.allowed[from][i]
-					if want == "-" || name == "hydrate" && from == sourceHeld && i == 0 {
+					if name == "hydrate" && from == sourceHeld && i == 0 {
 						continue
 					}
 					phase, isReleased := strings.CutSuffix(from, " released")

@@ -104,7 +104,7 @@ func TestRsyncSupervisorTransition(t *testing.T) {
 		}
 		path := "/" + op + "-surge-openclaw/gw"
 		req := httptest.NewRequest("POST", path, strings.NewReader(string(raw)))
-		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(priv, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID("mig-test", "gw"), RawBody: string(raw)}, time.Now().UnixMilli()))
+		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(priv, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(b["migrationId"].(string), "gw"), RawBody: string(raw)}, time.Now().UnixMilli()))
 		rec := httptest.NewRecorder()
 		m.HandleSurgeProcessControl(op, rec, req, "gw")
 		if rec.Code != code || alive.Load() != running {
@@ -117,6 +117,9 @@ func TestRsyncSupervisorTransition(t *testing.T) {
 	call("hold", "pod", map[string]any{"inspectTarget": true, "reserveTarget": true}, 400, true)
 	call("hold", "other", nil, 200, false)
 	call("hold", "other", nil, 200, false)
+	// Only the migration that stopped the source may start it again.
+	call("resume", "other", map[string]any{"migrationId": "mig-later"}, 409, false)
+	call("resume", "third", nil, 409, false)
 	call("resume", "other", nil, 200, true)
 	call("hold", "pod", nil, 200, false)
 	call("hold", "pod", map[string]any{"inspectTarget": true}, 200, false)
