@@ -38,7 +38,8 @@ websockify and the Omarchy release under the Builder VM image.
 - Allow **seven full days** for image tools, build scripts, CI actions and
   server migrations. Check digests and publish dates manually where a mutable
   tag has no release timestamp. Routine workspace patches and minors use
-  72 hours. Review exact install-script approvals before merging bot updates.
+  72 hours for manual review. Cloud Dependabot waits seven days to propose
+  version updates. Review exact install-script approvals before merging bot updates.
   For an urgent verified fix, scope `--cooldown-days=0` with `--only` to the
   affected pin and record the exception.
 - Review major updates explicitly. Check the Bun Linux archive revision,
