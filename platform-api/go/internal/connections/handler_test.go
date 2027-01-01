@@ -19,15 +19,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
-func TestReturnURL(t *testing.T) {
-	d := Deps{Getenv: func(string) string { return "https://app.example.org" }}
-	for _, raw := range []string{"//other.example", "/\\other.example", "https://app.example.org@other.example", "javascript:bad", "/%2Fother.example", "https://app.example.org:81"} {
-		if dest := d.returnURL(raw).String(); dest != "https://app.example.org/dashboard" {
-			t.Fatalf("unexpected return destination %s", dest)
-		}
-	}
-}
-
 func TestPostgresConnections(t *testing.T) {
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")

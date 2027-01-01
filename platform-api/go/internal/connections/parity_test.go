@@ -103,7 +103,7 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 	}
 }
 
-func TestReturnURLParity(t *testing.T) {
+func TestReturnURL(t *testing.T) {
 	d := Deps{Getenv: func(string) string { return "https://app.example.com" }}
 	cases := []struct {
 		raw  string
@@ -118,7 +118,11 @@ func TestReturnURLParity(t *testing.T) {
 		{"/\\evil.com", "https://app.example.com/dashboard"},
 		{"/\\\\evil.com", "https://app.example.com/dashboard"},
 		{"https://evil.com/phish", "https://app.example.com/dashboard"},
-		{"http://app.example.com/dashboard", "https://app.example.com/dashboard"},
+		{"http://app.example.com/settings", "https://app.example.com/dashboard"},
+		{"https://app.example.com@evil.com", "https://app.example.com/dashboard"},
+		{"javascript:bad", "https://app.example.com/dashboard"},
+		{"/%2Fevil.com", "https://app.example.com/dashboard"},
+		{"https://app.example.com:81/settings", "https://app.example.com/dashboard"},
 	}
 	for _, tc := range cases {
 		if got := d.returnURL(tc.raw).String(); got != tc.want {
