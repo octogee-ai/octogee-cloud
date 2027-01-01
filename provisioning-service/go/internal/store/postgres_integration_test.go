@@ -174,6 +174,9 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 	if pruned, err := provStore.PruneChangeLog(ctx); err != nil || pruned == 0 {
 		t.Fatalf("PruneChangeLog failed: pruned=%d err=%v", pruned, err)
 	}
+	if pruned, err := provStore.PruneChangeLog(ctx); err != nil || pruned != 0 {
+		t.Fatalf("PruneChangeLog with nothing to prune: pruned=%d err=%v", pruned, err)
+	}
 	for _, staleRev := range []int64{6, 7} {
 		_, _, err := provStore.Put(ctx, "u-erased", erasedSpec, staleRev, nil)
 		var apiErr *apierr.APIError
