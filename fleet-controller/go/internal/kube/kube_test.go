@@ -107,11 +107,9 @@ func TestParseRenderedManifests(t *testing.T) {
 }
 
 func TestClientServerSideApply(t *testing.T) {
-	var seenPaths []string
-	var seenMethods []string
+	var requests []string
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		seenMethods = append(seenMethods, req.Method)
-		seenPaths = append(seenPaths, req.URL.Path+"?"+req.URL.RawQuery)
+		requests = append(requests, req.Method+" "+req.URL.Path+"?"+req.URL.RawQuery)
 		if req.Header.Get("Authorization") != "Bearer test-token" {
 			return makeJSONResponse(401, map[string]string{"reason": "Unauthorized"}), nil
 		}
@@ -140,8 +138,8 @@ func TestClientServerSideApply(t *testing.T) {
 	if err := client.ServerSideApply(context.Background(), path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
 		t.Fatalf("ServerSideApply failed: %v", err)
 	}
-	if len(seenMethods) != 1 || seenMethods[0] != http.MethodPatch {
-		t.Fatalf("unexpected methods: %v paths=%v", seenMethods, seenPaths)
+	if want := []string{"PATCH /apis/apps/v1/namespaces/octogee/deployments/octogee-gateway-gw-1?fieldManager=" + DefaultHelmFieldManager + "&force=true"}; !slices.Equal(requests, want) {
+		t.Fatalf("requests = %v, want %v", requests, want)
 	}
 }
 

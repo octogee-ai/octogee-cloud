@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -418,11 +419,13 @@ func TestOpenShellPurgeRequiresPostconditions(t *testing.T) {
 				}
 				return nil
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			if err := f.cleaner(t).PurgeWorkspace(ctx, fixtureWorkspace); err == nil || len(f.mutations) != 1 {
-				t.Fatalf("unexpected purge result %v, %v", err, f.mutations)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				if err := f.cleaner(t).PurgeWorkspace(ctx, fixtureWorkspace); err == nil || len(f.mutations) != 1 {
+					t.Fatalf("unexpected purge result %v, %v", err, f.mutations)
+				}
+			})
 		})
 	}
 }
