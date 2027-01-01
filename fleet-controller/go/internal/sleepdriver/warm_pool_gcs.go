@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1039,7 +1040,7 @@ func extractTurnCapPublicKey(data, anns map[string]string) (pubPEM, kid string, 
 	return pubPEM, kid, nil
 }
 
-func (d *WarmPoolGCSDriver) waitForHealth(ctx context.Context, healthURL, want string) error {
+func (d *WarmPoolGCSDriver) waitForHealth(ctx context.Context, healthURL string, want ...string) error {
 	var lastErr error
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
@@ -1054,7 +1055,7 @@ func (d *WarmPoolGCSDriver) waitForHealth(ctx context.Context, healthURL, want s
 				var parsed struct {
 					Status string `json:"status"`
 				}
-				if json.Unmarshal(body, &parsed) == nil && parsed.Status == want {
+				if json.Unmarshal(body, &parsed) == nil && slices.Contains(want, parsed.Status) {
 					return nil
 				}
 				lastErr = fmt.Errorf("status=%q from %s", parsed.Status, healthURL)
@@ -1101,6 +1102,11 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		revisionID = target.GatewayID
 	}
 
+	supWant := []string{"ready"}
+	if target.SleepEpoch == 0 && strings.TrimSpace(ref.ID) == "" {
+		supWant = []string{"ready", "booting"}
+	}
+
 	var claimedPod *kube.K8sObject
 	var claimedInfo GatewayPodInfo
 	alreadyPromoted := false
@@ -1145,7 +1151,7 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		supOrigin := "http://" + net.JoinHostPort(claimedInfo.PodIP, strconv.Itoa(d.supervisorPort))
 		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
 		edgeErr := d.waitForHealth(probeCtx, edgeOrigin+DefaultEdgeHealthPath, "ok")
-		supErr := d.waitForHealth(probeCtx, supOrigin+defaultSupervisorHealthURL, "ready")
+		supErr := d.waitForHealth(probeCtx, supOrigin+defaultSupervisorHealthURL, supWant...)
 		probeCancel()
 		if edgeErr == nil && supErr == nil {
 			return WakeResult{
@@ -1410,7 +1416,7 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	}()
 	go func() {
 		defer wg.Done()
-		supHealthErr = d.waitForHealth(ctx, supOrigin+defaultSupervisorHealthURL, "ready")
+		supHealthErr = d.waitForHealth(ctx, supOrigin+defaultSupervisorHealthURL, supWant...)
 	}()
 	wg.Wait()
 	if err := errors.Join(edgeHealthErr, supHealthErr); err != nil {

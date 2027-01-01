@@ -1095,3 +1095,93 @@ func TestWarmPoolGCSDriverHasWarmHome(t *testing.T) {
 		t.Fatal("ignored transient HEAD failure")
 	}
 }
+
+func TestWarmPoolGCSDriverDirectClaimAcceptsBooting(t *testing.T) {
+	_, fleetPriv, _ := generateTestEd25519KeypairPEM(t)
+	turnPub, turnPriv, turnKID := generateTestEd25519KeypairPEM(t)
+	k8s := newFakeWarmKubeClient()
+	const podIP = "10.42.0.99"
+	k8s.pods["octogee-warm-slot09"] = makeWarmPod("octogee-warm-slot09", "uid-9", "19", podIP, "slot09", "standby", "repo/gw:v2", "repo/edge:v2")
+	k8s.serviceAccts["octogee-slot-slot09"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot09", "uid": "sa-slot9"}}
+	k8s.secrets["gateway-turn-capability-slot-slot09"] = map[string]any{
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot09", "uid": "secret-slot9"},
+		"data": map[string]any{
+			"private-key": base64.StdEncoding.EncodeToString([]byte(turnPriv)),
+			"public-key":  base64.StdEncoding.EncodeToString([]byte(turnPub)),
+			"kid":         base64.StdEncoding.EncodeToString([]byte(turnKID)),
+		},
+	}
+	k8s.secrets[kube.DefaultGatewayAuthSecretName("gw-direct")] = map[string]any{
+		"metadata": map[string]any{"name": kube.DefaultGatewayAuthSecretName("gw-direct")},
+		"data": map[string]any{
+			"token":           base64.StdEncoding.EncodeToString([]byte("tok-direct")),
+			"agent-store-dsn": base64.StdEncoding.EncodeToString([]byte("postgres://agent/direct")),
+		},
+	}
+
+	var supClaimed atomic.Bool
+	httpClient := &http.Client{
+		Transport: warmRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch req.URL.Host + req.URL.Path {
+			case podIP + ":3001/internal/lifecycle/claim-edge":
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write([]byte(`{"ok":true}`))
+			case podIP + ":3001/health":
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write([]byte(`{"status":"ok"}`))
+			case podIP + ":3003/internal/lifecycle/claim":
+				supClaimed.Store(true)
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write([]byte(`{"ok":true}`))
+			case podIP + ":3003/health":
+				rec.WriteHeader(http.StatusOK)
+				if !supClaimed.Load() {
+					_, _ = rec.Write([]byte(`{"status":"standby","warmStandby":true}`))
+				} else {
+					_, _ = rec.Write([]byte(`{"status":"booting"}`))
+				}
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		}),
+	}
+
+	drv, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{
+		Client:                    k8s,
+		Bucket:                    "octogee-warm-homes",
+		FleetControllerPrivateKey: fleetPriv,
+		URLMinter:                 &stubSignedURLMinter{},
+		HTTPClient:                httpClient,
+		PollInterval:              time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWarmPoolGCSDriver: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	res, err := drv.Restore(ctx, GatewaySleepTarget{
+		GatewayID:    "gw-direct",
+		RevisionID:   "gw-direct",
+		OwnerUID:     "uid-direct",
+		BuilderSlug:  "direct",
+		Namespace:    "gw-ns",
+		Release:      1,
+		SleepEpoch:   0,
+		WakeMode:     "cold_boot",
+		GatewayImage: "repo/gw:v2",
+		EdgeImage:    "repo/edge:v2",
+	}, SnapshotRef{Driver: WarmPoolGCSDriverName})
+	if err != nil {
+		t.Fatalf("direct claim Restore failed while supervisor was booting: %v", err)
+	}
+	if res.PodName != "octogee-warm-slot09" || res.PodUID != "uid-9" {
+		t.Fatalf("unexpected WakeResult: %+v", res)
+	}
+	if got := k8s.patchedLabels["octogee-warm-slot09"][WarmPoolStateLabelKey]; got != "claimed" {
+		t.Fatalf("expected pod promoted to claimed, got %q", got)
+	}
+}
