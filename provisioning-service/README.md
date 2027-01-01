@@ -340,7 +340,7 @@ go test -race -timeout 120s ./...
 CGO_ENABLED=0 go build -trimpath -o ../dist/provisioning-service .
 ```
 
-From the repository root (`pnpm@12.23.0` workspace), the package scripts run
+From the repository root (`pnpm@12.31.0` workspace), the package scripts run
 `gofmt`, `go vet`, `go test -race`, and the Go conformance suite with a configured PostgreSQL database:
 
 ```bash

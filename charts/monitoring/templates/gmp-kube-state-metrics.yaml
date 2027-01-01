@@ -77,7 +77,7 @@ spec:
         cloud.google.com/private-node: "true"
       containers:
         - name: kube-state-metrics
-          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0@sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47
           args:
             - --resources=cronjobs,daemonsets,deployments,namespaces,nodes,persistentvolumeclaims,pods,statefulsets
             - --port=8080

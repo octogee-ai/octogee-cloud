@@ -69,7 +69,7 @@ jobs:
         env:
           PLUGIN: ${{ steps.release.outputs.plugin }}
         run: |
-          npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+          npm install --global pnpm@12.31.0 --ignore-scripts --no-audit --no-fund
           node "$(npm root -g)/pnpm/install.js"
           pnpm install --frozen-lockfile --filter @octogee/scripts... --filter "./gateway/extensions/platform/$PLUGIN..."
           pnpm --filter @octogee/shared build

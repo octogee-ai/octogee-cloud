@@ -55,8 +55,8 @@ global:
   migrationRsyncPort: "30873"
   utilityImage:
     repository: curlimages/curl
-    tag: "8.23.0"
-    digest: "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"
+    tag: "8.24.0"
+    digest: "sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c"
 
 # Single shared GKE Ingress for the public app hosts. When disabled, the
 # legacy per-host Ingresses render exactly as before. When enabled, this
@@ -96,8 +96,8 @@ cloud-sql-proxy:
   minAvailable: 1
   image:
     repository: gcr.io/cloud-sql-connectors/cloud-sql-proxy
-    tag: "2.27.0"
-    digest: "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c"
+    tag: "2.28.4"
+    digest: "sha256:701a325469008ded1e24d4bc725176334611ca241e338bd2634d25e89c4488bc"
   connectionName: ""
   usePrivateIp: true
   autoIamAuthn: false
@@ -121,8 +121,8 @@ pgbouncer:
   serviceAccountName: pgbouncer
   image:
     repository: edoburu/pgbouncer
-    tag: "v1.24.1-p0"
-    digest: "sha256:53d98b3174b0842c475b9842fb0a733b2d9f7ec9da834ec42252aa553f48c628"
+    tag: "v1.26.2-p0"
+    digest: "sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c"
   poolMode: transaction
   maxClientConn: 600
   defaultPoolSize: 25

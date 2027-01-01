@@ -66,7 +66,7 @@ func fixtureNPMPackages() map[string]string {
 		"@sparticuz/chromium":       "149.0.0",
 		"firebase-tools":            "15.28.2",
 		"npm-check-updates":         "23.1.0",
-		"pnpm":                      "12.30.1",
+		"pnpm":                      "12.31.0",
 		"tsx":                       "4.23.15",
 		"typescript":                "5.9.3",
 	}
@@ -101,7 +101,7 @@ func fixtureGroupsBytes(t *testing.T) []byte {
 				"npmPackages": map[string]any{
 					"firebase-tools":    "15.28.2",
 					"npm-check-updates": "23.1.0",
-					"pnpm":              "12.30.1",
+					"pnpm":              "12.31.0",
 					"tsx":               "4.23.15",
 					"typescript":        "5.9.3",
 				},
@@ -203,7 +203,7 @@ func writePinnedInputs(t *testing.T, dir string) (pkgPath, lockPath, lockSha, gr
 		"allowScripts": map[string]bool{
 			"@anthropic-ai/claude-code@2.1.358": true,
 			"esbuild@0.28.2":                    true,
-			"pnpm@12.30.1":                      true,
+			"pnpm@12.31.0":                      true,
 			"protobufjs@7.6.6":                  true,
 			"re2@1.27.0":                        true,
 		},

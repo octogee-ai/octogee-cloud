@@ -610,6 +610,8 @@ func PrepareFreshIsolatedPostgresState(
 	if err != nil {
 		return false, err
 	}
+	// A retry may already have local state. Let the ordinary upgrade inspect it.
+	markConverged = markConverged && anchor == nil
 	if anchor == nil {
 		fresh, fErr := isFreshNativeLayout(stateDir)
 		if fErr != nil || !noRecordedHostAnchors || !fresh {

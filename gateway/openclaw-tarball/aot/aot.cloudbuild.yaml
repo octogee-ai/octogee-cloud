@@ -4,7 +4,7 @@ options:
   diskSizeGb: 160
   logging: CLOUD_LOGGING_ONLY
   machineType: E2_HIGHCPU_32
-timeout: 3600s
+timeout: 7200s
 substitutions:
   _OPENCLAW_REPO: 'ceckert/openclaw'
   _SOURCE_SHA: ''
