@@ -150,21 +150,54 @@ func TestConnectorTokenAADBindingAndLegacyV1Fallback(t *testing.T) {
 		t.Fatalf("legacy v1 fresh read failed: val=%q reason=%q err=%v", val, reason, err)
 	}
 
-	// 2. By default (OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE unset), refreshed tokens stay v1 so older pods during a rolling deploy
-	//    or rollback can still decrypt them with empty context!
+	// 2. By default (OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE unset), refreshed tokens write aes256gcm:v2: per-user/connector/column AAD.
+	rDefault := Reader{
+		Store:     s,
+		Encryptor: enc,
+		Now:       r.Now,
+		Client:    r.Client,
+		Getenv: func(k string) string {
+			if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
+				return ""
+			}
+			return "fixture"
+		},
+	}
 	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(1000)}
-	val, reason, err = r.ReadFreshToken(t.Context(), "u1", "github")
+	val, reason, err = rDefault.ReadFreshToken(t.Context(), "u1", "github")
 	if err != nil || reason != "" || val != "v2-access" {
-		t.Fatalf("default rollback-safe refresh failed: val=%q reason=%q err=%v", val, reason, err)
+		t.Fatalf("default AAD-enabled refresh failed: val=%q reason=%q err=%v", val, reason, err)
 	}
-	if !strings.HasPrefix(*s.current.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*s.current.EncryptedRefreshToken, "aes256gcm:v1:") {
-		t.Fatalf("expected default writes to stay aes256gcm:v1: until OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE is enabled, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
-	}
-	if oldPodPlain, err := enc.Decrypt(t.Context(), *s.current.EncryptedAccessToken, ""); err != nil || oldPodPlain != "v2-access" {
-		t.Fatalf("expected previous-release pod (empty context) to decrypt default v1 write: %q %v", oldPodPlain, err)
+	if !strings.HasPrefix(*s.current.EncryptedAccessToken, "aes256gcm:v2:") || !strings.HasPrefix(*s.current.EncryptedRefreshToken, "aes256gcm:v2:") {
+		t.Fatalf("expected default writes (unset env) to write aes256gcm:v2:, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
 	}
 
-	// 3. Once OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true is enabled, refreshed tokens upgrade to aes256gcm:v2: per-user/connector/column AAD.
+	// 3. Explicit OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false keeps refreshed tokens at aes256gcm:v1: for rollback compatibility.
+	rV1 := Reader{
+		Store:     s,
+		Encryptor: enc,
+		Now:       r.Now,
+		Client:    r.Client,
+		Getenv: func(k string) string {
+			if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
+				return "false"
+			}
+			return "fixture"
+		},
+	}
+	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(1000)}
+	val, reason, err = rV1.ReadFreshToken(t.Context(), "u1", "github")
+	if err != nil || reason != "" || val != "v2-access" {
+		t.Fatalf("explicit rollback-safe refresh failed: val=%q reason=%q err=%v", val, reason, err)
+	}
+	if !strings.HasPrefix(*s.current.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*s.current.EncryptedRefreshToken, "aes256gcm:v1:") {
+		t.Fatalf("expected OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false to write aes256gcm:v1:, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
+	}
+	if oldPodPlain, err := enc.Decrypt(t.Context(), *s.current.EncryptedAccessToken, ""); err != nil || oldPodPlain != "v2-access" {
+		t.Fatalf("expected previous-release pod (empty context) to decrypt explicit v1 write: %q %v", oldPodPlain, err)
+	}
+
+	// 4. Explicit OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true writes aes256gcm:v2: per-user/connector/column AAD.
 	rAAD := Reader{
 		Store:     s,
 		Encryptor: enc,
@@ -186,17 +219,35 @@ func TestConnectorTokenAADBindingAndLegacyV1Fallback(t *testing.T) {
 		t.Fatalf("expected OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true to write aes256gcm:v2:, got access=%q refresh=%q", *s.current.EncryptedAccessToken, *s.current.EncryptedRefreshToken)
 	}
 
-	// 4. Context-aware reader (even with write flag off!) reads v2 tokens for the right user/column and rejects swaps!
+	// 5. Context-aware reader (even with write flag off!) reads v2 tokens for the right user/column and rejects swaps!
 	s.current.Detail["tokens"] = map[string]any{"expiresAt": int64(200000)}
-	if got, reason, err := r.ReadFreshToken(t.Context(), "u1", "github"); err != nil || reason != "" || got != "v2-access" {
+	if got, reason, err := rV1.ReadFreshToken(t.Context(), "u1", "github"); err != nil || reason != "" || got != "v2-access" {
 		t.Fatalf("expected v2 reader (with write flag off) to decrypt valid v2 ciphertext: got=%q reason=%q err=%v", got, reason, err)
 	}
-	if _, _, err := r.ReadFreshToken(t.Context(), "u2", "github"); err == nil {
+	if _, _, err := rV1.ReadFreshToken(t.Context(), "u2", "github"); err == nil {
 		t.Fatal("expected cross-user AAD mismatch error when reading u1's connector token as u2")
 	}
 	swapped := *s.current.EncryptedRefreshToken
 	s.current.EncryptedAccessToken = &swapped
-	if _, _, err := r.ReadFreshToken(t.Context(), "u1", "github"); err == nil {
+	if _, _, err := rV1.ReadFreshToken(t.Context(), "u1", "github"); err == nil {
 		t.Fatal("expected cross-column AAD mismatch error when refresh_token ciphertext is swapped into access_token")
+	}
+
+	// 6. Verify explicit false (case-insensitive with whitespace) disables AAD write while unset/empty enables it.
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"   ", true},
+		{"true", true},
+		{"TRUE", true},
+		{"false", false},
+		{" FALSE ", false},
+	} {
+		got := ConnectorTokenAADWriteEnabled(func(string) string { return tc.raw })
+		if got != tc.want {
+			t.Errorf("ConnectorTokenAADWriteEnabled(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }

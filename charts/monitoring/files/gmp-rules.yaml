@@ -25,13 +25,13 @@ spec:
             summary: "Octogee gateway is unreachable"
             description: "No gateway metrics for 2m. Pod may be crashlooping or stuck."
         - alert: GatewayHighRestarts
-          expr: kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",container="gateway"} > 3
+          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",container="gateway"}[1h]) > 3
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "Gateway pod has restarted {{ $value }} times"
-            description: "Container {{ $labels.container }} in {{ $labels.namespace }} has restarted {{ $value }} times."
+            summary: "Gateway pod has restarted {{ $value }} times in 1h"
+            description: "Container {{ $labels.container }} in {{ $labels.namespace }} has restarted {{ $value }} times in the last hour."
         - alert: GatewayPodNotReady
           expr: kube_pod_status_ready{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*", condition="true"} == 0
           for: 3m
@@ -147,16 +147,16 @@ spec:
         - alert: GlmControllerDown
           expr: |
             (
-              sum by (namespace) (kube_deployment_status_replicas_available{job="gmp-kube-state-metrics",namespace="octogee",deployment="glm-controller"})
+              sum by (namespace) (kube_deployment_status_replicas_available{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",deployment="glm-controller"})
               or on(namespace)
-              (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace="octogee"})
+              (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"})
             ) < 1
           for: 1m
           labels:
             severity: critical
           annotations:
-            summary: "PROD fleet controller has no available backend pods"
-            description: "The fleet controller has had no available backend pods in PROD for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
+            summary: "Fleet controller has no available backend pods in {{ $labels.namespace }}"
+            description: "The fleet controller has had no available backend pods in {{ $labels.namespace }} for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
         - alert: FleetOperationStalled
           expr: max by (namespace, operation_id, kind) (glm_operation_stalled{namespace=~"__ENVIRONMENT_NAMESPACES__",state="parked"}) > 0
           for: 5m
@@ -287,7 +287,7 @@ spec:
             severity: critical
           annotations:
             summary: "Mattermost is unreachable"
-            description: "No Mattermost metrics for 2m. Chat is broken for all users."
+            description: "Mattermost has had no available replicas in {{ $labels.namespace }} for 2m. Chat is broken for all users."
         - alert: MattermostPodNotReady
           expr: kube_pod_status_ready{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"mattermost-.*", condition="true"} == 0
           for: 3m
@@ -309,13 +309,13 @@ spec:
     - name: octogee.pods
       rules:
         - alert: PodCrashLooping
-          expr: rate(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"}[5m]) > 0
+          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"}[15m]) > 2
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: "Pod {{ $labels.pod }} is crash-looping"
-            description: "Container {{ $labels.container }} in {{ $labels.namespace }} is restarting frequently."
+            description: "Container {{ $labels.container }} in {{ $labels.namespace }} restarted {{ $value }} times in 15m."
         - alert: PodOOMKilled
           expr: kube_pod_container_status_last_terminated_reason{job="gmp-kube-state-metrics",reason="OOMKilled", namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1
           for: 0m

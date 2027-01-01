@@ -92,7 +92,11 @@ func ConnectorTokenAADWriteEnabled(getenv func(string) string) bool {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return strings.EqualFold(strings.TrimSpace(getenv(ConnectorTokenAADWriteEnv)), "true")
+	raw := strings.TrimSpace(getenv(ConnectorTokenAADWriteEnv))
+	if raw == "" {
+		return true
+	}
+	return !strings.EqualFold(raw, "false")
 }
 
 func ConnectorAccessTokenAAD(uid, connectorID string) (string, error) {

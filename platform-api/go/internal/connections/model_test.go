@@ -143,14 +143,29 @@ func TestModelKeyBaseURLDialAndShortFingerprintHardening(t *testing.T) {
 		}
 	}
 
-	// Verify default encodeGrant stays rollback-safe v1 until OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true is enabled.
+	// Verify default encodeGrant writes AAD-bound v2 unless OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false.
 	deps.Getenv = func(string) string { return "" }
 	defaultSec, err := deps.encodeGrant(t.Context(), "u1", "github", grant{Access: "gh-acc", Refresh: "gh-ref"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(*defaultSec.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*defaultSec.EncryptedRefreshToken, "aes256gcm:v1:") {
-		t.Fatalf("expected default encodeGrant writes to stay aes256gcm:v1:, got access=%q refresh=%q", *defaultSec.EncryptedAccessToken, *defaultSec.EncryptedRefreshToken)
+	if !strings.HasPrefix(*defaultSec.EncryptedAccessToken, "aes256gcm:v2:") || !strings.HasPrefix(*defaultSec.EncryptedRefreshToken, "aes256gcm:v2:") {
+		t.Fatalf("expected default encodeGrant writes to use aes256gcm:v2:, got access=%q refresh=%q", *defaultSec.EncryptedAccessToken, *defaultSec.EncryptedRefreshToken)
+	}
+
+	// Verify explicit OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false stays rollback-safe v1.
+	deps.Getenv = func(k string) string {
+		if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
+			return "false"
+		}
+		return ""
+	}
+	legacySec, err := deps.encodeGrant(t.Context(), "u1", "github", grant{Access: "gh-acc", Refresh: "gh-ref"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(*legacySec.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*legacySec.EncryptedRefreshToken, "aes256gcm:v1:") {
+		t.Fatalf("expected explicit false encodeGrant writes to stay aes256gcm:v1:, got access=%q refresh=%q", *legacySec.EncryptedAccessToken, *legacySec.EncryptedRefreshToken)
 	}
 
 	// Verify OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true binds per-user/connector/column AAD on OAuth tokens and field secrets.
