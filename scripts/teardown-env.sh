@@ -443,7 +443,7 @@ spec:
           emptyDir: {}
       initContainers:
         - name: cloud-sql-proxy
-          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.27.0@sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.4@sha256:701a325469008ded1e24d4bc725176334611ca241e338bd2634d25e89c4488bc
           restartPolicy: Always
           args:
             - --private-ip
@@ -715,7 +715,7 @@ spec:
             name: ${name}
       initContainers:
         - name: cloud-sql-proxy
-          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.27.0@sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.4@sha256:701a325469008ded1e24d4bc725176334611ca241e338bd2634d25e89c4488bc
           restartPolicy: Always
           args:${proxy_route}
             - --address=127.0.0.1

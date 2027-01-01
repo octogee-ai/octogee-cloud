@@ -82,7 +82,7 @@ func TestPgBouncerHARenderingSecurityAndDisruptionBudget(t *testing.T) {
 		"[{name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}]")
 
 	container := mainContainer(t, dep)
-	if image := charttest.Text(container, "image"); !strings.Contains(image, "edoburu/pgbouncer:v1.24.1-p0@sha256:") {
+	if image := charttest.Text(container, "image"); !strings.Contains(image, "edoburu/pgbouncer:v1.26.2-p0@sha256:") {
 		t.Errorf("unexpected pgbouncer image %q", image)
 	}
 	charttest.Equal(t, "container securityContext", charttest.At(container, "securityContext"),

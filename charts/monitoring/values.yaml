@@ -4,7 +4,7 @@ gmp:
   kubeStateMetrics:
     enabled: true
   frontend:
-    image: gke.gcr.io/prometheus-engine/frontend:v0.18.0-gke.2
+    image: gke.gcr.io/prometheus-engine/frontend:v0.20.1-gke.1@sha256:0960d31c167dc7e1890661359a0d768c3f6f9d266d573e40733dff0b6b3bccaf
     replicas: 2
 
 monitoredNamespaces:
@@ -25,7 +25,7 @@ iap:
 grafana:
   image:
     repository: grafana/grafana
-    tag: "13.2.1-distroless@sha256:3600073f45a9895d2e2c4042da0e745819f5b78bf781266952a400c40dcd8d69"
+    tag: "13.4.1-distroless@sha256:f7c88e29d25c4fa73c4fdce494830fa7141a7ade75d1afcb03df277590eddf4c"
   grafana.ini:
     dashboards:
       default_home_dashboard_path: /etc/grafana/home-dashboard.json
@@ -84,6 +84,9 @@ grafana:
             authenticationType: gce
             defaultProject: octogee
   sidecar:
+    image:
+      tag: "2.19.0"
+      sha: "5d45a588f541d2bd6c1009c790f3e8c26d50c50a97c34ac4aac22cb66cce8d73"
     logLevel: WARN
     resources:
       requests:

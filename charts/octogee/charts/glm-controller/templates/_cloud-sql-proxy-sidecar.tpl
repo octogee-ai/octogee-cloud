@@ -3,8 +3,8 @@
 {{- $cfg := . -}}
 {{- $image := $cfg.image | default dict -}}
 {{- $repo := $image.repository | default "gcr.io/cloud-sql-connectors/cloud-sql-proxy" -}}
-{{- $tag := $image.tag | default "2.27.0" -}}
-{{- $digest := $image.digest | default "sha256:7d156a5c466e31596afd6c8ed134f19c207a297418392fdad2686524ca4e7a3c" -}}
+{{- $tag := $image.tag | default "2.28.4" -}}
+{{- $digest := $image.digest | default "sha256:701a325469008ded1e24d4bc725176334611ca241e338bd2634d25e89c4488bc" -}}
 {{- $port := $cfg.port | default 5432 -}}
 {{- $healthPort := $cfg.healthPort | default 9090 -}}
 {{- $usePrivateIp := true -}}

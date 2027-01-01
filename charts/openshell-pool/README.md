@@ -2,7 +2,7 @@
 
 This standalone chart is off by default. It runs one controller for empty workspaces and usage observations. Shared exec and process stay disabled. The private VM realms remain external. A separately enabled [trusted placement audit](#trusted-placement-audit) runs only inside the controller.
 
-Use the dedicated `octogee-openshell-test` namespace in the selected TEST Autopilot cluster. Verify the cluster identity independently. Helm checks supplied values and namespace only. Use GKE Dataplane V2 with Kubernetes 1.33 or newer and no service mesh injection. The native [Cloud SQL Auth Proxy sidecar](https://docs.cloud.google.com/sql/docs/postgres/connect-kubernetes-engine) uses a local Unix socket and a [loopback startup check](https://github.com/GoogleCloudPlatform/cloud-sql-proxy/blob/v2.27.0/cmd/root.go). The controller runs its own readiness check after initialization.
+Use the dedicated `octogee-openshell-test` namespace in the selected TEST Autopilot cluster. Verify the cluster identity independently. Helm checks supplied values and namespace only. Use GKE Dataplane V2 with Kubernetes 1.33 or newer and no service mesh injection. The native [Cloud SQL Auth Proxy sidecar](https://docs.cloud.google.com/sql/docs/postgres/connect-kubernetes-engine) uses a local Unix socket and a [loopback startup check](https://github.com/GoogleCloudPlatform/cloud-sql-proxy/blob/v2.28.4/cmd/root.go). The controller runs its own readiness check after initialization.
 
 ## Inputs
 
