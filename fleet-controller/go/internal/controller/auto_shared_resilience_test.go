@@ -2,14 +2,12 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -96,10 +94,6 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 
 func newAutoSharedPlacement(t *testing.T, phase, slug, from string, epoch int) *autoSharedFixture {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -107,18 +101,7 @@ func newAutoSharedPlacement(t *testing.T, phase, slug, from string, epoch int) *
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-resilience-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := "go_auto_resilience_" + strings.ToLower(rand.Text())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-	})
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	f := &autoSharedFixture{
 		db:        db,

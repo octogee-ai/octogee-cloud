@@ -170,8 +170,7 @@ func TestControllerGCEVmClientWiresWithVMClaim(t *testing.T) {
 }
 
 func TestPostgresVMClaimRefusesASecondWriter(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 
 	httpCalls := 0

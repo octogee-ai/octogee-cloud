@@ -258,8 +258,13 @@ func TestPostgresStoreHandoff(t *testing.T) {
 			sql("CREATE FUNCTION " + schema + ".unreviewed() RETURNS int LANGUAGE SQL AS 'SELECT 1'")
 		}
 		err = catalog.EraseBoundSchemas(ctx, sub, claim)
-		if err == nil && tc != "foreign-agent" {
-			t.Fatalf("erasure crossed %s", tc)
+		if err == nil {
+			t.Errorf("erasure crossed %s", tc)
+		}
+		var kept bool
+		check(sub.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", schema).Scan(&kept))
+		if !kept && tc != "lost-claim" { // That claim is lost after the drop.
+			t.Errorf("%s: refused erasure dropped the store", tc)
 		}
 		check(sub.Rollback(ctx))
 		ownedBy(move.Target.Owner)

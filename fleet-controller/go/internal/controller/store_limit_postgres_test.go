@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,18 +26,89 @@ func loginAdminFixture(t *testing.T) (gatewayStore, *pgx.Conn) {
 	return gatewayStore{id: fmt.Sprintf("fixture-%d", time.Now().UnixNano()), admin: dsn, scope: conn.Config().Database, owner: "shared"}, conn
 }
 
+// activeCaller can end the first context derived from it, as that context's own deadline would, without
+// waiting for it. Done never closes, so work that uses the caller's context directly goes on.
+type activeCaller struct {
+	context.Context
+	limits   chan func()
+	expiring atomic.Bool
+}
+
+func (c *activeCaller) AfterFunc(end func()) func() bool {
+	select {
+	case c.limits <- end:
+	default:
+	}
+	return func() bool { return true }
+}
+
+func (c *activeCaller) Done() <-chan struct{} { return make(chan struct{}) }
+
+// Err gives the derived context its reason once, before that context ends. The caller itself has none.
+func (c *activeCaller) Err() error {
+	if c.expiring.CompareAndSwap(true, false) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *activeCaller) expireLimit(t *testing.T) {
+	t.Helper()
+	select {
+	case end := <-c.limits:
+		c.expiring.Store(true)
+		end()
+	case <-time.After(10 * time.Second):
+		t.Fatal("store administration derived no limit from its caller")
+	}
+}
+
 func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 	t.Parallel()
 	s, blocker := loginAdminFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
-	defer cancel()
+	ctx := t.Context()
+	start := time.Now()
+	if err := s.withAdmin(ctx, commitChanges, func(ctx context.Context, _ pgx.Tx) error {
+		if deadline, ok := ctx.Deadline(); !ok || deadline.Before(start.Add(30*time.Second)) || deadline.After(time.Now().Add(30*time.Second)) {
+			t.Errorf("store administration deadline = %v, want 30s", deadline.Sub(start))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	err := s.provision(ctx, "fixture", func() error { return nil })
-	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || time.Since(start) < 29*time.Second {
-		t.Fatalf("expected store deadline before caller deadline, elapsed=%v caller=%v err=%v", time.Since(start), ctx.Err(), err)
+	// The store's own limit must end a wait for another controller's lock while the caller is still active.
+	caller := &activeCaller{Context: ctx, limits: make(chan func(), 1)}
+	issued := make(chan error, 1)
+	go func() {
+		issued <- s.provision(caller, "fixture", func() error { return nil })
+	}()
+	begin := time.After(time.Minute)
+	for waiting := false; !waiting; {
+		select {
+		case err := <-issued:
+			t.Fatalf("issued a login while another controller held its lock: %v", err)
+		case <-begin:
+			t.Fatal("store administration did not wait for the lock")
+		case <-time.After(5 * time.Millisecond):
+		}
+		if err := blocker.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_locks waiting JOIN pg_locks held USING (locktype, database, classid, objid, objsubid) WHERE held.pid = pg_backend_pid() AND held.granted AND waiting.locktype = 'advisory' AND NOT waiting.granted)").Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	caller.expireLimit(t)
+	select {
+	case err := <-issued:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("store administration failed with %v, want its deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("store administration outlived its deadline")
+	}
+	if err := caller.Err(); err != nil {
+		t.Fatalf("the caller ended too: %v", err)
 	}
 }
 

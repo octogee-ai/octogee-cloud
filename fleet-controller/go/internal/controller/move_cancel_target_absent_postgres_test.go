@@ -2,14 +2,12 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -149,10 +147,6 @@ func (m *absentTargetMove) targetCalls() int {
 
 func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -160,11 +154,6 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
 	image := func(name string) map[string]any {
 		return map[string]any{"imageRepository": "registry/" + name, "imageTag": stoppedGuestTag}
 	}
@@ -175,11 +164,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	srcPod := clusterPod("shared-a", "src", "10.0.0.1", "Running", absentTargetImage("octogee-gateway"), true, false)
 
 	setup := func(t *testing.T) *platformstate.Store {
-		schema := "go_fleet_absent_" + strings.ToLower(rand.Text())
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-		check(err)
-		t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
-		db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+		db := testStore(t)
 		boot := deploymentReconciler{store: db, now: time.Now}
 		for _, id := range []string{"shared-a", "shared-b"} {
 			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -964,6 +949,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 					m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "src-2", "10.0.0.3", "Running", absentTargetImage("octogee-gateway"), true, false)}
 				}
 				m.d.storeHandoff, m.d.routinesDir = nil, "../../catalogs"
+				dsn := testDSN(t)
 				m.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"], m.d.env["OPENCLAW_AGENT_STORE_DSN"] = dsn, dsn
 				admin, err := pgx.Connect(ctx, dsn)
 				check(err)

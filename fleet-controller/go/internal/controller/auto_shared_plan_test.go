@@ -26,8 +26,7 @@ import (
 
 func TestPostgresRetriedSharedMoveKeepsRetirementReceipt(t *testing.T) {
 	t.Parallel()
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	testAutomaticShared(t, db, true)
 }
 
@@ -175,7 +174,7 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store, retried bool) {
 
 func retryRolledBackSharedMove(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod, before *platformstate.PlatformUserRecord) string {
 	t.Helper()
-	ctx, db, now := t.Context(), d.store, d.now().UnixMilli()
+	ctx, db := t.Context(), d.store
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -220,9 +219,8 @@ func retryRolledBackSharedMove(t *testing.T, d *deploymentReconciler, op platfor
 	}
 
 	check(db.Users.SetActivationLease(ctx, uid, recoveryMap{"status": "parked", "generation": 1, "leaseId": "parked-lease", "targetGatewayId": "gw-parked-" + slug}, platformstate.ActivationLeaseFence{}))
-	for id, mounted := range map[string][]string{from: {slug}, to: {"neighbor"}} {
-		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
-	}
+	recordSharedHeartbeat(t, db, from, slug, d.now())
+	recordSharedHeartbeat(t, db, to, "neighbor", d.now())
 	srv := sharedRetryServer(t, d)
 	returned := textField(receipt, "returnOperationId")
 	for _, step := range []struct {

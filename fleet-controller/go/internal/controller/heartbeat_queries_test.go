@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -27,10 +26,6 @@ func (c *queryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryE
 
 func TestPostgresHeartbeatTickQueriesDoNotGrowWithGateways(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -38,7 +33,7 @@ func TestPostgresHeartbeatTickQueriesDoNotGrowWithGateways(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": testDSN(t)})
 	check(err)
 	cfg, err := settings.PoolConfig("go-fleet-heartbeat-test")
 	check(err)
@@ -47,10 +42,7 @@ func TestPostgresHeartbeatTickQueriesDoNotGrowWithGateways(t *testing.T) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	check(err)
 	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_hb_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	_, _, schema := testDatabase(t)
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 
 	ids := []string{"shared-a", "shared-b", "shared-c", "shared-d"}

@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -47,10 +45,6 @@ func (unreadableReleaseCluster) RoundTrip(req *http.Request) (*http.Response, er
 
 func TestPostgresUnreadableHelmReleaseHoldsOnlyItsGateway(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -58,16 +52,7 @@ func TestPostgresUnreadableHelmReleaseHoldsOnlyItsGateway(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-helm-unreadable-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_helm_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
 	payload := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag}}

@@ -300,93 +300,169 @@ func TestCompareProbesRejectsMalformedTargetProof(t *testing.T) {
 	}
 }
 
-func runDualRuntimeProbe(t *testing.T, script string, fixture map[string]any) (string, error) {
+// probeFilesystem is a Node module that answers the probes' file reads from a fixture.
+const probeFilesystem = `
+const fs = require("node:fs");
+module.exports = fixture => {
+  const stub = {};
+  const files = fixture.files || {};
+  const dirs = fixture.dirs || {};
+  const links = fixture.links || {};
+  const enoent = p => Object.assign(new Error("ENOENT: " + p), { code: "ENOENT" });
+  const mkStat = (kind, meta = {}) => ({
+    ino: meta.ino ?? 1,
+    mode: meta.mode ?? (kind === "dir" ? 0o40755 : kind === "link" ? 0o120777 : 0o100555),
+    uid: meta.uid ?? 0,
+    gid: meta.gid ?? 0,
+    size: kind === "file" ? Buffer.byteLength(meta.content ?? "") : 0,
+    mtimeMs: meta.mtimeMs ?? 1,
+    isFile: () => kind === "file",
+    isDirectory: () => kind === "dir",
+    isSymbolicLink: () => kind === "link",
+  });
+  let nextFd = 100;
+  const openFds = new Map();
+  stub.readdirSync = p => {
+    if (p === "/proc" && fixture.procScans) return fixture.procScans.length > 1 ? fixture.procScans.shift() : fixture.procScans[0];
+    if (Object.hasOwn(dirs, p)) return dirs[p];
+    throw enoent(p);
+  };
+  stub.readFileSync = (p, enc) => {
+    if (files[p]?.error) throw Object.assign(new Error(p), { code: files[p].error });
+    if (files[p]?.contents?.length) files[p].content = files[p].contents.shift();
+    if (Object.hasOwn(files, p)) return enc ? files[p].content : Buffer.from(files[p].content);
+    throw enoent(p);
+  };
+  stub.readlinkSync = p => {
+    if (Object.hasOwn(links, p)) return links[p];
+    throw enoent(p);
+  };
+  stub.realpathSync = p => {
+    if (Object.hasOwn(links, p)) return links[p];
+    if (Object.hasOwn(files, p) || Object.hasOwn(dirs, p)) return p;
+    throw enoent(p);
+  };
+  stub.lstatSync = p => {
+    if (Object.hasOwn(links, p)) return mkStat("link", { ino: 10 });
+    if (Object.hasOwn(dirs, p)) return mkStat("dir", { ino: 20 });
+    if (Object.hasOwn(files, p)) return mkStat("file", files[p]);
+    throw enoent(p);
+  };
+  stub.openSync = p => {
+    if (!Object.hasOwn(files, p)) throw enoent(p);
+    const fd = nextFd++;
+    openFds.set(fd, { entry: files[p], buf: Buffer.from(files[p].content), pos: 0 });
+    return fd;
+  };
+  stub.fstatSync = fd => mkStat("file", openFds.get(fd).entry);
+  stub.readSync = (fd, target, offset, length) => {
+    const st = openFds.get(fd);
+    const n = Math.min(length, st.buf.length - st.pos);
+    if (n > 0) st.buf.copy(target, offset, st.pos, st.pos + n);
+    st.pos += n;
+    return n;
+  };
+  stub.closeSync = fd => { openFds.delete(fd); };
+  return stub;
+};
+`
+
+// probeHost runs one probe per input line, each with its own process and filesystem objects.
+const probeHost = `
+const fs = require("node:fs");
+const filesystem = require(process.argv[1]);
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { script, fixture } = JSON.parse(line);
+  const result = { out: "", code: 0 };
+  const exited = new Error("exited");
+  const probe = {
+    argv: [process.argv[0], "pod-uid-1"],
+    env: { POD_UID: "pod-uid-1", GATEWAY_CLASS: "shared" },
+    versions: process.versions,
+    stdout: { write: text => { result.out += text; } },
+    exit: code => { result.code ||= code; throw exited; },
+  };
+  const probeFs = Object.assign(Object.create(fs), filesystem(fixture));
+  try {
+    new Function("require", "process", script)(name => name === "node:fs" ? probeFs : require(name), probe);
+  } catch (error) {
+    if (error !== exited) Object.assign(result, { code: 1, out: String(error.stack) });
+  }
+  result.code ||= probe.exitCode ?? 0;
+  process.stdout.write(JSON.stringify(result) + "\n");
+});
+`
+
+type probeRunner func(script string, fixture map[string]any) (string, error)
+
+// startProbes gives a runner that keeps one Node process for the whole test, and one that starts
+// the probe the way the gateway container does.
+func startProbes(t *testing.T) (shared, alone probeRunner) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node unavailable")
 	}
-	rawFixture, err := json.Marshal(fixture)
+	dir := t.TempDir()
+	filesystem, preload := filepath.Join(dir, "filesystem.cjs"), filepath.Join(dir, "preload.cjs")
+	for path, source := range map[string]string{
+		filesystem: probeFilesystem,
+		preload:    `Object.assign(require("node:fs"), require("./filesystem.cjs")(JSON.parse(process.env.FIXTURE)));`,
+	} {
+		if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := exec.CommandContext(t.Context(), node, "-e", probeHost, filesystem)
+	host.Env, host.Stderr = []string{}, os.Stderr
+	in, err := host.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	shimPath := filepath.Join(t.TempDir(), "fs-shim.cjs")
-	shim := `
-const fs = require("node:fs");
-const fixture = JSON.parse(process.env.FIXTURE);
-const files = fixture.files || {};
-const dirs = fixture.dirs || {};
-const links = fixture.links || {};
-const enoent = p => Object.assign(new Error("ENOENT: " + p), { code: "ENOENT" });
-const mkStat = (kind, meta = {}) => ({
-  ino: meta.ino ?? 1,
-  mode: meta.mode ?? (kind === "dir" ? 0o40755 : kind === "link" ? 0o120777 : 0o100555),
-  uid: meta.uid ?? 0,
-  gid: meta.gid ?? 0,
-  size: kind === "file" ? Buffer.byteLength(meta.content ?? "") : 0,
-  mtimeMs: meta.mtimeMs ?? 1,
-  isFile: () => kind === "file",
-  isDirectory: () => kind === "dir",
-  isSymbolicLink: () => kind === "link",
-});
-let nextFd = 100;
-const openFds = new Map();
-fs.readdirSync = p => {
-  if (p === "/proc" && fixture.procScans) return fixture.procScans.length > 1 ? fixture.procScans.shift() : fixture.procScans[0];
-  if (Object.hasOwn(dirs, p)) return dirs[p];
-  throw enoent(p);
-};
-fs.readFileSync = (p, enc) => {
-  if (files[p]?.error) throw Object.assign(new Error(p), { code: files[p].error });
-  if (files[p]?.contents?.length) files[p].content = files[p].contents.shift();
-  if (Object.hasOwn(files, p)) return enc ? files[p].content : Buffer.from(files[p].content);
-  throw enoent(p);
-};
-fs.readlinkSync = p => {
-  if (Object.hasOwn(links, p)) return links[p];
-  throw enoent(p);
-};
-fs.realpathSync = p => {
-  if (Object.hasOwn(links, p)) return links[p];
-  if (Object.hasOwn(files, p) || Object.hasOwn(dirs, p)) return p;
-  throw enoent(p);
-};
-fs.lstatSync = p => {
-  if (Object.hasOwn(links, p)) return mkStat("link", { ino: 10 });
-  if (Object.hasOwn(dirs, p)) return mkStat("dir", { ino: 20 });
-  if (Object.hasOwn(files, p)) return mkStat("file", files[p]);
-  throw enoent(p);
-};
-fs.openSync = p => {
-  if (!Object.hasOwn(files, p)) throw enoent(p);
-  const fd = nextFd++;
-  openFds.set(fd, { entry: files[p], buf: Buffer.from(files[p].content), pos: 0 });
-  return fd;
-};
-fs.fstatSync = fd => mkStat("file", openFds.get(fd).entry);
-fs.readSync = (fd, target, offset, length) => {
-  const st = openFds.get(fd);
-  const n = Math.min(length, st.buf.length - st.pos);
-  if (n > 0) st.buf.copy(target, offset, st.pos, st.pos + n);
-  st.pos += n;
-  return n;
-};
-fs.closeSync = fd => { openFds.delete(fd); };
-`
-	if err := os.WriteFile(shimPath, []byte(shim), 0o600); err != nil {
+	out, err := host.StdoutPipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), node, "-r", shimPath, "-e", script, "pod-uid-1")
-	cmd.Env = []string{
-		"POD_UID=pod-uid-1",
-		"GATEWAY_CLASS=shared",
-		"FIXTURE=" + string(rawFixture),
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
 	}
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	t.Cleanup(func() {
+		in.Close()
+		_ = host.Wait() // The test's context may have ended it first.
+	})
+	requests, results := json.NewEncoder(in), json.NewDecoder(out)
+	shared = func(script string, fixture map[string]any) (string, error) {
+		t.Helper()
+		var result struct {
+			Out  string
+			Code int
+		}
+		if err := requests.Encode(map[string]any{"script": script, "fixture": fixture}); err != nil {
+			t.Fatal(err)
+		}
+		if err := results.Decode(&result); err != nil {
+			t.Fatalf("probe host ended: %v", err)
+		}
+		if result.Code != 0 {
+			return result.Out, fmt.Errorf("probe exit status %d", result.Code)
+		}
+		return result.Out, nil
+	}
+	alone = func(script string, fixture map[string]any) (string, error) {
+		raw, err := json.Marshal(fixture)
+		if err != nil {
+			return "", err
+		}
+		cmd := exec.CommandContext(t.Context(), node, "-r", preload, "-e", script, "pod-uid-1")
+		cmd.Env = []string{"POD_UID=pod-uid-1", "GATEWAY_CLASS=shared", "FIXTURE=" + string(raw)}
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	return shared, alone
 }
 
 func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
+	runProbe, _ := startProbes(t)
 	baseFixture := func(exe string, cmdline []string, env []string) map[string]any {
 		return map[string]any{
 			"dirs":  map[string]any{"/proc": []string{"1", "42"}},
@@ -404,15 +480,15 @@ func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
 	aotBareArgv0 := []string{"openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	baseEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/node", "OPENCLAW_GATEWAY_TOKEN=tok-a", "OPENCLAW_AGENT_STORE_DSN=dsn-a"}
 
-	nodeHash, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/usr/local/bin/node", nodeCmd, baseEnv))
+	nodeHash, err := runProbe(launchProbe, baseFixture("/usr/local/bin/node", nodeCmd, baseEnv))
 	if err != nil || !runtimeProof.MatchString(nodeHash) {
 		t.Fatalf("node launch probe failed: %q %v", nodeHash, err)
 	}
-	aotHash1, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, baseEnv))
+	aotHash1, err := runProbe(launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, baseEnv))
 	if err != nil || !runtimeProof.MatchString(aotHash1) {
 		t.Fatalf("aot symlink launch probe failed: %q %v", aotHash1, err)
 	}
-	aotHash2, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotDirect, baseEnv))
+	aotHash2, err := runProbe(launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotDirect, baseEnv))
 	if err != nil || aotHash2 != aotHash1 {
 		t.Fatalf("aot direct launch probe mismatch: %q vs %q (%v)", aotHash2, aotHash1, err)
 	}
@@ -427,11 +503,11 @@ func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
 		f["files"].(map[string]any)["/proc/106/environ"] = map[string]any{"content": strings.Join(append(slices.Clone(workerEnv), "NODE_CHANNEL_FD=3"), "\x00") + "\x00"}
 		return f
 	}
-	aotHash3, err := runDualRuntimeProbe(t, launchProbe, aotWithWorkers(baseEnv))
+	aotHash3, err := runProbe(launchProbe, aotWithWorkers(baseEnv))
 	if err != nil || aotHash3 != aotHash1 {
 		t.Fatalf("aot bare argv0 with runtime workers mismatch: %q vs %q (%v)", aotHash3, aotHash1, err)
 	}
-	aotHash3ModifiedWorkerEnv, err := runDualRuntimeProbe(t, launchProbe, aotWithWorkers(append(slices.Clone(baseEnv), "LD_PRELOAD=/tmp/inject.so")))
+	aotHash3ModifiedWorkerEnv, err := runProbe(launchProbe, aotWithWorkers(append(slices.Clone(baseEnv), "LD_PRELOAD=/tmp/inject.so")))
 	if err != nil || aotHash3ModifiedWorkerEnv == aotHash3 {
 		t.Fatalf("expected modified worker runtime env to change launch hash: %q vs %q (%v)", aotHash3ModifiedWorkerEnv, aotHash3, err)
 	}
@@ -444,29 +520,30 @@ func TestOpenClawLaunchProbeDualRuntime(t *testing.T) {
 	rogueWorker["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
 	rogueWorker["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/../../tmp/evil.js"}, "\x00") + "\x00"}
 	rogueWorker["files"].(map[string]any)["/proc/81/environ"] = map[string]any{"content": strings.Join(baseEnv, "\x00") + "\x00"}
-	if _, err := runDualRuntimeProbe(t, launchProbe, rogueWorker); err == nil {
+	if _, err := runProbe(launchProbe, rogueWorker); err == nil {
 		t.Fatal("expected path-traversal worker script to fail")
 	}
-	if _, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/usr/local/bin/other", aotBareArgv0, baseEnv)); err == nil {
+	if _, err := runProbe(launchProbe, baseFixture("/usr/local/bin/other", aotBareArgv0, baseEnv)); err == nil {
 		t.Fatal("expected bare argv0 with unexpected executable to fail")
 	}
 
-	credDiffHash, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/node", "OPENCLAW_GATEWAY_TOKEN=tok-b", "OPENCLAW_AGENT_STORE_DSN=dsn-b"}))
+	credDiffHash, err := runProbe(launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/node", "OPENCLAW_GATEWAY_TOKEN=tok-b", "OPENCLAW_AGENT_STORE_DSN=dsn-b"}))
 	if err != nil || credDiffHash != aotHash1 {
 		t.Fatalf("expected local credentials excluded from hash: %q vs %q (%v)", credDiffHash, aotHash1, err)
 	}
 	for _, extra := range []string{"BUN_CONFIG_NO_CLEAR_TERMINAL_ON_RELOAD=1", "GIGACAGE_ENABLED=0"} {
-		h, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, append(slices.Clone(baseEnv), extra)))
+		h, err := runProbe(launchProbe, baseFixture("/opt/openclaw-aot/openclaw", aotViaLink, append(slices.Clone(baseEnv), extra)))
 		if err != nil || h == aotHash1 {
 			t.Fatalf("expected %s to change launch hash: %q vs %q (%v)", extra, h, aotHash1, err)
 		}
 	}
-	if _, err := runDualRuntimeProbe(t, launchProbe, baseFixture("/usr/local/bin/other", aotViaLink, baseEnv)); err == nil {
+	if _, err := runProbe(launchProbe, baseFixture("/usr/local/bin/other", aotViaLink, baseEnv)); err == nil {
 		t.Fatal("expected unexpected executable to fail")
 	}
 }
 
 func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
+	runProbe, _ := startProbes(t)
 	makeFixture := func(exe string, cmdline []string, maps string, includeNodeRoot, includeAotRoot bool) map[string]any {
 		dirs := map[string]any{"/proc": []string{"42"}}
 		links := map[string]any{"/proc/42/exe": exe}
@@ -490,10 +567,10 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 
 	nodeCmd := []string{"/usr/local/bin/node", "/usr/local/bin/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	nodeMaps := "5500-5600 r-xp 00000000 08:01 1 /usr/local/bin/node\n7f00-7f01 rwxp 00000000 00:00 0\n"
-	if got, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/usr/local/bin/node", nodeCmd, nodeMaps, true, false)); err != nil || !runtimeProof.MatchString(got) {
+	if got, err := runProbe(runtimeProbe, makeFixture("/usr/local/bin/node", nodeCmd, nodeMaps, true, false)); err != nil || !runtimeProof.MatchString(got) {
 		t.Fatalf("node fingerprint failed: %q %v", got, err)
 	}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/usr/local/bin/node", nodeCmd, nodeMaps, false, true)); err == nil {
+	if _, err := runProbe(runtimeProbe, makeFixture("/usr/local/bin/node", nodeCmd, nodeMaps, false, true)); err == nil {
 		t.Fatal("expected node process missing nativePackage to fail")
 	}
 
@@ -501,11 +578,11 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 	aotDirectCmd := []string{"/opt/openclaw-aot/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotBareCmd := []string{"openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"}
 	aotCleanMaps := "5500-5600 r-xp 00000000 08:01 1 /opt/openclaw-aot/openclaw\n7f00-7f01 ---p 00000000 00:00 0\n7f02-7f03 rw-p 00000000 00:00 0 [heap]\n"
-	aotHash1, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps, false, true))
+	aotHash1, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps, false, true))
 	if err != nil || !runtimeProof.MatchString(aotHash1) {
 		t.Fatalf("aot fingerprint failed: %q %v", aotHash1, err)
 	}
-	aotHash2, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotDirectCmd, aotCleanMaps, false, true))
+	aotHash2, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotDirectCmd, aotCleanMaps, false, true))
 	if err != nil || aotHash2 != aotHash1 {
 		t.Fatalf("aot direct fingerprint mismatch: %q vs %q (%v)", aotHash2, aotHash1, err)
 	}
@@ -517,7 +594,7 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 	aotWorkersFixture["files"].(map[string]any)["/proc/81/maps"] = map[string]any{"content": aotCleanMaps}
 	aotWorkersFixture["files"].(map[string]any)["/proc/106/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/process/spawn-broker/worker.js"}, "\x00") + "\x00"}
 	aotWorkersFixture["files"].(map[string]any)["/proc/106/maps"] = map[string]any{"content": aotCleanMaps}
-	aotHash3, err := runDualRuntimeProbe(t, runtimeProbe, aotWorkersFixture)
+	aotHash3, err := runProbe(runtimeProbe, aotWorkersFixture)
 	if err != nil || aotHash3 != aotHash1 {
 		t.Fatalf("aot bare argv0 with runtime workers fingerprint mismatch: %q vs %q (%v)", aotHash3, aotHash1, err)
 	}
@@ -526,39 +603,39 @@ func TestOpenClawFingerprintProbeDualRuntimeAndRWXGuard(t *testing.T) {
 	aotWorkerRWX["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
 	aotWorkerRWX["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/infra/directory-watch-host.worker.js", "42"}, "\x00") + "\x00"}
 	aotWorkerRWX["files"].(map[string]any)["/proc/81/maps"] = map[string]any{"content": aotCleanMaps + "7f10-7f11 rwxp 00000000 00:00 0\n"}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, aotWorkerRWX); err == nil {
+	if _, err := runProbe(runtimeProbe, aotWorkerRWX); err == nil {
 		t.Fatal("expected AOT worker with rwxp mapping to fail")
 	}
 	aotRogueWorker := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps, false, true)
 	aotRogueWorker["dirs"].(map[string]any)["/proc"] = []string{"42", "81"}
 	aotRogueWorker["links"].(map[string]any)["/proc/81/exe"] = "/opt/openclaw-aot/openclaw"
 	aotRogueWorker["files"].(map[string]any)["/proc/81/cmdline"] = map[string]any{"content": strings.Join([]string{"/opt/openclaw-aot/openclaw", "--no-install", "/opt/openclaw-aot/runtime/dist/../../tmp/evil.js"}, "\x00") + "\x00"}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, aotRogueWorker); err == nil {
+	if _, err := runProbe(runtimeProbe, aotRogueWorker); err == nil {
 		t.Fatal("expected path-traversal worker script in fingerprint probe to fail")
 	}
 
 	aotExtraMapped := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps+"5700-5800 r-xp 00000000 08:01 3 /usr/lib/x86_64-linux-gnu/libc.so.6\n", false, true)
 	aotExtraMapped["files"].(map[string]any)["/usr/lib/x86_64-linux-gnu/libc.so.6"] = map[string]any{"content": "libc-bytes", "ino": 202}
-	aotHashWithLibc, err := runDualRuntimeProbe(t, runtimeProbe, aotExtraMapped)
+	aotHashWithLibc, err := runProbe(runtimeProbe, aotExtraMapped)
 	if err != nil || !runtimeProof.MatchString(aotHashWithLibc) || aotHashWithLibc == aotHash1 {
 		t.Fatalf("expected mapped system library outside imageRoots to hash cleanly and differ: %q vs %q (%v)", aotHashWithLibc, aotHash1, err)
 	}
 	aotExtraMappedChanged := makeFixture("/opt/openclaw-aot/openclaw", aotBareCmd, aotCleanMaps+"5700-5800 r-xp 00000000 08:01 3 /usr/lib/x86_64-linux-gnu/libc.so.6\n", false, true)
 	aotExtraMappedChanged["files"].(map[string]any)["/usr/lib/x86_64-linux-gnu/libc.so.6"] = map[string]any{"content": "libc-bytes-modified", "ino": 202}
-	aotHashWithLibcChanged, err := runDualRuntimeProbe(t, runtimeProbe, aotExtraMappedChanged)
+	aotHashWithLibcChanged, err := runProbe(runtimeProbe, aotExtraMappedChanged)
 	if err != nil || !runtimeProof.MatchString(aotHashWithLibcChanged) || aotHashWithLibcChanged == aotHashWithLibc {
 		t.Fatalf("expected modifying mapped system library content to change fingerprint hash: %q vs %q (%v)", aotHashWithLibcChanged, aotHashWithLibc, err)
 	}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps+"7f10-7f11 rwxp 00000000 00:00 0\n", false, true)); err == nil {
+	if _, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps+"7f10-7f11 rwxp 00000000 00:00 0\n", false, true)); err == nil {
 		t.Fatal("expected anonymous rwxp mapping in AOT mode to fail")
 	}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps+"7f10-7f11 rwxp 00000000 08:01 2 /opt/openclaw-aot/openclaw\n", false, true)); err == nil {
+	if _, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps+"7f10-7f11 rwxp 00000000 08:01 2 /opt/openclaw-aot/openclaw\n", false, true)); err == nil {
 		t.Fatal("expected file-backed rwxp mapping in AOT mode to fail")
 	}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, "5500-5600 r-xp 00000000 08:01 1 /usr/local/bin/node\n", true, true)); err == nil {
+	if _, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, "5500-5600 r-xp 00000000 08:01 1 /usr/local/bin/node\n", true, true)); err == nil {
 		t.Fatal("expected AOT process without /opt/openclaw-aot/openclaw mapped to fail")
 	}
-	if _, err := runDualRuntimeProbe(t, runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps, true, false)); err == nil {
+	if _, err := runProbe(runtimeProbe, makeFixture("/opt/openclaw-aot/openclaw", aotCmd, aotCleanMaps, true, false)); err == nil {
 		t.Fatal("expected AOT process missing /opt/openclaw-aot root to fail")
 	}
 }
@@ -638,6 +715,7 @@ func openClawShellSnapshot() probedProcess {
 }
 
 func TestOpenClawProbesDoNotDependOnRunningWorkers(t *testing.T) {
+	runProbe, runAlone := startProbes(t)
 	gateway := openClawGateway("openclaw")
 	with := func(p probedProcess, scan, reading string) []probedProcess {
 		p.scan, p.reading = scan, reading
@@ -647,11 +725,15 @@ func TestOpenClawProbesDoNotDependOnRunningWorkers(t *testing.T) {
 	mapping.maps = "5700-5800 r-xp 00000000 08:01 3 /usr/lib/libnss_files.so.2\n"
 	for probe, script := range map[string]string{"launch": launchProbe, "fingerprint": runtimeProbe} {
 		t.Run(probe, func(t *testing.T) {
-			want, err := runDualRuntimeProbe(t, script, probedProcesses(gateway))
+			want, err := runAlone(script, probedProcesses(gateway))
 			if err != nil || !runtimeProof.MatchString(want) {
 				t.Fatalf("gateway alone: %q %v", want, err)
 			}
+			if got, err := runAlone(script, probedProcesses()); err == nil {
+				t.Fatalf("accepted a container without a gateway with %q", got)
+			}
 			for name, processes := range map[string][]probedProcess{
+				"gateway alone":                         {gateway},
 				"watch host and spawn broker":           {gateway, openClawWatchHost(), openClawSpawnBroker()},
 				"two spawn brokers":                     {gateway, openClawSpawnBroker(), openClawSpawnBroker()},
 				"spawn broker that starts":              with(openClawSpawnBroker(), "last", ""),
@@ -667,7 +749,7 @@ func TestOpenClawProbesDoNotDependOnRunningWorkers(t *testing.T) {
 				"shell snapshot gone before reading":    with(openClawShellSnapshot(), "", "ENOENT"),
 				"shell snapshot gone while reading":     with(openClawShellSnapshot(), "", "ESRCH"),
 			} {
-				if got, err := runDualRuntimeProbe(t, script, probedProcesses(processes...)); err != nil || got != want {
+				if got, err := runProbe(script, probedProcesses(processes...)); err != nil || got != want {
 					t.Errorf("%s: got %q, want %q (%v)", name, got, want, err)
 				}
 			}
@@ -676,9 +758,10 @@ func TestOpenClawProbesDoNotDependOnRunningWorkers(t *testing.T) {
 }
 
 func TestOpenClawLaunchProbeSeesCodeLoadedOnlyByAWorker(t *testing.T) {
+	runProbe, _ := startProbes(t)
 	launch := func(processes ...probedProcess) string {
 		t.Helper()
-		got, err := runDualRuntimeProbe(t, launchProbe, probedProcesses(processes...))
+		got, err := runProbe(launchProbe, probedProcesses(processes...))
 		if err != nil || !runtimeProof.MatchString(got) {
 			t.Fatalf("launch probe: %q %v", got, err)
 		}
@@ -714,6 +797,7 @@ func TestOpenClawLaunchProbeSeesCodeLoadedOnlyByAWorker(t *testing.T) {
 }
 
 func TestOpenClawFingerprintProbeRefusesChangesDuringTheRun(t *testing.T) {
+	runProbe, _ := startProbes(t)
 	gateway := openClawGateway("openclaw")
 	during := func(p probedProcess, scan, maps string) probedProcess {
 		p.scan, p.maps = scan, maps
@@ -733,13 +817,14 @@ func TestOpenClawFingerprintProbeRefusesChangesDuringTheRun(t *testing.T) {
 		}
 	}
 	for name, processes := range cases {
-		if got, err := runDualRuntimeProbe(t, runtimeProbe, probedProcesses(processes...)); err == nil {
+		if got, err := runProbe(runtimeProbe, probedProcesses(processes...)); err == nil {
 			t.Errorf("%s: accepted with %q", name, got)
 		}
 	}
 }
 
 func TestOpenClawProbesRefuseAnythingButOneSharedGateway(t *testing.T) {
+	runProbe, _ := startProbes(t)
 	gateway := openClawGateway("openclaw")
 	otherPort := []string{"gateway", "run", "--bind", "loopback", "--port", "18791"}
 	compiled := func(args ...string) probedProcess {
@@ -754,7 +839,7 @@ func TestOpenClawProbesRefuseAnythingButOneSharedGateway(t *testing.T) {
 	for probe, script := range map[string]string{"launch": launchProbe, "fingerprint": runtimeProbe} {
 		t.Run(probe, func(t *testing.T) {
 			for name, p := range map[string]probedProcess{"compiled": gateway, "Node": nodeGateway} {
-				if got, err := runDualRuntimeProbe(t, script, probedProcesses(p)); err != nil || !runtimeProof.MatchString(got) {
+				if got, err := runProbe(script, probedProcesses(p)); err != nil || !runtimeProof.MatchString(got) {
 					t.Errorf("%s gateway alone: %q %v", name, got, err)
 				}
 			}
@@ -772,7 +857,7 @@ func TestOpenClawProbesRefuseAnythingButOneSharedGateway(t *testing.T) {
 				"a worker next to Node":        {nodeGateway, openClawShellSnapshot()},
 				"an unreadable worker":         {gateway, unreadable},
 			} {
-				if got, err := runDualRuntimeProbe(t, script, probedProcesses(processes...)); err == nil {
+				if got, err := runProbe(script, probedProcesses(processes...)); err == nil {
 					t.Errorf("%s: accepted with %q", name, got)
 				}
 			}

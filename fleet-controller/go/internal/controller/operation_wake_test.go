@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -24,34 +23,6 @@ import (
 
 func fixtureSuffix() string {
 	return strings.ToLower(rand.Text()[:12])
-}
-
-func openWakeTestStore(t *testing.T) (*platformstate.Store, func()) {
-	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := platformstate.NewPool(ctx, settings, "go-wake-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := "go_wake_" + fixtureSuffix()
-	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "wake-fixture"}); err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
-	cleanup := func() {
-		_, _ = pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
-		pool.Close()
-	}
-	return db, cleanup
 }
 
 func seedWakeGateway(t *testing.T, db *platformstate.Store, id, class string, liveRelease any, status string) {
@@ -108,8 +79,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, ms
 }
 
 func TestPostgresGatewayEventWake(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -329,8 +299,7 @@ func TestPostgresGatewayEventWake(t *testing.T) {
 }
 
 func TestPostgresDependencyWaitBackoffAndStallPark(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 
 	ctx := t.Context()
 	now := int64(10_000)

@@ -6,11 +6,9 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -144,10 +142,6 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 // the gateway to its other owners: rollouts, moves and retirement skip a
 // fenced gateway, and the supersede route needs a failed predecessor.
 func TestPostgresRestoreRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -157,16 +151,7 @@ func TestPostgresRestoreRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 	// No step of this test may reach a real cluster through kubectl.
 	t.Setenv("PATH", t.TempDir())
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_fence_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	const gw, uid, slug, move = "shared-restore", "restore-user", "restore", "return-held"
 	sha := strings.Repeat("a", 40)

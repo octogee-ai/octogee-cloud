@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -99,10 +98,6 @@ type disklessFixture struct {
 
 func newDisklessFixture(t *testing.T, fresh bool) *disklessFixture {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	type obj = map[string]any
 	ctx := context.Background()
 	check := func(err error) {
@@ -111,16 +106,7 @@ func newDisklessFixture(t *testing.T, fresh bool) *disklessFixture {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rebind-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("go_diskless_rebind_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") })
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	f := &disklessFixture{
 		t:           t,
@@ -225,7 +211,7 @@ func newDisklessFixture(t *testing.T, fresh bool) *disklessFixture {
 		StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_old", RecordedAt: 1,
 	}))
 	m := adminapi.PlacementMove{UID: f.uid, Slug: f.slug, From: f.from, To: f.to, Source: "builder-activation-lease", ID: f.id, DurableRecovery: true}
-	_, err = m.Enqueue(ctx, db, f.now, false)
+	_, err := m.Enqueue(ctx, db, f.now, false)
 	check(err)
 
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {

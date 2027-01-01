@@ -62,8 +62,7 @@ func (o *retainedOwner) check(err error) {
 
 func newRetainedFleet(t *testing.T) *retainedFleet {
 	t.Helper()
-	db, cleanup := openWakeTestStore(t)
-	t.Cleanup(cleanup)
+	db := testStore(t)
 	f := &retainedFleet{db: db, source: "shared-plans", now: func() time.Time { return time.UnixMilli(200) }}
 	ctx, check := t.Context(), (&retainedOwner{t: t}).check
 	profiles := planRow{}

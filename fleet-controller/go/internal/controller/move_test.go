@@ -1611,8 +1611,7 @@ func testPlacementVerb(t *testing.T, db *platformstate.Store, uid, path, body st
 }
 
 func TestPostgresBusyResumeReleasesUnjournaledSnapshot(t *testing.T) {
-	db, closeStore := openWakeTestStore(t)
-	t.Cleanup(closeStore)
+	db := testStore(t)
 	from, to := "shared-a", "shared-b"
 	seedSharedGateways(t, db, from, to)
 	a := newMoveBetween(t, db, 1, from, to)

@@ -1,9 +1,6 @@
 package controller
 
 import (
-	"context"
-	"fmt"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -13,10 +10,6 @@ import (
 
 func TestPostgresOperatorRebindMove(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -24,16 +17,7 @@ func TestPostgresOperatorRebindMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "operator-rebind")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("operator_rebind_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	type rec = map[string]any
 	const uid, slug, source, target = "u-alice", "alice", "shared-a", "alice-hobby"
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))

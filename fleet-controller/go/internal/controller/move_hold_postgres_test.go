@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -14,10 +12,6 @@ import (
 
 func TestPostgresGatewayReleaseWorkWaitsForRunningMove(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -25,16 +19,7 @@ func TestPostgresGatewayReleaseWorkWaitsForRunningMove(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_move_hold_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	now := time.UnixMilli(1_000_000)
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 
@@ -47,7 +32,7 @@ func TestPostgresGatewayReleaseWorkWaitsForRunningMove(t *testing.T) {
 		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": 1}, nil))
 	}
 	one, two := 1, 2
-	_, err = db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: "shared-b", ExpectedLatestRelease: 1, CreatedAt: 200, CreatedBy: "fixture", SourceRelease: &one, Payload: rolling, PayloadHash: helm.CanonicalFingerprint(rolling), Activate: true, UpdatedBy: "fixture"})
+	_, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: "shared-b", ExpectedLatestRelease: 1, CreatedAt: 200, CreatedBy: "fixture", SourceRelease: &one, Payload: rolling, PayloadHash: helm.CanonicalFingerprint(rolling), Activate: true, UpdatedBy: "fixture"})
 	check(err)
 	note := "shared peer recovery from shared-c"
 	staged := int64(300)

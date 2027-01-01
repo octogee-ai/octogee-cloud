@@ -68,58 +68,52 @@ func TestBackgroundLoopTickFailureSeverity(t *testing.T) {
 }
 
 func TestBackgroundLoopRunnerTriggerWakesImmediatelyAndCoalesces(t *testing.T) {
-	runner := NewBackgroundLoopRunner(nil)
-	var ticks atomic.Int32
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	secondDone := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		runner := NewBackgroundLoopRunner(nil)
+		var ticks atomic.Int32
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
 
-	if err := runner.Register(BackgroundLoopSpec{
-		Name:     "convergence-reconcile",
-		Interval: time.Hour,
-		Tick: func(context.Context) error {
-			n := ticks.Add(1)
-			if n == 1 {
-				close(firstStarted)
-				<-releaseFirst
-			} else if n == 2 {
-				close(secondDone)
-			}
-			return nil
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+		if err := runner.Register(BackgroundLoopSpec{
+			Name:     "convergence-reconcile",
+			Interval: time.Hour,
+			Tick: func(context.Context) error {
+				if ticks.Add(1) == 1 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				return nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-	if err := runner.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	defer runner.Stop()
+		if err := runner.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Stop()
 
-	runner.Trigger("unknown-loop")
-	runner.Trigger("convergence-reconcile")
-
-	select {
-	case <-firstStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("trigger did not wake loop immediately")
-	}
-
-	for range 10 {
+		runner.Trigger("unknown-loop")
 		runner.Trigger("convergence-reconcile")
-	}
-	close(releaseFirst)
 
-	select {
-	case <-secondDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("queued trigger did not fire follow-up tick")
-	}
+		synctest.Wait()
+		select {
+		case <-firstStarted:
+		default:
+			t.Fatal("trigger did not wake loop immediately")
+		}
 
-	time.Sleep(50 * time.Millisecond)
-	if got := ticks.Load(); got != 2 {
-		t.Fatalf("ticks = %d, want 2", got)
-	}
+		for range 10 {
+			runner.Trigger("convergence-reconcile")
+		}
+		close(releaseFirst)
+
+		// Every queued tick has run once the runner waits for its next interval.
+		synctest.Wait()
+		if got := ticks.Load(); got != 2 {
+			t.Fatalf("ticks = %d, want 2", got)
+		}
+	})
 }
 
 func TestBackgroundLoopDeduplicatesIdenticalTickErrors(t *testing.T) {

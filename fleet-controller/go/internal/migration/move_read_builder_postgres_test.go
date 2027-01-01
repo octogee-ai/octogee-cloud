@@ -545,6 +545,12 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 		{name: "active-before-commit", stage: "quiesced", want: builderReadScope, act: active(nil)},
 		{name: "active-before-the-commit-time", stage: "committed", want: builderReadScope, act: active(map[string]any{"activeAt": 1})},
 		{name: "active-without-activation-claim", stage: "committed", want: builderReadScope, act: active(map[string]any{"activationOperationId": nil})},
+		{name: "active-for-another-activation", stage: "committed", want: builderReadScope, act: active(map[string]any{"activationOperationId": "other"})},
+		{name: "active-under-another-lease", stage: "committed", want: builderReadScope, act: active(map[string]any{"leaseId": "other"})},
+		{name: "active-in-another-generation", stage: "committed", want: builderReadScope, act: active(map[string]any{"generation": 2})},
+		{name: "active-from-another-source", stage: "committed", want: builderReadScope, act: active(map[string]any{"sourceGatewayId": "other"})},
+		{name: "active-from-another-epoch", stage: "committed", want: builderReadScope, act: active(map[string]any{"sourceAssignmentEpoch": 4})},
+		{name: "active-on-another-target", stage: "committed", want: builderReadScope, act: active(map[string]any{"targetGatewayId": "other"})},
 		{name: "active-with-return", stage: "committed", want: builderReadScope, act: active(map[string]any{"returnOperationId": "return-other"})},
 		{name: "active-committed-before-the-claim", stage: "committed", want: builderReadScope, act: times(999, 999, 999)},
 		{name: "active-assignment-not-from-commit", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
@@ -578,15 +584,19 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
 		}},
 	} {
-		t.Run(b.name, func(t *testing.T) {
-			c := f.build(t, "activate", "lease", "", nil)
-			c.stageTo(b.stage)
-			b.act(c)
-			if b.want == "" {
-				c.readAccepts(t)
-			} else {
-				c.readRefuses(t, b.want)
-			}
-		})
+		for name, pinned := range map[string]bool{b.name: false, b.name + "-with-pinned-retirement": true} {
+			t.Run(name, func(t *testing.T) {
+				c := f.build(t, "activate", "lease", "", func(_ *builderCutoverCase, s *builderCutoverSpec) {
+					s.Retirement, s.PinRetirement = pinned, pinned
+				})
+				c.stageTo(b.stage)
+				b.act(c)
+				if b.want == "" {
+					c.readAccepts(t)
+				} else {
+					c.readRefuses(t, b.want)
+				}
+			})
+		}
 	}
 }

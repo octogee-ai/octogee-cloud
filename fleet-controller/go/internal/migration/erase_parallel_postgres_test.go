@@ -9,11 +9,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 type erasureFixture struct {
@@ -36,9 +39,7 @@ func (f *erasureFixture) check(err error) {
 
 func newErasureFixture(t *testing.T) *erasureFixture {
 	pool, _ := openScaleTestDB(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	t.Cleanup(cancel)
-	f := &erasureFixture{T: t, ctx: ctx, pool: pool, run: fmt.Sprint(time.Now().UnixNano())}
+	f := &erasureFixture{T: t, ctx: t.Context(), pool: pool, run: fmt.Sprint(time.Now().UnixNano())}
 	var err error
 	f.catalog, err = LoadCatalog("../../catalogs/agent-store-routines.json")
 	f.check(err)
@@ -63,8 +64,8 @@ func (f *erasureFixture) role(kind, seed string) string {
 	f.check(err)
 	f.Cleanup(func() {
 		ctx := context.Background()
-		for _, schema := range f.schemas(ctx, "%") {
-			_, _ = f.pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
+		for schemas := range slices.Chunk(f.schemas(ctx, "%"), 10) {
+			_, _ = f.pool.Exec(ctx, "DROP SCHEMA "+strings.Join(schemas, ",")+" CASCADE")
 		}
 		_, _ = f.pool.Exec(ctx, "DROP ROLE IF EXISTS "+role)
 	})
@@ -82,6 +83,13 @@ func (f *erasureFixture) schemas(ctx context.Context, name string) []string {
 
 func (f *erasureFixture) store(name, owner, agent string, native bool) string {
 	f.Helper()
+	schema, ddl := f.storeDDL(name, owner, agent, native)
+	_, err := f.pool.Exec(f.ctx, ddl)
+	f.check(err)
+	return schema
+}
+
+func (f *erasureFixture) storeDDL(name, owner, agent string, native bool) (string, string) {
 	schema := "agent_" + f.run + "_" + name
 	ddl := "CREATE TABLE schema_meta (meta_key text PRIMARY KEY, role text, agent_id text); CREATE TABLE openclaw_schema_meta (store text, store_id text)"
 	rows := "INSERT INTO schema_meta VALUES ('primary','agent','%s'); INSERT INTO openclaw_schema_meta VALUES ('agent','%s')"
@@ -89,11 +97,31 @@ func (f *erasureFixture) store(name, owner, agent string, native bool) string {
 		ddl = strings.ReplaceAll(f.native, "__SCHEMA__", schema)
 		rows = "INSERT INTO schema_meta(meta_key,role,agent_id,schema_version,created_at,updated_at) VALUES ('primary','agent','%s',1,1,1); INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ('agent',1,'%s')"
 	}
-	f.check(pgx.BeginFunc(f.ctx, f.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(f.ctx, "CREATE SCHEMA "+schema+" AUTHORIZATION "+owner+"; SET LOCAL ROLE "+owner+"; SET LOCAL search_path="+schema+"; "+ddl+"; "+fmt.Sprintf(rows, agent, "11111111-2222-3333-4444-555555555555"))
-		return err
-	}))
-	return schema
+	return schema, "CREATE SCHEMA " + schema + " AUTHORIZATION " + owner + "; SET LOCAL ROLE " + owner + "; SET LOCAL search_path=" + schema + "; " + ddl + "; " +
+		fmt.Sprintf(rows, agent, "11111111-2222-3333-4444-555555555555") + "; RESET ROLE; RESET search_path;"
+}
+
+// otherStores creates small stores of other users, several in each transaction.
+func (f *erasureFixture) otherStores(count int) {
+	f.Helper()
+	var batch strings.Builder
+	for i := range count {
+		_, ddl := f.storeDDL(fmt.Sprintf("other_%03d", i), f.shared, fmt.Sprintf("octogee-other%d-coach", i), false)
+		batch.WriteString(ddl)
+		if (i+1)%25 == 0 || i+1 == count {
+			_, err := f.pool.Exec(f.ctx, batch.String())
+			f.check(err)
+			batch.Reset()
+		}
+	}
+}
+
+// analyze gives the planner current statistics. A live database has them from autovacuum, because its stores were not all created a moment ago.
+func (f *erasureFixture) analyze() {
+	f.Helper()
+	_, err := f.pool.Exec(f.ctx, `ANALYZE pg_catalog.pg_namespace, pg_catalog.pg_class, pg_catalog.pg_attribute, pg_catalog.pg_type, pg_catalog.pg_index,
+		pg_catalog.pg_constraint, pg_catalog.pg_attrdef, pg_catalog.pg_proc, pg_catalog.pg_trigger, pg_catalog.pg_rewrite, pg_catalog.pg_depend`)
+	f.check(err)
 }
 
 func (f *erasureFixture) user(name, owner string, stores int, native bool) ErasureCustody {
@@ -129,10 +157,17 @@ func (f *erasureFixture) erase(e ErasureCustody) error {
 	return f.catalog.EraseBoundSchemas(f.ctx, conn, e)
 }
 
-func (f *erasureFixture) awaitReader(schema string) {
+// awaitReader returns once another connection has waited that long for the metadata of one of the stores.
+func (f *erasureFixture) awaitReader(waited time.Duration, done <-chan error, schemas ...string) {
 	f.Helper()
 	for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
-		f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND relation=to_regclass($1))", schema+".schema_meta").Scan(&waiting))
+		select {
+		case err := <-done:
+			f.Fatalf("the erasure did not wait for a store it could not read: %v", err)
+		default:
+		}
+		f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND relation IN (SELECT to_regclass(schema || '.schema_meta') FROM unnest($1::text[]) schema) AND waitstart <= clock_timestamp()-make_interval(secs => $2))",
+			schemas, waited.Seconds()).Scan(&waiting))
 	}
 }
 
@@ -143,17 +178,38 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 	for i := range users {
 		custody = append(custody, f.user(fmt.Sprintf("u%d", i), f.shared, stores, true))
 	}
-	for i := range others {
-		f.store(fmt.Sprintf("other_%03d", i), f.shared, fmt.Sprintf("octogee-other%d-coach", i), false)
-	}
+	f.otherStores(others)
+	f.analyze()
 
 	var discovered sync.WaitGroup
 	discovered.Add(users)
+	var running atomic.Int32
+	running.Store(users)
+	// A drop ends within its 60 s statement timeout, so retries stop once none has succeeded for much longer.
+	const stall = 3 * time.Minute
+	var progress sync.Mutex
+	remaining, dropped := users*stores, time.Now()
+	stalled := func() error {
+		progress.Lock()
+		defer progress.Unlock()
+		var left int
+		if err := f.pool.QueryRow(f.ctx, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE $1", "agent_"+f.run+"_%_u_").Scan(&left); err != nil {
+			return err
+		}
+		if left < remaining {
+			remaining, dropped = left, time.Now()
+		}
+		if time.Since(dropped) < stall {
+			return nil
+		}
+		return fmt.Errorf("no store was dropped for %v: %d of %d remain, %d of %d erasures finished", stall, left, users*stores, users-int(running.Load()), users)
+	}
 	results := make(chan error, users)
 	for _, e := range custody {
 		arrive := sync.OnceFunc(discovered.Done)
+		retry := false
 		e.AssertStopped = func(targets []ErasureTarget) ([]string, error) {
-			if len(targets) != stores {
+			if !retry && len(targets) != stores {
 				t.Errorf("found %d of %d stores", len(targets), stores)
 			}
 			arrive()
@@ -161,9 +217,22 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 			return nil, nil
 		}
 		go func() {
-			err := f.erase(e)
-			arrive()
-			results <- err
+			defer arrive()
+			for {
+				contended := running.Load() > 1
+				err := f.erase(e)
+				// A reader gives up after eraseLockWait, however slow the erasure it waits for is, and the
+				// controller runs its operation again. Without another erasure there is nothing to wait for.
+				if retry = contended && platformstate.SQLState(err) == "55P03"; !retry {
+					running.Add(-1)
+					results <- err
+					return
+				}
+				if stuck := stalled(); stuck != nil {
+					results <- errors.Join(stuck, err)
+					return
+				}
+			}
 		}()
 	}
 	for range users {
@@ -225,7 +294,7 @@ func TestPostgresErasureNeverSkipsARenamedStore(t *testing.T) {
 	f.check(err)
 	done := make(chan error, 1)
 	go func() { done <- f.erase(e) }()
-	f.awaitReader(store)
+	f.awaitReader(0, done, store)
 	f.check(holder.Commit(f.ctx))
 	if err := <-done; err == nil {
 		t.Fatalf("the erasure reported success, remaining stores: %v", f.schemas(f.ctx, "%"))
@@ -253,15 +322,16 @@ func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 	lock(leaving)
 	done := make(chan error, 1)
 	go func() { done <- f.erase(e) }()
-	f.awaitReader(moving)
+	f.awaitReader(0, done, moving)
 	lock(near)
 	_, err = holder.Exec(f.ctx, "DROP SCHEMA "+leaving+" CASCADE")
 	f.check(err)
 	select {
 	case err := <-done:
 		t.Fatalf("the erasure did not wait for a store it could not read: %v", err)
-	case <-time.After(time.Second):
+	case <-time.After(500 * time.Millisecond):
 	}
+	f.awaitReader(0, done, near, moving)
 	f.check(holder.Commit(f.ctx))
 	f.check(<-done)
 	if left := f.schemas(f.ctx, "%"); !slices.Equal(left, []string{near, moving}) {

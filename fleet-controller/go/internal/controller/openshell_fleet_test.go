@@ -26,8 +26,7 @@ func TestFleetPoolDisabled(t *testing.T) {
 }
 
 func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
-	db, closeDB := openWakeTestStore(t)
-	defer closeDB()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -293,8 +292,7 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 
 func TestPostgresFleetErasureRequiresVerifiedScope(t *testing.T) {
 	ctx := t.Context()
-	db, closeDB := openWakeTestStore(t)
-	defer closeDB()
+	db := testStore(t)
 	check := func(err error) {
 		t.Helper()
 		if err != nil {

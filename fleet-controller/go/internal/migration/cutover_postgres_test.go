@@ -3,11 +3,9 @@ package migration
 import (
 	"context"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -48,25 +46,9 @@ func sharedCutoverCheck(t *testing.T, err error) {
 }
 
 func sharedCutoverDB(t *testing.T) *sharedCutoverFixture {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	sharedCutoverCheck(t, err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-shared-cutover-test")
-	sharedCutoverCheck(t, err)
-	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("go_shared_cutover_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	sharedCutoverCheck(t, err)
-	t.Cleanup(func() {
-		if _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	return &sharedCutoverFixture{ctx: ctx, pool: pool, schema: schema, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})}
+	t.Helper()
+	db, pool, schema := fixtureDatabase(t)
+	return &sharedCutoverFixture{ctx: context.Background(), pool: pool, schema: schema, db: db}
 }
 
 func (f *sharedCutoverFixture) sharedCutoverGateway(t *testing.T, id string) {

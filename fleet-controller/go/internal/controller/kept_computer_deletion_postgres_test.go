@@ -10,8 +10,7 @@ import (
 // The owner kept a computer from an earlier plan and later used a Builder
 // without a home disk. Deleting the account must still remove that computer.
 func TestPostgresAccountDeletionRemovesAComputerKeptBesideAClusterBuilder(t *testing.T) {
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()

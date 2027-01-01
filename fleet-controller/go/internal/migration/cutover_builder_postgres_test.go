@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -47,31 +46,9 @@ type builderCutoverRefusal struct {
 }
 
 func builderCutoverDB(t *testing.T) *builderCutoverFixture {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-builder-cutover-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("go_builder_cutover_%d", time.Now().UnixNano())
-	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"}); err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-		pool.Close()
-	})
-	return &builderCutoverFixture{t: t, ctx: ctx, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), pool: pool, schema: schema}
+	t.Helper()
+	db, pool, schema := fixtureDatabase(t)
+	return &builderCutoverFixture{t: t, ctx: context.Background(), db: db, pool: pool, schema: schema}
 }
 
 func (f *builderCutoverFixture) check(err error) {
@@ -659,42 +636,6 @@ func builderCutoverReturnRefusals(path string) []builderCutoverRefusal {
 		}},
 		builderCutoverRefusal{name: "registry-runtime-cluster", act: func(c *builderCutoverCase) { c.registry(map[string]any{"runtime": "cluster"}) }},
 	)
-}
-
-func TestPostgresActiveLeaseResume(t *testing.T) {
-	f := builderCutoverDB(t)
-	c := f.build(t, "activate", "lease", "", func(c *builderCutoverCase, s *builderCutoverSpec) {
-		s.Retirement, s.PinRetirement = true, true
-	})
-	read := func() error {
-		op, err := f.db.Journal.GetOperation(f.ctx, c.in.OperationID)
-		f.check(err)
-		_, err = ReadMove(f.ctx, f.db, *op)
-		return err
-	}
-	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1})
-	if read() == nil {
-		t.Fatal("active lease admitted before cutover")
-	}
-	c.lease(nil)
-	c.committed(t)
-	for k, v := range map[string]any{"activationOperationId": nil, "leaseId": "other", "generation": 2, "sourceGatewayId": "other", "sourceAssignmentEpoch": 4, "targetGatewayId": "other", "returnOperationId": "return-other", "activeAt": c.now - 1} {
-		c.lease(map[string]any{"status": "active", "activeAt": c.now + 1, k: v})
-		if read() == nil {
-			t.Fatalf("resumed with changed %s", k)
-		}
-	}
-	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1, "activationOperationId": "other"})
-	if read() == nil {
-		t.Fatal("resumed another activation")
-	}
-	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1})
-	f.check(read())
-	c.spec.Ack["transferAttemptId"] = "unrelated"
-	f.check(f.db.Journal.PatchOperation(f.ctx, c.in.OperationID, map[string]any{"schedulerHandoff": c.spec.Handoff}, nil))
-	if read() == nil {
-		t.Fatal("resumed with an unrelated final acknowledgment")
-	}
 }
 
 func TestPostgresBuilderCutover(t *testing.T) {

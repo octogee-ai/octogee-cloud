@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -66,10 +65,6 @@ func rebindEnv(t *testing.T) map[string]string {
 
 func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
 	type row = map[string]any
 	ctx := t.Context()
 	check := func(err error) {
@@ -78,16 +73,7 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "detached-cp-reactivation")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("detached_cp_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	const uid, slug, source, prior, instance = "u-retained-cp", "retainedcp", "shared-rcp", "gw-old-rcp", "819"
 	home := row{"id": "818", "projectId": "project", "zone": "zone", "name": "rcp-home", "source": "projects/project/zones/zone/disks/rcp-home", "sizeGb": float64(10)}

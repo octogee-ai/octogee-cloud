@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +30,6 @@ func (c *isolatedHomeClaim) Request(_ context.Context, req kube.HTTPRequest) (*k
 // to end, as it does on a shared gateway and on a virtual machine.
 func TestPostgresIsolatedPodReleaseWaitsForRunningMove(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	ctx := context.Background()
 	check := func(err error) {
 		t.Helper()
@@ -42,16 +37,7 @@ func TestPostgresIsolatedPodReleaseWaitsForRunningMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_iso_roll_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	now := time.Now()
 	runner := &captureHelm{}
@@ -96,17 +82,20 @@ func TestPostgresIsolatedPodReleaseWaitsForRunningMove(t *testing.T) {
 			move := map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": tc.from, "toGatewayId": tc.to}
 			check(db.Journal.CreateOperation(ctx, map[string]any{"id": "move-" + tc.name, "kind": "migrate-user", "status": "running", "origin": "operator", "createdBy": "operator", "createdAt": started, "startedAt": started, "gatewayId": tc.to, "inputUid": uid, "input": move, "steps": []any{}}))
 
-			code := setRelease(iso, 2)
+			if code := setRelease(iso, 2); code != 202 {
+				t.Fatalf("release change during the move got %d", code)
+			}
 			root, err := db.Gateways.GetRoot(ctx, iso)
 			check(err)
+			if root.DesiredRelease != 2 {
+				t.Fatalf("desired release = %d, want the requested 2", root.DesiredRelease)
+			}
 			rel, err := db.Gateways.GetRelease(ctx, iso, root.DesiredRelease)
 			check(err)
 			before := len(runner.writes)
 			installed := &helm.HelmInstance{GatewayID: iso, Image: helm.ImageSpec{Repository: "reg/octogee-gateway", Tag: tags["build-1"]}, Replicas: &one}
-			err = d.reconcilePod(ctx, *root, rel, installed, nil, false)
-			t.Logf("PATCH desiredRelease=%d; desired release %d; reconcile error %v; Helm writes %d", code, root.DesiredRelease, err, len(runner.writes)-before)
-			if root.DesiredRelease == 2 && len(runner.writes) != before {
-				t.Fatalf("%s: isolated pod %s was replaced by release %d during a running move", tc.name, iso, root.DesiredRelease)
+			if err := d.reconcilePod(ctx, *root, rel, installed, nil, false); err == nil || err.Error() != "user move owns deployment" || len(runner.writes) != before {
+				t.Fatalf("%s: %d Helm writes to isolated pod %s during a running move, error %v", tc.name, len(runner.writes)-before, iso, err)
 			}
 			check(db.Journal.PatchOperation(ctx, "move-"+tc.name, map[string]any{"status": "succeeded", "completedAt": started + 1}, nil))
 			if err := d.reconcilePod(ctx, *root, rel, installed, nil, false); err != nil || len(runner.writes) != before+1 || runner.writes[before].ImageTag != tags["build-2"] {

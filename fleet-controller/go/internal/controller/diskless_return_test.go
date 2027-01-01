@@ -3,11 +3,9 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -21,10 +19,6 @@ import (
 
 func TestPostgresDisklessReturn(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	for _, status := range []string{"active", "activating", "returning"} {
 		t.Run(status, func(t *testing.T) {
 			fresh := status == "activating"
@@ -36,16 +30,7 @@ func TestPostgresDisklessReturn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-			check(err)
-			pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-			check(err)
-			defer pool.Close()
-			schema := fmt.Sprintf("go_diskless_%d", time.Now().UnixNano())
-			_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-			check(err)
-			defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-			db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+			db := testStore(t)
 			const uid, slug, from, to, agent = "u1", "alice", "gw-alice", "shared-a", "octogee-alice-coach"
 			const id, activation = "builder-return-gw-alice-g2", "builder-activate-gw-alice-g2"
 			const now = int64(1000000)

@@ -28,8 +28,7 @@ func (p *strandedPods) Request(ctx context.Context, req kube.HTTPRequest) (*kube
 }
 
 func TestPostgresStrandedSourceCallsOnlyWhatItOwns(t *testing.T) {
-	db, closeStore := openWakeTestStore(t)
-	t.Cleanup(closeStore)
+	db := testStore(t)
 	shared, builder := "shared-t"+fixtureSuffix(), "builder-"+fixtureSuffix()
 	seedSharedGateways(t, db, shared)
 	seedWakeGateway(t, db, builder, "isolated", nil, "running")
@@ -67,9 +66,7 @@ func TestPostgresStrandedSourceCallsOnlyWhatItOwns(t *testing.T) {
 	}
 
 	refused(call(builder, "mig-owner", "bob", "resume"), "gateway owner changed")
-	if err := call(builder, "mig-owner", "alice", "resume"); err != nil && strings.Contains(err.Error(), "owner changed") {
-		t.Error("the gateway's own user was refused", err)
-	}
+	refused(call(builder, "mig-owner", "alice", "resume"), "isolated migration target not deployed")
 
 	restarts := 1
 	running := func(uid string, count int) *kube.HTTPResponse {

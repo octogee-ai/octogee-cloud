@@ -81,7 +81,7 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	check(e)
 	old := textField(original.Payload, "imageTag")
 	check(db.FleetRegistry.Patch(ctx, gw, recoveryMap{"openclawHealthyBuild": target.Payload["openclawSourceSha"], "helm": recoveryMap{"imageTag": old}}, nil))
-	check(db.FleetRegistry.RecordHeartbeat(ctx, gw, recoveryMap{"status": "ready", "version": old, "lastHeartbeatAt": at, "mountedCustomers": []string{"back", "repaired"}}))
+	recordHeartbeatAt(t, db, gw, at, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
 	retry("?dryRun=true", 409)
 	src.GatewayContainerID, src.EdgeContainerID = "g", "edge"
 	health := &surge.SurgePodHealth{StartedAt: at - 120000, Version: old, Status: "ready", HandoffReleased: true, MountedCustomers: []string{"back", "repaired"}}

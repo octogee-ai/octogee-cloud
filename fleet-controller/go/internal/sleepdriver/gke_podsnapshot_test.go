@@ -3594,6 +3594,21 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
 			},
 			{
+				name: "status.snapshotPath wins over the other fields",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"spec":     map[string]any{"storageLocation": "gs://spec-bucket/ps-gw-1-5"},
+					"status": map[string]any{
+						"snapshotPath": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+						"gcsPath":      "gs://second-bucket/ps-gw-1-5",
+						"location":     "gs://third-bucket/ps-gw-1-5",
+						"gcsBucket":    "fourth-bucket",
+						"gcsPrefix":    "ps-gw-1-5",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			{
 				name: "status.location resolved deterministically",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
@@ -3633,39 +3648,40 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				// Run repeatedly to prove deterministic field priority regardless of map iteration order.
-				for i := 0; i < 16; i++ {
-					var gcsDeletes []string
-					k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						switch {
-						case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
-							writeJSONResp(w, http.StatusOK, tc.snap)
-						case r.Method == http.MethodDelete:
-							writeJSONResp(w, http.StatusOK, map[string]any{})
-						default:
-							w.WriteHeader(http.StatusNotFound)
-						}
-					})
-					drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
-						Client: newFakeKubeClient(t, k8sHandler, "prod"),
-						SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
-							gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
-							return nil
-						},
-					})
-					if err != nil {
-						t.Fatal(err)
+				var gcsDeletes []string
+				k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
+						writeJSONResp(w, http.StatusOK, tc.snap)
+					case r.Method == http.MethodDelete:
+						writeJSONResp(w, http.StatusOK, map[string]any{})
+					default:
+						w.WriteHeader(http.StatusNotFound)
 					}
+				})
+				drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+					Client: newFakeKubeClient(t, k8sHandler, "prod"),
+					SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
+						gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Go randomizes map iteration, so a choice that follows it needs several reads to show.
+				for range 16 {
+					gcsDeletes = nil
 					err = drv.DeleteSnapshot(
 						context.Background(),
 						GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
 						SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
 					)
 					if err != nil {
-						t.Fatalf("iter %d DeleteSnapshot err = %v", i, err)
+						t.Fatalf("DeleteSnapshot err = %v", err)
 					}
 					if len(gcsDeletes) != 1 || gcsDeletes[0] != tc.wantTarget {
-						t.Fatalf("iter %d gcsDeletes = %v, want [%s]", i, gcsDeletes, tc.wantTarget)
+						t.Fatalf("gcsDeletes = %v, want [%s]", gcsDeletes, tc.wantTarget)
 					}
 				}
 			})
@@ -3674,11 +3690,12 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 
 	t.Run("refuses deletion when documented storage field points to a different or invalid snapshot path", func(t *testing.T) {
 		cases := []struct {
-			name string
-			snap map[string]any
+			name, want string
+			snap       map[string]any
 		}{
 			{
 				name: "different snapshot ID in status.snapshotPath",
+				want: "status.snapshotPath location gs://snap-bucket/snapshots/gw-1/ps-gw-1-99 does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3688,6 +3705,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "overlapping prefix snapshot ID ps-gw-1-50 in status.gcsUri",
+				want: "status.gcsUri location gs://snap-bucket/snapshots/gw-1/ps-gw-1-50 does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3697,6 +3715,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "parent directory without snapshot segment in status.storageLocation",
+				want: "status.storageLocation location gs://snap-bucket/snapshots/gw-1 does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3706,6 +3725,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "path traversal segment in status.snapshotPath",
+				want: "invalid GCS URI in status.snapshotPath",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3715,6 +3735,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "bucket-only URI without object prefix",
+				want: "invalid GCS URI in status.snapshotPath",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3724,6 +3745,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "mismatched status.gcsPrefix",
+				want: "status.gcsPrefix \"snapshots/gw-1/ps-gw-1-other\" does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3734,6 +3756,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "mismatched spec.storageLocation",
+				want: "spec.storageLocation location gs://snap-bucket/snapshots/gw-1/ps-gw-1-99 does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"spec": map[string]any{
@@ -3743,6 +3766,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "leading slash in GCS URI (gs://snap-bucket//ps-gw-1-5)",
+				want: "invalid GCS URI in status.snapshotPath",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3752,6 +3776,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "leading slash in nested GCS URI",
+				want: "invalid GCS URI in status.gcsUri",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3761,6 +3786,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "leading slash in spec GCS URI",
+				want: "invalid GCS URI in spec.storageLocation",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"spec": map[string]any{
@@ -3770,6 +3796,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "leading slash in status.gcsPrefix",
+				want: "invalid status.gcsPrefix",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3780,6 +3807,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "leading slash in status.gcsPrefix without gcsBucket",
+				want: "invalid status.gcsPrefix",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3789,6 +3817,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "double trailing slash in GCS URI",
+				want: "invalid GCS URI in status.snapshotPath",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3798,6 +3827,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "partial status.gcsBucket without status.gcsPrefix fails closed",
+				want: "without status.gcsPrefix",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3807,6 +3837,7 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 			},
 			{
 				name: "partial status.gcsPrefix mismatched snapshot name fails closed",
+				want: "status.gcsPrefix \"nested/ps-gw-1-other\" does not match",
 				snap: map[string]any{
 					"metadata": map[string]any{"name": "ps-gw-1-5"},
 					"status": map[string]any{
@@ -3847,8 +3878,8 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 					GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
 					SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
 				)
-				if err == nil {
-					t.Fatalf("expected DeleteSnapshot to refuse mismatched GCS location, got nil error")
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("DeleteSnapshot err = %v, want %q", err, tc.want)
 				}
 				if len(gcsDeletes) != 0 {
 					t.Fatalf("refused location must not delete any GCS objects, got %v", gcsDeletes)

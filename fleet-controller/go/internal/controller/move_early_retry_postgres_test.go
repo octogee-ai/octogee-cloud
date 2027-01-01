@@ -23,8 +23,7 @@ func TestPostgresSharedMoveRetriesEarlyCopyFailures(t *testing.T) {
 		refused  int
 	}
 	setup := func(t *testing.T, n int, refusals map[string]int) *fixture {
-		db, closeStore := openWakeTestStore(t)
-		t.Cleanup(closeStore)
+		db := testStore(t)
 		suffix := fixtureSuffix()
 		from, to := "shared-a"+suffix, "shared-b"+suffix
 		seedSharedGateways(t, db, from, to)

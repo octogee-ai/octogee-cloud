@@ -15,7 +15,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -27,10 +26,6 @@ import (
 )
 
 func TestPostgresOperationAndSharedCutover(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -38,16 +33,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	t.Run("retired Builder logins", func(t *testing.T) { testRetiredBuilderLogins(t, db) })
 	t.Run("expired rebuild login", func(t *testing.T) { testExpiredRebuildLogin(t, db) })
 	t.Run("telemetry", func(t *testing.T) { testFleetTelemetry(t, db) })
@@ -59,18 +45,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("expired-rebuild-candidate", func(t *testing.T) { testExpiredRebuildCandidate(t, db) })
 	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
 	t.Run("cold-vm", func(t *testing.T) {
-		cold := schema + "_cold"
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: cold, DeploymentTargetID: "fleet-fixture"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			_, err := pool.Exec(ctx, "DROP SCHEMA "+cold+" CASCADE")
-			if err != nil {
-				t.Fatal(err)
-			}
-		}()
-		verifyPostgresVMRelease(t, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: cold}), true)
+		verifyPostgresVMRelease(t, testStore(t), true)
 	})
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
@@ -273,7 +248,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	calls, prepared := 0, 0
 	worker := migration.TransferWorker{DB: db, Pod: platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"}, Now: d.now, Check: func(context.Context, migration.HandoffRequest) error { return nil }, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) ([]migration.SourceAnchor, error) {
 		check(checkClaim(ctx))
-		d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn}
+		d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": testDSN(t), "OPENCLAW_AGENT_STORE_CLIENT_DSN": testDSN(t)}
 		bound, _, err := d.resolveHandoff(ctx, in, storeTransfer)
 		check(err)
 		if bound.Source.Gateway != from || bound.Target.Gateway != to || len(bound.Anchors) != 1 {
