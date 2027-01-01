@@ -562,6 +562,27 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	check(err)
 	wakingRT, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
+	// Placement can see the resumed guest before the provider call returns.
+	// An unclaimed move here would prevent the wake transaction from committing.
+	path := "users/" + uid + "/placement-migrations"
+	activation := fmt.Sprintf(`{"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"source":"builder-activation-lease","operationId":"builder-activate-%s-g4","expectedTargetUsersAtMost":0}`, slug, source, id, id)
+	resumes := 0
+	guest.resumedAt = func() time.Time {
+		resumes++
+		check(db.FleetRegistry.Patch(ctx, id, rec{"heartbeat": rec{
+			"lastHeartbeatAt": f.now, "configuredBuilder": rec{"state": "claimed", "generation": 4},
+		}}, nil))
+		for _, query := range []string{"?dryRun=true", ""} {
+			status, body := f.post(path+query, activation)
+			var refusal struct{ Code, ReasonCode, Reason string }
+			check(json.Unmarshal([]byte(body), &refusal))
+			if status != http.StatusConflict || refusal.Code != "precondition-failed" ||
+				refusal.ReasonCode != "assignment-changed" || refusal.Reason != "migration endpoints not settled" {
+				t.Errorf("activation during resume %q: expected retryable refusal, got %d %s", query, status, body)
+			}
+		}
+		return d.now()
+	}
 	f.now += 10
 	check(d.observeVM(ctx, *wakingRoot, wakingRT))
 
@@ -575,6 +596,10 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	f.heldGen = 4
 	f.now = number(wokenRT.VM["startedAt"]) + 25
 	f.report(3)
+
+	if code, body := f.post(path, activation); resumes != 1 || code != http.StatusOK || !strings.Contains(body, `"outcome":"created"`) {
+		t.Fatalf("activation after %d resumes: %d %s", resumes, code, body)
+	}
 
 	// Non-held isolatedMovePod (migrationID == "") must remain strict and refuse while held.
 	if _, err := d.isolatedMovePod(ctx, *wakingRoot, true); err == nil {
