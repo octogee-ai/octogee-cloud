@@ -572,15 +572,16 @@ func routeIsPlatformOnly(path string, pr ProductTenantRoutes) bool {
 }
 
 func isSelfScopedInternalBrokerRoute(path string, pr ProductTenantRoutes) bool {
-	if _, ok := SelfScopedInternalBrokerRoutes[path]; ok {
+	norm := NormalizeTenantPolicyPath(path)
+	if _, ok := SelfScopedInternalBrokerRoutes[norm]; ok {
 		return true
 	}
 	for _, entry := range pr.SelfScopedBrokerRoutes {
-		if matchesPolicyRoute(path, entry) {
+		if matchesPolicyRoute(norm, entry) {
 			return true
 		}
 	}
-	return path == "/internal/agent-imports" || strings.HasPrefix(path, "/internal/agent-imports/")
+	return norm == "/internal/agent-imports" || strings.HasPrefix(norm, "/internal/agent-imports/")
 }
 
 // These handlers read opaque bytes. Their tenant fields live in the URL
@@ -701,15 +702,18 @@ func allowsQuiescingSharedAssignment(r *http.Request) bool {
 }
 
 func sharedGatewayAssignmentAllowed(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string, r *http.Request) (bool, error) {
-	if bound.OwnerUID != "" || store == nil {
+	if bound.OwnerUID != "" {
 		return true, nil
+	}
+	if store == nil {
+		return false, nil
 	}
 	assignment, err := store.GetAssignment(ctx, bound.GatewayID, uid)
 	if err != nil {
 		return false, err
 	}
 	if assignment == nil {
-		return true, nil
+		return false, nil
 	}
 	if assignment.State == "serving" {
 		return true, nil
@@ -999,7 +1003,7 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		if bound.FinalHomeCheckpoint {
-			if _, ok := FinalHomeCheckpointRoutes[r.URL.Path]; !ok {
+			if _, ok := FinalHomeCheckpointRoutes[NormalizeTenantPolicyPath(r.URL.Path)]; !ok {
 				deny(RetiredVMBindingDenialReason)
 				return
 			}

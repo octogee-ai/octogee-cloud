@@ -60,6 +60,38 @@ func TestAdminAuthRefusals(t *testing.T) {
 	}
 }
 
+func TestAdminAuthRejectsInternalServiceKey(t *testing.T) {
+	lookup := &recordingUserLookup{}
+	reached := false
+	mw := NewRequireAdminMiddleware(AuthMiddlewareDeps{
+		InternalServiceKey: "secret-internal-key",
+		Identity:           stubIdentity(VerifiedIdentity{}, errors.New("bad token")),
+		UserLookup:         lookup,
+	}, nil, nil)
+	h := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{"internal key only", ""},
+		{"internal key with invalid bearer", "Bearer invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/gateways", nil)
+			req.Header.Set("X-Internal-Service-Key", "secret-internal-key")
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || reached || lookup.reads != 0 {
+				t.Fatalf("status %d reached %t reads %d, want 401 with 0 reads", rec.Code, reached, lookup.reads)
+			}
+		})
+	}
+}
+
 func TestBuilderOwnerRebuildRefusals(t *testing.T) {
 	owner := VerifiedIdentity{OwnerID: "actual-owner"}
 	trusted := func(context.Context, string) (bool, error) { return true, nil }

@@ -24,7 +24,10 @@ const (
 	GatewayIDMaxLength            = 32
 	DefaultUpstreamConnectTimeout = 10 * time.Second
 	DefaultUpstreamIdleTimeout    = 180 * time.Second
+	maxEarlyClientBytes           = 64 * 1024
 )
+
+var errEarlyClientOverflow = errors.New("client pre-upgrade buffer exceeded 64 KiB limit")
 
 type LogFunc func(message string, meta map[string]any)
 
@@ -46,6 +49,31 @@ var hopByHopHeaders = map[string]struct{}{
 	"trailer":             {},
 	"transfer-encoding":   {},
 	"upgrade":             {},
+}
+
+var strippedInternalHeaders = map[string]struct{}{
+	"x-internal-service-key":             {},
+	"x-k8s-sa-token":                     {},
+	"x-octogee-gateway-credential-token": {},
+	"x-octogee-sidecar-broker-token":     {},
+	"x-octogee-control-secret":           {},
+}
+
+var strippedInternalHeaderPrefixes = []string{
+	"x-byot-sync-",
+	"x-octogee-agent-proof-",
+}
+
+func isStrippedInternalHeader(lowerName string) bool {
+	if _, ok := strippedInternalHeaders[lowerName]; ok {
+		return true
+	}
+	for _, prefix := range strippedInternalHeaderPrefixes {
+		if strings.HasPrefix(lowerName, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isGatewayIDEndpoint(b byte) bool {
@@ -527,6 +555,9 @@ func copyFilteredHeaders(dst, src http.Header) {
 		if _, listed := connTokens[lower]; listed {
 			continue
 		}
+		if isStrippedInternalHeader(lower) {
+			continue
+		}
 		for _, v := range vals {
 			dst.Add(k, v)
 		}
@@ -902,15 +933,26 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 		return
 	}
 
+	failOverflow := func() {
+		_, _ = clientConn.Write([]byte("HTTP/1.1 413 Request Entity Too Large\r\nConnection: close\r\n\r\n"))
+		_ = clientConn.Close()
+	}
+
 	var bufferedClient []byte
 	if clientBuf != nil {
 		if n := clientBuf.Reader.Buffered(); n > 0 {
+			if n > maxEarlyClientBytes {
+				logSocketError("client", errEarlyClientOverflow)
+				failOverflow()
+				return
+			}
 			bufferedClient = make([]byte, n)
 			if _, err := io.ReadFull(clientBuf.Reader, bufferedClient); err != nil {
 				bufferedClient = nil
 			}
 		}
 	}
+	maxEarly := maxEarlyClientBytes - len(bufferedClient)
 
 	dialCtx, cancelDial := context.WithTimeout(r.Context(), rt.connectTimeout)
 	upstreamConn, err := rt.dialContext(dialCtx, "tcp", originDialAddress(origin))
@@ -923,6 +965,7 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	var (
 		preMu         sync.Mutex
 		earlyClient   []byte
+		preOverflow   atomic.Bool
 		preDone       = make(chan struct{})
 		handshakeDone = make(chan struct{})
 	)
@@ -933,6 +976,19 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 			n, readErr := clientConn.Read(tmp)
 			if n > 0 {
 				preMu.Lock()
+				if len(earlyClient)+n > maxEarly {
+					earlyClient = nil
+					preOverflow.Store(true)
+					preMu.Unlock()
+					select {
+					case <-handshakeDone:
+						return
+					default:
+						logSocketError("client", errEarlyClientOverflow)
+						_ = upstreamConn.Close()
+						return
+					}
+				}
 				earlyClient = append(earlyClient, tmp[:n]...)
 				preMu.Unlock()
 			}
@@ -969,6 +1025,10 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	if err := writeUpgradeRequest(upstreamConn, r.Method, target.Path, origin.Host, outHeaders); err != nil {
 		stopPreReader()
 		_ = upstreamConn.Close()
+		if preOverflow.Load() {
+			failOverflow()
+			return
+		}
 		failBeforeResponse(err)
 		return
 	}
@@ -979,6 +1039,10 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	if err != nil {
 		stopPreReader()
 		_ = upstreamConn.Close()
+		if preOverflow.Load() {
+			failOverflow()
+			return
+		}
 		failBeforeResponse(err)
 		return
 	}
@@ -987,6 +1051,11 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		stopPreReader()
 		defer resp.Body.Close()
+		if preOverflow.Load() {
+			_ = upstreamConn.Close()
+			failOverflow()
+			return
+		}
 
 		var headBuf bytes.Buffer
 		fmt.Fprintf(&headBuf, "HTTP/1.1 %d %s\r\n", resp.StatusCode, statusReasonPhrase(resp))
@@ -1011,6 +1080,11 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 	}
 
 	stopPreReader()
+	if preOverflow.Load() {
+		_ = upstreamConn.Close()
+		failOverflow()
+		return
+	}
 
 	if rt.sleepWake != nil {
 		releaseConn := rt.sleepWake.TrackConnection(target.GatewayID)

@@ -9,7 +9,7 @@ import (
 
 func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 	db := postgresAdminFixture(t)
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
 	for _, step := range []struct {
 		name, uid, body string
 		want            int
@@ -21,7 +21,7 @@ func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 		{"refuses an unknown user", "missing", `{"desiredMode":"shared","generation":1}`, 404},
 	} {
 		r := httptest.NewRequest("PUT", "/api/admin/users/"+step.uid+"/desired-placement", strings.NewReader(step.body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)

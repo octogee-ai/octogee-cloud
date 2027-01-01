@@ -262,13 +262,14 @@ write_secrets() {
     --from-literal=mattermost-password="$mattermost" --from-literal=gitea-password="$gitea" \
     --from-literal=platform-migration-password="$migration" --from-literal=platform-runtime-password="$runtime" \
     --from-literal=agent-admin-password="$agent"
+  local db_sslmode="${DB_SSLMODE:-verify-full}"
   apply_secret platform-state-postgres --from-literal=host="$DB_HOST" --from-literal=port=5432 \
-    --from-literal=database=octogee_platform --from-literal=sslmode=require \
+    --from-literal=database=octogee_platform --from-literal=sslmode="$db_sslmode" \
     --from-literal=migration-user=platform_migration --from-literal=migration-password="$migration" \
     --from-literal=runtime-user=platform_runtime --from-literal=runtime-password="$runtime"
   apply_secret agent-store-postgres \
-    --from-literal=admin-dsn="postgres://agent_admin:$agent@$DB_HOST:5432/octogee_agents?sslmode=no-verify" \
-    --from-literal=client-dsn="postgres://agent_client@$DB_HOST:5432/octogee_agents?sslmode=no-verify"
+    --from-literal=admin-dsn="postgres://agent_admin:$agent@$DB_HOST:5432/octogee_agents?sslmode=$db_sslmode" \
+    --from-literal=client-dsn="postgres://agent_client@$DB_HOST:5432/octogee_agents?sslmode=$db_sslmode"
   apply_secret platform-root-key --from-literal=root-key="$root"
   apply_secret blob-store-s3 --from-file=access-key-id="$STATE/secrets/s3-access-key" \
     --from-file=secret-access-key="$STATE/secrets/s3-secret-key"

@@ -325,6 +325,7 @@ spec:
         - protocol: TCP
           port: 2222
     {{- end }}
+    {{- if (.Values.gatewayFleet.networkPolicy).allowApiServerEgress }}
     - to:
         {{- range $cidr := $apiServerCidrs }}
         - ipBlock:
@@ -333,6 +334,7 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- end }}
     - to:
         - podSelector:
             matchLabels:

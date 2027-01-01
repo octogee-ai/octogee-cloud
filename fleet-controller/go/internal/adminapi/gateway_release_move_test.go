@@ -28,11 +28,11 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 		}
 	}
 	build := fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)

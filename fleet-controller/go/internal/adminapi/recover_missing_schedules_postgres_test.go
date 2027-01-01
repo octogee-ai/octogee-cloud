@@ -45,10 +45,10 @@ func newRecoverMissingFixture(t *testing.T) *recoverMissingFixture {
 	}
 	f.migID = "mig-" + f.opID
 	f.srv = NewServer(ServerDeps{
-		Store:              db,
-		InternalServiceKey: "test-operator-key",
-		Now:                func() time.Time { return time.UnixMilli(f.now) },
-		WakeLoop:           func(name string) { f.woken = append(f.woken, name) },
+		Store:    db,
+		Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
+		Now:      func() time.Time { return time.UnixMilli(f.now) },
+		WakeLoop: func(name string) { f.woken = append(f.woken, name) },
 	})
 	f.seedCommittedStranded()
 	return f
@@ -128,7 +128,7 @@ func (f *recoverMissingFixture) post(opID, query, body, idemKey string) (int, ma
 	}
 	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "test-operator-key")
+	req.Header.Set("Authorization", "Bearer fixture")
 	if idemKey != "" {
 		req.Header.Set("Idempotency-Key", idemKey)
 	}

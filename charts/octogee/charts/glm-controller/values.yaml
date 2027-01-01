@@ -80,6 +80,15 @@ openShellCanary: {}
 # disable future automatic idle parks. Operator pauses remain in force.
 idleSleepVMGateways: []
 
+# Sleep/wake driver wiring for fleet-controller (PodSnapshot + VM idle sleep).
+# driver: "" (noop) | "gke-pod-snapshot" | "gce-suspend"
+sleep:
+  driver: ""
+  idleMs: ""
+  snapshotStorageConfig: ""
+  snapshotGcsBucket: ""
+  idleAllVMGateways: false
+
 # Optional digest-pinned default sandbox image for owner-initiated per-gateway
 # Builder OpenShell opt-in (keeps OpenShell disabled by default unless an owner opts in).
 builderOpenShell: {}

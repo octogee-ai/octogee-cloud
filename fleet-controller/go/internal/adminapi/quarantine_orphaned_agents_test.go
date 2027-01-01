@@ -15,14 +15,14 @@ import (
 
 func TestHandleQuarantineOrphanedAgentsValidationAndUnavailable(t *testing.T) {
 	srv := NewServer(ServerDeps{
-		InternalServiceKey: "fixture",
-		Now:                func() time.Time { return time.UnixMilli(1000) },
+		Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
+		Now:      func() time.Time { return time.UnixMilli(1000) },
 	}).Handler()
 
 	send := func(path, body string, want int) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/admin"+path, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -52,9 +52,9 @@ func TestPostgresQuarantineOrphanedAgents(t *testing.T) {
 	var rpcErr error
 	var rpcReply map[string]any
 	srv := NewServer(ServerDeps{
-		Store:              db,
-		InternalServiceKey: "fixture",
-		Now:                func() time.Time { return time.UnixMilli(5000) },
+		Store:    db,
+		Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
+		Now:      func() time.Time { return time.UnixMilli(5000) },
 		QuarantineOrphanedAgentsRPC: func(_ context.Context, req QuarantineOrphanedAgentsRequest) (map[string]any, error) {
 			lastReq = req
 			if rpcErr != nil {
@@ -67,7 +67,7 @@ func TestPostgresQuarantineOrphanedAgents(t *testing.T) {
 	send := func(suffix, body string, want int) map[string]any {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/admin/isolated-gateways/"+iso+"/quarantine-orphaned-agents"+suffix, strings.NewReader(body))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)

@@ -17,11 +17,11 @@ func TestPostgresOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T)
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	const now = int64(2_000_000)
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(now) }}).Handler()
 	call := func(method, path, body string) (int, map[string]any) {
 		t.Helper()
 		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
@@ -122,11 +122,11 @@ func TestPostgresOperationLookupNamesWhatItDidNotFindUpToItsBound(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture"}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil)}).Handler()
 	lookup := func(ids string) (int, []string, []string) {
 		t.Helper()
 		r := httptest.NewRequest("GET", "/api/admin/operations/lookup?ids="+ids, nil)
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		var out struct {

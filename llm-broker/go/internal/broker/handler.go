@@ -1720,8 +1720,8 @@ func (h *BrokerHandler) buildUpstreamCall(r *http.Request, record model.ModelBro
 		bodyToSend = encoded
 	}
 	targetURL := h.upstreamBaseURLs[record.Provider] + r.URL.Path
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if filteredQuery := filterUpstreamQuery(r.URL.RawQuery); filteredQuery != "" {
+		targetURL += "?" + filteredQuery
 	}
 	return upstreamCall{
 		URL:          targetURL,
@@ -1729,6 +1729,20 @@ func (h *BrokerHandler) buildUpstreamCall(r *http.Request, record model.ModelBro
 		Body:         bodyToSend,
 		RequestModel: readRequestMetadata(effectiveBody).Model,
 	}, nil
+}
+
+func filterUpstreamQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parsed, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return ""
+	}
+	if vals, ok := parsed["alt"]; ok && len(vals) == 1 && vals[0] == "sse" {
+		return "alt=sse"
+	}
+	return ""
 }
 
 type meteringContext struct {

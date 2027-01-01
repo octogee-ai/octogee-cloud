@@ -87,11 +87,11 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 		},
 	}
 	srv := NewServer(ServerDeps{
-		Store:              db,
-		InternalServiceKey: "fixture",
-		Now:                func() time.Time { return time.UnixMilli(now) },
-		ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
-		ReleaseAuthority:   authority,
+		Store:            db,
+		Identity:         stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
+		Now:              func() time.Time { return time.UnixMilli(now) },
+		ReadSizingKey:    func(context.Context, string) (string, error) { return "small", nil },
+		ReleaseAuthority: authority,
 	})
 	defer srv.Shutdown(context.Background())
 
@@ -101,7 +101,7 @@ func TestPostgresAllocateArchivedBuilderReleaseUpgrade(t *testing.T) {
 		check(err)
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate"+query, strings.NewReader(string(raw)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(w, req)
 		var out rec

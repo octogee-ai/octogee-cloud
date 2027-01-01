@@ -106,11 +106,11 @@ func TestPostgresLeaseCommandsActWhateverPlacementOwnerIsStored(t *testing.T) {
 func TestPostgresFleetStateReportsTheClientOwnsPlacement(t *testing.T) {
 	p := newLeaseCommandPort(t, false, nil)
 	p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	server := NewServer(ServerDeps{Store: p.db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(p.now) }})
+	server := NewServer(ServerDeps{Store: p.db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(p.now) }})
 	defer server.Shutdown(context.Background())
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=placementAutomation", nil)
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	server.Handler().ServeHTTP(w, req)
 	var out map[string]any
 	p.check(json.Unmarshal(w.Body.Bytes(), &out))

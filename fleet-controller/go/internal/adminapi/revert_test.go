@@ -21,11 +21,11 @@ func TestPostgresRevertToShared(t *testing.T) {
 		}
 	}
 	const at = int64(900000)
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(at) }}).Handler()
 	apply := func(want int) rec {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/admin/users/u1/revert-to-shared", strings.NewReader(`{"reason":"fixture recovery"}`))
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)

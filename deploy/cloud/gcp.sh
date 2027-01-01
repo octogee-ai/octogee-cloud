@@ -28,7 +28,11 @@ enable_apis() {
 ensure_network() {
   step "Network and Cloud NAT"
   g compute networks describe "${NETWORK_NAME}" >/dev/null 2>&1 \
-    || g compute networks create "${NETWORK_NAME}" --subnet-mode=auto >/dev/null
+    || g compute networks create "${NETWORK_NAME}" --subnet-mode=custom >/dev/null
+  g compute networks subnets describe "${NETWORK_NAME}" --region "${GCP_REGION}" >/dev/null 2>&1 \
+    || g compute networks subnets create "${NETWORK_NAME}" --network "${NETWORK_NAME}" \
+      --region "${GCP_REGION}" --range="10.40.0.0/20" --enable-private-ip-google-access \
+      --enable-flow-logs >/dev/null
   g compute routers describe "${NETWORK_NAME}" --region "${GCP_REGION}" >/dev/null 2>&1 \
     || g compute routers create "${NETWORK_NAME}" --network "${NETWORK_NAME}" --region "${GCP_REGION}" >/dev/null
   g compute routers nats describe "${NETWORK_NAME}" --router "${NETWORK_NAME}" --region "${GCP_REGION}" >/dev/null 2>&1 \
@@ -48,11 +52,17 @@ ensure_cluster() {
     step "GKE cluster (about 10 minutes)"
     g container clusters create "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
       --network "${NETWORK_NAME}" --subnetwork "${NETWORK_NAME}" \
-      --enable-ip-alias --enable-private-nodes --release-channel regular \
+      --enable-ip-alias --enable-private-nodes --enable-dataplane-v2 --release-channel regular \
       --enable-dns-access --no-enable-ip-access \
       --machine-type "${MACHINE_TYPE}" --num-nodes 1 \
       --enable-autoscaling --min-nodes 1 --max-nodes 3 \
-      --workload-pool "${GCP_PROJECT}.svc.id.goog" --enable-shielded-nodes >/dev/null
+      --workload-pool "${GCP_PROJECT}.svc.id.goog" --workload-metadata=GKE_METADATA \
+      --enable-shielded-nodes >/dev/null
+    step "GKE gVisor sandbox node pool"
+    g container node-pools create "gvisor-pool" --cluster "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
+      --machine-type "${MACHINE_TYPE}" --image-type COS_CONTAINERD --sandbox type=gvisor \
+      --num-nodes 1 --enable-autoscaling --min-nodes 0 --max-nodes 4 \
+      --workload-metadata=GKE_METADATA --enable-shielded-nodes >/dev/null
   elif [ "$(g container clusters describe "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
     --format='value(controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic)')" != True ]; then
     step "DNS access to the GKE control plane"

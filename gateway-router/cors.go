@@ -11,13 +11,13 @@ import (
 
 const (
 	corsAllowedMethods   = "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-	corsAllowedHeaders   = "Content-Type, Authorization, X-Internal-Service-Key, X-Requested-With"
+	corsAllowedHeaders   = "Content-Type, Authorization, X-Requested-With"
 	maxRequestedHeaders  = 32
 	maxHeaderTokenLength = 128
 )
 
 var (
-	corsBaseHeaders   = []string{"Content-Type", "Authorization", "X-Internal-Service-Key", "X-Requested-With"}
+	corsBaseHeaders   = []string{"Content-Type", "Authorization", "X-Requested-With"}
 	localhostOriginRe = regexp.MustCompile(`^http://localhost:\d+$`)
 )
 
@@ -111,6 +111,9 @@ func corsAllowHeadersForRequest(r *http.Request) string {
 				continue
 			}
 			lower := strings.ToLower(token)
+			if isStrippedInternalHeader(lower) {
+				continue
+			}
 			if _, ok := seen[lower]; ok {
 				continue
 			}

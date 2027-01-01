@@ -74,11 +74,11 @@ func TestPostgresStarterRefusesManualMoveIntoDisklessHome(t *testing.T) {
 	f.user("u2", "bob", "shared-one", placementRow{"openclaw": placementRow{"status": "complete", "managedBy": "operator"}})
 	f.isolated("gw-ops", "u2", "bob", placementRow{"allocation": placementRow{"leaseId": "operator-fixture", "generation": 1, "claimedByUid": "u2", "ephemeralHomeGiB": 4}})
 	f.runtime("gw-ops", f.ready(), nil)
-	srv := NewServer(ServerDeps{Store: f.db, InternalServiceKey: "fixture", Now: time.Now})
+	srv := NewServer(ServerDeps{Store: f.db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: time.Now})
 	defer srv.Shutdown(ctx)
 	req := httptest.NewRequest("POST", "/api/admin/users/u2/migrate", strings.NewReader(`{"to":"gw-ops"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "diskless home requires") {
