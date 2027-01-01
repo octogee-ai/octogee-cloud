@@ -22,10 +22,8 @@ func TestWatchWindow(t *testing.T) {
 	s.put(t, "old", spec("old"), 201)
 	s.get(t, watch(from, 0))
 	deadline := time.Now().Add(15 * time.Second)
-	for i := 0; ; i++ {
+	for {
 		time.Sleep(250 * time.Millisecond)
-		uid := fmt.Sprintf("later-%d", i)
-		s.put(t, uid, spec(uid), 201)
 		r, err := s.send(t.Context(), "GET", watch(from, 0), writer, nil)
 		check(t, err)
 		if r.status == 410 {
@@ -221,9 +219,13 @@ func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
 	if remaining := time.Duration(seconds * float64(time.Second)); remaining > lease || remaining < lease-time.Since(started) {
 		t.Fatalf("the lost replica's lease expires in %s, want %s from its last renewal", remaining, lease)
 	}
+	survivor := launch(1)
+	time.Sleep(500 * time.Millisecond)
+	if survivor.gauge(t, "provisioning_lease_expired_total") != 0 || survivor.gauge(t, "provisioning_leases_held") != 0 {
+		t.Fatal("survivor took work whose lease is still live")
+	}
 	_, err := victim.db.Exec(t.Context(), "UPDATE provisioning_work SET lease_expires_at = now() - interval '1 second'")
 	check(t, err)
-	survivor := launch(1)
 	survivor.ready(t, uid, 1)
 	if survivor.gauge(t, "provisioning_lease_expired_total") <= 0 {
 		t.Fatal("survivor never recovered the interrupted lease")
