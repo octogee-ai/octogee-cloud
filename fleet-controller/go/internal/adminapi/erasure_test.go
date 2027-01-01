@@ -18,7 +18,7 @@ func TestPostgresUserDeletionConflictBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deps := ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) }}
+	request := adminServer(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) }})
 	user := func(uid string, lifecycle row) {
 		t.Helper()
 		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
@@ -28,7 +28,7 @@ func TestPostgresUserDeletionConflictBody(t *testing.T) {
 	}
 	remove := func(uid, body string) row {
 		t.Helper()
-		code, got := adminCall(t, deps, "POST", "/users/"+uid+"/delete", body)
+		code, got := request("POST", "/users/"+uid+"/delete", body)
 		if code != 409 {
 			t.Fatalf("%s: %d %v", uid, code, got)
 		}

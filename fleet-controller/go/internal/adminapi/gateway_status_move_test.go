@@ -18,10 +18,10 @@ func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}
+	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }})
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
-		code, out := adminCall(t, deps, method, path, body)
+		code, out := request(method, path, body)
 		if code != want {
 			t.Fatalf("%s %s %s: status %d want %d: %v", method, path, body, code, want, out)
 		}

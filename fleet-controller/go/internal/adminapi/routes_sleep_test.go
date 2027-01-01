@@ -893,6 +893,7 @@ func TestSleepActivityAcceptsOnlyABoundedBatchOfCurrentTimes(t *testing.T) {
 		{"first millisecond", at(1), "", 1},
 		{"at the clock skew limit", at(now + maxFutureActivitySkewMs), "", 1},
 		{"past the clock skew limit", at(now + maxFutureActivitySkewMs + 1), "invalid_request", 0},
+		{"a minute past the clock skew limit", at(now + maxFutureActivitySkewMs + 60_000), "invalid_request", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeSleepWakeStore{}
@@ -928,6 +929,10 @@ func TestSleepActivityAcceptsOnlyABoundedBatchOfCurrentTimes(t *testing.T) {
 			}
 			if !reflect.DeepEqual(store.activityBatches, stored) {
 				t.Fatalf("stored %d batches, want %d with the sent times", len(store.activityBatches), len(stored))
+			}
+			next := postInternalSleep(srv, "activity", `{"gateways":{"gw-starter-1":1798216000000}}`)
+			if next.Code != http.StatusOK || len(store.activityBatches) != len(stored)+1 || store.activityBatches[len(stored)]["gw-starter-1"] != 1798216000000 {
+				t.Fatalf("the next batch got %d %s and stored %v", next.Code, next.Body.String(), store.activityBatches)
 			}
 		})
 	}
@@ -1292,8 +1297,8 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 		notWakeable  = "gateway is not in a wakeable desired state"
 		notSleepable = "gateway is not in a sleepable desired state"
 	)
-	shared := isolatedRootFixture("gw-a", "running")
-	shared.GatewayClass = "shared"
+	sharedLive := 1
+	shared := platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", DesiredRelease: 1, LiveRelease: &sharedLive}
 	type refusal struct{ code, message string }
 	for _, tc := range []struct {
 		name        string
@@ -1303,12 +1308,12 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 		wake, sleep refusal
 	}{
 		{"shared", shared, "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", sharedClass}, refusal{"gateway_not_sleepable", sharedClass}},
-		{"retired", isolatedRootFixture("gw-a", "retired"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
-		{"paused", isolatedRootFixture("gw-a", "paused"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
-		{"sleeping_prep", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateSleepingPrep, &fakeSleepDriver{}, refusal{"gateway_not_wakeable", "gateway is preparing to sleep"}, refusal{"gateway_not_sleepable", "gateway is already preparing to sleep"}},
-		{"waking", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateWaking, &fakeSleepDriver{}, refusal{}, refusal{"gateway_not_sleepable", "gateway is currently waking"}},
-		{"noop driver while sleeping", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateSleeping, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
-		{"noop driver while awake", isolatedRootFixture("gw-a", "running"), platformstate.SleepStateAwake, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
+		{"retired", isolatedRootFixture("iso-ret", "retired"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
+		{"paused", isolatedRootFixture("iso-paused", "paused"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
+		{"sleeping_prep", isolatedRootFixture("iso-prep", "running"), platformstate.SleepStateSleepingPrep, &fakeSleepDriver{}, refusal{"gateway_not_wakeable", "gateway is preparing to sleep"}, refusal{"gateway_not_sleepable", "gateway is already preparing to sleep"}},
+		{"waking", isolatedRootFixture("iso-waking", "running"), platformstate.SleepStateWaking, &fakeSleepDriver{}, refusal{}, refusal{"gateway_not_sleepable", "gateway is currently waking"}},
+		{"noop driver while sleeping", isolatedRootFixture("iso-noop", "running"), platformstate.SleepStateSleeping, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
+		{"noop driver while awake", isolatedRootFixture("iso-noop", "running"), platformstate.SleepStateAwake, sleepdriver.NewNoopDriver(), refusal{"sleep_unsupported", "sandbox sleep driver does not support wake"}, refusal{"sleep_unsupported", "sandbox sleep driver does not support sleep"}},
 	} {
 		for action, want := range map[string]refusal{"wake": tc.wake, "sleep": tc.sleep} {
 			if want == (refusal{}) {
@@ -1318,10 +1323,10 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 				t.Run(tc.name+" "+action+suffix, func(t *testing.T) {
 					st := &fakeSleepWakeStore{precondition: &WakePreconditionState{Root: tc.root}}
 					if tc.state != "" {
-						st.sleepState = &platformstate.GatewaySleepState{GatewayID: "gw-a", SleepState: tc.state, SleepEpoch: 5}
+						st.sleepState = &platformstate.GatewaySleepState{GatewayID: tc.root.GatewayID, SleepState: tc.state, SleepEpoch: 5}
 					}
 					srv := newTestAdminSleepServer(st, tc.drv, &fakeSupervisorClient{}, nil, nil)
-					rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/gw-a/"+action+suffix, `{}`, true)
+					rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/"+tc.root.GatewayID+"/"+action+suffix, `{}`, true)
 					var body map[string]any
 					_ = json.Unmarshal(rec.Body.Bytes(), &body)
 					if rec.Code != http.StatusConflict || body["code"] != want.code || body["error"] != want.message {
@@ -1491,18 +1496,21 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 		}, http.StatusConflict, "", 0},
 		{"another writer woke it", false, func(store *fakeSleepWakeStore) (int64, error) {
 			moved(store, platformstate.SleepStateAwake, 33)
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			active := origin
+			store.sleepState.ActiveEndpointOrigin = &active
 			return 0, lost(platformstate.SleepStateAwake)
 		}, http.StatusOK, "already_awake", 33},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
-			active := origin
 			store := &fakeSleepWakeStore{
 				precondition: &WakePreconditionState{
 					Root: platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
 				},
 				sleepState: &platformstate.GatewaySleepState{
-					GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10, ActiveEndpointOrigin: &active,
+					GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10,
 				},
 			}
 			store.beginWakeFn = func(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
@@ -1513,7 +1521,12 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 				}
 				return tc.begin(store)
 			}
-			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}, Supervisor: &fakeSupervisorClient{}})
+			deps := SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}}
+			if tc.cancelInitiator {
+				deps.Supervisor = &fakeSupervisorClient{}
+				deps.Now = func() time.Time { return time.UnixMilli(1_798_220_000_000) }
+			}
+			orch := NewSleepWakeOrchestrator(deps)
 			wake := func(ctx context.Context, req WakeRequest) <-chan outcome {
 				done := make(chan outcome, 1)
 				go func() {
@@ -1540,7 +1553,7 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 			close(releaseBegin)
 			for name, done := range joiners {
 				got := <-done
-				accepted := name == "async joiner" && tc.status == http.StatusOK && got.status == http.StatusAccepted
+				accepted := name == "async joiner" && tc.cancelInitiator && got.status == http.StatusAccepted
 				if got.status != tc.status && !accepted || (got.err == nil) != (tc.status == http.StatusOK) || got.resp.SleepEpoch != tc.epoch {
 					t.Errorf("%s = (%+v, %d, %v), want status %d epoch %d", name, got.resp, got.status, got.err, tc.status, tc.epoch)
 				}
@@ -1555,44 +1568,47 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 	}
 }
 
-func TestTriggerSleepCommitFenceMismatchDeletesTheSnapshotAndKeepsThePreparation(t *testing.T) {
-	nowMs := int64(1_798_220_000_000)
-	liveRel := 1
-	owner := "u1"
-	store := &fakeSleepWakeStore{
-		precondition: &WakePreconditionState{
-			Root: platformstate.GatewayRoot{
-				GatewayID: "gw-commit-fence", GatewayClass: "isolated", DesiredStatus: "running",
-				DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
-			},
-		},
-		sleepState: &platformstate.GatewaySleepState{
-			GatewayID: "gw-commit-fence", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
-		},
-		commitSleepingErr: &platformstate.FenceMismatchError{
-			Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-commit-fence"},
-			Fence:    "sleepEpoch",
-			Expected: "4",
-			Actual:   "5",
-		},
-	}
-	drv := &fakeSleepDriver{}
-	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-		Store:      store,
-		Driver:     drv,
-		Supervisor: &fakeSupervisorClient{},
-		Now:        func() time.Time { return time.UnixMilli(nowMs) },
-	})
-
-	_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fence", "admin", false)
-	if err == nil || status != http.StatusConflict {
-		t.Fatalf("TriggerSleep = (%d, %v), want 409 conflict", status, err)
-	}
-	if drv.deleteSnapshotCalls.Load() != 1 {
-		t.Fatalf("deleteSnapshotCalls = %d, want 1", drv.deleteSnapshotCalls.Load())
-	}
-	if store.abortSleepPrepCalls != 0 {
-		t.Fatalf("abortSleepPrepCalls = %d, want 0", store.abortSleepPrepCalls)
+func TestTriggerSleepCommitFailureKeepsThePreparationAndDeletesOnlyAnUnreferencedSnapshot(t *testing.T) {
+	liveRel, owner := 1, "u1"
+	for _, tc := range []struct {
+		name      string
+		commitErr error
+		status    int
+		deletes   int32
+	}{
+		{"another writer moved the epoch", &platformstate.FenceMismatchError{
+			Record: platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-commit"}, Fence: "sleepEpoch", Expected: "4", Actual: "5",
+		}, http.StatusConflict, 1},
+		{"the store may have committed", errors.New("db timeout"), http.StatusInternalServerError, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{
+					Root: platformstate.GatewayRoot{
+						GatewayID: "gw-commit", GatewayClass: "isolated", DesiredStatus: "running",
+						DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
+					},
+				},
+				sleepState: &platformstate.GatewaySleepState{
+					GatewayID: "gw-commit", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
+				},
+				commitSleepingErr: tc.commitErr,
+			}
+			drv := &fakeSleepDriver{}
+			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+				Store:      store,
+				Driver:     drv,
+				Supervisor: &fakeSupervisorClient{},
+				Now:        func() time.Time { return time.UnixMilli(1_798_220_000_000) },
+			})
+			_, status, err := orch.TriggerSleep(t.Context(), "gw-commit", "admin", false)
+			if err == nil || status != tc.status {
+				t.Fatalf("TriggerSleep = (%d, %v), want %d and an error", status, err, tc.status)
+			}
+			if deletes := drv.deleteSnapshotCalls.Load(); deletes != tc.deletes || store.abortSleepPrepCalls != 0 {
+				t.Fatalf("deleted %d snapshots and aborted %d preparations, want %d and 0", deletes, store.abortSleepPrepCalls, tc.deletes)
+			}
+		})
 	}
 }
 
