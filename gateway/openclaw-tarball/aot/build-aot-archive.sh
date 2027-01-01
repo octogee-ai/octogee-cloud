@@ -54,11 +54,12 @@ NODE_OPTIONS=--max-old-space-size=4096 pnpm ui:build
 jq -e '.commit == env.GIT_COMMIT' dist/build-info.json >/dev/null
 
 plugins="$(grep -v '^[[:space:]]*$' "$script_dir/plugins.txt" | grep -v '^[[:space:]]*#' | paste -sd, -)"
+compile=("$bun" scripts/build-bun-standalone.mjs "$standalone_out" --compile-aot --support-output "$support_out" --plugins "$plugins")
 if [[ -x /usr/bin/time ]]; then
-  /usr/bin/time -v "$bun" scripts/build-bun-standalone.mjs "$standalone_out" --compile-aot --support-output "$support_out" --plugins "$plugins"
-else
-  "$bun" scripts/build-bun-standalone.mjs "$standalone_out" --compile-aot --support-output "$support_out" --plugins "$plugins"
+  compile=(/usr/bin/time -v "${compile[@]}")
 fi
+# Bun 1.5 sizes the bundler pool from UV_THREADPOOL_SIZE. Scan/link aborted twice on the 32-vCPU builder.
+UV_THREADPOOL_SIZE=4 "${compile[@]}"
 
 test -x "$support_out/debug/bin/bun"
 test -x "$standalone_out/openclaw"
