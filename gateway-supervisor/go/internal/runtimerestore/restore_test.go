@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,7 +188,7 @@ func TestAgentAnchorRestoreAndPrepareFreshPostgres(t *testing.T) {
 		}
 	}
 
-	prepared, err := PrepareFreshIsolatedPostgresState(context.Background(), ops, stateDir, lookup, true, func(_ context.Context, anchor PostgresAnchor) error {
+	prepared, err := PrepareFreshIsolatedPostgresState(context.Background(), ops, stateDir, lookup, true, true, func(_ context.Context, anchor PostgresAnchor) error {
 		return nil
 	})
 	if err != nil || !prepared {
@@ -355,5 +356,82 @@ func TestPrebootAnchorCacheDeduplicatesReadAgentAnchors(t *testing.T) {
 	writePrebootAnchorsCache(cacheFile, "bob", broker.resp)
 	if _, ok := consumePrebootAnchorsCache(cacheFile, "alice"); ok {
 		t.Fatal("expected cache for wrong slug to be rejected")
+	}
+}
+
+func TestPrepareFreshIsolatedPostgresStatePassesMarkConvergedOnlyWhenRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		markConverged bool
+		wantFlag      bool
+	}{
+		{name: "brand new home marks converged", markConverged: true, wantFlag: true},
+		{name: "migrating user omits mark converged", markConverged: false, wantFlag: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(root); err == nil {
+				root = resolved
+			}
+			stateDir := filepath.Join(root, ".openclaw")
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeTestClaim(t, stateDir, "gw-fresh", "fresh")
+
+			argsFile := filepath.Join(root, "openclaw-args.txt")
+			fakeBin := filepath.Join(root, "fake-openclaw")
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+store_id=""
+ns=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --expected-store-id) store_id="$2"; shift 2 ;;
+    --expected-namespace) ns="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"ok":true,"status":"prepared","storeId":"%%s","namespace":"%%s","path":"%s"}\n' "$store_id" "$ns"
+`, argsFile, LocalStateStorePath(stateDir))
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			ops := &fakeAnchorOps{}
+			lookup := func(k string) string {
+				switch k {
+				case "HOME":
+					return root
+				case "OPENCLAW_DIR", "OPENCLAW_STATE_DIR":
+					return stateDir
+				case "OPENCLAW_BIN":
+					return fakeBin
+				case "GATEWAY_CLASS":
+					return "isolated"
+				case "GATEWAY_RUNTIME_KIND":
+					return "cluster"
+				case "GATEWAY_ID":
+					return "gw-fresh"
+				case "OPENCLAW_AGENT_STORE_DSN":
+					return "postgres://u:p@db/app"
+				default:
+					return ""
+				}
+			}
+
+			prepared, err := PrepareFreshIsolatedPostgresState(context.Background(), ops, stateDir, lookup, true, tc.markConverged, nil)
+			if err != nil || !prepared {
+				t.Fatalf("PrepareFreshIsolatedPostgresState prepared=%v err=%v", prepared, err)
+			}
+			rawArgs, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatalf("read recorded args: %v", err)
+			}
+			hasFlag := strings.Contains(string(rawArgs), "--mark-converged")
+			if hasFlag != tc.wantFlag {
+				t.Fatalf("got --mark-converged=%v want=%v (args=%q)", hasFlag, tc.wantFlag, string(rawArgs))
+			}
+		})
 	}
 }
