@@ -215,11 +215,11 @@ func (c *closingPodCluster) Request(ctx context.Context, req kube.HTTPRequest) (
 	return c.retiringGateway.Request(ctx, req)
 }
 
-// onPod serves the owner from a pod with an ephemeral home. Its supervisor
+// onPod serves the owner from an isolated pod. Its supervisor
 // answers every call as it answers an unmount of a mounted owner, and asked
 // counts those calls. The registry lists nobody mounted once the owner has no
 // assignment, whatever the pod holds.
-func (f *closingFixture) onPod() (asked *int) {
+func (f *closingFixture) onPod(ephemeral bool) (asked *int) {
 	asked = new(int)
 	pod := &sharedCleanupPod{gatewayID: f.id, uid: "pod-" + f.id}
 	f.d.k8s = kube.NewClient("fixture", &closingPodCluster{retiringGateway: f.runner, pod: pod})
@@ -227,8 +227,12 @@ func (f *closingFixture) onPod() (asked *int) {
 		*asked++
 		return &http.Response{StatusCode: http.StatusConflict, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":"migration import busy or held"}`))}, nil
 	})}
-	f.patchRoot(closingRow{"allocation": closingRow{"leaseId": "lease", "generation": 1, "claimedByUid": f.uid, "ephemeralHomeGiB": 4},
-		"ephemeralWriter": closingRow{"podUid": pod.uid, "podName": "cleanup"}})
+	if ephemeral {
+		f.patchRoot(closingRow{"allocation": closingRow{"leaseId": "lease", "generation": 1, "claimedByUid": f.uid, "ephemeralHomeGiB": 4},
+			"ephemeralWriter": closingRow{"podUid": pod.uid, "podName": "cleanup"}})
+	} else {
+		f.patchRoot(closingRow{"sizingProfile": "hobby"})
+	}
 	h := f.guest().Heartbeat
 	h["mountedCustomers"] = []string{}
 	f.patchGuest(closingRow{"runtime": "cluster", "heartbeat": h, "vm": platformstate.Clear, "vmSpec": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear})
@@ -568,14 +572,30 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 
 func TestPostgresClosingAccountRetiresThePodThatServesItsOwner(t *testing.T) {
 	t.Parallel()
+	for _, home := range []string{"ephemeral", "persistent"} {
+		t.Run(home, func(t *testing.T) {
+			f := newClosingFixture(t)
+			asked := f.onPod(home == "ephemeral")
+			f.close()
+			status, err := f.run(2 * time.Hour)
+			job, e := f.db.Jobs.GetDeletion(t.Context(), f.plan.DeletionID)
+			f.check(e)
+			if status != "succeeded" || *asked != 0 || f.guest() != nil || job.Status != "hibernating" || job.RetiredGatewayProofs[f.id]["runtime"] != "cluster" {
+				t.Fatalf("suspension %s, pod asked %d times, job %s %v: %v", status, *asked, job.Status, job.RetiredGatewayProofs, err)
+			}
+		})
+	}
+}
+
+func TestPostgresClosingHobbyPodWaitsForGatewayOperation(t *testing.T) {
+	t.Parallel()
 	f := newClosingFixture(t)
-	asked := f.onPod()
+	f.onPod(false)
 	f.close()
-	status, err := f.run(2 * time.Hour)
-	job, e := f.db.Jobs.GetDeletion(t.Context(), f.plan.DeletionID)
-	f.check(e)
-	if status != "succeeded" || *asked != 0 || f.guest() != nil || job.Status != "hibernating" || job.RetiredGatewayProofs[f.id]["runtime"] != "cluster" {
-		t.Fatalf("suspension %s, pod asked %d times, job %s %v: %v", status, *asked, job.Status, job.RetiredGatewayProofs, err)
+	f.check(f.db.Journal.CreateOperation(t.Context(), closingRow{"id": "restart", "kind": "restart-gateway", "status": "running", "createdBy": "fixture", "createdAt": f.now, "startedAt": f.now, "gatewayId": f.id, "input": closingRow{"gatewayId": f.id}, "steps": []any{}}))
+	status, err := f.run(time.Minute * 5)
+	if status == "succeeded" || err == nil || !strings.Contains(err.Error(), "gateway operation in flight") || f.guest() == nil {
+		t.Fatalf("suspension %s during a gateway restart: %v", status, err)
 	}
 }
 

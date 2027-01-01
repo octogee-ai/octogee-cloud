@@ -48,11 +48,22 @@ func (d *deploymentReconciler) closingComputer(ctx context.Context, id string) (
 	return &closingComputer{root: *root, live: live}, nil
 }
 
-// closingPod reports the owner's own pod with an ephemeral home. Its supervisor
-// unmounts nobody who is still mounted, so its retirement shuts the writer out.
+// An isolated pod refuses a migration unmount while its owner is mounted.
+// Suspension waits for retirement to stop the writer, including when a Hobby
+// pod keeps its home on a volume instead of an ephemeral allocation.
 func (d *deploymentReconciler) closingPod(ctx context.Context, id, uid string) (bool, error) {
 	root, err := d.store.Gateways.GetRoot(ctx, id)
-	return root != nil && root.GatewayClass == "isolated" && value(root.OwnerUID) == uid && root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil, err
+	if err != nil || root == nil || root.GatewayClass != "isolated" || value(root.OwnerUID) != uid {
+		return false, err
+	}
+	if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		return true, nil
+	}
+	if value(root.SizingProfile) != "hobby" {
+		return false, nil
+	}
+	live, err := d.store.FleetRegistry.Get(ctx, id)
+	return live != nil && value(live.Runtime) == "cluster" && live.VM == nil && live.VMInstance == nil, err
 }
 
 func ownComputer(live *platformstate.FleetRegistryRecord) bool {
