@@ -313,3 +313,37 @@ func TestKindRemovalKeepsARegistryInUse(t *testing.T) {
 		})
 	}
 }
+
+func TestKindResumesBucketSetup(t *testing.T) {
+	t.Parallel()
+	i, _ := newKind(t)
+	kubectl := i.tools["kubectl"]
+	const assets, workspaces = "octogee-assets", "octogee-workspaces"
+	buckets := map[string]bool{assets: true}
+	i.tools["kubectl"] = func(c call) reply {
+		if !c.Has("weed shell") {
+			return kubectl(c)
+		}
+		cmd := strings.TrimSpace(c.Stdin)
+		if cmd == "s3.bucket.list" {
+			listing := ""
+			for name := range buckets {
+				listing += "  " + name + "\tsize:0\tlogical:0\tchunk:0\n"
+			}
+			return scripttest.Out(listing)
+		}
+		name, ok := strings.CutPrefix(cmd, "s3.bucket.create -name ")
+		if !ok || buckets[name] || (name != assets && name != workspaces) {
+			return scripttest.Fail("duplicate or unexpected command: " + cmd)
+		}
+		buckets[name] = true
+		return reply{}
+	}
+	for _, missing := range []string{workspaces, "", assets, ""} {
+		delete(buckets, missing)
+		i.run(t, "up").Succeeded(t)
+		if !buckets[assets] || !buckets[workspaces] {
+			t.Fatalf("installation left incomplete buckets: %v", buckets)
+		}
+	}
+}

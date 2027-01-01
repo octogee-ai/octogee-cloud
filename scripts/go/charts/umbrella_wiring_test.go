@@ -11,6 +11,38 @@ import (
 
 const provisioningURL = "http://provisioning-service.octogee-local.svc.cluster.local:8080"
 
+func TestSleepSettingsRenderedOnce(t *testing.T) {
+	t.Parallel()
+	umbrellaWith("glm-controller: {sleep: {idleAllVMGateways: true}}", vms).Refused(t, "idleSleepVMGateways")
+	chart := umbrellaWith(`glm-controller:
+  sleep:
+    driver: warm-pool-gcs
+    idleMs: "900000"
+    warmPoolSReplicas: 3
+    warmPoolHomeGcsBucket: homes
+    snapshotStorageConfig: snapshots
+    snapshotGcsBucket: archives
+`, vms)
+	c := mainContainer(t, deployment(t, chart, "glm-controller"))
+	want := map[string]string{"SLEEP_DRIVER": "warm-pool-gcs", "SLEEP_IDLE_MS": "900000", "WARM_POOL_S_REPLICAS": "3", "WARM_POOL_HOME_GCS_BUCKET": "homes", "SLEEP_SNAPSHOT_STORAGE_CONFIG": "snapshots", "POD_SNAPSHOT_GCS_BUCKET": "archives"}
+	charttest.WantEnv(t, "sleep", c, want)
+	seen := map[string]bool{}
+	for _, v := range charttest.List(c, "env") {
+		name := charttest.Text(v, "name")
+		if _, ok := want[name]; ok && seen[name] {
+			t.Errorf("duplicate %s", name)
+		}
+		seen[name] = true
+	}
+}
+
+func TestBrokerRejectsInvalidWriters(t *testing.T) {
+	t.Parallel()
+	for _, accounts := range []string{`[""]`, `[billing-api, " "]`, `["billing-api,reports"]`, `[null]`, `billing-api`} {
+		umbrellaWith("llmBroker: {controlFinancialServiceAccounts: "+accounts+"}", vms).Refused(t, "controlFinancialServiceAccounts")
+	}
+}
+
 func TestOptionalSettingsAppearOnlyWhenSet(t *testing.T) {
 	t.Parallel()
 	sandbox := "registry.example/sandbox@" + digest
@@ -63,6 +95,13 @@ llmBroker:
 			"FLEET_OIDC_AUDIENCE":              "fleet-admin",
 			"FLEET_OIDC_JWKS_URI":              "https://idp.example/jwks.json",
 			"OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN": "users.example",
+		}},
+		{"broker writers are a subset of readers", "llm-broker", `llmBroker:
+  controlAllowedServiceAccounts: [billing-api, billing-worker, reports]
+  controlFinancialServiceAccounts: [billing-api, billing-worker]
+`, map[string]string{
+			"LLM_BROKER_CONTROL_ALLOWED_SAS":   "billing-api,billing-worker,reports",
+			"LLM_BROKER_CONTROL_FINANCIAL_SAS": "billing-api,billing-worker",
 		}},
 		{"Builder sandbox default", "glm-controller", "global: {computer: {vmSpec: {desktop: omarchy}}}\nglm-controller: {builderOpenShell: {defaultImage: '" + sandbox + "'}}\n", map[string]string{
 			"OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE": sandbox,

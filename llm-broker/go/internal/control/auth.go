@@ -44,13 +44,8 @@ var (
 		"octogee-glm-controller",
 		"octogee-cron",
 	}
-	financialMutationServiceAccounts = map[string]struct{}{
-		"octogee-api":                {},
-		"octogee-product-api":        {},
-		"octogee-product-controller": {},
-		"octogee-glm-controller":     {},
-	}
-	saJWTSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	defaultFinancialServiceAccounts = []string{"octogee-api", "octogee-glm-controller"}
+	saJWTSegmentRe                  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
 type ServiceAccountReview struct {

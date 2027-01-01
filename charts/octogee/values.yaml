@@ -420,6 +420,10 @@ llmBroker:
   gcpServiceAccount: ""
   budgetInterruptionWebhookUrl: ""
   controlAllowedServiceAccounts: []
+  # This list replaces the platform API and fleet controller defaults. Every
+  # writer must also be allowed above. When upgrading with custom accounts,
+  # list all writers explicitly to preserve their balance and grant access.
+  controlFinancialServiceAccounts: []
   controlTokenAudience: ""
   upstream:
     anthropicBaseUrl: "https://api.anthropic.com"
