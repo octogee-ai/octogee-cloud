@@ -348,6 +348,10 @@ func TestMattermostWSOriginValidation(t *testing.T) {
 // Every row breaks one thing in a request that is otherwise admitted, so each check answers alone.
 func TestMattermostWSUpgradeDecision(t *testing.T) {
 	required := func(deps *MattermostWSDeps) { deps.RequireUpgradeAuth = true }
+	yesOrNoOnly := func(deps *MattermostWSDeps) {
+		deps.Store, deps.VerifyAuthChallengeUser = nil, nil
+		deps.VerifyAuthChallenge = func(context.Context, string) error { return nil }
+	}
 	signedInAs := func(user middleware.AuthUser, err error) func(*MattermostWSDeps) {
 		return func(deps *MattermostWSDeps) {
 			deps.VerifyToken = func(context.Context, string) (middleware.AuthUser, error) { return user, err }
@@ -376,6 +380,9 @@ func TestMattermostWSUpgradeDecision(t *testing.T) {
 		{name: "suspended user", authorization: "Bearer alice-oidc", adjust: func(deps *MattermostWSDeps) {
 			deps.Store.(*fakePublicStore).users["u-alice"].AccountLifecycle = &platformstate.AccountLifecycle{Status: "suspended"}
 		}, want: http.StatusForbidden},
+		{name: "user without a Mattermost account", authorization: "Bearer alice-oidc", adjust: func(deps *MattermostWSDeps) {
+			deps.Store.(*fakePublicStore).users["u-alice"].MattermostUserID = nil
+		}, want: wsUpgradeAdmitted},
 		{name: "user lookup fails", authorization: "Bearer alice-oidc", adjust: func(deps *MattermostWSDeps) {
 			deps.Store = &hookChallengeStore{getUser: func(context.Context, string) (*platformstate.PlatformUserRecord, error) {
 				return nil, errors.New("store down")
@@ -388,6 +395,8 @@ func TestMattermostWSUpgradeDecision(t *testing.T) {
 		{name: "only a yes-or-no challenge verifier", authorization: "Bearer alice-oidc", adjust: func(deps *MattermostWSDeps) {
 			deps.VerifyAuthChallengeUser, deps.VerifyAuthChallenge = nil, func(context.Context, string) error { return nil }
 		}, want: http.StatusServiceUnavailable},
+		{name: "only a yes-or-no challenge verifier, no bearer", adjust: yesOrNoOnly, want: wsUpgradeAdmitted},
+		{name: "only a yes-or-no challenge verifier, revoked bearer", authorization: "Bearer revoked-oidc", adjust: yesOrNoOnly, want: http.StatusUnauthorized},
 		// Without a bearer these three stop at the configuration check, before the header is read.
 		{name: "required without a token verifier", adjust: func(deps *MattermostWSDeps) {
 			deps.RequireUpgradeAuth, deps.VerifyToken = true, nil
@@ -510,6 +519,7 @@ func TestRelayCloseCode(t *testing.T) {
 func TestMattermostWSUpstreamDialFailureClosesClientCleanly(t *testing.T) {
 	proxy := newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) {
 		deps.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+		deps.UpstreamDialTimeout = 2 * time.Second
 	})
 	wantClose(t, dialWS(t, proxy, wsHeaders("")), 1001, "upstream_dial_failed")
 	waitProxyClose(t, proxy)
@@ -672,7 +682,12 @@ func TestParseStrictMattermostClientFrame(t *testing.T) {
 func TestMattermostWSNeverRelaysARefusedFrame(t *testing.T) {
 	// Mattermost also accepts MessagePack: {"action":"authentication_challenge","data":{"token":"bob-pat"}}.
 	msgpack := "\x82\xa6action\xb8authentication_challenge\xa4data\x81\xa5token\xa7bob-pat"
-	trailing := challengeFrame("alice-pat") + "\ngarbage"
+	frames := map[string]string{
+		"binary":           msgpack,
+		"trailing bytes":   challengeFrame("alice-pat") + "\ngarbage",
+		"ambiguous token":  `{"action":"authentication_challenge","data":{"token":"suspended-pat","token":"alice-pat"}}`,
+		"misspelled token": `{"action":"authentication_challenge","data":{"Token":"alice-pat"}}`,
+	}
 	for _, tc := range []struct {
 		name, bearer, reason string
 		dials                int
@@ -680,7 +695,7 @@ func TestMattermostWSNeverRelaysARefusedFrame(t *testing.T) {
 		{"signed in at the upgrade", "alice-oidc", "invalid_frame", 1},
 		{"first frame before sign-in", "", "authentication_required", 0},
 	} {
-		for kind, frame := range map[string]string{"binary": msgpack, "text": trailing} {
+		for kind, frame := range frames {
 			t.Run(tc.name+"/"+kind, func(t *testing.T) {
 				upstream := &fakeMattermost{}
 				proxy := newWSProxy(t, upstream, signedInAsAlice)
