@@ -228,7 +228,7 @@ func TestParsePublicKeysPEMRejectsTrailingCorruptedInput(t *testing.T) {
 	}
 }
 
-func TestClaimsValidationAndTaintEscalation(t *testing.T) {
+func TestClaimsValidation(t *testing.T) {
 	_, privPEM := generatePEMPair(t)
 	signer, err := NewSignerFromPEM(privPEM)
 	if err != nil {
@@ -265,18 +265,21 @@ func TestClaimsValidationAndTaintEscalation(t *testing.T) {
 			t.Fatalf("missing/invalid %s: expected ErrInvalidClaims, got %v", name, err)
 		}
 	}
+}
 
-	// Monotonic taint escalation
-	got, err := EscalateTaint(TaintTrustedOwner, TaintUntrustedExternal)
-	if err != nil || got != TaintUntrustedExternal {
-		t.Fatalf("expected trusted_owner -> untrusted_external, got %q err=%v", got, err)
-	}
-	// Never downgrade untrusted_external back to trusted_owner
-	got, err = EscalateTaint(TaintUntrustedExternal, TaintTrustedOwner)
-	if err != nil || got != TaintUntrustedExternal {
-		t.Fatalf("expected untrusted_external to stay untrusted_external, got %q err=%v", got, err)
-	}
-	if _, err := EscalateTaint(TaintTrustedOwner, TaintClass("bogus")); !errors.Is(err, ErrInvalidClaims) {
-		t.Fatalf("expected ErrInvalidClaims for invalid taint class, got %v", err)
+func TestEscalateTaintKeepsTheLeastTrustedClass(t *testing.T) {
+	leastTrustedLast := []TaintClass{TaintTrustedOwner, TaintScheduled, TaintCollaborator, TaintUntrustedExternal}
+	for i, current := range leastTrustedLast {
+		for j, next := range leastTrustedLast {
+			want := leastTrustedLast[max(i, j)]
+			if got, err := EscalateTaint(current, next); err != nil || got != want {
+				t.Errorf("%s then %s: got %q err=%v, want %q", current, next, got, err, want)
+			}
+		}
+		for _, pair := range [][2]TaintClass{{current, "bogus"}, {"bogus", current}} {
+			if _, err := EscalateTaint(pair[0], pair[1]); !errors.Is(err, ErrInvalidClaims) {
+				t.Errorf("%q then %q: expected ErrInvalidClaims, got %v", pair[0], pair[1], err)
+			}
+		}
 	}
 }
