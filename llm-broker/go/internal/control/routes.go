@@ -48,6 +48,7 @@ type controlAuthConfig struct {
 	audience          string
 	expectedNamespace string
 	allowedSAs        map[string]struct{}
+	financialSAs      map[string]struct{}
 	reviewer          ServiceAccountTokenReviewer
 	operatorIdentity  OperatorIdentityVerifier
 	staticBearer      string
@@ -55,8 +56,7 @@ type controlAuthConfig struct {
 	now               func() int64
 }
 
-func allowedServiceAccountsFromEnv(getenv func(string) string) map[string]struct{} {
-	raw := getenv("LLM_BROKER_CONTROL_ALLOWED_SAS")
+func serviceAccounts(raw string, defaults []string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
 		trimmed := strings.TrimSpace(part)
@@ -65,7 +65,7 @@ func allowedServiceAccountsFromEnv(getenv func(string) string) map[string]struct
 		}
 	}
 	if len(out) == 0 {
-		for _, def := range defaultAllowedServiceAccounts {
+		for _, def := range defaults {
 			out[def] = struct{}{}
 		}
 	}
@@ -123,7 +123,8 @@ func newControlAuthConfig(deps RouterDeps) controlAuthConfig {
 	return controlAuthConfig{
 		audience:          audience,
 		expectedNamespace: ns,
-		allowedSAs:        allowedServiceAccountsFromEnv(deps.Getenv),
+		allowedSAs:        serviceAccounts(deps.Getenv("LLM_BROKER_CONTROL_ALLOWED_SAS"), defaultAllowedServiceAccounts),
+		financialSAs:      serviceAccounts(deps.Getenv("LLM_BROKER_CONTROL_FINANCIAL_SAS"), defaultFinancialServiceAccounts),
 		reviewer:          reviewer,
 		operatorIdentity:  opID,
 		staticBearer:      strings.TrimSpace(deps.Getenv("LLM_BROKER_CONTROL_BEARER_TOKEN")),
@@ -155,7 +156,7 @@ func (c controlAuthConfig) authenticate(r *http.Request) (principal controlPrinc
 		if _, allowed := c.allowedSAs[review.SAName]; review.Namespace != c.expectedNamespace || !allowed {
 			return controlPrincipal{}, http.StatusForbidden, "service account is not authorized for control API", false
 		}
-		_, canMutate := financialMutationServiceAccounts[review.SAName]
+		_, canMutate := c.financialSAs[review.SAName]
 		actor := fmt.Sprintf("system:serviceaccount:%s:%s", review.Namespace, review.SAName)
 		return controlPrincipal{actor: actor, canMutateFinancial: canMutate}, http.StatusOK, "", true
 	}

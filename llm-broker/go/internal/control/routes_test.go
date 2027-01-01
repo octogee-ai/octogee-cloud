@@ -580,8 +580,8 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_cron_00000000001"): "octogee-cron",
 		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_readonly_0000001"): "octogee-readonly",
 		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_api_000000000001"): "octogee-api",
-		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_api_0001"): "octogee-product-api",
-		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_ctrl_001"): "octogee-product-controller",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_api_0001"): "billing-api",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_ctrl_001"): "billing-worker",
 		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_glm_ctrl_0000001"): "octogee-glm-controller",
 	}
 	tokenForSA := func(sa string) string {
@@ -595,13 +595,14 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"K8S_NAMESPACE":                   "octogee",
-		"LLM_BROKER_CONTROL_ALLOWED_SAS":  "octogee-api,octogee-product-api,octogee-product-controller,octogee-glm-controller,octogee-cron,octogee-readonly",
-		"LLM_BROKER_OPERATOR_PUBLIC_KEY":  pubPEM,
-		"FLEET_OPERATOR_TOKEN_AUDIENCE":   "octogee-control",
-		"LLM_BROKER_CONTROL_BEARER_TOKEN": "static-control-secret",
+		"K8S_NAMESPACE":                    "octogee",
+		"LLM_BROKER_CONTROL_FINANCIAL_SAS": "octogee-api,billing-api,billing-worker,octogee-glm-controller",
+		"LLM_BROKER_CONTROL_ALLOWED_SAS":   "octogee-api,billing-api,billing-worker,octogee-glm-controller,octogee-cron,octogee-readonly",
+		"LLM_BROKER_OPERATOR_PUBLIC_KEY":   pubPEM,
+		"FLEET_OPERATOR_TOKEN_AUDIENCE":    "octogee-control",
+		"LLM_BROKER_CONTROL_BEARER_TOKEN":  "static-control-secret",
 	}
-	h := NewHandler(RouterDeps{
+	deps := RouterDeps{
 		Ledger: ledger,
 		Rails:  broker.PlatformRailRegistry(),
 		Getenv: func(k string) string { return env[k] },
@@ -618,7 +619,36 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 			}
 			return ServiceAccountReview{Authenticated: false}, nil
 		},
-	})
+	}
+	h := NewHandler(deps)
+	// Membership in only one list never grants mutation rights.
+	for _, tc := range []struct {
+		sa, allowed, writers string
+		read, write          bool
+	}{
+		{"octogee-api", "", "", true, true},
+		{"octogee-glm-controller", "", "", true, true},
+		{"octogee-cron", "", "", true, false},
+		{"billing-api", "billing-api", "", true, false},
+		{"billing-api", "octogee-api", "billing-api", false, false},
+	} {
+		cfg := deps
+		cfg.Getenv = func(k string) string {
+			switch k {
+			case "LLM_BROKER_CONTROL_ALLOWED_SAS":
+				return tc.allowed
+			case "LLM_BROKER_CONTROL_FINANCIAL_SAS":
+				return tc.writers
+			}
+			return env[k]
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/owners/u1/balance", nil)
+		req.Header.Set(K8sSATokenHeader, tokenForSA(tc.sa))
+		principal, _, _, ok := newControlAuthConfig(cfg).authenticate(req)
+		if ok != tc.read || principal.canMutateFinancial != tc.write {
+			t.Errorf("%+v: read=%v write=%v", tc, ok, principal.canMutateFinancial)
+		}
+	}
 
 	doSAReq := func(sa, method, path string, body any) *httptest.ResponseRecorder {
 		var rBody io.Reader
@@ -686,7 +716,7 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		owner  string
 		action string
 	}{}
-	for i, sa := range []string{"octogee-api", "octogee-product-api", "octogee-product-controller", "octogee-glm-controller"} {
+	for i, sa := range []string{"octogee-api", "billing-api", "billing-worker", "octogee-glm-controller"} {
 		rec := doSAReq(sa, http.MethodPost, "/v1/owners/u1/balance/adjust", map[string]any{
 			"idempotencyKey": sa + "-k1",
 			"deltaUsd":       float64(i + 1),

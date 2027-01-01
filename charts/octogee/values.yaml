@@ -420,6 +420,8 @@ llmBroker:
   gcpServiceAccount: ""
   budgetInterruptionWebhookUrl: ""
   controlAllowedServiceAccounts: []
+  # Must also be allowed above. Defaults to the platform API and fleet controller.
+  controlFinancialServiceAccounts: []
   controlTokenAudience: ""
   upstream:
     anthropicBaseUrl: "https://api.anthropic.com"

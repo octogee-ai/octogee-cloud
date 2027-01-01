@@ -68,6 +68,7 @@ llmBroker:
   prepaidCreditMarkupMultiplier: 1.25
   budgetInterruptionWebhookUrl: http://product-api:3002/internal/budget
   controlAllowedServiceAccounts: [octogee-api, octogee-product-api]
+  controlFinancialServiceAccounts: [billing-api, billing-worker]
   controlTokenAudience: broker-control
 `, map[string]string{
 			"LLM_BROKER_PLATFORM_DB_CA_FILE":             "/etc/octogee/platform-db/ca.crt",
@@ -75,6 +76,7 @@ llmBroker:
 			"LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL": "http://product-api:3002/internal/budget",
 			"LLM_BROKER_CONTROL_ALLOWED_SAS":             "octogee-api,octogee-product-api",
 			"LLM_BROKER_CONTROL_TOKEN_AUDIENCE":          "broker-control",
+			"LLM_BROKER_CONTROL_FINANCIAL_SAS":           "billing-api,billing-worker",
 		}},
 		{"controller identity", "glm-controller", `glm-controller:
   fleetIdentity: {googleClientId: client, operatorEmails: [ada@example.com, grace@example.com]}

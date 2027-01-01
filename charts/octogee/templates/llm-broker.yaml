@@ -121,6 +121,10 @@ spec:
               value: {{ join "," . | quote }}
               {{- end }}
             {{- end }}
+            {{- with .Values.llmBroker.controlFinancialServiceAccounts }}
+            - name: LLM_BROKER_CONTROL_FINANCIAL_SAS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.llmBroker.controlTokenAudience }}
             - name: LLM_BROKER_CONTROL_TOKEN_AUDIENCE
               value: {{ . | quote }}
