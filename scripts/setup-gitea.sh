@@ -288,8 +288,8 @@ else
     -H "Content-Type: application/json" \
     "$PORT_FORWARD_URL/api/v1/users/octogee-admin/tokens" \
     -d '{"name":"octogee-gateway-token","scopes":["write:repository","write:issue","write:organization","write:user","write:admin"]}' 2>/dev/null)
-  TOKEN_CODE=$(echo "$TOKEN_RESP" | tail -1)
-  TOKEN_BODY=$(echo "$TOKEN_RESP" | head -1)
+  TOKEN_CODE=${TOKEN_RESP##*$'\n'}
+  TOKEN_BODY=${TOKEN_RESP%$'\n'*}
 
   [[ "$TOKEN_CODE" == "201" ]] || fail "Failed to create token (HTTP $TOKEN_CODE)"
   GIT_API_TOKEN=$(gitea_field "$TOKEN_BODY" sha1 2>/dev/null || echo "")

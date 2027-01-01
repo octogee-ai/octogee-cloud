@@ -30,6 +30,7 @@ type giteaInstall struct {
 	org, issues       bool
 	orgStatus, minted int
 	broken            string // a consumer that does not accept its token
+	indented          bool   // the new token arrives printed over several lines
 }
 
 func newGiteaInstall(t *testing.T, targetID, namespace string) *giteaInstall {
@@ -78,6 +79,10 @@ func (g *giteaInstall) serve(t *testing.T, w http.ResponseWriter, r *http.Reques
 		token := fmt.Sprintf("minted-%d", g.minted)
 		g.tokens[token] = giteaAdmin
 		w.WriteHeader(http.StatusCreated)
+		if g.indented {
+			fmt.Fprintf(w, "{\n  \"sha1\": %q\n}\n", token)
+			return
+		}
 		fmt.Fprintf(w, `{"sha1":%q}`, token)
 	default:
 		t.Errorf("unexpected Gitea request %s", request)
@@ -174,6 +179,13 @@ func TestGiteaSetup(t *testing.T) {
 			}
 			g.holds(t, "gitea-api-token-test", "minted-1")
 		}
+	})
+	t.Run("reads a new token printed over several lines", func(t *testing.T) {
+		t.Parallel()
+		g := newGiteaInstall(t, "test-central", "")
+		g.org, g.indented = true, true
+		g.setup(t, "--env=test").Succeeded(t)
+		g.holds(t, "gitea-api-token-test", "minted-1")
 	})
 	t.Run("sets up a custom namespace on its exact target", func(t *testing.T) {
 		t.Parallel()
