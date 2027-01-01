@@ -143,73 +143,49 @@ describe("clawsweeper-vertex-review runReview", () => {
     assert.equal(called, false);
   });
 
-  it("posts a new sticky comment when none exists", async () => {
-    const requests = [];
-    await withRubric("# Rubric\nCheck behavior.\n", async (rubricPath) => {
-      const result = await runReview({
-        env: BASE_ENV,
-        rubricPath,
-        fetchImpl: async (url, init = {}) => {
-          requests.push({ url, method: init.method ?? "GET", body: init.body });
-          if (url.endsWith("/pulls/42")) {
-            return new Response("diff --git a/x.ts b/x.ts\n+const ok = true;\n", { status: 200 });
-          }
-          if (url.includes(":generateContent")) {
-            return jsonResponse({
-              candidates: [{ content: { parts: [{ text: "No actionable findings." }] } }],
-            });
-          }
-          if (url.includes(COMMENTS_PATH) && (init.method ?? "GET") === "GET") {
-            return jsonResponse([]);
-          }
-          if (url.endsWith(COMMENTS_PATH) && init.method === "POST") {
-            return jsonResponse({ id: 99 }, 201);
-          }
-          throw new Error(`Unexpected request: ${init.method ?? "GET"} ${url}`);
-        },
+  for (const { name, comments, model, action, write } of [
+    {
+      name: "posts a new sticky comment when none exists",
+      comments: [],
+      action: "created",
+      write: `POST ${COMMENTS_PATH}`,
+    },
+    {
+      name: "updates the existing sticky comment in place on rerun",
+      comments: [{ id: 77, body: `${STICKY_MARKER}\nprevious` }],
+      model: "gemini-2.5-flash",
+      action: "updated",
+      write: "PATCH /issues/comments/77",
+    },
+  ]) {
+    it(name, async () => {
+      const writes = [];
+      await withRubric("# Rubric\nCheck behavior.\n", async (rubricPath) => {
+        const result = await runReview({
+          env: { ...BASE_ENV, CLAWSWEEPER_VERTEX_MODEL: model },
+          rubricPath,
+          fetchImpl: async (url, { method = "GET", body } = {}) => {
+            if (url.endsWith("/pulls/42")) {
+              return new Response("diff --git a/x.ts b/x.ts\n+const ok = true;\n", { status: 200 });
+            }
+            if (url.includes(":generateContent")) {
+              assert.ok(url.includes(`/models/${model ?? DEFAULT_MODEL}:`));
+              return jsonResponse({
+                candidates: [{ content: { parts: [{ text: "No actionable findings." }] } }],
+              });
+            }
+            if (url.includes(COMMENTS_PATH) && method === "GET") {
+              return jsonResponse(comments);
+            }
+            writes.push({ call: `${method} ${url.slice(url.indexOf("/issues/"))}`, body });
+            return jsonResponse({ id: 99 }, method === "POST" ? 201 : 200);
+          },
+        });
+        assert.equal(result.skipped, false);
+        assert.equal(result.action, action);
+        assert.deepEqual(writes.map(({ call }) => call), [write]);
+        assert.ok(JSON.parse(writes[0].body).body.includes(STICKY_MARKER));
       });
-      assert.equal(result.skipped, false);
-      assert.equal(result.action, "created");
-      const postReq = requests.find(
-        (r) => r.method === "POST" && r.url.endsWith(COMMENTS_PATH),
-      );
-      assert.ok(postReq);
-      assert.ok(JSON.parse(postReq.body).body.includes(STICKY_MARKER));
     });
-  });
-
-  it("updates the existing sticky comment in place on rerun", async () => {
-    const requests = [];
-    await withRubric("# Rubric\nCheck scale.\n", async (rubricPath) => {
-      const result = await runReview({
-        env: { ...BASE_ENV, CLAWSWEEPER_VERTEX_MODEL: "gemini-2.5-flash" },
-        rubricPath,
-        fetchImpl: async (url, init = {}) => {
-          requests.push({ url, method: init.method ?? "GET", body: init.body });
-          if (url.endsWith("/pulls/42")) {
-            return new Response("diff --git a/q.sql b/q.sql\n+SELECT 1;\n", { status: 200 });
-          }
-          if (url.includes(":generateContent")) {
-            return jsonResponse({
-              candidates: [{ content: { parts: [{ text: "Looks good." }] } }],
-            });
-          }
-          if (url.includes(COMMENTS_PATH) && (init.method ?? "GET") === "GET") {
-            return jsonResponse([{ id: 77, body: `${STICKY_MARKER}\nprevious` }]);
-          }
-          if (url.endsWith("/issues/comments/77") && init.method === "PATCH") {
-            return jsonResponse({ id: 77 }, 200);
-          }
-          throw new Error(`Unexpected request: ${init.method ?? "GET"} ${url}`);
-        },
-      });
-      assert.equal(result.skipped, false);
-      assert.equal(result.action, "updated");
-      assert.equal(
-        requests.filter((r) => r.method === "POST" && r.url.endsWith(COMMENTS_PATH)).length,
-        0,
-      );
-      assert.equal(requests.filter((r) => r.method === "PATCH").length, 1);
-    });
-  });
+  }
 });
