@@ -156,7 +156,16 @@ func (c *fakeSnapshotCluster) serve(r *http.Request) (int, any) {
 		metadata["uid"], metadata["resourceVersion"] = "trig-uid", "trig-rv-1"
 		return http.StatusCreated, c.trigger
 	case c.trigger != nil && strings.HasPrefix(route, "PATCH "+snapshots+"podsnapshotmanualtriggers/"):
+		var patch struct {
+			Metadata struct{ UID, ResourceVersion string }
+		}
+		if json.NewDecoder(r.Body).Decode(&patch) != nil {
+			return http.StatusBadRequest, nil
+		}
 		metadata, _ := c.trigger["metadata"].(object)
+		if patch.Metadata.UID != metadata["uid"] || patch.Metadata.ResourceVersion != metadata["resourceVersion"] {
+			return http.StatusConflict, nil
+		}
 		metadata["resourceVersion"] = asString(metadata["resourceVersion"]) + "1"
 		return http.StatusOK, c.trigger
 	case c.trigger != nil && strings.HasPrefix(route, "GET "+snapshots+"podsnapshotmanualtriggers/"):
@@ -173,6 +182,9 @@ func (c *fakeSnapshotCluster) driver(t *testing.T) *sleepdriver.GKEPodSnapshotDr
 	t.Helper()
 	c.version, c.annotations = 100, map[string]any{}
 	transport, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", sleepTestRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && c.nextSnapshot == "" {
+			t.Errorf("unexpected snapshot request: POST %s", r.URL.Path)
+		}
 		status, body := c.serve(r)
 		rec := httptest.NewRecorder()
 		writeJSON(rec, status, body)
@@ -219,9 +231,14 @@ func expectAdminSleep(t *testing.T, srv *Server, id, action string, want int) {
 }
 
 func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
-	t.Run("successful snapshot wake does not invoke ClearRestoreAnnotation on fake driver", func(t *testing.T) {
+	eachRelease := func(name string, run func(*testing.T, *platformstate.GatewayRelease)) {
+		t.Run(name, func(t *testing.T) { run(t, nil) })
+		t.Run(name+" with a known release payload", func(t *testing.T) { run(t, &platformstate.GatewayRelease{PayloadHash: "hash-1"}) })
+	}
+	eachRelease("successful snapshot wake does not invoke ClearRestoreAnnotation on fake driver", func(t *testing.T, release *platformstate.GatewayRelease) {
 		snapRef := "ps-iso-wake-clear-11"
 		store := sleepingSnapshotStore("iso-wake-clear", 11, platformstate.WakeModeSnapshot, snapRef)
+		store.precondition.Release = release
 
 		drv := &fakeSleepDriver{name: platformstate.SleepDriverGKEPodSnapshot}
 		srv := newTestAdminSleepServer(store, drv, &fakeSupervisorClient{}, nil, nil)
@@ -263,9 +280,10 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 	})
 
-	t.Run("aborted snapshot wake clears restore annotation guarded by expected snapshot ID", func(t *testing.T) {
+	eachRelease("aborted snapshot wake clears restore annotation guarded by expected snapshot ID", func(t *testing.T, release *platformstate.GatewayRelease) {
 		snapRef := "ps-iso-wake-abort-12"
 		store := sleepingSnapshotStore("iso-wake-abort", 12, platformstate.WakeModeSnapshot, snapRef)
+		store.precondition.Release = release
 
 		drv := &fakeSleepDriver{
 			name: platformstate.SleepDriverGKEPodSnapshot,
@@ -287,9 +305,10 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 	})
 
-	t.Run("failed pre-wake ClearRestoreAnnotation fails closed before Restore and retries on next wake", func(t *testing.T) {
+	eachRelease("failed pre-wake ClearRestoreAnnotation fails closed before Restore and retries on next wake", func(t *testing.T, release *platformstate.GatewayRelease) {
 		snapRef := "ps-iso-wake-retry-13"
 		store := sleepingSnapshotStore("iso-wake-retry", 13, platformstate.WakeModeSnapshot, snapRef)
+		store.precondition.Release = release
 
 		var clearAttempts int
 		var restoreAttempts int
@@ -347,9 +366,10 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh SleepWakeOrchestrator after restart recovers and clears stale restore annotation before scaling up", func(t *testing.T) {
+	eachRelease("fresh SleepWakeOrchestrator after restart recovers and clears stale restore annotation before scaling up", func(t *testing.T, release *platformstate.GatewayRelease) {
 		snapRef := "ps-iso-restart-14"
 		store := sleepingSnapshotStore("iso-restart", 14, platformstate.WakeModeSnapshot, snapRef)
+		store.precondition.Release = release
 
 		var events []string
 		failClear := true
@@ -458,7 +478,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves older pending snapshot ID without overwriting and clears both pending and durable storedSnapRef", func(t *testing.T) {
+	eachRelease("preserves older pending snapshot ID without overwriting and clears both pending and durable storedSnapRef", func(t *testing.T, release *platformstate.GatewayRelease) {
 		snapA := "ps-iso-multi-A"
 		snapB := "ps-iso-multi-B"
 
@@ -487,6 +507,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				store := sleepingSnapshotStore(tc.gatewayID, 20, platformstate.WakeModeSnapshot, snapB)
+				store.precondition.Release = release
 				failSnapAOnce := true
 				var clearedOrder []string
 				var restoreRefs []string
@@ -540,6 +561,7 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 
 		// Case 2: cold_boot with durable storedSnapRef=snapB AND older pending=snapA clears BOTH snapA and snapB before Restore.
 		storeCold := sleepingSnapshotStore("iso-multi-cold", 21, platformstate.WakeModeColdBoot, snapB)
+		storeCold.precondition.Release = release
 		var coldCleared []string
 		var coldRestoreRefs []string
 		drvCold := &fakeSleepDriver{
@@ -638,25 +660,27 @@ func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
 		}
 	})
 
-	t.Run("CommitAwake persists awake then returns error leaves healthy workload running without scale-down", func(t *testing.T) {
-		const gwID = "iso-commit-uncertain"
-		cluster := &fakeSnapshotCluster{gatewayID: gwID, unowned: true}
-		driver := cluster.driver(t)
-		store := sleepingSnapshotStore(gwID, 22, platformstate.WakeModeSnapshot, "ps-iso-commit-uncertain-22")
-		store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
-		srv := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{postWakeFn: cluster.ready}, nil, nil)
-		srv.deps.SleepOrchestrator.store = &commitAwakeErrAfterPersistStore{fakeSleepWakeStore: store, commitErr: context.DeadlineExceeded}
+	for _, unowned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("CommitAwake persists awake then returns error leaves healthy workload running without scale-down, unowned pod %t", unowned), func(t *testing.T) {
+			const gwID = "iso-commit-uncertain"
+			cluster := &fakeSnapshotCluster{gatewayID: gwID, unowned: unowned}
+			driver := cluster.driver(t)
+			store := sleepingSnapshotStore(gwID, 22, platformstate.WakeModeSnapshot, "ps-iso-commit-uncertain-22")
+			store.precondition.Release = &platformstate.GatewayRelease{PayloadHash: "hash-1"}
+			srv := newTestAdminSleepServer(store, driver, &fakeSupervisorClient{postWakeFn: cluster.ready}, nil, nil)
+			srv.deps.SleepOrchestrator.store = &commitAwakeErrAfterPersistStore{fakeSleepWakeStore: store, commitErr: context.DeadlineExceeded}
 
-		expectAdminSleep(t, srv, gwID, "wake", http.StatusOK)
-		if got := cluster.deployment(); got.replicas != 1 || strings.Contains(strings.Join(append(got.accepted, got.refused...), " "), "scale:0") {
-			t.Fatalf("healthy woken Deployment was scaled down: %+v", got)
-		}
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		if store.abortWakeCalls != 0 || store.sleepState.SleepState != platformstate.SleepStateAwake {
-			t.Fatalf("abortWakeCalls = %d, sleepState = %q, want 0 and awake once CommitAwake persisted", store.abortWakeCalls, store.sleepState.SleepState)
-		}
-	})
+			expectAdminSleep(t, srv, gwID, "wake", http.StatusOK)
+			if got := cluster.deployment(); got.replicas != 1 || strings.Contains(strings.Join(append(got.accepted, got.refused...), " "), "scale:0") {
+				t.Fatalf("healthy woken Deployment was scaled down: %+v", got)
+			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if store.abortWakeCalls != 0 || store.sleepState.SleepState != platformstate.SleepStateAwake {
+				t.Fatalf("abortWakeCalls = %d, sleepState = %q, want 0 and awake once CommitAwake persisted", store.abortWakeCalls, store.sleepState.SleepState)
+			}
+		})
+	}
 
 	t.Run("TriggerSleep evicts prior clearedAnnotation entries across sleep cycles", func(t *testing.T) {
 		const gwID = "iso-evict-cleared"

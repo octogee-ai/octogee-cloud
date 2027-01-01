@@ -14,10 +14,14 @@ import (
 )
 
 func TestPostgresOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T) {
+	eachServerLifetime(t, checkOnlyAParkedOperationIsResumedAndTheJournalSaysWhy)
+}
+
+func checkOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	const now = int64(2_000_000)
-	call := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }})
+	call := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }})
 	park := map[string]any{"parkedAt": int64(1_000_000), "reason": "repeated-failure", "repeatedError": "import failed", "auditId": "park"}
 	resumed := maps.Clone(park)
 	resumed["resumedAt"] = int64(1_500_000)

@@ -8,6 +8,10 @@ import (
 )
 
 func TestPostgresRevertToShared(t *testing.T) {
+	eachServerLifetime(t, checkRevertToShared)
+}
+
+func checkRevertToShared(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
 	type rec = map[string]any
@@ -18,7 +22,7 @@ func TestPostgresRevertToShared(t *testing.T) {
 		}
 	}
 	const at = int64(900000)
-	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }})
+	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }})
 	apply := func(want int) rec {
 		t.Helper()
 		code, response := request("POST", "/users/u1/revert-to-shared", `{"reason":"fixture recovery"}`)

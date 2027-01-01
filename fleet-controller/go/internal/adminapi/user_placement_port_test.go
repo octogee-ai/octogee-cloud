@@ -43,7 +43,7 @@ func (p *userPlacementPort) operations(uid, kind string) []platformstate.Operati
 
 func TestPostgresRetiredDefaultPlacementEndpointsAreGone(t *testing.T) {
 	p := newUserPlacementPort(t)
-	send := adminRecorder(t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }})
+	send := adminRecorder(t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }, ListGatewayBuilds: p.builds})
 	for _, tc := range []struct{ method, path, body string }{
 		{"PATCH", "/placement", `{"defaultGatewayId":"shared-new"}`},
 		{"PUT", "/placement/overrides/u1", `{"gatewayId":"shared-new"}`},
