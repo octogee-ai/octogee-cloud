@@ -290,11 +290,12 @@ func RunAgentAnchorRestore(ctx context.Context, input AgentAnchorRestoreInput) (
 	}
 	stateRoot := OpenClawStateRoot(lookup)
 	noRecordedHostAnchors := recorded.State == nil && len(recorded.Auxiliary) == 0
+	markConverged := noRecordedHostAnchors && len(recorded.Anchors) == 0
 	var preparedHost bool
 	if input.PrepareHost != nil {
 		preparedHost, err = input.PrepareHost(ctx, stateRoot, noRecordedHostAnchors)
 	} else {
-		preparedHost, err = PrepareFreshIsolatedPostgresState(ctx, ops, stateRoot, lookup, noRecordedHostAnchors, nil)
+		preparedHost, err = PrepareFreshIsolatedPostgresState(ctx, ops, stateRoot, lookup, noRecordedHostAnchors, markConverged, nil)
 	}
 	if err != nil {
 		return AgentAnchorRestoreResult{}, err

@@ -517,7 +517,7 @@ func resolveOpenClawBin(lookup func(string) string) string {
 	return "openclaw"
 }
 
-func defaultPrepareJournal(ctx context.Context, ops AnchorOps, stateDir string, lookup func(string) string, anchor PostgresAnchor) error {
+func defaultPrepareJournal(ctx context.Context, ops AnchorOps, stateDir string, lookup func(string) string, anchor PostgresAnchor, markConverged bool) error {
 	temporary, err := os.MkdirTemp("", "octogee-state-bootstrap-")
 	if err != nil {
 		return err
@@ -547,9 +547,13 @@ func defaultPrepareJournal(ctx context.Context, ops AnchorOps, stateDir string, 
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(execCtx, resolveOpenClawBin(lookup),
+	args := []string{
 		"database", "prepare-state", "--expected-store-id", anchor.StoreID, "--expected-namespace", anchor.Schema, "--json",
-	)
+	}
+	if markConverged {
+		args = append(args, "--mark-converged")
+	}
+	cmd := exec.CommandContext(execCtx, resolveOpenClawBin(lookup), args...)
 	cmd.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + lookup("HOME"),
@@ -587,6 +591,7 @@ func PrepareFreshIsolatedPostgresState(
 	stateDir string,
 	lookup func(string) string,
 	noRecordedHostAnchors bool,
+	markConverged bool,
 	runJournal func(context.Context, PostgresAnchor) error,
 ) (bool, error) {
 	if lookup == nil {
@@ -626,7 +631,7 @@ func PrepareFreshIsolatedPostgresState(
 	}
 	if runJournal == nil {
 		runJournal = func(c context.Context, a PostgresAnchor) error {
-			return defaultPrepareJournal(c, ops, stateDir, lookup, a)
+			return defaultPrepareJournal(c, ops, stateDir, lookup, a, markConverged)
 		}
 	}
 	if err := runJournal(ctx, *anchor); err != nil {
