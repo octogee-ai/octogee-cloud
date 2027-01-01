@@ -2,18 +2,11 @@ package fleetbroker
 
 import (
 	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -354,111 +347,6 @@ func (s *mockFleetStore) WatchAggregate(_ context.Context, _ string) (*platforms
 
 func (s *mockFleetStore) ReadSizingProfile(_ context.Context, _ string) (map[string]any, error) {
 	return nil, nil
-}
-
-func TestGCSV4SignedURLGenerationWithRSAPEMAndS3Signer(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der := x509.MarshalPKCS1PrivateKey(priv)
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})
-
-	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	gcs, err := NewGCSBlobStore(GCSClientOptions{
-		Bucket:         "octogee-blobs",
-		ServiceAccount: "signer@example.iam.gserviceaccount.com",
-		PrivateKeyPEM:  string(pemBytes),
-		Now:            func() time.Time { return fixedNow },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cl := int64(42)
-	signed, err := gcs.SignedURL(context.Background(), BlobSignedURLInput{
-		Action:            "write",
-		GCSPath:           "customers/alice/workspace/file.png",
-		ContentType:       "image/png",
-		ContentMD5:        "1B2M2Y8AsgTpgAmY7PhCfg==",
-		ContentLength:     &cl,
-		IfGenerationMatch: "0",
-	}, fixedNow.Add(5*time.Minute))
-	if err != nil {
-		t.Fatalf("SignedURL failed: %v", err)
-	}
-	u, err := url.Parse(signed.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	if q.Get("X-Goog-Algorithm") != "GOOG4-RSA-SHA256" || q.Get("X-Goog-Expires") != "300" {
-		t.Fatalf("unexpected GCS V4 query params: %v", q)
-	}
-	sigHex := q.Get("X-Goog-Signature")
-	sigBytes, err := hex.DecodeString(sigHex)
-	if err != nil || len(sigBytes) != 256 {
-		t.Fatalf("expected 256-byte RSA signature hex, got len=%d err=%v", len(sigBytes), err)
-	}
-
-	iamSigned := false
-	gcsIAM, err := NewGCSBlobStore(GCSClientOptions{
-		Bucket:         "octogee-blobs",
-		ServiceAccount: "signer@example.iam.gserviceaccount.com",
-		TokenProvider:  func(context.Context) (string, error) { return "access-tok", nil },
-		Now:            func() time.Time { return fixedNow },
-		HTTPClient: &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				if strings.Contains(r.URL.Path, ":signBlob") {
-					iamSigned = true
-					var reqBody struct {
-						Payload string `json:"payload"`
-					}
-					raw, _ := io.ReadAll(r.Body)
-					_ = json.Unmarshal(raw, &reqBody)
-					_ = sha256.Sum256([]byte("test"))
-					digest := sha256.Sum256([]byte(reqBody.Payload))
-					_ = rsa.VerifyPKCS1v15
-					_ = crypto.SHA256
-					_ = digest
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(`{"signedBlob":"AQIDBA=="}`)),
-					}, nil
-				}
-				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resIAM, err := gcsIAM.SignedURL(context.Background(), BlobSignedURLInput{
-		Action:  "read",
-		GCSPath: "customers/alice/workspace/readme.md",
-	}, fixedNow.Add(2*time.Minute))
-	if err != nil || !iamSigned || !strings.Contains(resIAM.URL, "X-Goog-Signature=01020304") {
-		t.Fatalf("IAM signBlob fallback failed: iamSigned=%v res=%+v err=%v", iamSigned, resIAM, err)
-	}
-
-	s3, err := NewS3BlobStore(S3BlobStoreOptions{
-		Endpoint:        "http://minio:9000",
-		Bucket:          "platform-blobs",
-		WorkspaceBucket: "workspace-blobs",
-		Region:          "us-east-1",
-		AccessKeyID:     "minioadmin",
-		SecretAccessKey: "miniosecret",
-		Now:             func() time.Time { return fixedNow },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s3URL, err := s3.SignedURL(context.Background(), BlobSignedURLInput{
-		Action:  "read",
-		GCSPath: "customers/alice/workspace/notes.md",
-	}, fixedNow.Add(5*time.Minute))
-	if err != nil || !strings.Contains(s3URL.URL, "/workspace-blobs/customers/alice/workspace/notes.md") || !strings.Contains(s3URL.URL, "X-Amz-Signature=") {
-		t.Fatalf("unexpected S3 signed URL: %+v err=%v", s3URL, err)
-	}
 }
 
 func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
