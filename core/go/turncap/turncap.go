@@ -1,6 +1,7 @@
 package turncap
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -181,14 +182,20 @@ func ParsePublicKeyPEM(pemStr string) (ed25519.PublicKey, error) {
 }
 
 // ParsePublicKeysPEM parses one or more concatenated PKIX Ed25519 public key PEM blocks
-// (supporting zero-downtime key rotation), keyed by KeyIDFromPublicKey.
+// (supporting zero-downtime key rotation), keyed by KeyIDFromPublicKey. It refuses
+// a bundle with anything else in it, because pem.Decode skips a damaged block.
 func ParsePublicKeysPEM(pemBundle string) (map[string]ed25519.PublicKey, error) {
 	rest := []byte(strings.TrimSpace(pemBundle))
 	keys := make(map[string]ed25519.PublicKey)
 	for len(rest) > 0 {
 		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		unread := rest
+		block, rest = pem.Decode(unread)
 		if block == nil {
+			return nil, ErrInvalidKey
+		}
+		read := unread[:len(unread)-len(rest)]
+		if !bytes.HasPrefix(read, []byte("-----BEGIN ")) || bytes.Count(read, []byte("-----BEGIN ")) != 1 {
 			return nil, ErrInvalidKey
 		}
 		if block.Type != "PUBLIC KEY" {
