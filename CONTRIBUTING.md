@@ -63,7 +63,7 @@ the full matrix. When adding a cross-service PostgreSQL test, include every
 Go module it exercises in the job's `installs` list and update
 [the routing tests](scripts/go/release/packages_test.go).
 
-Every PR runs the scripts race suite. Installer, operator, and smoke run as
+Every PR runs the scripts race suite. Installer and operator run as
 separate jobs. The `scripts` job discovers all remaining Go packages and
 runs typechecking and the deny-list gate. To reproduce one job from the
 repository root, run `node scripts/ci/check-packages.mjs --run scripts-installer`
