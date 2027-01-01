@@ -717,6 +717,7 @@ func TestDashboardHistoryKeepsPostsThatShareATimestampAcrossPages(t *testing.T) 
 func TestDashboardHistoryRecoversPinnedBrowserPageWithoutRepeatingNativeTurn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newHistoryChannel(t)
+		c.patience = time.Minute
 		for n := 1; n <= 1022; n++ {
 			author := dashboardAgent
 			if n == 1022 {
@@ -758,6 +759,11 @@ func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
 			c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) + strings.Repeat(" ", 8<<20) }
 		},
 		"out of time": func(c *historyChannel) { c.patience = -time.Second },
+		"out of time now": func(c *historyChannel) {
+			ctx, cancel := context.WithTimeout(c.ctx, 0)
+			c.t.Cleanup(cancel)
+			c.ctx = ctx
+		},
 		"canceled": func(c *historyChannel) {
 			ctx, cancel := context.WithCancel(c.ctx)
 			cancel()
