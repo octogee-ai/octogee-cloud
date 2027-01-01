@@ -1679,6 +1679,7 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 						Names:        selected,
 						VolumeOwners: owners,
 						ReadyCache:   &deps.scratchCache,
+						Log:          deps.Log,
 						BeforeCreate: func() error {
 							boot, err := deps.Fs.DiskUsage("/")
 							if err != nil {

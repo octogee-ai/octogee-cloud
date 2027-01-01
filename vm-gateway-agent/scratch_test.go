@@ -484,6 +484,67 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 	}
 }
 
+// The volume is ready once the helper has run, so a helper that Docker cannot
+// delete is reported and removed later, and the gateway starts.
+func TestAPermissionHelperThatCannotBeDeletedIsReportedAndTheGatewayStarts(t *testing.T) {
+	const helperName = "octogee-scratch-permissions-"
+	for name, failure := range map[string]func() (*DockerResponse, error){
+		"refused":     func() (*DockerResponse, error) { return &DockerResponse{Status: 500, Body: "device is busy"}, nil },
+		"no response": func() (*DockerResponse, error) { return nil, errors.New("device is busy") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := bundleFixture()
+			b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"})
+			b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+			ran, failing := false, true
+			h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+				if !strings.Contains(reqPath, helperName) {
+					return nil, false, nil
+				}
+				if method == http.MethodPost && strings.HasSuffix(reqPath, "/wait") {
+					ran = true
+				}
+				if method == http.MethodDelete && ran && failing {
+					resp, err := failure()
+					return resp, true, err
+				}
+				return nil, false, nil
+			}
+			leftBehind := func() bool {
+				for name := range h.docker.containers {
+					if strings.HasPrefix(name, helperName) {
+						return true
+					}
+				}
+				return false
+			}
+			state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
+			if err != nil {
+				t.Fatalf("the gateway did not start: %v", err)
+			}
+			if gateway := h.docker.containers["octogee-gateway"]; gateway == nil || !gateway.Running {
+				t.Fatal("the gateway is not running")
+			}
+			if !ran || !leftBehind() {
+				t.Fatalf("helper ran = %v, left behind = %v", ran, leftBehind())
+			}
+			if reports := h.logs.matching(helperName); len(reports) != 1 || !strings.Contains(reports[0], "device is busy") {
+				t.Errorf("reports of the helper that was left behind = %q, want one with the reason", reports)
+			}
+
+			failing = false
+			h.d.scratchCache = ScratchPermissionCache{} // the agent restarts
+			if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if leftBehind() {
+				t.Error("the next preparation did not remove the helper")
+			}
+		})
+	}
+}
+
 // The agent runs in a container, so no path it can see exists on the Docker
 // host: the helper must take the binary from the image unless a host path is set.
 func TestScratchPermissionHelperContainer(t *testing.T) {
