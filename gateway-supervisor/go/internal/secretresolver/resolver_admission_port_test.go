@@ -3,6 +3,7 @@ package secretresolver
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,9 +124,10 @@ func TestSecretResolverAdmitsOnlyThisGatewaysUsersAndAgents(t *testing.T) {
 }
 
 type brokerCall struct {
-	path  string
-	token string
-	body  map[string]any
+	path        string
+	token       string
+	contentType string
+	body        map[string]any
 }
 
 func brokerConfig(t *testing.T, respond func(n int) (*http.Response, error)) (Config, *[]brokerCall) {
@@ -140,7 +143,7 @@ func brokerConfig(t *testing.T, respond func(n int) (*http.Response, error)) (Co
 		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			*calls = append(*calls, brokerCall{path: r.URL.Path, token: r.Header.Get("x-k8s-sa-token"), body: body})
+			*calls = append(*calls, brokerCall{path: r.URL.Path, token: r.Header.Get("x-k8s-sa-token"), contentType: r.Header.Get("content-type"), body: body})
 			return respond(len(*calls))
 		})},
 	}, calls
@@ -157,6 +160,7 @@ func TestSecretResolverRoutesEachRefToItsBrokerRouteWithTheGatewayToken(t *testi
 		{"agent-model-token-octogee-tester5-proj-garden-coach", "/internal/byok/agent-model-token", map[string]any{"agentId": "octogee-tester5-proj-garden-coach"}},
 		{"agent-model-token-openrouter-octogee-tester5-coach", "/internal/byok/agent-model-token", map[string]any{"agentId": "octogee-tester5-coach", "provider": "openrouter"}},
 		{"agent-model-token-openai-octogee-tester5-coach", "/internal/byok/agent-model-token", map[string]any{"agentId": "octogee-tester5-coach", "provider": "openai"}},
+		{"agent-embedding-token-openai-octogee-tester5-coach", "/internal/byok/agent-model-token", map[string]any{"agentId": "octogee-tester5-coach", "provider": "openai", "purpose": "embeddings"}},
 		{"agent-model-token-vertex-octogee-tester5-coach", "/internal/byok/agent-model-token", map[string]any{"agentId": "octogee-tester5-coach", "provider": "vertex"}},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
@@ -168,7 +172,7 @@ func TestSecretResolverRoutesEachRefToItsBrokerRouteWithTheGatewayToken(t *testi
 			c := (*calls)[0]
 			bodyRaw, _ := json.Marshal(c.body)
 			wantRaw, _ := json.Marshal(tc.body)
-			if len(*calls) != 1 || c.path != tc.path || c.token != "ksa-tok" || string(bodyRaw) != string(wantRaw) {
+			if len(*calls) != 1 || c.path != tc.path || c.token != "ksa-tok" || c.contentType != "application/json" || string(bodyRaw) != string(wantRaw) {
 				t.Fatalf("call %+v, want %s %s", c, tc.path, wantRaw)
 			}
 		})
@@ -181,6 +185,7 @@ func TestSecretResolverRecordsExpiryOnlyForAgentBrokerRefs(t *testing.T) {
 		record bool
 	}{
 		{"agent-model-token-octogee-tester5-coach", true},
+		{"agent-embedding-token-openai-octogee-tester5-coach", true},
 		{"byok-tester5-grok", false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
@@ -197,8 +202,11 @@ func TestSecretResolverRecordsExpiryOnlyForAgentBrokerRefs(t *testing.T) {
 				}
 				return
 			}
-			if len(entries) != 1 || strings.Contains(entries[0].Name(), "tmp") {
+			if len(entries) != 1 || entries[0].Name() != base64.RawURLEncoding.EncodeToString([]byte(tc.id))+".json" {
 				t.Fatalf("expiry dir %v", entries)
+			}
+			if info, err := entries[0].Info(); err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("expiry file %v, %v, want it private", info, err)
 			}
 			raw, _ := os.ReadFile(filepath.Join(cfg.ExpiryDir, entries[0].Name()))
 			var rec map[string]any
@@ -210,17 +218,35 @@ func TestSecretResolverRecordsExpiryOnlyForAgentBrokerRefs(t *testing.T) {
 }
 
 func TestSecretResolverRetriesOnlyWhatTheBudgetCanFundAndFailsLoud(t *testing.T) {
-	t.Run("a network error is retried once", func(t *testing.T) {
-		cfg, calls := brokerConfig(t, func(n int) (*http.Response, error) {
-			if n == 1 {
-				return nil, errors.New("connection reset")
+	for _, tc := range []struct {
+		name      string
+		first     func() (*http.Response, error)
+		wantCalls int
+	}{
+		{"a network error is retried once", func() (*http.Response, error) { return nil, errors.New("connection reset") }, 2},
+		{"an unavailable broker is retried once", func() (*http.Response, error) { return jsonHTTPResp(503, `{}`), nil }, 2},
+		{"a refusal is not retried", func() (*http.Response, error) { return jsonHTTPResp(403, `{}`), nil }, 1},
+		{"an answer without a value is not retried", func() (*http.Response, error) { return jsonHTTPResp(200, `{}`), nil }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, calls := brokerConfig(t, func(n int) (*http.Response, error) {
+				if n == 1 {
+					return tc.first()
+				}
+				return jsonHTTPResp(200, `{"value":"recovered"}`), nil
+			})
+			var slept []time.Duration
+			cfg.Sleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
+			got, err := ResolveOne(context.Background(), "byok-tester5-grok", cfg)
+			retried := tc.wantCalls == 2
+			if len(*calls) != tc.wantCalls || (err == nil) != retried || (got == "recovered") != retried {
+				t.Fatalf("got %q err=%v calls=%d", got, err, len(*calls))
 			}
-			return jsonHTTPResp(200, `{"value":"recovered"}`), nil
+			if retried != slices.Equal(slept, []time.Duration{BrokerRetryBackoffMs * time.Millisecond}) {
+				t.Fatalf("slept %v", slept)
+			}
 		})
-		if got, err := ResolveOne(context.Background(), "byok-tester5-grok", cfg); err != nil || got != "recovered" || len(*calls) != 2 {
-			t.Fatalf("got %q err=%v calls=%d", got, err, len(*calls))
-		}
-	})
+	}
 	t.Run("a second attempt the budget cannot fund is not started", func(t *testing.T) {
 		cfg, calls := brokerConfig(t, func(int) (*http.Response, error) { return jsonHTTPResp(503, `{}`), nil })
 		clock := int64(0)
