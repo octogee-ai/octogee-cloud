@@ -11,7 +11,7 @@ func TestBrowserTextLimitsCountCharactersAsTypeScript(t *testing.T) {
 		name, url string
 		valid     bool
 	}{
-		{"a URL of 8000 CJK characters", "https://example.com/" + strings.Repeat("あ", 7980), true},
+		{"a URL of 8192 CJK characters", "https://example.com/" + strings.Repeat("あ", 8172), true},
 		{"a URL of 8193 CJK characters", "https://example.com/" + strings.Repeat("あ", 8173), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,7 +28,7 @@ func TestTerminalInputLimitCountsCharactersAsTypeScript(t *testing.T) {
 		name, data string
 		allowed    bool
 	}{
-		{"30000 CJK characters", strings.Repeat("あ", 30000), true},
+		{"65536 CJK characters", strings.Repeat("あ", 65536), true},
 		{"65537 accented characters", strings.Repeat("é", 65537), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
