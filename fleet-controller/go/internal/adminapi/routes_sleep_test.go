@@ -1299,6 +1299,8 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 	)
 	sharedLive := 1
 	shared := platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", DesiredRelease: 1, LiveRelease: &sharedLive}
+	ownedShared := isolatedRootFixture("gw-a", "running")
+	ownedShared.GatewayClass = "shared"
 	type refusal struct{ code, message string }
 	for _, tc := range []struct {
 		name        string
@@ -1308,6 +1310,7 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 		wake, sleep refusal
 	}{
 		{"shared", shared, "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", sharedClass}, refusal{"gateway_not_sleepable", sharedClass}},
+		{"shared with an owner", ownedShared, "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", sharedClass}, refusal{"gateway_not_sleepable", sharedClass}},
 		{"retired", isolatedRootFixture("iso-ret", "retired"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
 		{"paused", isolatedRootFixture("iso-paused", "paused"), "", &fakeSleepDriver{}, refusal{"gateway_not_wakeable", notWakeable}, refusal{"gateway_not_sleepable", notSleepable}},
 		{"sleeping_prep", isolatedRootFixture("iso-prep", "running"), platformstate.SleepStateSleepingPrep, &fakeSleepDriver{}, refusal{"gateway_not_wakeable", "gateway is preparing to sleep"}, refusal{"gateway_not_sleepable", "gateway is already preparing to sleep"}},
@@ -1503,68 +1506,77 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 			return 0, lost(platformstate.SleepStateAwake)
 		}, http.StatusOK, "already_awake", 33},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
-			store := &fakeSleepWakeStore{
-				precondition: &WakePreconditionState{
-					Root: platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
-				},
-				sleepState: &platformstate.GatewaySleepState{
-					GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10,
-				},
-			}
-			store.beginWakeFn = func(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
-				close(inBegin)
-				<-releaseBegin
-				if err := ctx.Err(); err != nil {
-					return 0, err
+		// The gateway may have had an origin before it slept, and the supervisor is optional until the wake begins.
+		for _, wokeBefore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, woke before %t", tc.name, wokeBefore), func(t *testing.T) {
+				inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
+				store := &fakeSleepWakeStore{
+					precondition: &WakePreconditionState{
+						Root: platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1},
+					},
+					sleepState: &platformstate.GatewaySleepState{
+						GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: "gke-pod-snapshot", SleepEpoch: 10,
+					},
 				}
-				return tc.begin(store)
-			}
-			deps := SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}}
-			if tc.cancelInitiator {
-				deps.Supervisor = &fakeSupervisorClient{}
-				deps.Now = func() time.Time { return time.UnixMilli(1_798_220_000_000) }
-			}
-			orch := NewSleepWakeOrchestrator(deps)
-			wake := func(ctx context.Context, req WakeRequest) <-chan outcome {
-				done := make(chan outcome, 1)
-				go func() {
-					resp, status, err := orch.Wake(ctx, id, req)
-					done <- outcome{resp, status, err}
-				}()
-				return done
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			initiator := wake(ctx, WakeRequest{Reason: "http"})
-			<-inBegin
-			joiners := map[string]<-chan outcome{
-				"sync joiner":  wake(t.Context(), WakeRequest{Reason: "http"}),
-				"async joiner": wake(t.Context(), WakeRequest{Reason: "mattermost_post", Async: true}),
-			}
-			waitForFlightWaiters(t, orch, id, 3)
-			if tc.cancelInitiator {
-				cancel()
-			}
-			if tc.tier != "" {
-				joiners["first caller"] = initiator
-			}
-			close(releaseBegin)
-			for name, done := range joiners {
-				got := <-done
-				accepted := name == "async joiner" && tc.cancelInitiator && got.status == http.StatusAccepted
-				if got.status != tc.status && !accepted || (got.err == nil) != (tc.status == http.StatusOK) || got.resp.SleepEpoch != tc.epoch {
-					t.Errorf("%s = (%+v, %d, %v), want status %d epoch %d", name, got.resp, got.status, got.err, tc.status, tc.epoch)
+				if wokeBefore {
+					active := origin
+					store.sleepState.ActiveEndpointOrigin = &active
 				}
-				if tc.tier != "" && (got.resp.CacheTier != tc.tier || got.resp.Origin != origin) {
-					t.Errorf("%s = %+v, want %s at %s", name, got.resp, tc.tier, origin)
+				store.beginWakeFn = func(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
+					close(inBegin)
+					<-releaseBegin
+					if err := ctx.Err(); err != nil {
+						return 0, err
+					}
+					return tc.begin(store)
 				}
-			}
-			if tc.tier == "" {
-				<-initiator
-			}
-		})
+				deps := SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}}
+				if tc.cancelInitiator || wokeBefore {
+					deps.Supervisor = &fakeSupervisorClient{}
+				}
+				if tc.cancelInitiator && !wokeBefore {
+					deps.Now = func() time.Time { return time.UnixMilli(1_798_220_000_000) }
+				}
+				orch := NewSleepWakeOrchestrator(deps)
+				wake := func(ctx context.Context, req WakeRequest) <-chan outcome {
+					done := make(chan outcome, 1)
+					go func() {
+						resp, status, err := orch.Wake(ctx, id, req)
+						done <- outcome{resp, status, err}
+					}()
+					return done
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				initiator := wake(ctx, WakeRequest{Reason: "http"})
+				<-inBegin
+				joiners := map[string]<-chan outcome{
+					"sync joiner":  wake(t.Context(), WakeRequest{Reason: "http"}),
+					"async joiner": wake(t.Context(), WakeRequest{Reason: "mattermost_post", Async: true}),
+				}
+				waitForFlightWaiters(t, orch, id, 3)
+				if tc.cancelInitiator {
+					cancel()
+				}
+				if tc.tier != "" {
+					joiners["first caller"] = initiator
+				}
+				close(releaseBegin)
+				for name, done := range joiners {
+					got := <-done
+					accepted := name == "async joiner" && tc.cancelInitiator && got.status == http.StatusAccepted
+					if got.status != tc.status && !accepted || (got.err == nil) != (tc.status == http.StatusOK) || got.resp.SleepEpoch != tc.epoch {
+						t.Errorf("%s = (%+v, %d, %v), want status %d epoch %d", name, got.resp, got.status, got.err, tc.status, tc.epoch)
+					}
+					if tc.tier != "" && (got.resp.CacheTier != tc.tier || got.resp.Origin != origin) {
+						t.Errorf("%s = %+v, want %s at %s", name, got.resp, tc.tier, origin)
+					}
+				}
+				if tc.tier == "" {
+					<-initiator
+				}
+			})
+		}
 	}
 }
 
