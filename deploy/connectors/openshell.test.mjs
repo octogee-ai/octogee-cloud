@@ -23,6 +23,7 @@ const SANDBOX_VERIFY_SCRIPT = path.join(HERE, "verify-openshell-sandbox.sh");
 test("validateOpenShellWorkspace enforces OpenShell workspace contract", () => {
   assert.equal(validateOpenShellWorkspace("octogee"), "octogee");
   assert.equal(validateOpenShellWorkspace("team-orders-1"), "team-orders-1");
+  assert.equal(validateOpenShellWorkspace("a".repeat(19)), "a".repeat(19));
   assert.throws(() => validateOpenShellWorkspace("-bad"), /Invalid OpenShell workspace/);
   assert.throws(() => validateOpenShellWorkspace("bad--name"), /Invalid OpenShell workspace/);
   assert.throws(() => validateOpenShellWorkspace("UPPERCASE"), /Invalid OpenShell workspace/);
@@ -257,6 +258,7 @@ test("renderOpenShellPolicy supports tls: skip on Gateway rule and rejects inval
 test("validateOpenShellWorkerSandboxName matches OpenClaw worker-cli contract", () => {
   assert.equal(validateOpenShellWorkerSandboxName("native-worker"), "native-worker");
   assert.equal(validateOpenShellWorkerSandboxName("a"), "a");
+  assert.equal(validateOpenShellWorkerSandboxName("x".repeat(19)), "x".repeat(19));
   assert.throws(() => validateOpenShellWorkerSandboxName("-lead"), /Invalid OpenShell worker/);
   assert.throws(() => validateOpenShellWorkerSandboxName("bad--name"), /Invalid OpenShell worker/);
   assert.throws(() => validateOpenShellWorkerSandboxName("BAD"), /Invalid OpenShell worker/);

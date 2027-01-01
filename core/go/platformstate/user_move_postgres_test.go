@@ -8,6 +8,7 @@ import (
 )
 
 func TestPostgresMoveAndProjectWritesExcludeEachOther(t *testing.T) {
+	t.Parallel()
 	const schema = "user_move_test"
 	db, cleanup := openTestPool(t, schema)
 	defer cleanup()

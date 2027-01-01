@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -90,7 +91,21 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		revisionID = cfg.GatewayID
 	}
 
-	openclawVersion := ProbeOpenClawVersion("/usr/local/bin/openclaw")
+	openclawBuildInfo, needsAsyncVersionProbe := PublishInitialRuntimeStatusWithOptions(InitialRuntimeStatusOptions{
+		OpenClawDir: openclawDir,
+		BinaryPath:  "/usr/local/bin/openclaw",
+		LookupEnv:   lookup,
+		Now:         time.Now,
+	})
+	openclawVersion := openclawBuildInfo.Version
+	var liveOpenClawVersion atomic.Value
+	liveOpenClawVersion.Store(openclawVersion)
+	getOpenClawVersion := func() string {
+		if v, ok := liveOpenClawVersion.Load().(string); ok && v != "" {
+			return v
+		}
+		return "unknown"
+	}
 	rpc := CreateFleetControllerMutationGatedRPC(openclawDir, GatewayRPCOptions{
 		LookupEnv: lookup,
 		Log:       logFn,
@@ -264,6 +279,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		GatewayID:          cfg.GatewayID,
 		Version:            cfg.Version,
 		OpenClawVersion:    openclawVersion,
+		OpenClawVersionFn:  getOpenClawVersion,
 		OpenClawDir:        openclawDir,
 		PublicKey:          cfg.PublicKey,
 		InternalServiceKey: internalKey,
@@ -304,8 +320,10 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	if cfg.BuilderSlug != "" {
 		publisher = StartSystemConfigStatusPublisher(ctx, openclawDir, func(callCtx context.Context) (map[string]any, error) {
 			return RefreshSystemConfigRuntimeHealth(callCtx, RuntimeHealthOptions{
-				OpenClawDir: openclawDir,
-				LookupEnv:   lookup,
+				OpenClawDir:             openclawDir,
+				LookupEnv:               lookup,
+				OpenClawVersionFn:       getOpenClawVersion,
+				FallbackOpenClawForkSha: openclawBuildInfo.Commit,
 				ProbeHealthy: func(pCtx context.Context) bool {
 					return ProbeOpenClawHealth(pCtx, nil, lookup("OPENCLAW_HEALTH_URL"), 2*time.Second)
 				},
@@ -317,6 +335,15 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 				return PersistAssignedIsolatedUser(callCtx, cfg.BuilderSlug, rt, broker.Base.ProvisionedUserSlugs, persistProjects, logFn)
 			}, logFn, ephemeralHome, 30*time.Second)
 		}
+	}
+
+	if needsAsyncVersionProbe {
+		go StartAsyncOpenClawVersionProbe(ctx, openclawDir, "/usr/local/bin/openclaw", ProbeOpenClawVersion, func(probed string) {
+			liveOpenClawVersion.Store(probed)
+			if publisher != nil {
+				publisher.PublishNow(ctx)
+			}
+		})
 	}
 
 	var sharedAutosave *ProjectAutosaveLoop

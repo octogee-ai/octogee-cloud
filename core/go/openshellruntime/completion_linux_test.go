@@ -48,8 +48,10 @@ func checkCompletion(t *testing.T, cfg Config, p pool.Placement, run func(contex
 }
 
 func TestInterruptedCompletionKeepsCancellation(t *testing.T) {
+	t.Parallel()
 	for _, exit := range []string{"panic", "Goexit"} {
 		t.Run(exit, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			withdrawal, shutdown := errors.New("withdrawn"), errors.New("shutdown")
 			checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {
@@ -82,6 +84,7 @@ type unsignaledDeadline struct {
 func (d unsignaledDeadline) Deadline() (time.Time, bool) { return d.at, true }
 
 func TestCompletionEnforcesDeadlineWithoutTimer(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []error{nil, errors.New("callback failed")} {
 		name := "success"
 		want := []error{pool.ErrStale, context.DeadlineExceeded}
@@ -90,6 +93,7 @@ func TestCompletionEnforcesDeadlineWithoutTimer(t *testing.T) {
 			want = append(want, failure)
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			p.ExpiresAt = time.Now().Add(time.Second)
 			checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {

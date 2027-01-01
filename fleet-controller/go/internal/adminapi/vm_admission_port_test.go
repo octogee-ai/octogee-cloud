@@ -1,10 +1,7 @@
 package adminapi
 
 import (
-	"context"
-	"encoding/json"
 	"maps"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,20 +21,7 @@ func newVMAdmissionPort(t *testing.T) *vmAdmissionPort {
 
 func (p *vmAdmissionPort) call(path, body string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", path, body)
 }
 
 func (p *vmAdmissionPort) computerRuntime(id string, vm placementRow, runtime string) {
@@ -58,7 +42,8 @@ func (p *vmAdmissionPort) parkedOwner(name string, checkpoint string, computer p
 	uid, gateway = "uid-"+name, "gw-"+name
 	parked := placementRow{"gatewayId": gateway, "instanceName": "octo-" + name, "zone": "us-central1-a", "instanceId": "i-" + name, "status": "SUSPENDED", "parkedAt": 100, "checkpoint": placementRow{"outcome": checkpoint, "requestedAt": 90, "completedAt": 95}}
 	maps.Copy(parked, computer)
-	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked}})
+	disk := placementRow{"projectId": "project", "zone": "us-central1-a", "name": "home-" + name, "source": "projects/project/zones/us-central1-a/disks/home-" + name, "id": "33", "sizeGb": 50, "diskType": "pd-balanced"}
+	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked, "homeDisk": disk}})
 	return uid, gateway
 }
 
@@ -105,25 +90,40 @@ func TestPostgresBoundVMReplacementQueuesOnlyForTheOwnersCurrentIsolatedGateway(
 	p.computerRuntime("gw-moved", p.boundVM("moved"), "gce-vm")
 	p.user("uid-moved", "moved", "shared-a", nil)
 
-	for _, tc := range []struct{ name, path, body string }{
-		{"destructive action", "/gateways/gw-live/vm/replace", `{"action":"delete"}`},
-		{"caller-chosen owner", "/gateways/gw-live/vm/replace", `{"ownerUid":"someone-else"}`},
-		{"force on a bound VM", "/gateways/gw-live/vm/replace", `{"force":true}`},
-		{"array body", "/gateways/gw-live/vm/replace", `[]`},
-		{"malformed gateway", "/gateways/invalid%2Fgateway/vm/replace", `{}`},
-		{"malformed owner", "/users/invalid%2Fowner/vm/replace", `{}`},
-		{"archive with a physical disk", "/users/uid-live/vm/archive", `{"disk":"unknown"}`},
+	const invalid = "invalid VM request or missing boot data loss confirmation"
+	for _, tc := range []struct{ name, path, body, message string }{
+		{"destructive action", "/gateways/gw-live/vm/replace", `{"action":"delete"}`, invalid},
+		{"caller-chosen owner", "/gateways/gw-live/vm/replace", `{"ownerUid":"someone-else"}`, invalid},
+		{"force on a bound VM", "/gateways/gw-live/vm/replace", `{"force":true}`, invalid},
+		{"array body", "/gateways/gw-live/vm/replace", `[]`, "invalid VM replacement request"},
+		{"malformed gateway", "/gateways/invalid%2Fgateway/vm/replace", `{}`, invalid},
+		{"malformed owner", "/users/invalid%2Fowner/vm/replace", `{}`, invalid},
+		{"archive with a physical disk", "/users/uid-live/vm/archive", `{"disk":"unknown"}`, invalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if status, body := p.call(tc.path, tc.body); status != 400 {
-				t.Fatalf("%d %v", status, body)
+			if status, body := p.call(tc.path, tc.body); status != 400 || body["error"] != tc.message {
+				t.Fatalf("%d %v, want 400 %q", status, body, tc.message)
 			}
 		})
 	}
-	for _, id := range []string{"gw-missing", "gw-retired", "gw-claimed", "gw-orphan", "shared-vm", "gw-pod", "gw-novm", "gw-moved"} {
-		t.Run(id, func(t *testing.T) {
-			if status, body := p.call("/gateways/"+id+"/vm/replace", `{}`); status != 404 && status != 409 {
-				t.Fatalf("%d %v", status, body)
+	const unowned, unbound = "replacement requires an owned, non-retiring isolated gateway", "gateway has no bound VM"
+	for _, tc := range []struct {
+		id      string
+		status  int
+		message string
+	}{
+		{"gw-missing", 404, "gateway not found"},
+		{"gw-retired", 409, unowned},
+		{"gw-claimed", 409, unowned},
+		{"gw-orphan", 404, "owner not found"},
+		{"shared-vm", 409, unowned},
+		{"gw-pod", 409, unbound},
+		{"gw-novm", 409, unbound},
+		{"gw-moved", 409, "gateway is no longer the owner's current assignment"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if status, body := p.call("/gateways/"+tc.id+"/vm/replace", `{}`); status != tc.status || body["error"] != tc.message {
+				t.Fatalf("%d %v, want %d %q", status, body, tc.status, tc.message)
 			}
 		})
 	}
@@ -201,7 +201,12 @@ func TestPostgresParkedVMReplacementNeedsAFreshCheckpointOrAnAcknowledgedForce(t
 	}
 	for _, status := range []string{"requested", "provisioning", "activating", "active", "returning"} {
 		refused["lease-"+status] = func(uid, _ string) {
-			p.check(p.db.Users.SetActivationLease(ctx, uid, placementRow{"leaseId": "lease-1", "generation": 1, "status": status}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			lease := placementRow{"leaseId": "lease-1", "generation": 1, "status": status}
+			if status == "requested" {
+				// Only a start that has no gateway yet may wait for the rebuild.
+				lease["targetGatewayId"] = "gw-target"
+			}
+			p.check(p.db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		}
 	}
 	for name, seed := range refused {

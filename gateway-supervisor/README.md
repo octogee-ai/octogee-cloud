@@ -32,9 +32,7 @@ the preserved paths.
 which dispatches to `/usr/local/bin/octogee-supervisor gateway-boot`
 (`go/internal/gatewayboot/`).
 
-Boot steps that `gateway-boot` runs once, in order, before OpenClaw starts
-(alongside the Node boot helper `gateway/apply-gateway-class-policy.mjs` and
-optional `publish-gateway-token.mjs`):
+Boot steps that `gateway-boot` runs once, in order, before OpenClaw starts:
 
 | Subcommand | What it does |
 | --- | --- |
@@ -47,7 +45,9 @@ optional `publish-gateway-token.mjs`):
 | `configured-user-bootstrap` | Prepares the user an isolated gateway is configured for |
 | `isolated-runtime-state-restore` | Restores an isolated gateway's runtime state |
 | `agent-anchor-restore` | Restores agent anchors from their checkpoints |
+| `apply-gateway-class-policy` | Re-applies the policy of the gateway's class at boot |
 | `pre-boot-config` | Writes `openclaw.json` for the users the gateway serves |
+| `quarantine-user-cron-jobs` | Quarantines unsafe persisted user cron jobs on shared gateways |
 | `ensure-configured-agent-runtime-dirs` | Creates the configured agents' runtime directories |
 | `user-claim` | Records the claim an isolated gateway's home carries |
 | `prepare-openclaw-sqlite-journals` | Checks OpenClaw's SQLite journals before it opens them |

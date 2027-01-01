@@ -14,23 +14,14 @@ import (
 )
 
 func TestPostgresOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T) {
+	eachServerLifetime(t, checkOnlyAParkedOperationIsResumedAndTheJournalSaysWhy)
+}
+
+func checkOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	const now = int64(2_000_000)
-	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(now) }}).Handler()
-	call := func(method, path, body string) (int, map[string]any) {
-		t.Helper()
-		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		var out map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return w.Code, out
-	}
+	call := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(now) }})
 	park := map[string]any{"parkedAt": int64(1_000_000), "reason": "repeated-failure", "repeatedError": "import failed", "auditId": "park"}
 	resumed := maps.Clone(park)
 	resumed["resumedAt"] = int64(1_500_000)

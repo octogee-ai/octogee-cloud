@@ -32,6 +32,7 @@ var (
 	holderRe              = regexp.MustCompile(`(?:^|: )holder (?:\d+|unknown) at ([^\s,/]+)(?:/pid-ns (\d+))?, last renewed `)
 	confirmationHexRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	replicaSetPodSuffixRe = regexp.MustCompile(`^[a-z0-9]{1,10}-[a-z0-9]{5}$`)
+	warmSlotSuffixRe      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
 )
 
 type GatewayContainerNamespaces struct {
@@ -198,9 +199,17 @@ func ParseGatewayLockHolder(holder string) *GatewayLockHolder {
 }
 
 func isDeploymentPodOf(gatewayID, hostname string) bool {
+	if len(hostname) > MaxHostnameLength {
+		return false
+	}
 	prefix := "octogee-gateway-" + gatewayID + "-"
-	return len(hostname) <= MaxHostnameLength && strings.HasPrefix(hostname, prefix) &&
-		replicaSetPodSuffixRe.MatchString(hostname[len(prefix):])
+	if strings.HasPrefix(hostname, prefix) && replicaSetPodSuffixRe.MatchString(hostname[len(prefix):]) {
+		return true
+	}
+	if slot, ok := strings.CutPrefix(hostname, "octogee-warm-"); ok && warmSlotSuffixRe.MatchString(slot) {
+		return true
+	}
+	return false
 }
 
 func holderStopped(holder *GatewayLockHolder, hostname string, earlier []string, singlePodGatewayID string) bool {
@@ -450,7 +459,10 @@ func environMap() map[string]string {
 	return out
 }
 
-func Run(_ []string) int {
+func RunWithEnv(env map[string]string) int {
+	if env == nil {
+		env = environMap()
+	}
 	logger := servicelogger.New("recover-restarted-gateway-container-locks")
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -463,7 +475,7 @@ func Run(_ []string) int {
 		return 1
 	}
 	if _, err := RecoverRestartedGatewayContainerLocks(StartOptions{
-		Env:          environMap(),
+		Env:          env,
 		Hostname:     hostname,
 		PIDNamespace: pidNs,
 		Run:          RunOpenClawOS,
@@ -473,4 +485,8 @@ func Run(_ []string) int {
 		return 1
 	}
 	return 0
+}
+
+func Run(_ []string) int {
+	return RunWithEnv(environMap())
 }

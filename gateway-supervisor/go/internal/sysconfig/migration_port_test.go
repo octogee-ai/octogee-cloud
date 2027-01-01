@@ -1,6 +1,7 @@
 package sysconfig
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -38,14 +39,16 @@ func jsonAt(value any, path string) (any, bool) {
 }
 
 func TestSystemConfigSchemaMigrationLiftsOnlyPlatformFencesAndKeepsUserEdits(t *testing.T) {
+	t.Parallel()
 	sharedAllow, _ := json.Marshal(sharedCoachAllowedTools())
 	userDeny, _ := json.Marshal(UserCodeDeniedTools())
 	for _, tc := range []struct {
-		name   string
-		meta   string
-		config string
-		want   map[string]string
-		absent []string
+		name     string
+		meta     string
+		config   string
+		want     map[string]string
+		absent   []string
+		metadata string
 	}{
 		{
 			name: "v1 lockdown lifted, user edits kept",
@@ -71,6 +74,14 @@ func TestSystemConfigSchemaMigrationLiftsOnlyPlatformFencesAndKeepsUserEdits(t *
 				"agents.list":      `[{"id":"octogee-acme-coach","default":true},{"id":"octogee-acme-proj-garden-coach"}]`,
 			},
 			absent: []string{"cron", "skills"},
+		},
+		{
+			name:     "v0 legacy operator agent removed",
+			meta:     `{"schemaVersion":0}`,
+			config:   `{"agents":{"entries":{"octogee-ops-gw-alice":{"workspace":"/home/node/.openclaw/workspace/ops","identity":{"name":"Mac"}},"octogee-acme-coach":{"default":true}}}}`,
+			metadata: `{"schemaVersion":5,"lastMigration":"lift-builder-agent-shared-host-code-fence","pendingStateCleanup":"legacy-mac"}`,
+			want:     map[string]string{"agents.entries.octogee-acme-coach": `{"default":true}`},
+			absent:   []string{"agents.entries.octogee-ops-gw-alice"},
 		},
 		{
 			name:   "keyed roster fence dropped",
@@ -140,6 +151,7 @@ func TestSystemConfigSchemaMigrationLiftsOnlyPlatformFencesAndKeepsUserEdits(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 			lookup := writeValidIsolatedEnv(t, mkdirAll(t, openclawDir), "acme")
 			repoDir := SystemConfigDir(openclawDir)
@@ -162,7 +174,7 @@ func TestSystemConfigSchemaMigrationLiftsOnlyPlatformFencesAndKeepsUserEdits(t *
 					t.Errorf("%s kept", path)
 				}
 			}
-			if meta := readJSONFile(t, filepath.Join(repoDir, SystemConfigMetadataFilename)); !JSONEqual(map[string]any(meta), decodeJSON(t, liftedMetadata)) {
+			if meta := readJSONFile(t, filepath.Join(repoDir, SystemConfigMetadataFilename)); !JSONEqual(map[string]any(meta), decodeJSON(t, cmp.Or(tc.metadata, liftedMetadata))) {
 				t.Errorf("metadata=%v", meta)
 			}
 			if again, err := ReconcileTrackedOpenClawConfig(configPath, openclawDir, lookup); err != nil || again {
@@ -181,6 +193,7 @@ func mkdirAll(t *testing.T, dir string) string {
 }
 
 func TestSystemConfigSchemaMigrationExternalizesLegacyTokensOnlyOnce(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		meta    string
@@ -191,6 +204,7 @@ func TestSystemConfigSchemaMigrationExternalizesLegacyTokensOnlyOnce(t *testing.
 		{name: "after the one-time migration a plaintext token is dropped", meta: `{"schemaVersion":1,"lastMigration":"remove-mac-and-externalize-mattermost-tokens"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			gitea := newFakeGitea(t)
 			openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 			files := map[string]string{
@@ -227,6 +241,7 @@ func TestSystemConfigSchemaMigrationExternalizesLegacyTokensOnlyOnce(t *testing.
 }
 
 func TestSystemConfigSchemaMigrationWaitsForRepairedJSONBeforeRecordingItself(t *testing.T) {
+	t.Parallel()
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	lookup := writeValidIsolatedEnv(t, mkdirAll(t, openclawDir), "fixture")
 	repoDir := SystemConfigDir(openclawDir)

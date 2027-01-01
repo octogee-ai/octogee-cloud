@@ -87,6 +87,12 @@ for (const [format, bundled] of [['commonjs', false], ['esm', false], ['commonjs
     assert.deepEqual(new Set(found), new Set(globSync('**', { cwd: tree })));
   });
 
+  test(`${label}: workspace exclusions allow empty globstars between unequal groups`, () => {
+    const matches = globSync('**/file', { cwd: tree, ignore: '**/a/b/**/a/**/file', posix: true });
+    assert.ok(matches.includes('a/b/b/file'));
+    assert.ok(!matches.includes('a/b/a/file'));
+  });
+
   test(`${label}: glob applies its embedded preprocessing bound`, () => {
     const walker = new Glob(Array(14).fill('**/../a/b').join('/'), {});
     assert.equal(walker.patterns.length, 10_000);

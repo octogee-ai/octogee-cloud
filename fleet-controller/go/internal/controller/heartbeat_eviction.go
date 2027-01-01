@@ -13,7 +13,7 @@ import (
 func (d *deploymentReconciler) evictDeparted(ctx context.Context, id, slug string) error {
 	root, err := d.store.Gateways.GetRoot(ctx, id)
 	if err != nil || root == nil || root.GatewayClass != "isolated" || value(root.BuilderSlug) != slug || slug == "" ||
-		root.OwnerUID == nil || root.Allocation == nil || root.Allocation.ClaimedByUID != *root.OwnerUID ||
+		root.Allocation == nil ||
 		(root.DesiredStatus != "running" && root.DesiredStatus != "draining") ||
 		root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 		return err
@@ -56,8 +56,8 @@ func departureMigration(ctx context.Context, tx *platformstate.Store, observed *
 		return "", err
 	}
 	target := owner.Gateway.GatewayID
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
-	if err != nil || len(rows) != 1 || rows[0].GatewayID != target || rows[0].Slug != slug || rows[0].State != "serving" || rows[0].Source != "migrate-user" || rows[0].Epoch < 1 || rows[0].SharedSurgeForwardRecovery != nil {
+	row, err := tx.Gateways.StableAssignment(ctx, target, uid, slug)
+	if err != nil || row == nil || row.Source != "migrate-user" || row.Epoch < 1 {
 		return "", err
 	}
 	active, err := tx.Journal.ListOperationsByKind(ctx, "migrate-user", "pending", "running")
@@ -77,11 +77,11 @@ func departureMigration(ctx context.Context, tx *platformstate.Store, observed *
 	}
 	var migration string
 	for _, op := range history {
-		if op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != rows[0].CreatedAt || op.Input["uid"] != uid || op.Input["userSlug"] != slug || op.Input["fromGatewayId"] != id || op.Input["toGatewayId"] != target {
+		if op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != row.CreatedAt || op.Input["uid"] != uid || op.Input["userSlug"] != slug || op.Input["fromGatewayId"] != id || op.Input["toGatewayId"] != target {
 			continue
 		}
 		proof := nestedMap(op.SchedulerHandoff, "forwardRecovery")
-		if migration != "" || op.RolledBack != nil && *op.RolledBack || proof["sourceEpoch"] != float64(rows[0].Epoch-1) {
+		if migration != "" || op.RolledBack != nil && *op.RolledBack || proof["sourceEpoch"] != float64(row.Epoch-1) {
 			return "", nil
 		}
 		migration = "mig-" + op.ID

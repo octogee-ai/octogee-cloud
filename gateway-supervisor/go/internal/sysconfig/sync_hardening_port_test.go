@@ -91,7 +91,9 @@ func driftedPlatformAccount(config map[string]any) {
 }
 
 func TestSystemConfigMigrationCheckpointReconcilesPlatformProjectionDriftThatAWatchedEditMayNot(t *testing.T) {
+	t.Parallel()
 	t.Run("migration checkpoint reconciles the drift", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, true, driftedPlatformAccount)
 		var logs []string
 		result, err := SyncSystemConfigForSlug(c.slug, c.opts(func(o *SyncOptions) {
@@ -115,6 +117,7 @@ func TestSystemConfigMigrationCheckpointReconcilesPlatformProjectionDriftThatAWa
 		}
 	})
 	t.Run("migration checkpoint accepts the URL Doctor moved into the default account", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, true, func(config map[string]any) {
 			mm := config["channels"].(map[string]any)["mattermost"].(map[string]any)
 			mm["accounts"] = map[string]any{"default": map[string]any{"baseUrl": "${MM_URL}"}}
@@ -130,6 +133,7 @@ func TestSystemConfigMigrationCheckpointReconcilesPlatformProjectionDriftThatAWa
 		}
 	})
 	t.Run("the same drift as a watched edit is rejected", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, true, driftedPlatformAccount)
 		result, err := SyncSystemConfigForSlug(c.slug, c.opts(nil))
 		if err != nil || !result.Rejected || result.ErrorCode != "platform-invariant-violation" || !slices.Equal(result.PolicyPaths, []string{"channels.mattermost.accounts"}) {
@@ -142,7 +146,9 @@ func TestSystemConfigMigrationCheckpointReconcilesPlatformProjectionDriftThatAWa
 }
 
 func TestSystemConfigWatchedEditsCannotWeakenPlatformInvariants(t *testing.T) {
+	t.Parallel()
 	t.Run("typed path and status", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, func(config map[string]any) {
 			config["gateway"].(map[string]any)["port"] = 9000
 		})
@@ -159,6 +165,7 @@ func TestSystemConfigWatchedEditsCannotWeakenPlatformInvariants(t *testing.T) {
 		}
 	})
 	t.Run("execution, chat-hook and channel wiring", func(t *testing.T) {
+		t.Parallel()
 		weakened := func(config map[string]any) {
 			config["gateway"].(map[string]any)["terminal"].(map[string]any)["enabled"] = true
 			tools := config["tools"].(map[string]any)
@@ -222,7 +229,9 @@ func TestSystemConfigWatchedEditsCannotWeakenPlatformInvariants(t *testing.T) {
 }
 
 func TestSystemConfigDeletedLiveConfigIsRestoredFromTheAcceptedHead(t *testing.T) {
+	t.Parallel()
 	t.Run("complete accepted durable set", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		acceptedMeta, acceptedIgnore := c.file(t, SystemConfigMetadataFilename), c.file(t, SystemConfigGitignoreFilename)
 		if err := os.Remove(c.configPath); err != nil {
@@ -248,6 +257,7 @@ func TestSystemConfigDeletedLiveConfigIsRestoredFromTheAcceptedHead(t *testing.T
 		}
 	})
 	t.Run("without consulting the remote", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		if err := os.Remove(c.configPath); err != nil {
 			t.Fatal(err)
@@ -263,6 +273,7 @@ func TestSystemConfigDeletedLiveConfigIsRestoredFromTheAcceptedHead(t *testing.T
 		}
 	})
 	t.Run("audit reports it as a repairable error", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		if err := os.Remove(c.configPath); err != nil {
 			t.Fatal(err)
@@ -274,8 +285,56 @@ func TestSystemConfigDeletedLiveConfigIsRestoredFromTheAcceptedHead(t *testing.T
 	})
 }
 
+// What a rejected edit falls back to moves forward with each checkpoint, and
+// rejections add up until an edit is accepted.
+func TestSystemConfigRejectedEditsRestoreTheLatestCheckpoint(t *testing.T) {
+	t.Parallel()
+	c := newHardenedCheckout(t, true, func(config map[string]any) { config["userSetting"] = false })
+	opts := SyncOptions{OpenClawDir: c.openclawDir, LookupEnv: c.lookup}
+	result, err := CheckpointDurableSystemConfigForSlug(c.slug, opts)
+	if err != nil || !result.Committed || !result.Pushed || result.AcceptedCommit == c.accepted || c.gitea.remoteHead(c.slug) != result.AcceptedCommit {
+		t.Fatalf("checkpoint = %+v, %v", result, err)
+	}
+	if msg := runRealGit(t, c.repoDir, "log", "-1", "--format=%B"); !strings.Contains(msg, "Octogee-Config-Source: auto-watch") {
+		t.Errorf("commit = %q", msg)
+	}
+	checkpointed := c.file(t, OpenClawConfigFilename)
+	opts.DurablePolicy = true
+	for i, tc := range []struct {
+		errorCode string
+		edit      func()
+	}{
+		{"platform-invariant-violation", func() {
+			config := readJSONFile(t, c.configPath)
+			config["gateway"] = map[string]any{"bind": "0.0.0.0"}
+			writeJSONFile(t, c.configPath, config)
+		}},
+		{"openclaw-json-missing", func() {
+			if err := os.Remove(c.configPath); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		dirtySince := c.status()["dirtySince"]
+		tc.edit()
+		rejected, err := SyncSystemConfigForSlug(c.slug, opts)
+		if err != nil || !rejected.Rejected || rejected.ErrorCode != tc.errorCode {
+			t.Fatalf("%s: %+v, %v", tc.errorCode, rejected, err)
+		}
+		if c.file(t, OpenClawConfigFilename) != checkpointed || c.head(t) != result.AcceptedCommit {
+			t.Errorf("%s: the checkpointed config was not restored", tc.errorCode)
+		}
+		st := c.status()
+		if st["rejectedCount"] != float64(i+1) || st["dirtySince"] == nil || i > 0 && st["dirtySince"] != dirtySince {
+			t.Errorf("%s: status = %v after %d rejections, dirty since %v", tc.errorCode, st, i+1, dirtySince)
+		}
+	}
+}
+
 func TestSystemConfigSyncRecordsOnlyAProvenAcceptedHead(t *testing.T) {
+	t.Parallel()
 	t.Run("attributed commit and accepted pushed head", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, func(config map[string]any) { config["userSetting"] = false })
 		result, err := SyncSystemConfigForSlug(c.slug, c.opts(func(o *SyncOptions) { o.Source = CommitSourceAutoWatch }))
 		if err != nil || !result.Committed || !result.Pushed || result.AcceptedCommit != c.head(t) || c.gitea.remoteHead(c.slug) != result.AcceptedCommit {
@@ -290,6 +349,7 @@ func TestSystemConfigSyncRecordsOnlyAProvenAcceptedHead(t *testing.T) {
 		}
 	})
 	t.Run("pending push returns the validated local head", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, func(config map[string]any) { config["userSetting"] = false })
 		c.gitea.mu.Lock()
 		c.gitea.refusePushes = 100
@@ -303,6 +363,7 @@ func TestSystemConfigSyncRecordsOnlyAProvenAcceptedHead(t *testing.T) {
 		}
 	})
 	t.Run("pushed but the head cannot be read", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		run := c.runner()
 		result, err := SyncSystemConfigForSlug(c.slug, c.opts(func(o *SyncOptions) {
@@ -323,7 +384,9 @@ func TestSystemConfigSyncRecordsOnlyAProvenAcceptedHead(t *testing.T) {
 }
 
 func TestSystemConfigSyncConvergesWithARemoteAheadWithoutForcing(t *testing.T) {
+	t.Parallel()
 	t.Run("non-conflicting remote commit is rebased onto", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		other := c.gitea.publish(c.slug, map[string]string{"NOTES": "other writer\n"}, "other writer")
 		writeJSONFile(t, c.configPath, func() map[string]any {
@@ -338,6 +401,7 @@ func TestSystemConfigSyncConvergesWithARemoteAheadWithoutForcing(t *testing.T) {
 		runRealGit(t, c.gitea.remote(c.slug), "merge-base", "--is-ancestor", other, MainRef)
 	})
 	t.Run("conflicting remote commit aborts the rebase and stays pending", func(t *testing.T) {
+		t.Parallel()
 		c := newHardenedCheckout(t, false, nil)
 		theirs := readJSONFile(t, c.configPath)
 		theirs["userSetting"] = "theirs"

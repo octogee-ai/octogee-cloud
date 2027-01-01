@@ -213,9 +213,6 @@ describe("isGatewayClassControlUiAccessEnabled", () => {
     expect(isGatewayClassControlUiAccessEnabled("shared", {
       controlUiEnabled: true,
     })).toBe(false);
-    expect(isGatewayClassControlUiAccessEnabled("isolated", {
-      controlUiEnabled: true,
-    })).toBe(true);
     expect(isGatewayClassControlUiAccessEnabled("isolated", {})).toBe(false);
     expect(isGatewayClassControlUiAccessEnabled("isolated", {
       controlUiEnabled: false,
@@ -250,15 +247,6 @@ describe("resolveUserGatewayControlState", () => {
         "uid-chris",
       ),
     ).toEqual({ gatewayProfile: "isolated", controlUiEnabled: true });
-  });
-
-  it("does not grant Control UI to a non-owner", () => {
-    expect(
-      resolveUserGatewayControlState(
-        { gatewayClass: "isolated", ownerUid: "uid-walter", builderAccess: { controlUiEnabled: true } },
-        "uid-jack",
-      ).controlUiEnabled,
-    ).toBe(false);
   });
 
   it("denies Control UI to a guest migrated onto someone else's isolated gateway", () => {

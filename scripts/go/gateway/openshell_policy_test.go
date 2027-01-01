@@ -112,17 +112,21 @@ func TestSharedOpenShellRefusesUnsafeSettings(t *testing.T) {
 		"IMAGE=":                                 "OCTOGEE_SHARED_OPENSHELL_IMAGE",
 		"POLICY=openshell/policy.yaml":           "single-line absolute path",
 		"POLICY=/home/node/.octogee/p.yaml":      "must not contain hidden segment",
+		"POLICY=/":                               "must reference a file",
 		"POLICY=/etc/octogee/../secrets/p":       "parent directory traversal",
 		"WORKSPACE=default":                      "WORKSPACE is forbidden",
 		"MODE=mirror":                            `requires mode "remote"`,
 		"AUTO_PROVIDERS=true":                    "requires autoProviders=false",
 		"IMAGE=--privileged":                     `must not start with "-"`,
 		"IMAGE=a b":                              "without whitespace",
+		"IMAGE=a\x7fb":                           "without whitespace",
 		"COMMAND=-c":                             `must not start with "-"`,
 		"IMAGE_ALLOWLIST=" + pythonImage:         "is not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST",
+		"IMAGE_ALLOWLIST=,":                      "must contain at least one image",
 		"AGENT_IMAGES=[]":                        "must be a JSON object",
 		"REMOTE_WORKSPACE_DIR=/home/node":        "must stay under /sandbox or /agent",
 		"REMOTE_AGENT_WORKSPACE_DIR=/agent/.git": "must not reference .git",
+		"TIMEOUT_SECONDS=1e3":                    "must be a positive integer",
 		"TIMEOUT_SECONDS=0":                      "must be between 1",
 	} {
 		h.refuses(reason, sharedPrefix+setting)
@@ -130,10 +134,22 @@ func TestSharedOpenShellRefusesUnsafeSettings(t *testing.T) {
 	h.refuses("is not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST", sharedPrefix+"IMAGE_ALLOWLIST="+barnImage, sharedPrefix+`AGENT_IMAGES={"`+coach+`": "`+pythonImage+`"}`)
 }
 
+func TestSharedOpenShellAcceptsItsOwnDirectoriesAndTimeout(t *testing.T) {
+	t.Parallel()
+	h := newHome(t, "shared", `{"agents": {"list": [{"id": "`+coach+`"}]}}`, staged...)
+	config := h.boot(sharedPrefix+"REMOTE_WORKSPACE_DIR=/sandbox/work", sharedPrefix+"REMOTE_AGENT_WORKSPACE_DIR=/agent", sharedPrefix+"TIMEOUT_SECONDS=90")
+	wants(t, config, map[string]string{
+		"plugins entries openshell config remoteWorkspaceDir":      `"/sandbox/work"`,
+		"plugins entries openshell config remoteAgentWorkspaceDir": `"/agent"`,
+		"plugins entries openshell config timeoutSeconds":          "90",
+	})
+}
+
 func TestBuilderExecutionMovesIntoTheSandboxAndBackToDenied(t *testing.T) {
 	t.Parallel()
 	h := newHome(t, "isolated", `{"plugins": {"allow": ["mattermost"]}, "tools": {"elevated": {"enabled": true, "allowFrom": ["*"]}, "exec": {"host": "gateway", "mode": "ask"}},
-		"agents": {"list": [{"id": "`+coach+`", "sandbox": {"mode": "off"}, "tools": {"elevated": {"enabled": true}, "exec": {"host": "node", "mode": "deny"}}}]}}`)
+		"agents": {"list": [{"id": "`+coach+`", "sandbox": {"mode": "off"}, "tools": {"elevated": {"enabled": true}, "exec": {"host": "node", "mode": "deny"}}}],
+			"entries": {"`+project+`": {"sandbox": {"mode": "off"}, "tools": {"elevated": {"enabled": true}, "exec": {"host": "gateway", "mode": "ask"}}}}}}`)
 	h.write("sandbox.json", ownersSandbox)
 	on := []string{"OCTOGEE_SANDBOX_BACKEND=openshell", "OCTOGEE_OPENSHELL_CONFIG_PATH=" + h.path("sandbox.json")}
 	given := h.read("openclaw.json")
@@ -149,7 +165,8 @@ func TestBuilderExecutionMovesIntoTheSandboxAndBackToDenied(t *testing.T) {
 		"agents defaults sandbox":   encode(t, at(sandbox, "agents defaults sandbox")),
 		"plugins entries openshell": encode(t, at(sandbox, "plugins entries openshell")),
 		"tools elevated":            `{"enabled": false}`, "tools exec": `{"host": "sandbox", "mode": "ask"}`,
-		"agents list 0": `{"id": "` + coach + `", "tools": {"elevated": {"enabled": false}, "exec": {"mode": "deny"}}}`,
+		"agents list 0":             `{"id": "` + coach + `", "tools": {"elevated": {"enabled": false}, "exec": {"mode": "deny"}}}`,
+		"agents entries " + project: `{"tools": {"elevated": {"enabled": false}, "exec": {"mode": "ask"}}}`,
 	})
 	contains(t, config, "plugins allow", "openshell", "mattermost")
 	if !slices.Contains(granted(config), egressTool) {
@@ -207,6 +224,7 @@ func TestBuilderRefusesAnUnsafeSandbox(t *testing.T) {
 		{`"workspace": "octogee"`, `"workspace": "../other"`, "invalid OpenShell workspace"},
 		{`"from": "ghcr`, `"from": "--ghcr`, `must not start with "-"`},
 		{`"gateway": "openshell"`, `"apiKey": "sk-secret"`, "must not contain inline secrets or SecretRefs"},
+		{`"gateway": "openshell"`, `"x": [{"apiKey": "sk-secret"}]`, "must not contain inline secrets or SecretRefs"},
 		{`"gateway": "openshell"`, `"x": {"source": "env", "id": "HOME"}`, "must not contain inline secrets or SecretRefs"},
 	} {
 		if !strings.Contains(ownersSandbox, tc.from) {

@@ -249,8 +249,7 @@ func TestReadinessPollingScope(t *testing.T) {
 
 func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
 	t.Parallel()
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -328,8 +327,7 @@ func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
 
 func TestPostgresAccountClosingThatFailedIsReported(t *testing.T) {
 	t.Parallel()
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -363,8 +361,7 @@ func TestPostgresAccountClosingThatFailedIsReported(t *testing.T) {
 
 func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
 	t.Parallel()
-	db, cleanup := openWakeTestStore(t)
-	defer cleanup()
+	db := testStore(t)
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()

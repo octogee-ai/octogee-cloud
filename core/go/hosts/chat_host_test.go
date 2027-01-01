@@ -61,29 +61,18 @@ func chatAdminOperations(mm *MattermostChatHost) map[string]func(context.Context
 	}
 }
 
-func TestChatHostAdminOperationsReportRefusals(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
-		mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(status)
-			_, _ = fmt.Fprintf(w, `{"id":"api.context.permissions.app_error","status_code":%d}`, status)
-		})
-		for name, operation := range chatAdminOperations(mm) {
-			t.Run(fmt.Sprintf("%s answered %d", name, status), func(t *testing.T) {
-				if err := operation(t.Context()); err == nil {
-					t.Fatalf("%s reported success after the chat server answered %d", name, status)
-				}
-			})
-		}
-	}
-}
-
 func TestChatHostRefusalCarriesTheStatus(t *testing.T) {
-	for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
-		mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
-		for name, operation := range chatAdminOperations(mm) {
-			var refused *ChatHostError
-			if err := operation(t.Context()); !errors.As(err, &refused) || refused.Status != status {
-				t.Errorf("%s answered %d: got %v", name, status, err)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
+		for _, body := range []string{"", fmt.Sprintf(`{"id":"api.context.permissions.app_error","status_code":%d}`, status)} {
+			mm := chatHostAnswering(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			})
+			for name, operation := range chatAdminOperations(mm) {
+				var refused *ChatHostError
+				if err := operation(t.Context()); !errors.As(err, &refused) || refused.Status != status {
+					t.Errorf("%s answered %d %q: got %v", name, status, body, err)
+				}
 			}
 		}
 	}

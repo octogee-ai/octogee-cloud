@@ -233,12 +233,8 @@ func TestPostgresSourceDoctorBootIntegration(t *testing.T) {
 			t.Fatalf("fixture sql: %v", err)
 		}
 	}
-	sqliteCmd := exec.Command("node", "--input-type=module", "-e", `
-import {DatabaseSync} from 'node:sqlite';
-const db=new DatabaseSync(process.argv[1]);
-db.exec("CREATE TABLE cron_jobs (agent_id text); INSERT INTO cron_jobs VALUES ('octogee-alice-coach')");
-db.close();
-`, runtimerestore.LocalStateStorePath(root))
+	sqliteCmd := exec.Command("sqlite3", "-bail", "-batch", "-init", "/dev/null", runtimerestore.LocalStateStorePath(root),
+		"CREATE TABLE cron_jobs (agent_id text); INSERT INTO cron_jobs VALUES ('octogee-alice-coach');")
 	if out, err := sqliteCmd.CombinedOutput(); err != nil {
 		t.Fatalf("fixture sqlite: %v %s", err, out)
 	}
@@ -464,12 +460,7 @@ INSERT INTO cron_jobs VALUES (NULL);`,
 				t.Fatal(err)
 			}
 			dbPath := runtimerestore.LocalStateStorePath(d.root)
-			cmd := exec.Command("node", "--input-type=module", "-e", `
-import {DatabaseSync} from 'node:sqlite';
-const db = new DatabaseSync(process.argv[1]);
-db.exec(process.argv[2]);
-db.close();
-`, dbPath, tc.sql)
+			cmd := exec.Command("sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath, tc.sql)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("sqlite fixture: %v %s", err, out)
 			}

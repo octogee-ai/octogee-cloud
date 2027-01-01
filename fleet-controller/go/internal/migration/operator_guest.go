@@ -21,38 +21,31 @@ var errOperatorGuest = errors.New("returned operator guest proof changed")
 
 // The GCE project mount creates a workspace even on a new computer. A
 // generation-one lease alone is insufficient: a detached guest can also be
-// rebound to a new allocation. Only first boot records this empty-home proof.
+// rebound to a new allocation. Only first boot records the origin of this home.
 func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
-	if rt.VMHome["parkRequestedAt"] != nil {
-		return nil, errors.New("first operator guest proof changed")
-	}
-	return firstOperatorHome(rt, op, in, target, u)
-}
-
-// First boot binds the VM and both disks to the original operation. A
-// deletion can also verify that identity while its own park is in progress.
-func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
+	// ReadMoveState bound the first allocation, registry and operation to
+	// this owner. The assignment epoch is nonnegative by database constraint.
 	a, h := target.Allocation, u.Home
 	p := retirementObject(rt.VMInstance, "firstOperatorHome")
 	deny := errors.New("first operator guest proof changed")
-	if a == nil || a.Generation != 1 || a.ClaimedByUID != in.UID || a.EphemeralHomeGiB != nil ||
-		!strings.HasPrefix(in.BuilderLease, "operator-") || a.LeaseID != in.BuilderLease || p["leaseId"] != in.BuilderLease ||
-		op.ID != in.OperationID || p["operationId"] != op.ID || op.CreatedAt != target.CreatedAt || op.CreatedBy == nil || *op.CreatedBy != target.CreatedBy ||
-		op.GatewayID == nil || *op.GatewayID != in.To || op.InputUID == nil || *op.InputUID != in.UID ||
-		op.Input["awaitGuestRelease"] != nil || p["sourceGatewayId"] != in.From || in.Epoch < 0 || p["sourceEpoch"] != float64(in.Epoch) ||
-		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 ||
-		h.HomeMigration != nil || h.HomeDisk["bootImage"] != nil {
+	if rt.VMHome["parkRequestedAt"] != nil || a.EphemeralHomeGiB != nil ||
+		!strings.HasPrefix(in.BuilderLease, "operator-") || p["leaseId"] != in.BuilderLease ||
+		p["operationId"] != op.ID || op.CreatedAt != target.CreatedAt || op.CreatedBy == nil || *op.CreatedBy != target.CreatedBy ||
+		op.GatewayID == nil || op.InputUID == nil ||
+		p["sourceGatewayId"] != in.From || p["sourceEpoch"] != float64(in.Epoch) ||
+		h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 {
 		return nil, deny
 	}
 	g := &operatorGuest{instance: retirementText(p, "instanceId"), name: retirementText(rt.VM, "instanceName"), zone: retirementText(rt.VM, "zone"),
 		boot: retirementText(p, "bootDiskId"), image: retirementText(p, "bootImageId"), disk: retirementText(p, "homeDiskId"), source: retirementText(p, "homeDiskSource")}
-	if rt.GatewayID != in.To || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != 1 || in.ToRelease != 1 ||
-		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || rt.VMInstance["gatewayId"] != in.To ||
+	if rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != 1 || in.ToRelease != 1 ||
+		!rt.VMOwnedBy(in.UID, in.Slug) || rt.VMInstance["gatewayId"] != in.To ||
 		rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance || rt.VMStopOnPark != nil || rt.RetiredAt != nil ||
 		rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		g.name == "" || g.zone == "" || g.source == "" || !instanceNumber.MatchString(g.instance) || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || h.HomeDisk["id"] != g.disk || h.HomeDisk["source"] != g.source ||
+		!g.matchesOperatorHome(h, target, p) ||
 		op.Status == "running" && (in.ClaimStartedAt < op.CreatedAt || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, g.instance)) {
 		return nil, deny
 	}
@@ -65,11 +58,27 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 	return g, nil
 }
 
-func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
+// Before replacement support, only a brand new home received a receipt.
+// A retained home must never fall back to that path if its records disappear.
+func (g operatorGuest) matchesOperatorHome(h platformstate.UserHomeState, target platformstate.GatewayRoot, receipt map[string]any) bool {
+	replaced, kept := receipt["replacedInstanceId"]
+	if !kept {
+		return h.HomeMigration == nil && h.HomeDisk["bootImage"] == nil
+	}
+	prepared, image := retirementObject(h.HomeMigration, "preparedFor"), retirementObject(h.HomeDisk, "bootImage")
+	previous := retirementText(retirementObject(image, "sourceComputer"), "instanceId")
+	return h.HomeMigration["phase"] == "complete" && prepared["leaseId"] == target.Allocation.LeaseID &&
+		retirementTime(prepared, "generation") == int64(target.Allocation.Generation) &&
+		target.SizingProfile != nil && prepared["sizingKey"] == *target.SizingProfile &&
+		image["id"] == g.image && image["homeId"] == g.disk &&
+		instanceNumber.MatchString(previous) && previous == replaced && previous != g.instance
+}
+
+func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) (*operatorGuest, error) {
 	warmID := "prepare-" + move.ID
 	a := target.Allocation
 	if move.Input["awaitGuestRelease"] != warmID || target.UpdatedBy != warmID || a == nil || a.Generation < 2 || a.EphemeralHomeGiB != nil ||
-		!strings.HasPrefix(in.BuilderLease, "operator-") || a.LeaseID != in.BuilderLease || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		!strings.HasPrefix(in.BuilderLease, "operator-") || u.Fences.PendingNativeSchedulerRetirement != nil ||
 		move.Input["sourceAssignmentEpoch"] != float64(in.Epoch) || move.CreatedBy == nil || *move.CreatedBy == "" {
 		return nil, errOperatorGuest
 	}
@@ -91,13 +100,9 @@ func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platfo
 		move.StartedAt != nil && *move.StartedAt < *warm.CompletedAt {
 		return nil, errOperatorGuest
 	}
-	rt, err := tx.FleetRegistry.Get(ctx, in.To)
-	if err != nil {
-		return nil, err
-	}
 	g := &operatorGuest{prior: retirementText(i, "operatorReturn"), instance: retirementText(i, "instanceId"), boot: retirementText(o, "bootDiskId"), image: retirementText(o, "bootImageId"), disk: retirementText(o, "homeDiskId"), source: retirementText(u.Home.HomeDisk, "source")}
 	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != in.ToRelease || rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance ||
-		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || !instanceNumber.MatchString(g.instance) ||
+		!rt.VMOwnedBy(in.UID, in.Slug) || !instanceNumber.MatchString(g.instance) ||
 		g.prior == "" || o["instanceId"] != g.instance || o["previousInstanceId"] != g.instance || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || g.source == "" || u.Home.HomeDisk["id"] != g.disk {
 		return nil, errOperatorGuest

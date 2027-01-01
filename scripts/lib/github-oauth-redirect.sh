@@ -20,7 +20,7 @@ github_oauth_verify_redirect() {
   fi
 
   http_status="$(printf '%s\n' "$headers" | awk '/^HTTP\// { status = $2 } END { sub(/\r$/, "", status); print status }')"
-  location="$(printf '%s\n' "$headers" | awk 'BEGIN { IGNORECASE = 1 } /^HTTP\// { location = "" } /^location:/{ sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); location = $0 } END { print location }')"
+  location="$(printf '%s\n' "$headers" | awk '/^HTTP\// { location = "" } tolower($0) ~ /^location:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); location = $0 } END { print location }')"
   if [[ "$http_status" != "302" || "$location" != https://github.com/login\?* ]]; then
     echo "GitHub rejected the configured OAuth callback; register $callback_uri on this OAuth app" >&2
     return 1

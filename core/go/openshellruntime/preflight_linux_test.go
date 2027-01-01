@@ -26,6 +26,7 @@ func (a *waitingPreflight) Admit(ctx context.Context, _ string, _ uint64) (pool.
 }
 
 func TestIndependentPreflightTimeout(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		for _, limit := range []time.Duration{time.Second, time.Minute} {
 			h := &waitingPreflight{}

@@ -46,6 +46,25 @@ func makeEd25519KeypairPEM(t *testing.T) (privPEM string, pubPEM string) {
 	return privPEM, pubPEM
 }
 
+func TestFleetStateRequestEndsWhenTheGatewayIsSilent(t *testing.T) {
+	privPEM, _ := makeEd25519KeypairPEM(t)
+	synctest.Test(t, func(t *testing.T) {
+		client := &FleetStateClient{
+			PrivateKey: privPEM,
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		if _, _, err := client.RequestFleetState(ctx, "http://gateway.invalid", "gw-silent", ""); err == nil || ctx.Err() != nil || time.Since(start) != 5*time.Second {
+			t.Fatalf("request ended after %v with %v, want its own 5s limit", time.Since(start), err)
+		}
+	})
+}
+
 func TestEd25519SigningAndLegacyFallback(t *testing.T) {
 	privPEM, pubPEM := makeEd25519KeypairPEM(t)
 	b64Priv := base64.StdEncoding.EncodeToString([]byte(privPEM))
@@ -180,7 +199,6 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 	var evicted []string
 	var heartbeats []GatewayHeartbeatRecord
 
-	pollTick := 0
 	poller := NewPoller(PollerDeps{
 		EvictAfterStreak: 2,
 		Concurrency:      4,
@@ -204,7 +222,6 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 				"migratingIn": []string{"mid-mig"},
 				"version":     "v1.2.3",
 			})
-			_ = pollTick
 			return ParseFleetStateResponse(raw), nil
 		},
 		WriteHeartbeat: func(_ context.Context, _ string, rec GatewayHeartbeatRecord) error {
@@ -228,7 +245,6 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 	if len(evicted) != 0 {
 		t.Fatalf("streak 1 should not evict yet, got %v", evicted)
 	}
-	pollTick++
 	if err := poller.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package broker
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -320,311 +321,529 @@ func TestSSEUsageCollectorFramesEventsAcrossChunks(t *testing.T) {
 	}
 }
 
-func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
-	largeJSON := strings.Repeat("a", maxSSEMeteringBufferChars+100_000)
+type usageSource struct {
+	provider model.ModelBrokerProvider
+	path     string
+}
 
-	t.Run("aborted stream after small text delta and oversized tool call uses received-bytes fallback", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
-		smallDelta := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n"
-		oversizedToolChunk := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON
+var (
+	anthropicMessages = usageSource{model.ProviderAnthropic, "/v1/messages"}
+	openAIResponses   = usageSource{model.ProviderOpenAI, "/v1/responses"}
+	openRouterChat    = usageSource{model.ProviderOpenRouter, chatCompletionsPath}
+	vertexChat        = usageSource{model.ProviderVertex, chatCompletionsPath}
+)
 
-		if err := collector.Push([]byte(startEvt + smallDelta)); err != nil {
-			t.Fatalf("initial push: %v", err)
+func collect(source usageSource, chunks ...string) (*SSEUsageCollector, []int) {
+	collector := NewSSEUsageCollector(UsageExtractorFor(source.provider, source.path))
+	var overflowed []int
+	for i, chunk := range chunks {
+		if collector.Push([]byte(chunk)) != nil {
+			overflowed = append(overflowed, i)
 		}
-		err := collector.Push([]byte(oversizedToolChunk))
-		if err == nil {
-			t.Fatal("expected overflow error on oversized SSE event")
-		}
-		collector.Finish()
+	}
+	collector.Finish()
+	return collector, overflowed
+}
 
-		metered := collector.ToMeteredUsage(true, 400)
-		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000), got %+v", metered.Usage)
-		}
-	})
+func sseEvent(data string) string { return "data: " + data + "\n\n" }
 
-	t.Run("recovers at next SSE event boundary to capture trailing message_delta usage", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big2\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
-		oversizedPart1 := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON
-		oversizedPart2 := "\"}}\n\n"
-		endEvt := "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":280000}}\n\n"
-
-		if err := collector.Push([]byte(startEvt)); err != nil {
-			t.Fatalf("start push: %v", err)
-		}
-		if err := collector.Push([]byte(oversizedPart1)); err == nil {
-			t.Fatal("expected overflow error on oversized tool call chunk")
-		}
-		if err := collector.Push([]byte(oversizedPart2)); err != nil {
-			t.Fatalf("tail of oversized event push: %v", err)
-		}
-		if err := collector.Push([]byte(endEvt)); err != nil {
-			t.Fatalf("trailing message_delta push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 280000 {
-			t.Fatalf("expected exact trailing usage {Input:50 Output:280000}, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("non-aborted overflow after message_start output_tokens=1 without trailing message_delta uses received-bytes fallback", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big3\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
-		oversizedToolEvt := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n"
-
-		if err := collector.Push([]byte(startEvt)); err != nil {
-			t.Fatalf("start push: %v", err)
-		}
-		if err := collector.Push([]byte(oversizedToolEvt)); err == nil {
-			t.Fatal("expected overflow error on oversized tool call chunk")
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when message_delta absent after overflow, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("oversized SSE comment before message_start output_tokens=1 and oversized tool call does not classify message_start as final usage", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-		oversizedComment := ": " + largeJSON + "\n\n"
-		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_comment\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
-		oversizedToolEvt := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n"
-
-		if err := collector.Push([]byte(oversizedComment)); err == nil {
-			t.Fatal("expected overflow error on oversized SSE comment")
-		}
-		if err := collector.Push([]byte(startEvt)); err != nil {
-			t.Fatalf("message_start push: %v", err)
-		}
-		if collector.sawFinalOutputUsage {
-			t.Fatal("expected message_start not to set sawFinalOutputUsage")
-		}
-		if err := collector.Push([]byte(oversizedToolEvt)); err == nil {
-			t.Fatal("expected overflow error on oversized tool call chunk")
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when message_start followed overflow without message_delta, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("aborted stream after overflow and trailing final usage bills exact provider output count", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_abort_final\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
-		oversizedPart1 := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON
-		oversizedPart2 := "\"}}\n\n"
-		endEvt := "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n"
-
-		if err := collector.Push([]byte(startEvt)); err != nil {
-			t.Fatalf("start push: %v", err)
-		}
-		if err := collector.Push([]byte(oversizedPart1)); err == nil {
-			t.Fatal("expected overflow error on oversized tool call chunk")
-		}
-		if err := collector.Push([]byte(oversizedPart2)); err != nil {
-			t.Fatalf("tail of oversized event push: %v", err)
-		}
-		if err := collector.Push([]byte(endEvt)); err != nil {
-			t.Fatalf("trailing message_delta push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(true, 400)
-		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 500 {
-			t.Fatalf("expected exact final provider usage {Input:50 Output:500} on abort after overflow, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("terminal usage followed by oversized event without trailing usage falls back to received bytes", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			oversized string
-			aborted   bool
-		}{
-			{
-				name:      "complete_event_non_aborted",
-				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n",
-				aborted:   false,
+func TestAbortedStreamIsBilledForVisibleOutputUntilFinalUsageArrives(t *testing.T) {
+	visible := strings.Repeat("v", 400)
+	for _, tc := range []struct {
+		name   string
+		source usageSource
+		events []string
+		input  float64
+		output float64
+	}{
+		{
+			name:   "chat intermediate cumulative usage with null finish_reason",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"id":"c1","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
 			},
-			{
-				name:      "complete_event_aborted",
-				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n",
-				aborted:   true,
+			input: 50, output: 101,
+		},
+		{
+			name:   "single intermediate chat chunk with 400 visible chars and cumulative usage followed by immediate abort",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"c1_single","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`,
 			},
-			{
-				name:      "trailing_remainder_non_aborted",
-				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON,
-				aborted:   false,
+			input: 10, output: 100,
+		},
+		{
+			name:   "chat terminal usage with finish_reason",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"c2","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
 			},
-			{
-				name:      "trailing_remainder_aborted",
-				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON,
-				aborted:   true,
+			input: 50, output: 15,
+		},
+		{
+			name:   "chat terminal usage-only chunk with empty choices",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"c3","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+				`{"id":"c3","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
 			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-				terminalEvt := "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n"
-				if err := collector.Push([]byte(terminalEvt)); err != nil {
-					t.Fatalf("terminal push: %v", err)
-				}
-				if err := collector.Push([]byte(tc.oversized)); err == nil {
-					t.Fatal("expected overflow error on oversized event")
-				}
-				collector.Finish()
-
-				metered := collector.ToMeteredUsage(tc.aborted, 400)
-				if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-					t.Fatalf("expected ReceivedBytes-based output token fallback (>100000), got %+v", metered.Usage)
-				}
-			})
-		}
-	})
-
-	t.Run("oversized SSE comment before completed response reporting explicit zero output tokens preserves zero", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		oversizedComment := ": " + largeJSON + "\n\n"
-		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_zero\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":50,\"output_tokens\":0,\"total_tokens\":50}}}\n\n"
-
-		if err := collector.Push([]byte(oversizedComment)); err == nil {
-			t.Fatal("expected overflow error on oversized SSE comment")
-		}
-		if err := collector.Push([]byte(completedEvt)); err != nil {
-			t.Fatalf("completed push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 0 {
-			t.Fatalf("expected authoritative {Input:50 Output:0}, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("oversized SSE comment before completed response reporting zero input and zero output does not estimate from comment bytes", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		oversizedComment := ": " + largeJSON + "\n\n"
-		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_all_zero\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0}}}\n\n"
-
-		if err := collector.Push([]byte(oversizedComment)); err == nil {
-			t.Fatal("expected overflow error on oversized SSE comment")
-		}
-		if err := collector.Push([]byte(completedEvt)); err != nil {
-			t.Fatalf("completed push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage != nil {
-			t.Fatalf("expected nil usage (no byte-based fallback for authoritative zero), got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("oversized output event before completed response omitting output tokens falls back to skipped output bytes", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		oversizedDelta := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"" + largeJSON + "\"}\n\n"
-		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_no_out\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":50}}}\n\n"
-
-		if err := collector.Push([]byte(oversizedDelta)); err == nil {
-			t.Fatal("expected overflow error on oversized delta")
-		}
-		if err := collector.Push([]byte(completedEvt)); err != nil {
-			t.Fatalf("completed push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 400)
-		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-			t.Fatalf("expected skipped-output fallback (>100000) when output_tokens omitted, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("oversized SSE comment after terminal usage preserves authoritative usage in both overflow paths", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			chunks []string
-		}{
-			{
-				name: "complete_single_chunk_comment",
-				chunks: []string{
-					": " + largeJSON + "\n\n",
-				},
+			input: 50, output: 15,
+		},
+		{
+			name:   "responses intermediate event with usage",
+			source: openAIResponses,
+			events: []string{
+				`{"type":"response.output_text.delta","delta":"hi","response":{"id":"r1","usage":{"input_tokens":50,"output_tokens":2,"total_tokens":52}}}`,
+				`{"type":"response.output_text.delta","delta":"` + visible + `"}`,
 			},
-			{
-				name: "split_multi_chunk_comment",
-				chunks: []string{
-					": " + largeJSON,
-					"still-comment\n\n",
-				},
+			input: 50, output: 101,
+		},
+		{
+			name:   "responses completed event is terminal",
+			source: openAIResponses,
+			events: []string{
+				`{"type":"response.output_text.delta","delta":"` + visible + `"}`,
+				`{"type":"response.completed","response":{"id":"r2","usage":{"input_tokens":50,"output_tokens":15,"total_tokens":65}}}`,
 			},
-			{
-				name: "unterminated_trailing_comment_on_abort",
-				chunks: []string{
-					": " + largeJSON,
-				},
+			input: 50, output: 15,
+		},
+		{
+			name:   "gemini intermediate candidates usageMetadata without finishReason",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":null}]}`,
 			},
-			{
-				name: "id_header_with_oversized_comment_single_chunk",
-				chunks: []string{
-					"id: evt-99\n: " + largeJSON + "\n\n",
-				},
+			input: 50, output: 101,
+		},
+		{
+			name:   "gemini terminal candidates usageMetadata with finishReason",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
 			},
-			{
-				name: "id_and_retry_headers_with_oversized_comment_split_chunks",
-				chunks: []string{
-					"id: evt-100\nretry: 5000\n: " + largeJSON,
-					"keepalive-tail\n\n",
-				},
+			input: 50, output: 15,
+		},
+		{
+			name:   "multi-choice chat with mixed finished and unfinished choices is not terminal",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"mc1","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
 			},
-			{
-				name: "oversized_comment_with_done_sentinel_single_chunk",
-				chunks: []string{
-					": " + largeJSON + "\ndata: [DONE]\n\n",
-				},
+			input: 50, output: 100,
+		},
+		{
+			name:   "multi-choice chat where every choice has a finish_reason is terminal",
+			source: openRouterChat,
+			events: []string{
+				`{"id":"mc2","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
 			},
-			{
-				name: "oversized_comment_with_done_sentinel_split_chunks",
-				chunks: []string{
-					": " + largeJSON,
-					"\ndata:   [DONE]  \n\n",
-				},
+			input: 50, output: 15,
+		},
+		{
+			name:   "multi-candidate gemini with mixed finished and unfinished candidates is not terminal",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
 			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
-				if err := collector.Push([]byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")); err != nil {
-					t.Fatalf("start push: %v", err)
-				}
-				if err := collector.Push([]byte("data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n")); err != nil {
-					t.Fatalf("terminal push: %v", err)
-				}
-				overflowed := false
-				for _, chunk := range tc.chunks {
-					if err := collector.Push([]byte(chunk)); err != nil {
-						overflowed = true
+			input: 50, output: 100,
+		},
+		{
+			name:   "multi-candidate gemini where every candidate has a finishReason is terminal",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
+			},
+			input: 50, output: 15,
+		},
+		{
+			name:   "generic usage followed by later output delta resets final flag",
+			source: openRouterChat,
+			events: []string{
+				`{"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+			},
+			input: 50, output: 100,
+		},
+		{
+			name:   "anthropic message_delta followed by message_stop stays final",
+			source: anthropicMessages,
+			events: []string{
+				`{"type":"content_block_delta","delta":{"text":"` + visible + `"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`,
+				`{"type":"message_stop"}`,
+			},
+			input: 100, output: 15,
+		},
+		{
+			name:   "anthropic message_delta followed by more delta resets final flag",
+			source: anthropicMessages,
+			events: []string{
+				`{"type":"message_delta","usage":{"output_tokens":2}}`,
+				`{"type":"content_block_delta","delta":{"text":"` + visible + `"}}`,
+			},
+			input: 100, output: 100,
+		},
+		{
+			name:   "gemini partial terminal metadata with thoughtsTokenCount=0 and omitted candidatesTokenCount estimates visible text on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":0}}`,
+			},
+			input: 50, output: 100,
+		},
+		{
+			name:   "gemini partial terminal metadata with thoughtsTokenCount=15 and omitted candidatesTokenCount preserves thoughts plus visible estimate on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":15}}`,
+			},
+			input: 50, output: 115,
+		},
+		{
+			name:   "gemini partial terminal metadata with thoughtsTokenCount>visible estimate and omitted candidatesTokenCount does not undercount visible text on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":250}}`,
+			},
+			input: 50, output: 350,
+		},
+		{
+			name:   "gemini partial metadata with thoughtsTokenCount=25, omitted candidatesTokenCount, and zero text deltas bills reported thoughts rather than received bytes on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-pro-001","responseId":"gem_reasoning_only_1234567890","usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":25}}`,
+			},
+			input: 50, output: 25,
+		},
+		{
+			name:   "gemini explicit candidatesTokenCount=0 with no visible text suppresses fallback estimate on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0}}`,
+			},
+			input: 50, output: 0,
+		},
+		{
+			name:   "gemini explicit candidatesTokenCount=0 with thoughtsTokenCount=15 and no visible text preserves exact thoughts count on abort",
+			source: vertexChat,
+			events: []string{
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0,"thoughtsTokenCount":15}}`,
+			},
+			input: 50, output: 15,
+		},
+		{
+			name:   "vertex openai usage with reasoning_tokens=0 and omitted completion_tokens estimates visible text on abort",
+			source: vertexChat,
+			events: []string{
+				`{"id":"vtx_r0","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			},
+			input: 50, output: 100,
+		},
+		{
+			name:   "vertex openai usage with reasoning_tokens=15 and omitted completion_tokens preserves reasoning plus visible estimate on abort",
+			source: vertexChat,
+			events: []string{
+				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":15}}}`,
+			},
+			input: 50, output: 115,
+		},
+		{
+			name:   "vertex openai usage with reasoning_tokens>visible estimate and omitted completion_tokens does not undercount visible text on abort",
+			source: vertexChat,
+			events: []string{
+				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":250}}}`,
+			},
+			input: 50, output: 350,
+		},
+		{
+			name:   "vertex openai usage with reasoning_tokens=25, omitted completion_tokens, and zero text deltas bills reported reasoning rather than received bytes on abort",
+			source: vertexChat,
+			events: []string{
+				`{"id":"vtx_reasoning_only_1234567890","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":25}}}`,
+			},
+			input: 50, output: 25,
+		},
+		{
+			name:   "vertex openai usage with explicit completion_tokens=0 and reasoning_tokens=15 and no visible text preserves exact count on abort",
+			source: vertexChat,
+			events: []string{
+				`{"id":"vtx_c0","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":15}}}`,
+			},
+			input: 50, output: 15,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks []string
+			for _, event := range tc.events {
+				chunks = append(chunks, sseEvent(event))
+			}
+			collector, overflowed := collect(tc.source, chunks...)
+			got := collector.ToMeteredUsage(true, 400).Usage
+			if overflowed != nil || got == nil || got.InputTokens != tc.input || got.OutputTokens != tc.output {
+				t.Fatalf("billed %+v after chunks %v overflowed, want input %v and output %v", got, overflowed, tc.input, tc.output)
+			}
+		})
+	}
+}
+
+func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
+	const requestBytes = 1_150_000
+	big := strings.Repeat("a", 1_100_000)
+	const start = `{"type":"message_start","message":{"id":"msg_big","model":"claude-sonnet-5","usage":{"input_tokens":50,"output_tokens":1}}}`
+	const final = `{"type":"message_delta","usage":{"output_tokens":15}}`
+	toolCall := `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"` + big + `"}}`
+	unfinishedToolCall := strings.TrimSuffix(toolCall, `"}}`)
+	comment := ": " + big
+	rest := strings.Repeat("i", 140_000)
+	outputText := func(text string) string { return `{"type":"response.output_text.delta","delta":"` + text + `"}` }
+	typed := func(kind, data string) string { return "event: " + kind + "\n" + sseEvent(data) }
+	completed := func(usage string) string {
+		return `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4-mini","usage":` + usage + `}}`
+	}
+	nested := `","nested":{"type":"response.output_text.delta"}},"type":"response.`
+	const hiddenUsage = `"usage":{"input_tokens":300000,"output_tokens":8000,"total_tokens":308000,"input_tokens_details":{"cached_tokens":50000}}`
+	textDone := `{"type":"response.output_text.done","text":"` + big + `"}`
+	partDone := `{"type":"response.content_part.done","part":{"type":"output_text","text":"` + big + `"}}`
+	itemDone := `{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"` + big + `"}]}}`
+	const reasoning = `{"id":"vtx_r","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"reasoning_content":"`
+	reasoningUsage := func(tokens string) string {
+		return `{"id":"vtx_r","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":` + tokens + `}}}`
+	}
+	const reasoningEnd = `"},"finish_reason":null}]}`
+	reasoningDelta := reasoning + strings.Repeat("r", 1_000_004-len("data: ")-len(reasoning)-len(reasoningEnd)) + reasoningEnd
+
+	for _, tc := range []struct {
+		name       string
+		source     usageSource
+		chunks     []string
+		overflowed []int
+		input      float64
+		cached     float64
+		output     float64
+		most       float64
+		emitted    int
+		id         string
+		unbilled   bool
+	}{
+		{
+			name: "tool call cut off after a small delta", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(start) + sseEvent(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}`), "data: " + unfinishedToolCall},
+			input:  50, output: 275_000, most: 275_100,
+		},
+		{
+			name: "tool call followed by final usage", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(start), "data: " + unfinishedToolCall, `"}}` + "\n\n", sseEvent(`{"type":"message_delta","usage":{"output_tokens":280000}}`)},
+			input:  50, output: 280_000, id: "msg_big",
+		},
+		{
+			name: "tool call followed by final usage below its estimate", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(start), "data: " + unfinishedToolCall, `"}}` + "\n\n", sseEvent(`{"type":"message_delta","usage":{"output_tokens":500}}`)},
+			input:  50, output: 500, id: "msg_big",
+		},
+		{
+			name: "tool call without final usage", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(start), sseEvent(toolCall)},
+			input:  50, output: 275_000, most: 275_100,
+		},
+		{
+			name: "comment, start and tool call without final usage", source: anthropicMessages, overflowed: []int{0, 2},
+			chunks: []string{comment + "\n\n", sseEvent(start), sseEvent(toolCall)},
+			input:  50, output: 275_000, most: 275_100,
+		},
+		{
+			name: "final usage followed by a tool call", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(final), sseEvent(toolCall)},
+			input:  287_500, output: 275_000, most: 275_100,
+		},
+		{
+			name: "final usage followed by an unfinished tool call", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(final), "data: " + unfinishedToolCall},
+			input:  287_500, output: 275_000, most: 275_100,
+		},
+		{
+			name: "comment before a response with no output", source: openAIResponses, overflowed: []int{0},
+			chunks: []string{comment + "\n\n", sseEvent(completed(`{"input_tokens":50,"output_tokens":0,"total_tokens":50}`))},
+			input:  50,
+		},
+		{
+			name: "comment before a response with no usage at all", source: openAIResponses, overflowed: []int{0},
+			chunks:   []string{comment + "\n\n", sseEvent(completed(`{"input_tokens":0,"output_tokens":0,"total_tokens":0}`))},
+			unbilled: true,
+		},
+		{
+			name: "arguments before a response that omits its output", source: openAIResponses, overflowed: []int{0},
+			chunks: []string{sseEvent(`{"type":"response.function_call_arguments.delta","delta":"` + big + `"}`), sseEvent(completed(`{"input_tokens":50}`))},
+			input:  50, output: 275_000, most: 275_100,
+		},
+		{
+			name: "comment after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), comment + "\n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "split comment after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), comment, "still-comment\n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "unfinished comment after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), comment},
+			input:  50, output: 15,
+		},
+		{
+			name: "event id and comment after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), "id: evt-99\n" + comment + "\n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "event id, retry and split comment after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), "id: evt-100\nretry: 5000\n" + comment, "keepalive-tail\n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "comment and end marker after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), comment + "\ndata: [DONE]\n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "comment and split end marker after final usage", source: anthropicMessages, overflowed: []int{2},
+			chunks: []string{sseEvent(start), sseEvent(final), comment, "\ndata:   [DONE]  \n\n"},
+			input:  50, output: 15,
+		},
+		{
+			name: "echoed instructions with event headers", source: openAIResponses, overflowed: []int{0, 3},
+			chunks: []string{
+				typed("response.created", `{"type":"response.created","response":{"id":"resp_1","instructions":"`+big+`"}}`),
+				typed("response.output_text.delta", outputText("Hello, ")),
+				typed("response.output_text.delta", outputText("world!")),
+				typed("response.completed", `{"type":"response.completed","response":{"id":"resp_1","instructions":"`+big+`","usage":{"input_tokens":300000,"output_tokens":4}}}`),
+			},
+			input: 300_000, output: 4, emitted: 13, id: "resp_1",
+		},
+		{
+			name: "split echoed instructions", source: openAIResponses, overflowed: []int{0, 3},
+			chunks: []string{
+				`data: {"type":"response.created","response":{"id":"resp_2","instructions":"` + big,
+				`"}}` + "\n\n" + sseEvent(outputText("Hello, ")),
+				sseEvent(outputText("world!")),
+				`data: {"type":"response.completed","response":{"id":"resp_2","instructions":"` + big,
+				`","usage":{"input_tokens":300000,"output_tokens":4}}}` + "\n\n",
+			},
+			input: 300_000, output: 4, emitted: 13, id: "resp_2",
+		},
+		{
+			name: "echoed instructions before the type, with event headers", source: openAIResponses, overflowed: []int{0, 2},
+			chunks: []string{
+				typed("response.created", `{"response":{"instructions":"`+big+`"},"type":"response.created"}`),
+				typed("response.output_text.delta", outputText("Hello, world!")),
+				typed("response.completed", `{"response":{"instructions":"`+big+`"},"type":"response.completed"}`),
+			},
+			input: 287_500, output: 4, emitted: 13,
+		},
+		{
+			name: "echoed instructions before the type", source: openAIResponses, overflowed: []int{0, 2},
+			chunks: []string{
+				sseEvent(`{"response":{"instructions":"` + big + nested + `created"}`),
+				sseEvent(outputText("Hello, world!")),
+				sseEvent(`{"response":{"instructions":"` + big + nested + `completed"}`),
+			},
+			input: 287_500, output: 4, emitted: 13,
+		},
+		{
+			name: "split echoed instructions before the type, with a short tail", source: openAIResponses, overflowed: []int{0, 3},
+			chunks: []string{
+				`data: {"response":{"instructions":"` + big, "tail" + nested + `created"}` + "\n\n",
+				sseEvent(outputText("Hello, world!")),
+				`data: {"response":{"instructions":"` + big, "tail" + nested + `completed"}` + "\n\n",
+			},
+			input: 287_500, output: 4, emitted: 13,
+		},
+		{
+			name: "split echoed instructions before the type", source: openAIResponses, overflowed: []int{0, 3},
+			chunks: []string{
+				`data: {"response":{"instructions":"` + big, rest + nested + `created"}` + "\n\n",
+				sseEvent(outputText("Hello, world!")),
+				`data: {"response":{"instructions":"` + big, rest + nested + `completed"}` + "\n\n",
+			},
+			input: 287_500, output: 4, emitted: 13,
+		},
+		{
+			name: "incomplete response with hidden reasoning", source: openAIResponses, overflowed: []int{0, 1},
+			chunks: []string{
+				sseEvent(`{"type":"response.created","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `"}}`),
+				sseEvent(`{"type":"response.incomplete","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `",` + hiddenUsage + `}}`),
+			},
+			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
+		},
+		{
+			name: "split incomplete response before the type, with a short tail", source: openAIResponses, overflowed: []int{0},
+			chunks: []string{
+				`data: {"response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big,
+				`tail",` + hiddenUsage + `},"type":"response.incomplete"}` + "\n\n",
+			},
+			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
+		},
+		{
+			name: "split incomplete response before the type", source: openAIResponses, overflowed: []int{0},
+			chunks: []string{
+				`data: {"response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big,
+				rest + `",` + hiddenUsage + `},"type":"response.incomplete"}` + "\n\n",
+			},
+			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
+		},
+		{
+			name: "reasoning text and its reported tokens", source: vertexChat, overflowed: []int{0},
+			chunks: []string{sseEvent(reasoningDelta), sseEvent(reasoningUsage("250001"))},
+			input:  50, output: 250_001,
+		},
+		{
+			name: "text snapshot and reported reasoning", source: vertexChat, overflowed: []int{0},
+			chunks: []string{sseEvent(textDone), sseEvent(reasoningUsage("1000"))},
+			input:  50, output: 276_000, most: 276_100,
+		},
+		{
+			name: "deltas repeated by snapshots", source: openAIResponses, overflowed: []int{11, 12, 13, 14},
+			chunks: append(slices.Repeat([]string{sseEvent(outputText(big[:100_000]))}, 11),
+				sseEvent(textDone), sseEvent(partDone), sseEvent(itemDone),
+				sseEvent(`{"type":"response.completed","response":{"id":"resp_snap","output":[{"content":[{"text":"`+big+`"}]}]}}`)),
+			input: 287_500, output: 275_000,
+		},
+		{
+			name: "snapshots without deltas", source: openAIResponses, overflowed: []int{0, 1, 2},
+			chunks: []string{sseEvent(textDone), sseEvent(partDone), sseEvent(itemDone)},
+			input:  287_500, output: 275_000, most: 275_100,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collector, overflowed := collect(tc.source, tc.chunks...)
+			if !slices.Equal(overflowed, tc.overflowed) {
+				t.Fatalf("chunks %v overflowed, want %v", overflowed, tc.overflowed)
+			}
+			if tc.emitted > 0 && collector.EmittedOutputChars != tc.emitted {
+				t.Fatalf("counted %d output characters, want %d", collector.EmittedOutputChars, tc.emitted)
+			}
+			for _, aborted := range []bool{false, true} {
+				metered := collector.ToMeteredUsage(aborted, requestBytes)
+				got := metered.Usage
+				if tc.unbilled {
+					if !aborted && got != nil {
+						t.Fatalf("billed %+v for an empty response", got)
 					}
+					continue
 				}
-				if !overflowed {
-					t.Fatal("expected overflow error on oversized comment")
+				if got == nil || got.InputTokens != tc.input || got.CacheCreationInputTokens != 0 || got.CacheReadInputTokens != tc.cached || got.OutputTokens < tc.output || got.OutputTokens > max(tc.output, tc.most) {
+					t.Fatalf("aborted %v: billed %+v, want input %v, cached %v and output %v to %v", aborted, got, tc.input, tc.cached, tc.output, max(tc.output, tc.most))
 				}
-				collector.Finish()
-
-				for _, aborted := range []bool{false, true} {
-					metered := collector.ToMeteredUsage(aborted, 400)
-					if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 15 {
-						t.Fatalf("aborted=%v: expected authoritative {Input:50 Output:15}, got %+v", aborted, metered.Usage)
-					}
+				if tc.id != "" && metered.MessageID != tc.id || tc.cached > 0 && metered.Model != "gpt-5.4-mini" {
+					t.Fatalf("aborted %v: identified %q from %q, want %q", aborted, metered.MessageID, metered.Model, tc.id)
 				}
-			})
-		}
-	})
+			}
+		})
+	}
 }
 
 func TestSSEUsageCollectorExactCapSeparatorSplits(t *testing.T) {
@@ -690,185 +909,6 @@ func TestSSEUsageCollectorExactCapSeparatorSplits(t *testing.T) {
 			}
 			if lastErr == nil {
 				t.Fatal("expected overflow error on last push")
-			}
-		})
-	}
-}
-
-func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testing.T) {
-	more := strings.Repeat("x", 400)
-	cases := []struct {
-		name          string
-		provider      model.ModelBrokerProvider
-		path          string
-		events        []string
-		wantExactOut  float64
-		wantMinEstOut float64
-	}{
-		{
-			name:     "chat intermediate cumulative usage with null finish_reason",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
-				`{"id":"c1","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
-			},
-			wantMinEstOut: 100,
-		},
-		{
-			name:     "single intermediate chat chunk with 400 visible chars and cumulative usage followed by immediate abort",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"c1_single","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`,
-			},
-			wantExactOut: 100,
-		},
-		{
-			name:     "chat terminal usage with finish_reason",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"c2","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "chat terminal usage-only chunk with empty choices",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"c3","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
-				`{"id":"c3","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "responses intermediate event with usage",
-			provider: model.ProviderOpenAI,
-			path:     "/v1/responses",
-			events: []string{
-				`{"type":"response.output_text.delta","delta":"hi","response":{"id":"r1","usage":{"input_tokens":50,"output_tokens":2,"total_tokens":52}}}`,
-				`{"type":"response.output_text.delta","delta":"` + more + `"}`,
-			},
-			wantMinEstOut: 100,
-		},
-		{
-			name:     "responses completed event is terminal",
-			provider: model.ProviderOpenAI,
-			path:     "/v1/responses",
-			events: []string{
-				`{"type":"response.output_text.delta","delta":"` + more + `"}`,
-				`{"type":"response.completed","response":{"id":"r2","usage":{"input_tokens":50,"output_tokens":15,"total_tokens":65}}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "gemini intermediate candidates usageMetadata without finishReason",
-			provider: model.ProviderVertex,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
-				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":null}]}`,
-			},
-			wantMinEstOut: 100,
-		},
-		{
-			name:     "gemini terminal candidates usageMetadata with finishReason",
-			provider: model.ProviderVertex,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "multi-choice chat with mixed finished and unfinished choices is not terminal",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"mc1","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
-			},
-			wantExactOut: 100,
-		},
-		{
-			name:     "multi-choice chat where every choice has a finish_reason is terminal",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"id":"mc2","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "multi-candidate gemini with mixed finished and unfinished candidates is not terminal",
-			provider: model.ProviderVertex,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
-			},
-			wantExactOut: 100,
-		},
-		{
-			name:     "multi-candidate gemini where every candidate has a finishReason is terminal",
-			provider: model.ProviderVertex,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "generic usage followed by later output delta resets final flag",
-			provider: model.ProviderOpenRouter,
-			path:     chatCompletionsPath,
-			events: []string{
-				`{"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
-				`{"choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
-			},
-			wantMinEstOut: 100,
-		},
-		{
-			name:     "anthropic message_delta followed by message_stop stays final",
-			provider: model.ProviderAnthropic,
-			path:     "/v1/messages",
-			events: []string{
-				`{"type":"content_block_delta","delta":{"text":"` + more + `"}}`,
-				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`,
-				`{"type":"message_stop"}`,
-			},
-			wantExactOut: 15,
-		},
-		{
-			name:     "anthropic message_delta followed by more delta resets final flag",
-			provider: model.ProviderAnthropic,
-			path:     "/v1/messages",
-			events: []string{
-				`{"type":"message_delta","usage":{"output_tokens":2}}`,
-				`{"type":"content_block_delta","delta":{"text":"` + more + `"}}`,
-			},
-			wantMinEstOut: 100,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			collector := NewSSEUsageCollector(UsageExtractorFor(tc.provider, tc.path))
-			for _, ev := range tc.events {
-				if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
-					t.Fatalf("push: %v", err)
-				}
-			}
-			collector.Finish()
-			metered := collector.ToMeteredUsage(true, 400)
-			if metered.Usage == nil {
-				t.Fatal("expected non-nil usage")
-			}
-			if tc.wantExactOut > 0 && metered.Usage.OutputTokens != tc.wantExactOut {
-				t.Fatalf("output tokens = %v, want exact %v", metered.Usage.OutputTokens, tc.wantExactOut)
-			}
-			if tc.wantMinEstOut > 0 && metered.Usage.OutputTokens < tc.wantMinEstOut {
-				t.Fatalf("output tokens = %v, want estimate >= %v", metered.Usage.OutputTokens, tc.wantMinEstOut)
 			}
 		})
 	}
@@ -1016,266 +1056,14 @@ func TestSSEUsageCollectorReleasesOversizedBufferCapacity(t *testing.T) {
 			t.Fatalf("expected len>998000 and cap>1MB, got len=%d cap=%d", len(collector.buffered), cap(collector.buffered))
 		}
 		basePtr := &collector.buffered[0]
-		oneByte := []byte("c")
-		for range 500 {
-			if err := collector.Push(oneByte); err != nil {
-				t.Fatalf("1-byte push: %v", err)
+		oneByteChunks := slices.Repeat([]string{"c"}, 16)
+		for _, chunk := range slices.Concat(oneByteChunks, []string{strings.Repeat("c", 484)}, oneByteChunks) {
+			if err := collector.Push([]byte(chunk)); err != nil {
+				t.Fatalf("%d-byte push: %v", len(chunk), err)
 			}
 			if &collector.buffered[0] != basePtr {
-				t.Fatal("buffer backing array reallocated/cloned while appending 1-byte chunks below cap")
+				t.Fatal("buffer backing array reallocated/cloned while appending small chunks below cap")
 			}
-		}
-	})
-}
-
-func TestSSEUsageCollectorOversizedResponsesLifecycleDoesNotBillEchoedInput(t *testing.T) {
-	hugeInstructions := strings.Repeat("i", maxSSEMeteringBufferChars+150_000)
-
-	for _, tc := range []struct {
-		name      string
-		chunks    []string
-		wantInput float64
-		wantID    string
-	}{
-		{
-			name: "single-chunk oversized response.created and response.completed with event headers recovers exact usage",
-			chunks: []string{
-				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"instructions\":\"" + hugeInstructions + "\"}}\n\n",
-				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, \"}\n\n",
-				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n\n",
-				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"instructions\":\"" + hugeInstructions + "\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":4}}}\n\n",
-			},
-			wantInput: 300_000,
-			wantID:    "resp_1",
-		},
-		{
-			name: "split-chunk oversized response.created and response.completed without event headers recovers exact usage",
-			chunks: []string{
-				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"instructions\":\"" + hugeInstructions,
-				"\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, \"}\n\n",
-				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n\n",
-				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"instructions\":\"" + hugeInstructions,
-				"\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":4}}}\n\n",
-			},
-			wantInput: 300_000,
-			wantID:    "resp_2",
-		},
-		{
-			name: "oversized response.completed with response field before type uses event header",
-			chunks: []string{
-				"event: response.created\ndata: {\"response\":{\"instructions\":\"" + hugeInstructions + "\"},\"type\":\"response.created\"}\n\n",
-				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
-				"event: response.completed\ndata: {\"response\":{\"instructions\":\"" + hugeInstructions + "\"},\"type\":\"response.completed\"}\n\n",
-			},
-			wantInput: 287_500,
-		},
-		{
-			name: "headerless oversized response.created and response.completed with response field before top-level type (single chunk)",
-			chunks: []string{
-				"data: {\"response\":{\"instructions\":\"" + hugeInstructions + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.created\"}\n\n",
-				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
-				"data: {\"response\":{\"instructions\":\"" + hugeInstructions + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.completed\"}\n\n",
-			},
-			wantInput: 287_500,
-		},
-		{
-			name: "headerless oversized response.created and response.completed with response field before top-level type (split chunks)",
-			chunks: []string{
-				"data: {\"response\":{\"instructions\":\"" + hugeInstructions[:maxSSEMeteringBufferChars+10_000],
-				hugeInstructions[maxSSEMeteringBufferChars+10_000:] + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.created\"}\n\n",
-				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
-				"data: {\"response\":{\"instructions\":\"" + hugeInstructions[:maxSSEMeteringBufferChars+10_000],
-				hugeInstructions[maxSSEMeteringBufferChars+10_000:] + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.completed\"}\n\n",
-			},
-			wantInput: 287_500,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-			overflows := 0
-			for _, chunk := range tc.chunks {
-				if err := collector.Push([]byte(chunk)); err != nil {
-					overflows++
-				}
-			}
-			collector.Finish()
-			if overflows < 2 {
-				t.Fatalf("expected >=2 overflow errors for oversized lifecycle events, got %d", overflows)
-			}
-			if collector.EmittedOutputChars != len("Hello, world!") {
-				t.Fatalf("emitted output chars = %d, want %d", collector.EmittedOutputChars, len("Hello, world!"))
-			}
-
-			for _, aborted := range []bool{false, true} {
-				metered := collector.ToMeteredUsage(aborted, 1_150_000)
-				if metered.Usage == nil {
-					t.Fatalf("aborted=%v: expected non-nil usage", aborted)
-				}
-				// "Hello, world!" is 13 chars -> ceil(13/4) = 4 tokens (NOT >500,000 from echoed instructions).
-				if metered.Usage.OutputTokens != 4 {
-					t.Fatalf("aborted=%v: output tokens = %v, want 4 (must not bill echoed lifecycle instructions)", aborted, metered.Usage.OutputTokens)
-				}
-				if metered.Usage.InputTokens != tc.wantInput {
-					t.Fatalf("aborted=%v: input tokens = %v, want %v", aborted, metered.Usage.InputTokens, tc.wantInput)
-				}
-				if tc.wantID != "" && metered.MessageID != tc.wantID {
-					t.Fatalf("aborted=%v: messageID = %q, want %q", aborted, metered.MessageID, tc.wantID)
-				}
-			}
-		})
-	}
-}
-
-func TestSSEUsageCollectorRecoversUsageFromOversizedTerminalResponsesEvent(t *testing.T) {
-	hugeInstructions := strings.Repeat("i", maxSSEMeteringBufferChars+150_000)
-
-	for _, tc := range []struct {
-		name   string
-		chunks []string
-	}{
-		{
-			name: "oversized response.incomplete with zero deltas recovers hidden reasoning usage",
-			chunks: []string{
-				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hidden_1\",\"model\":\"gpt-5.4-mini\",\"instructions\":\"" + hugeInstructions + "\"}}\n\n",
-				"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_hidden_1\",\"model\":\"gpt-5.4-mini\",\"instructions\":\"" + hugeInstructions + "\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":8000,\"total_tokens\":308000,\"input_tokens_details\":{\"cached_tokens\":50000}}}}\n\n",
-			},
-		},
-		{
-			name: "split-chunk headerless oversized response.incomplete with response before type recovers usage",
-			chunks: []string{
-				"data: {\"response\":{\"id\":\"resp_hidden_1\",\"model\":\"gpt-5.4-mini\",\"instructions\":\"" + hugeInstructions[:maxSSEMeteringBufferChars+5_000],
-				hugeInstructions[maxSSEMeteringBufferChars+5_000:] + "\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":8000,\"total_tokens\":308000,\"input_tokens_details\":{\"cached_tokens\":50000}}},\"type\":\"response.incomplete\"}\n\n",
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-			for _, chunk := range tc.chunks {
-				_ = collector.Push([]byte(chunk))
-			}
-			collector.Finish()
-
-			for _, aborted := range []bool{false, true} {
-				metered := collector.ToMeteredUsage(aborted, 1_150_000)
-				want := model.AnthropicTokenUsage{
-					InputTokens:          250_000,
-					OutputTokens:         8_000,
-					CacheReadInputTokens: 50_000,
-				}
-				if metered.Usage == nil || *metered.Usage != want {
-					t.Fatalf("aborted=%v: usage = %+v, want %+v", aborted, metered.Usage, want)
-				}
-				if metered.Model != "gpt-5.4-mini" || metered.MessageID != "resp_hidden_1" {
-					t.Fatalf("aborted=%v: identity = (%q, %q), want (gpt-5.4-mini, resp_hidden_1)", aborted, metered.Model, metered.MessageID)
-				}
-			}
-		})
-	}
-}
-
-func TestSSEUsageCollectorVertexOversizedReasoningDoesNotDoubleCount(t *testing.T) {
-	t.Run("oversized reasoning_content delta plus nonterminal reasoning_tokens does not double count on abort", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
-		prefix := `data: {"id":"vtx_r","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"reasoning_content":"`
-		suffix := `"},"finish_reason":null}]}`
-		targetLen := 1_000_004
-		padLen := targetLen - len(prefix) - len(suffix)
-		oversizedReasoning := prefix + strings.Repeat("r", padLen) + suffix + "\n\n"
-		nonterminalUsage := `data: {"id":"vtx_r","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":250001}}}` + "\n\n"
-
-		if err := collector.Push([]byte(oversizedReasoning)); err == nil {
-			t.Fatal("expected overflow error on oversized reasoning_content event")
-		}
-		if err := collector.Push([]byte(nonterminalUsage)); err != nil {
-			t.Fatalf("nonterminal usage push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(true, 400)
-		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 250_001 {
-			t.Fatalf("expected {Input:50 Output:250001} without double-counting reasoning, got %+v", metered.Usage)
-		}
-	})
-
-	t.Run("reported reasoning with zero visible deltas falls back to maxSkippedSnapshotBytes", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
-		fullText := strings.Repeat("a", maxSSEMeteringBufferChars+10_000)
-		snap := "data: {\"type\":\"response.output_text.done\",\"text\":\"" + fullText + "\"}\n\n"
-		if err := collector.Push([]byte(snap)); err == nil {
-			t.Fatal("expected overflow error on oversized snapshot")
-		}
-		reasoningEv := `data: {"id":"vtx_snap","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":1000}}}` + "\n\n"
-		if err := collector.Push([]byte(reasoningEv)); err != nil {
-			t.Fatalf("reasoning push: %v", err)
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(true, 400)
-		// Snapshot (~1,010,045 bytes -> ~252,512 tokens) + 1,000 reported reasoning tokens.
-		if metered.Usage == nil || metered.Usage.OutputTokens < 253_000 {
-			t.Fatalf("expected snapshot fallback + reported reasoning (>=253000), got %+v", metered.Usage)
-		}
-	})
-}
-
-func TestSSEUsageCollectorOversizedResponsesSnapshotsCountGeneratedTextOnce(t *testing.T) {
-	// Stream 1.1 MB of generated text as 1100 small 1000-char deltas, followed by
-	// oversized redundant completion snapshots (.output_text.done, .content_part.done,
-	// .output_item.done) and an oversized response.completed without recoverable usage.
-	const deltaChunkChars = 1000
-	const deltaCount = 1100 // 1,100,000 chars -> 275,000 tokens
-	deltaText := strings.Repeat("a", deltaChunkChars)
-	fullText := strings.Repeat("a", deltaChunkChars*deltaCount)
-
-	t.Run("deltas plus oversized done snapshots count generated text once", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		deltaEv := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"" + deltaText + "\"}\n\n")
-		for range deltaCount {
-			if err := collector.Push(deltaEv); err != nil {
-				t.Fatalf("delta push: %v", err)
-			}
-		}
-		snapshots := []string{
-			"data: {\"type\":\"response.output_text.done\",\"text\":\"" + fullText + "\"}\n\n",
-			"data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}}\n\n",
-			"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}]}}\n\n",
-			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_snap\",\"output\":[{\"content\":[{\"text\":\"" + fullText + "\"}]}]}}\n\n",
-		}
-		for _, snap := range snapshots {
-			if err := collector.Push([]byte(snap)); err == nil {
-				t.Fatal("expected overflow error on oversized snapshot")
-			}
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(false, 4000)
-		if metered.Usage == nil {
-			t.Fatal("expected non-nil usage")
-		}
-		if metered.Usage.OutputTokens != 275_000 {
-			t.Fatalf("output tokens = %v, want 275000 (generated text counted once, not multiplied by .done snapshots)", metered.Usage.OutputTokens)
-		}
-	})
-
-	t.Run("snapshot-only stream without deltas falls back to single largest snapshot", func(t *testing.T) {
-		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		snap1 := "data: {\"type\":\"response.output_text.done\",\"text\":\"" + fullText + "\"}\n\n"
-		snap2 := "data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}}\n\n"
-		snap3 := "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}]}}\n\n"
-		for _, snap := range []string{snap1, snap2, snap3} {
-			if err := collector.Push([]byte(snap)); err == nil {
-				t.Fatal("expected overflow error on oversized snapshot")
-			}
-		}
-		collector.Finish()
-
-		metered := collector.ToMeteredUsage(true, 4000)
-		if metered.Usage == nil {
-			t.Fatal("expected non-nil usage")
-		}
-		// Single largest snapshot (~1.1 MB -> ~275,030 tokens), NOT 3x (~825,000) and NOT 0.
-		if metered.Usage.OutputTokens < 275_000 || metered.Usage.OutputTokens > 280_000 {
-			t.Fatalf("output tokens = %v, want single-snapshot estimate in [275000, 280000]", metered.Usage.OutputTokens)
 		}
 	})
 }
@@ -1327,127 +1115,6 @@ func TestSSEUsageCollectorOversizedSplitCRLFSeparatorParity(t *testing.T) {
 			metered := collector.ToMeteredUsage(false, 400)
 			if metered.Usage == nil || metered.Usage.OutputTokens != wantTokens {
 				t.Fatalf("output tokens = %+v, want exact %v", metered.Usage, wantTokens)
-			}
-		})
-	}
-}
-
-func TestSSEUsageCollectorPartialReasoningTerminalUsage(t *testing.T) {
-	visible := strings.Repeat("v", 400)
-	cases := []struct {
-		name      string
-		events    []string
-		wantInput float64
-		wantOut   float64
-	}{
-		{
-			name: "gemini partial terminal metadata with thoughtsTokenCount=0 and omitted candidatesTokenCount estimates visible text on abort",
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":0}}`,
-			},
-			wantInput: 50,
-			wantOut:   100,
-		},
-		{
-			name: "gemini partial terminal metadata with thoughtsTokenCount=15 and omitted candidatesTokenCount preserves thoughts plus visible estimate on abort",
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":15}}`,
-			},
-			wantInput: 50,
-			wantOut:   115,
-		},
-		{
-			name: "gemini partial terminal metadata with thoughtsTokenCount>visible estimate and omitted candidatesTokenCount does not undercount visible text on abort",
-			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":250}}`,
-			},
-			wantInput: 50,
-			wantOut:   350,
-		},
-		{
-			name: "gemini partial metadata with thoughtsTokenCount=25, omitted candidatesTokenCount, and zero text deltas bills reported thoughts rather than received bytes on abort",
-			events: []string{
-				`{"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-pro-001","responseId":"gem_reasoning_only_1234567890","usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":25}}`,
-			},
-			wantInput: 50,
-			wantOut:   25,
-		},
-		{
-			name: "gemini explicit candidatesTokenCount=0 with no visible text suppresses fallback estimate on abort",
-			events: []string{
-				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0}}`,
-			},
-			wantInput: 50,
-			wantOut:   0,
-		},
-		{
-			name: "gemini explicit candidatesTokenCount=0 with thoughtsTokenCount=15 and no visible text preserves exact thoughts count on abort",
-			events: []string{
-				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0,"thoughtsTokenCount":15}}`,
-			},
-			wantInput: 50,
-			wantOut:   15,
-		},
-		{
-			name: "vertex openai usage with reasoning_tokens=0 and omitted completion_tokens estimates visible text on abort",
-			events: []string{
-				`{"id":"vtx_r0","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":0}}}`,
-			},
-			wantInput: 50,
-			wantOut:   100,
-		},
-		{
-			name: "vertex openai usage with reasoning_tokens=15 and omitted completion_tokens preserves reasoning plus visible estimate on abort",
-			events: []string{
-				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
-				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":15}}}`,
-			},
-			wantInput: 50,
-			wantOut:   115,
-		},
-		{
-			name: "vertex openai usage with reasoning_tokens>visible estimate and omitted completion_tokens does not undercount visible text on abort",
-			events: []string{
-				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
-				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":250}}}`,
-			},
-			wantInput: 50,
-			wantOut:   350,
-		},
-		{
-			name: "vertex openai usage with reasoning_tokens=25, omitted completion_tokens, and zero text deltas bills reported reasoning rather than received bytes on abort",
-			events: []string{
-				`{"id":"vtx_reasoning_only_1234567890","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":25}}}`,
-			},
-			wantInput: 50,
-			wantOut:   25,
-		},
-		{
-			name: "vertex openai usage with explicit completion_tokens=0 and reasoning_tokens=15 and no visible text preserves exact count on abort",
-			events: []string{
-				`{"id":"vtx_c0","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":15}}}`,
-			},
-			wantInput: 50,
-			wantOut:   15,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
-			for _, ev := range tc.events {
-				if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
-					t.Fatalf("push: %v", err)
-				}
-			}
-			collector.Finish()
-			metered := collector.ToMeteredUsage(true, 400)
-			if metered.Usage == nil {
-				t.Fatal("expected non-nil usage")
-			}
-			if metered.Usage.InputTokens != tc.wantInput || metered.Usage.OutputTokens != tc.wantOut {
-				t.Fatalf("usage = {Input:%v Output:%v}, want {Input:%v Output:%v}",
-					metered.Usage.InputTokens, metered.Usage.OutputTokens, tc.wantInput, tc.wantOut)
 			}
 		})
 	}

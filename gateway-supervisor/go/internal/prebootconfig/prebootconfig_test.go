@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -188,17 +190,115 @@ func TestBrokerProfileMaterializationAndRetry(t *testing.T) {
 	if !afterInfo.ModTime().Equal(past) || afterInfo.Size() != beforeInfo.Size() {
 		t.Fatalf("models.json was rewritten on noop materialize: modTime=%v want=%v", afterInfo.ModTime(), past)
 	}
+}
 
-	var conflictAttempts int
-	err = ApplyOpenClawSecretsPlan(
-		context.Background(),
-		BuildOpenClawSecretsPlan([]AuthProfileAPIKeyTarget{{AgentID: "a"}}, nil),
-		nil,
-		func(string) {},
-		func(context.Context, time.Duration) error { return nil },
-	)
-	_ = conflictAttempts
-	_ = err
+func TestSecretsApplyRetriesOnlyConfigConflicts(t *testing.T) {
+	type reply struct {
+		stdout string
+		code   int
+	}
+	written := reply{`{"mode":"write","changed":true}`, 0}
+	conflict := reply{`{"error":{"message":"ConfigMutationConflictError: config changed since last load"}}`, 1}
+	denied := reply{`{"error":{"message":"denied"}}`, 7}
+	cancelled := errors.New("sleep cancelled")
+	plan := BuildOpenClawSecretsPlan([]AuthProfileAPIKeyTarget{{AgentID: "octogee-alice-coach", Path: "profiles.p.key"}}, func() time.Time {
+		return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	})
+	if at, err := time.Parse(time.RFC3339, BuildOpenClawSecretsPlan(nil, nil).GeneratedAt); err != nil || time.Since(at).Abs() > time.Hour {
+		t.Fatalf("a plan without a clock was made at %v, %v", at, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		replies  []reply
+		sleepErr error
+		delays   []time.Duration
+		logs     []string
+		wantErr  string
+	}{
+		{name: "first attempt written", replies: []reply{written}},
+		{name: "one conflict", replies: []reply{conflict, written}, delays: []time.Duration{time.Second}, logs: []string{
+			"[secrets-apply] config mutation conflict on attempt 1/4; retrying in 1000ms",
+			"[secrets-apply] succeeded after 1 config mutation conflict retry",
+		}},
+		{name: "last retry written", replies: []reply{conflict, conflict, conflict, written}, delays: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, logs: []string{
+			"[secrets-apply] config mutation conflict on attempt 1/4; retrying in 1000ms",
+			"[secrets-apply] config mutation conflict on attempt 2/4; retrying in 2000ms",
+			"[secrets-apply] config mutation conflict on attempt 3/4; retrying in 4000ms",
+			"[secrets-apply] succeeded after 3 config mutation conflict retries",
+		}},
+		{name: "conflict on every attempt", replies: []reply{conflict, conflict, conflict, conflict}, delays: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, logs: []string{
+			"[secrets-apply] config mutation conflict on attempt 1/4; retrying in 1000ms",
+			"[secrets-apply] config mutation conflict on attempt 2/4; retrying in 2000ms",
+			"[secrets-apply] config mutation conflict on attempt 3/4; retrying in 4000ms",
+		}, wantErr: "openclaw secrets apply refused: ConfigMutationConflictError: config changed since last load"},
+		{name: "another refusal", replies: []reply{denied}, wantErr: "openclaw secrets apply refused: denied"},
+		{name: "no output", replies: []reply{{"", 9}}, wantErr: "openclaw secrets apply refused: command failed (9)"},
+		{name: "output is not JSON", replies: []reply{{"done", 0}}, wantErr: "openclaw secrets apply returned invalid JSON"},
+		{name: "nothing written", replies: []reply{{`{"mode":"check","changed":true}`, 0}}, wantErr: "openclaw secrets apply did not acknowledge a write"},
+		{name: "change not reported", replies: []reply{{`{"mode":"write"}`, 0}}, wantErr: "openclaw secrets apply did not acknowledge a write"},
+		{name: "stopped while waiting", replies: []reply{conflict}, sleepErr: cancelled, delays: []time.Duration{time.Second}, logs: []string{
+			"[secrets-apply] config mutation conflict on attempt 1/4; retrying in 1000ms",
+		}, wantErr: cancelled.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			for i, r := range tc.replies {
+				if err := os.WriteFile(filepath.Join(bin, fmt.Sprintf("reply-%d", i+1)), []byte(fmt.Sprintf("printf '%%s' '%s'\nexit %d\n", r.stdout, r.code)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := `#!/bin/sh
+n=1
+while [ -e "$0.args-$n" ]; do n=$((n+1)); done
+printf '%s\n' "$@" > "$0.args-$n"
+/bin/cat "$4" > "$0.plan-$n"
+. "${0%/*}/reply-$n"
+`
+			fake := filepath.Join(bin, "openclaw")
+			if err := os.WriteFile(fake, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+
+			var delays []time.Duration
+			var logs []string
+			err := ApplyOpenClawSecretsPlan(t.Context(), plan, nil, func(line string) { logs = append(logs, line) }, func(_ context.Context, d time.Duration) error {
+				delays = append(delays, d)
+				return tc.sleepErr
+			})
+			if got := fmt.Sprint(err); tc.wantErr == "" && err != nil || tc.wantErr != "" && got != tc.wantErr {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(delays, tc.delays) || !slices.Equal(logs, tc.logs) {
+				t.Fatalf("delays = %v, want %v; logs = %q, want %q", delays, tc.delays, logs, tc.logs)
+			}
+			calls, err := filepath.Glob(fake + ".args-*")
+			if err != nil || len(calls) != len(tc.replies) {
+				t.Fatalf("calls = %v (%v), want %d", calls, err, len(tc.replies))
+			}
+			for i := range calls {
+				raw, err := os.ReadFile(fmt.Sprintf("%s.args-%d", fake, i+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := strings.Split(strings.TrimSpace(string(raw)), "\n")
+				if len(args) != 6 || !slices.Equal(append(slices.Clone(args[:3]), args[4:]...), []string{"secrets", "apply", "--from", "--allow-exec", "--json"}) {
+					t.Fatalf("call %d args = %q", i+1, args)
+				}
+				if _, err := os.Stat(args[3]); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("plan file %s is still there: %v", args[3], err)
+				}
+				rawPlan, err := os.ReadFile(fmt.Sprintf("%s.plan-%d", fake, i+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var sent OpenClawSecretsPlan
+				if err := json.Unmarshal(rawPlan, &sent); err != nil || !reflect.DeepEqual(sent, plan) {
+					t.Fatalf("call %d plan = %s (%v)", i+1, rawPlan, err)
+				}
+			}
+		})
+	}
 }
 
 func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
@@ -776,5 +876,57 @@ func TestMattermostPreBootPatchesMigrateAccountMessageWrites(t *testing.T) {
 	}
 	if account["actions"].(map[string]any)["messageWrites"] != false {
 		t.Fatalf("messageWrites migration failed: %v", account["actions"])
+	}
+}
+
+func TestPreBootPatchesConvergeConsoleLoggingStyleToJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		gatewayClass string
+		initial      map[string]any
+		wantLevel    any
+	}{
+		{
+			name:         "shared missing logging",
+			gatewayClass: "shared",
+			initial:      map[string]any{},
+		},
+		{
+			name:         "shared pretty style preserves level",
+			gatewayClass: "shared",
+			initial:      map[string]any{"logging": map[string]any{"consoleStyle": "pretty", "level": "debug"}},
+			wantLevel:    "debug",
+		},
+		{
+			name:         "isolated compact style preserves level",
+			gatewayClass: "isolated",
+			initial:      map[string]any{"logging": map[string]any{"consoleStyle": "compact", "level": "warn"}},
+			wantLevel:    "warn",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": tc.gatewayClass})
+			changed, err := ApplyPreBootPatches(tc.initial, lookup, nil, PatchOptions{})
+			if err != nil {
+				t.Fatalf("ApplyPreBootPatches failed: %v", err)
+			}
+			if !changed {
+				t.Fatal("expected pre-boot patches to report change when setting logging.consoleStyle=json")
+			}
+			loggingCfg, _ := tc.initial["logging"].(map[string]any)
+			if loggingCfg["consoleStyle"] != "json" {
+				t.Fatalf("logging.consoleStyle = %v, want json", loggingCfg["consoleStyle"])
+			}
+			if tc.wantLevel != nil && loggingCfg["level"] != tc.wantLevel {
+				t.Fatalf("logging.level = %v, want %v", loggingCfg["level"], tc.wantLevel)
+			}
+			secondChanged, err := ApplyPreBootPatches(tc.initial, lookup, nil, PatchOptions{})
+			if err != nil {
+				t.Fatalf("second ApplyPreBootPatches failed: %v", err)
+			}
+			if secondChanged {
+				t.Fatal("expected second ApplyPreBootPatches pass to be idempotent")
+			}
+		})
 	}
 }

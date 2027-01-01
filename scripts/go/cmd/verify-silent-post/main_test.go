@@ -13,8 +13,20 @@ import (
 )
 
 func TestMissingSettings(t *testing.T) {
-	if _, err := settings(nil, func(string) string { return "" }); err == nil {
-		t.Fatal("missing probe settings accepted")
+	complete := map[string]string{"MM_URL": "https://mattermost.example", "MM_SILENT_PROBE_CHANNEL_ID": "channel", "MM_SILENT_PROBE_OBSERVER_USER_ID": "user",
+		"MM_SILENT_PROBE_OBSERVER_USERNAME": "name", "MM_BOT_TOKEN": "bot", "MM_HUMAN_TOKEN": "human", "MM_OBSERVER_TOKEN": "observer"}
+	if _, err := settings(nil, func(name string) string { return complete[name] }); err != nil {
+		t.Fatal(err)
+	}
+	for missing := range complete {
+		if _, err := settings(nil, func(name string) string {
+			if name == missing {
+				return " "
+			}
+			return complete[name]
+		}); err == nil {
+			t.Errorf("accepted a probe without %s", missing)
+		}
 	}
 }
 

@@ -1,0 +1,60 @@
+# Builds a deterministic Linux x64 OpenClaw Bun AOT archive on Cloud Build E2_HIGHCPU_32
+# (32 vCPU / 32 GB RAM, no swap needed). Submitted by gateway/openclaw-tarball/qualify.mjs aot.
+options:
+  diskSizeGb: 160
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_32
+timeout: 3600s
+substitutions:
+  _OPENCLAW_REPO: 'ceckert/openclaw'
+  _SOURCE_SHA: ''
+  _APPLY_CARRY: 'true'
+  _ARTIFACTS: ''
+steps:
+- id: build-openclaw-aot
+  name: node:26.15.1-bookworm
+  entrypoint: bash
+  env:
+  - 'OPENCLAW_REPO=${_OPENCLAW_REPO}'
+  - 'SOURCE_SHA=${_SOURCE_SHA}'
+  - 'APPLY_CARRY=${_APPLY_CARRY}'
+  args:
+  - -euo
+  - pipefail
+  - -c
+  - |
+    [[ "$${OPENCLAW_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$$ ]] || { echo "Invalid OPENCLAW_REPO: $${OPENCLAW_REPO}" >&2; exit 1; }
+    [[ "$${SOURCE_SHA}" =~ ^[a-f0-9]{40}$$ ]] || { echo "Invalid SOURCE_SHA: $${SOURCE_SHA}" >&2; exit 1; }
+    [[ "$${APPLY_CARRY}" == "true" || "$${APPLY_CARRY}" == "false" ]] || { echo "Invalid APPLY_CARRY: $${APPLY_CARRY}" >&2; exit 1; }
+
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends jq unzip time >/dev/null
+
+    rm -rf /tmp/openclaw-checkout aot-out
+    mkdir -p /tmp/openclaw-checkout aot-out
+    git -C /tmp/openclaw-checkout init -q
+    git -C /tmp/openclaw-checkout remote add origin "https://github.com/$${OPENCLAW_REPO}.git"
+    git -C /tmp/openclaw-checkout fetch --depth 1 origin "$${SOURCE_SHA}"
+    git -C /tmp/openclaw-checkout checkout --detach FETCH_HEAD
+    actual_sha="$$(git -C /tmp/openclaw-checkout rev-parse HEAD)"
+    if [[ "$${actual_sha}" != "$${SOURCE_SHA}" ]]; then
+      echo "Fetched HEAD $${actual_sha} does not match requested $${SOURCE_SHA}" >&2
+      exit 1
+    fi
+
+    carry_patches="/tmp/carry-patches.json"
+    echo '{}' > "$${carry_patches}"
+    if [[ "$${APPLY_CARRY}" == "true" ]]; then
+      node gateway/openclaw-tarball/aot/apply-carry-patches.mjs --checkout=/tmp/openclaw-checkout --record="$${carry_patches}"
+    fi
+
+    bash gateway/openclaw-tarball/aot/build-aot-archive.sh /tmp/openclaw-checkout "$$PWD/aot-out" "$${carry_patches}"
+artifacts:
+  objects:
+    location: '${_ARTIFACTS}/$BUILD_ID'
+    paths:
+    - 'aot-out/openclaw-aot-linux-x64.tar.gz'
+    - 'aot-out/openclaw-aot-*.tgz'
+    - 'aot-out/SHA256SUMS'
+    - 'aot-out/manifest.json'
+    - 'aot-out/support-manifest.json'
+    - 'aot-out/runtime-checksums.sha256'

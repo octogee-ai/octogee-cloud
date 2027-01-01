@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,8 +51,6 @@ const (
 )
 
 var (
-	tokenGatewayPrefixRe = regexp.MustCompile(`^ogk_([a-zA-Z0-9-]+)_`)
-
 	// The catalog exposes route order. Keep the declarations in wire order.
 	allowedEndpointsByProvider = map[model.ModelBrokerProvider][]string{
 		model.ProviderAnthropic:  {"GET /v1/models", "POST /v1/messages", "POST /v1/messages/count_tokens"},
@@ -133,6 +130,7 @@ type AppDeps struct {
 	ControlHandler            http.Handler
 	ControlPathMatcher        func(pathname string) bool
 	InFlightReservations      *InFlightSpendReservationTracker
+	SpendLeaseStore           SpendLeaseStore
 	PreAuthRateLimit          *PreAuthRateLimitConfig
 }
 
@@ -209,13 +207,13 @@ type BrokerHandler struct {
 	upstreamHeaderTimeoutMs int64
 	bodyLimitBytes          int64
 	reservations            *InFlightSpendReservationTracker
+	spendLeaseStore         SpendLeaseStore
 	meteringHolds           *meteringHolds
 	v1RateLimiter           *FixedWindowRateLimiter
 	catalogUnauthLimiter    *FixedWindowRateLimiter
 	catalogAuthLimiter      *FixedWindowRateLimiter
 	refusalLogLimiter       *FixedWindowRateLimiter
 	ipRequestBucket         *BoundedTokenBucket
-	gatewayRequestBucket    *BoundedTokenBucket
 	invalidAuthBucket       *BoundedTokenBucket
 	metrics                 *metrics.BrokerMetrics
 	draining                atomic.Bool
@@ -260,6 +258,10 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 	if reservations == nil {
 		reservations = NewInFlightSpendReservationTracker()
 	}
+	spendLeaseStore := deps.SpendLeaseStore
+	if spendLeaseStore == nil {
+		spendLeaseStore = NewInMemorySpendLeaseStore(now)
+	}
 
 	preCfg := deps.PreAuthRateLimit
 	capVal := defaultPreAuthCapacity
@@ -300,7 +302,7 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		model.ProviderMeta:       "muse-ember-1.0",
 	}
 
-	return &BrokerHandler{
+	h := &BrokerHandler{
 		deps:                    deps,
 		httpClient:              &cloneCli,
 		upstreamBaseURLs:        baseURLs,
@@ -310,16 +312,22 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		upstreamHeaderTimeoutMs: upstreamHeaderTimeoutMs,
 		bodyLimitBytes:          bodyLimit,
 		reservations:            reservations,
-		meteringHolds:           &meteringHolds{pending: make(map[string][]ModelBrokerUsageRecordInput)},
+		spendLeaseStore:         spendLeaseStore,
 		v1RateLimiter:           NewFixedWindowRateLimiter(60_000, 60_000, now),
 		catalogUnauthLimiter:    NewFixedWindowRateLimiter(60_000, 2_400, now),
 		catalogAuthLimiter:      NewFixedWindowRateLimiter(60_000, 120, now),
 		refusalLogLimiter:       NewFixedWindowRateLimiter(60_000, refusalLogsPerMinute, now),
 		ipRequestBucket:         NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
-		gatewayRequestBucket:    NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
 		invalidAuthBucket:       NewBoundedTokenBucket(invCap, invRefill, maxBuckets),
 		metrics:                 metrics.NewBrokerMetrics(),
-	}, nil
+	}
+	h.meteringHolds = &meteringHolds{
+		pending:    make(map[string][]ModelBrokerUsageRecordInput),
+		leaseStore: spendLeaseStore,
+		holdTTL:    defaultMeteringHoldTTL,
+		onError:    h.reportError,
+	}
+	return h, nil
 }
 
 func (h *BrokerHandler) BeginDrain() {
@@ -509,7 +517,15 @@ func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics.Handler(h.metrics.Registry).ServeHTTP(w, r)
 		return
 	}
-	if (pathname == "/healthz" || pathname == "/health") && r.Method == http.MethodGet {
+	if (pathname == "/healthz" || pathname == "/health" || pathname == "/readyz") && r.Method == http.MethodGet {
+		if pathname == "/readyz" && !h.draining.Load() {
+			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+			defer cancel()
+			if err := h.spendLeaseStore.Ready(ctx); err != nil {
+				h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "status": "spend store unavailable"})
+				return
+			}
+		}
 		h.handleHealthz(w)
 		return
 	}
@@ -878,33 +894,26 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tok := extractBrokerAuthToken(r)
+	preAuthKey := "ip:" + ipKey
 	if r.Method == http.MethodPost {
 		nowMs := h.now()
-		tok := extractBrokerAuthToken(r)
-		knownValid := tok != "" && h.deps.Store.HasValidCachedToken(tok, nowMs)
-		if !knownValid {
-			if retry, limited := h.invalidAuthBucket.RetryAfterSeconds(ipKey, nowMs); limited {
-				w.Header().Set("Retry-After", strconv.Itoa(retry))
-				h.writeJSONError(w, http.StatusTooManyRequests, "too many invalid broker authentication attempts")
-				return
-			}
+		if tok != "" && h.deps.Store.HasValidCachedToken(tok, nowMs) {
+			preAuthKey = "tok:" + pgstore.HashBrokerToken(tok)
+		} else if retry, limited := h.invalidAuthBucket.RetryAfterSeconds(preAuthKey, nowMs); limited {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			h.writeJSONError(w, http.StatusTooManyRequests, "too many invalid broker authentication attempts")
+			return
 		}
-		if ok, retry := h.ipRequestBucket.Take(ipKey, nowMs); !ok {
+		if ok, retry := h.ipRequestBucket.Take(preAuthKey, nowMs); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
 			h.writeJSONError(w, http.StatusTooManyRequests, "model broker pre-auth rate limit exceeded")
 			return
 		}
 		if tok == "" {
-			h.invalidAuthBucket.Take(ipKey, nowMs)
+			h.invalidAuthBucket.Take(preAuthKey, nowMs)
 			h.writeJSONError(w, http.StatusUnauthorized, "invalid broker token")
 			return
-		}
-		if m := tokenGatewayPrefixRe.FindStringSubmatch(tok); len(m) == 2 {
-			if ok, retry := h.gatewayRequestBucket.Take(ipKey+"\x00"+m[1], nowMs); !ok {
-				w.Header().Set("Retry-After", strconv.Itoa(retry))
-				h.writeJSONError(w, http.StatusTooManyRequests, "model broker pre-auth rate limit exceeded")
-				return
-			}
 		}
 	}
 
@@ -925,7 +934,7 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	recordPtr, ok := h.authorizeBrokerCredential(r, w, false, func() {
-		h.invalidAuthBucket.Take(ipKey, h.now())
+		h.invalidAuthBucket.Take(preAuthKey, h.now())
 	})
 	if !ok {
 		return
@@ -1048,7 +1057,23 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 			injectedMaxOutputTokens = &capTokens
 			effProjectedUsd = capProj
 		}
-		reservation = reservationForAllowedRequest(h.reservations, ownerKey, record, *providerKey, grant, rail, gate, effProjectedUsd)
+		leaseID, nextGate, allowed := h.acquireSpendLease(r.Context(), ownerKey, record, *providerKey, grant, rail, gate, effProjectedUsd, wrappedUsage)
+		admissionGate = nextGate
+		if !allowed {
+			return nil
+		}
+		reservation = reservationForAllowedRequest(h.reservations, ownerKey, record, *providerKey, grant, rail, admissionGate, effProjectedUsd)
+		if leaseID != "" {
+			if reservation != nil {
+				reservation.attachLease(h.spendLeaseStore, leaseID, h.reportError)
+			} else {
+				relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := h.spendLeaseStore.Release(relCtx, leaseID); err != nil {
+					h.reportError(err)
+				}
+				cancel()
+			}
+		}
 		return nil
 	})
 
@@ -1209,6 +1234,169 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 		BudgetFunded:    outcome.BudgetFunded,
 		BudgetChargeUsd: outcome.BudgetChargeUsd,
 	}
+}
+
+func (h *BrokerHandler) spendLeaseTTL() time.Duration {
+	ttl := time.Duration(h.upstreamHeaderTimeoutMs)*time.Millisecond + time.Minute
+	if ttl < defaultSpendLeaseTTL {
+		return defaultSpendLeaseTTL
+	}
+	return ttl
+}
+
+func (h *BrokerHandler) acquireSpendLease(
+	ctx context.Context,
+	ownerKey string,
+	record model.ModelBrokerTokenRecord,
+	providerKey ProviderKey,
+	grant model.OwnerModelBrokerGrant,
+	rail ModelBrokerRail,
+	gate GateDecision,
+	effProjectedUsd float64,
+	wrappedUsage UsageStore,
+) (string, GateDecision, bool) {
+	if h.spendLeaseStore == nil || h.deps.UsageStore == nil || effProjectedUsd <= 0 || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential {
+		return "", gate, true
+	}
+	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
+	if err != nil {
+		return "", gate, true
+	}
+	reserve := func(key string, amount float64, remaining func(UsageStore) (float64, error)) (string, bool, error) {
+		return h.spendLeaseStore.Reserve(ctx, key, amount, func(ledger pgstore.UsageLedger) (float64, error) {
+			if ledger == nil {
+				return remaining(h.deps.UsageStore)
+			}
+			return remaining(NewLedgerUsageStore(ledger, h.now))
+		}, h.spendLeaseTTL())
+	}
+	switch {
+	case meter.Charge.BalanceDebit != nil:
+		ref := *meter.Charge.BalanceDebit
+		leaseID, ok, err := reserve("balance:"+balanceHoldKey(ref), effProjectedUsd*meter.Charge.PriceMultiplier, func(usage UsageStore) (float64, error) {
+			bal, err := usage.ReadBalance(ctx, ref)
+			return math.Max(0, bal), err
+		})
+		if err != nil {
+			h.reportRequestError(ctx, err)
+			return "", balanceGateUnavailable().Decision, false
+		}
+		if !ok {
+			return "", deniedNoBalancePath().Decision, false
+		}
+		return leaseID, gate, true
+	case gate.BudgetFunded && grant.FundedBudget != nil:
+		var nowMs int64
+		var nextIncrease *int64
+		var charge float64
+		leaseID, ok, err := reserve("funded:"+grant.FundedBudget.LedgerKey, effProjectedUsd, func(usage UsageStore) (float64, error) {
+			ledger, err := usage.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
+			if err != nil {
+				return 0, err
+			}
+			if ledger == nil {
+				return 0, pgstore.ErrFundedLedgerMismatch
+			}
+			nowMs = h.now()
+			capUsd, next := grant.FundedBudget.Cap(nowMs, ledger.ResetFloorUsd)
+			nextIncrease, charge = next, ledger.ChargeUsd
+			return math.Max(0, capUsd-charge), nil
+		})
+		if err != nil {
+			h.reportRequestError(ctx, err)
+			return "", GateDecision{Allowed: false, Status: 503, Error: "funded budget gate unavailable"}, false
+		}
+		if !ok {
+			interruption := model.InterruptionExhausted
+			errMsg := "funded budget exhausted — add prepaid balance to continue"
+			retryAfter := 0
+			if nextIncrease != nil && charge < grant.FundedBudget.HardCapUsd {
+				interruption = model.InterruptionAwaitingIncrease
+				errMsg = "funded budget cap reached — unlocks again soon, or add prepaid balance to continue"
+				retryAfter = int(math.Max(1, math.Ceil(float64(*nextIncrease-nowMs)/1000.0)))
+			}
+			return "", GateDecision{
+				Allowed:            false,
+				Status:             402,
+				Error:              errMsg,
+				RetryAfterSeconds:  retryAfter,
+				BudgetInterruption: &interruption,
+				BudgetChargeUsd:    &charge,
+			}, false
+		}
+		return leaseID, gate, true
+	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
+		var nowMs int64
+		weekRem := math.Inf(1)
+		leaseID, ok, err := reserve("spend:"+ownerKey, effProjectedUsd, func(usage UsageStore) (float64, error) {
+			nowMs = h.now()
+			rem := math.Inf(1)
+			if grant.Limits.SpendWindowUsd != nil {
+				snap, err := usage.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+				if err != nil {
+					return 0, err
+				}
+				rem = math.Max(0, *grant.Limits.SpendWindowUsd-snap.ChargeUsd)
+			}
+			if grant.Limits.SpendWeekUsd != nil {
+				snap, err := usage.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+				if err != nil {
+					return 0, err
+				}
+				weekRem = math.Max(0, *grant.Limits.SpendWeekUsd-snap.ChargeUsd)
+			}
+			return math.Min(rem, weekRem), nil
+		})
+		if err != nil {
+			h.reportRequestError(ctx, err)
+			return "", GateDecision{Allowed: false, Status: 503, Error: "model broker spend gate unavailable"}, false
+		}
+		if ok {
+			return leaseID, gate, true
+		}
+		if servedOnHouseOnly(gate) {
+			refillAtMs := model.UsageWindowStartMs(nowMs) + model.ModelBrokerUsageWindowMs
+			if grant.Limits.SpendWeekUsd != nil && weekRem < effProjectedUsd {
+				refillAtMs = model.WeekWindowStartMs(nowMs) + model.ModelBrokerWeekWindowMs
+			}
+			retryAfter := int(math.Max(1, math.Ceil(float64(refillAtMs-nowMs)/1000.0)))
+			return "", GateDecision{
+				Allowed:           false,
+				Status:            429,
+				Error:             "house-model spend allowance exhausted — resumes at the next refill",
+				RetryAfterSeconds: retryAfter,
+			}, false
+		}
+		if grant.Policy.HouseFallback && !gate.Degrade {
+			degraded := gate
+			degraded.Degrade = true
+			degraded.DegradeReason = strPtr("budget")
+			return "", degraded, true
+		}
+		exhausted, err := rail.BudgetExhausted(RailGateContext{
+			Ctx:                ctx,
+			Grant:              grant,
+			GatewayID:          record.GatewayID,
+			OwnerUID:           record.OwnerUID,
+			UsageStore:         wrappedUsage,
+			Now:                h.now,
+			ProjectedChargeUsd: effProjectedUsd,
+		})
+		if err != nil {
+			h.reportRequestError(ctx, err)
+			return "", GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}, false
+		}
+		if exhausted.Denied {
+			return "", exhausted.Decision, false
+		}
+		if exhausted.BalanceUsd != nil {
+			nextGate := gate
+			nextGate.BalanceUsd = exhausted.BalanceUsd
+			return h.acquireSpendLease(ctx, ownerKey, record, providerKey, grant, rail, nextGate, effProjectedUsd, wrappedUsage)
+		}
+		return "", gate, true
+	}
+	return "", gate, true
 }
 
 func reservationForAllowedRequest(
@@ -1507,6 +1695,17 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 	return int64(affordable), proj, true, nil
 }
 
+func (h *BrokerHandler) distributedOrLocalHeldUsd(ctx context.Context, leaseKey string, localHeld float64) (float64, error) {
+	if h.spendLeaseStore == nil {
+		return localHeld, nil
+	}
+	distHeld, err := h.spendLeaseStore.ReservedUsd(ctx, leaseKey)
+	if err != nil {
+		return 0, err
+	}
+	return math.Max(localHeld, distHeld), nil
+}
+
 func (h *BrokerHandler) remainingBudgetUsd(
 	ctx context.Context,
 	record model.ModelBrokerTokenRecord,
@@ -1525,7 +1724,10 @@ func (h *BrokerHandler) remainingBudgetUsd(
 		if err != nil {
 			return 0, false, err
 		}
-		held := h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "balance:"+balanceHoldKey(*meter.Charge.BalanceDebit), h.reservations.ReservedBalanceUsd(*meter.Charge.BalanceDebit))
+		if err != nil {
+			return 0, false, err
+		}
 		return math.Max(0, bal-held) / math.Max(1, meter.Charge.PriceMultiplier), true, nil
 	case gate.BudgetFunded && grant.FundedBudget != nil:
 		ledger, err := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
@@ -1535,11 +1737,17 @@ func (h *BrokerHandler) remainingBudgetUsd(
 		if ledger == nil {
 			return 0, false, errors.New("funded budget ledger missing")
 		}
-		capUsd, _ := ResolveFundedBudgetCap(*grant.FundedBudget, h.now())
-		held := h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey)
+		capUsd, _ := grant.FundedBudget.Cap(h.now(), ledger.ResetFloorUsd)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "funded:"+grant.FundedBudget.LedgerKey, h.reservations.ReservedFundedBudgetUsd(grant.FundedBudget.LedgerKey))
+		if err != nil {
+			return 0, false, err
+		}
 		return math.Max(0, capUsd-(ledger.ChargeUsd+held)), true, nil
 	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
-		held := h.reservations.ReservedSpendUsd(ownerKey)
+		held, err := h.distributedOrLocalHeldUsd(ctx, "spend:"+ownerKey, h.reservations.ReservedSpendUsd(ownerKey))
+		if err != nil {
+			return 0, false, err
+		}
 		nowMs := h.now()
 		rem := math.Inf(1)
 		if grant.Limits.SpendWindowUsd != nil {
@@ -1809,21 +2017,46 @@ func (ctx *meteringContext) warnUsageMissing(reportedModel string) {
 }
 
 type meteringHolds struct {
-	mu      sync.Mutex
-	pending map[string][]ModelBrokerUsageRecordInput
+	mu         sync.Mutex
+	pending    map[string][]ModelBrokerUsageRecordInput
+	leaseStore SpendLeaseStore
+	holdTTL    time.Duration
+	onError    func(error)
 }
 
 func (m *meteringHolds) hold(ownerKey string, input ModelBrokerUsageRecordInput) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.pending[ownerKey] = append(m.pending[ownerKey], input)
+	leaseStore := m.leaseStore
+	holdTTL := m.holdTTL
+	onError := m.onError
+	m.mu.Unlock()
+	if leaseStore != nil {
+		holdCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := leaseStore.SetMeteringHold(holdCtx, ownerKey, holdTTL)
+		cancel()
+		if err != nil && onError != nil {
+			onError(err)
+		}
+	}
 }
 
 func (m *meteringHolds) release(ctx context.Context, ownerKey string, store UsageStore, report func(error)) (bool, error) {
 	m.mu.Lock()
 	inputs := slices.Clone(m.pending[ownerKey])
+	leaseStore := m.leaseStore
+	onError := m.onError
 	m.mu.Unlock()
 	if len(inputs) == 0 {
+		if leaseStore != nil {
+			held, err := leaseStore.HasMeteringHold(ctx, ownerKey)
+			if err != nil {
+				return true, err
+			}
+			if held {
+				return true, nil
+			}
+		}
 		return false, nil
 	}
 	recorded := make(map[string]bool, len(inputs))
@@ -1844,18 +2077,30 @@ func (m *meteringHolds) release(ctx context.Context, ownerKey string, store Usag
 		recorded[input.EventID] = true
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	remaining := make([]ModelBrokerUsageRecordInput, 0, len(m.pending[ownerKey]))
 	for _, input := range m.pending[ownerKey] {
 		if !recorded[input.EventID] {
 			remaining = append(remaining, input)
 		}
 	}
-	if len(remaining) == 0 {
+	cleared := len(remaining) == 0
+	if cleared {
 		delete(m.pending, ownerKey)
+	} else {
+		m.pending[ownerKey] = remaining
+	}
+	m.mu.Unlock()
+	if cleared {
+		if leaseStore != nil {
+			clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := leaseStore.SetMeteringHold(clearCtx, ownerKey, 0)
+			cancel()
+			if err != nil && onError != nil {
+				onError(err)
+			}
+		}
 		return false, nil
 	}
-	m.pending[ownerKey] = remaining
 	return true, firstErr
 }
 
@@ -2121,6 +2366,7 @@ func (h *BrokerHandler) fetchAndLogUpstream(
 	logFields map[string]any,
 ) (*http.Response, error) {
 	startedAt := h.now()
+	startedWall := time.Now()
 	if h.deps.Log != nil {
 		h.deps.Log("llm-broker upstream request", cloneFields(logFields))
 	}
@@ -2163,11 +2409,17 @@ func (h *BrokerHandler) fetchAndLogUpstream(
 		}
 		return nil, err
 	}
-	if (resp.StatusCode < 200 || resp.StatusCode >= 300) && h.metrics != nil {
-		h.metrics.UpstreamErrorsTotal.Inc(map[string]string{
-			"provider": canonicalProviderLabel(provider),
-			"reason":   "http_" + statusClassLabel(resp.StatusCode),
-		})
+	if h.metrics != nil {
+		h.metrics.UpstreamTTFBSeconds.Observe(map[string]string{
+			"provider":     canonicalProviderLabel(provider),
+			"status_class": statusClassLabel(resp.StatusCode),
+		}, time.Since(startedWall).Seconds())
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			h.metrics.UpstreamErrorsTotal.Inc(map[string]string{
+				"provider": canonicalProviderLabel(provider),
+				"reason":   "http_" + statusClassLabel(resp.StatusCode),
+			})
+		}
 	}
 	if h.deps.Log != nil {
 		msg := "llm-broker upstream headers"

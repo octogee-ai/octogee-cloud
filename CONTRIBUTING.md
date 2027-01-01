@@ -56,6 +56,20 @@ workspace libraries and run checks across packages. CI selects affected package
 checks via [Checks](.github/workflows/checks.yml) and
 [`.github/check-packages.json`](.github/check-packages.json).
 
+For pull requests, Checks compares the tested merge with its first parent.
+An unexpected merge, empty diff, shared component, or unknown path selects
+the full matrix. Pushes to `main`, scheduled runs, and manual runs also use
+the full matrix. When adding a cross-service PostgreSQL test, include every
+Go module it exercises in the job's `installs` list and update
+[the routing tests](scripts/go/release/packages_test.go).
+
+Every PR runs the scripts race suite. Installer and operator run as
+separate jobs. The `scripts` job discovers all remaining Go packages and
+runs typechecking and the deny-list gate. To reproduce one job from the
+repository root, run `node scripts/ci/check-packages.mjs --run scripts-installer`
+with the desired job name. Local `pnpm --filter @octogee/scripts test` still
+runs the entire suite.
+
 For documentation changes, check links, command accuracy, and the diff. Write
 failing behavioral tests *first* before changing code behavior: tests must
 verify externally observable behavior, invariants, and realistic scale (never

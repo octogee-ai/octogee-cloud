@@ -576,23 +576,6 @@ func TestPlanBundleWithOpenShell(t *testing.T) {
 				t.Fatalf("gateway-edge must not inherit openshell env: %s", env)
 			}
 		}
-
-		// Policy-only edit keeps both gateway and gateway-edge SpecVersions stable for zero-restart hot-reload
-		b2 := openshellBundleFixture()
-		b2.OpenShell.Policy.NetworkPolicies[0].Rules = append(
-			b2.OpenShell.Policy.NetworkPolicies[0].Rules,
-			OpenShellHTTPRule{Method: "GET", Path: "/v1/status"},
-		)
-		plan2, err := PlanBundle(b2, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if SpecVersion(plan.Services[0]) != SpecVersion(plan2.Services[0]) {
-			t.Fatal("expected gateway SpecVersion to remain stable when only OpenShell policy rules change")
-		}
-		if SpecVersion(plan.Services[1]) != SpecVersion(plan2.Services[1]) {
-			t.Fatal("expected gateway-edge SpecVersion to remain stable when OpenShell policy changes")
-		}
 	})
 
 	t.Run("rejects hidden StateRoot for snap confinement", func(t *testing.T) {

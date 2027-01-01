@@ -2,14 +2,18 @@ package compute
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +64,8 @@ func TestTokenProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	const oauthEndpoint = "https://oauth2.googleapis.com/token"
+	requested := time.Now().Unix()
 	saCalls := 0
 	saProvider := &ServiceAccountTokenProvider{
 		Creds: ServiceAccountCredentials{
@@ -69,6 +75,17 @@ func TestTokenProviders(t *testing.T) {
 		},
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			saCalls++
+			if req.Method != http.MethodPost || req.URL.String() != oauthEndpoint || req.FormValue("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
+				t.Errorf("token request = %s %s %v", req.Method, req.URL, req.Form)
+			}
+			header, claims := verifyAssertion(t, &privKey.PublicKey, req.FormValue("assertion"))
+			if want := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "kid-1"}; !reflect.DeepEqual(header, want) {
+				t.Errorf("assertion header = %v, want %v", header, want)
+			}
+			issued, _ := claims["iat"].(float64)
+			if want := map[string]any{"iss": "fleet-ctrl@example.invalid", "aud": oauthEndpoint, "scope": "https://www.googleapis.com/auth/compute", "iat": issued, "exp": issued + 3600}; !reflect.DeepEqual(claims, want) || issued < float64(requested) || issued > float64(time.Now().Unix()) {
+				t.Errorf("assertion claims = %v, want %v issued since %d", claims, want, requested)
+			}
 			return jsonResp(200, map[string]any{"access_token": "sa-oauth-tok", "expires_in": 3600}), nil
 		}),
 	}
@@ -76,6 +93,34 @@ func TestTokenProviders(t *testing.T) {
 	if err != nil || saTok != "sa-oauth-tok" || saCalls != 1 {
 		t.Fatalf("unexpected SA token: %q calls=%d err=%v", saTok, saCalls, err)
 	}
+}
+
+// verifyAssertion checks the signature the way the token endpoint does, over the encoded text it received.
+func verifyAssertion(t *testing.T, key *rsa.PublicKey, assertion string) (header, claims map[string]any) {
+	t.Helper()
+	parts := strings.Split(assertion, ".")
+	if len(parts) != 3 {
+		t.Fatalf("assertion has %d parts, want 3", len(parts))
+	}
+	decoded := make([][]byte, len(parts))
+	for i, part := range parts {
+		raw, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded[i] = raw
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], decoded[2]); err != nil {
+		t.Errorf("assertion is not signed by the service account key: %v", err)
+	}
+	if err := json.Unmarshal(decoded[0], &header); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(decoded[1], &claims); err != nil {
+		t.Fatal(err)
+	}
+	return header, claims
 }
 
 func TestVmPlacementStockoutFallbackAndClaim(t *testing.T) {
@@ -563,5 +608,129 @@ func TestVmCreateDefaultsBootDiskToPdBalancedAndHonorsExplicitOverride(t *testin
 	}
 	if seenBootSizes[0] != "80" || seenBootSizes[1] != "80" {
 		t.Fatalf("unexpected boot disk sizes: %v", seenBootSizes)
+	}
+}
+
+func TestVmCreateAndPlaceAcrossZonesZeroGSAOmitsServiceAccountAndScopes(t *testing.T) {
+	var bodies []map[string]any
+	var lastAttached []ServiceAccount
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		p := req.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/instances") && req.Method == http.MethodPost:
+			var body map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatalf("decode insert payload: %v", err)
+			}
+			bodies = append(bodies, body)
+			lastAttached = nil
+			if rawSAs, ok := body["serviceAccounts"].([]any); ok {
+				for _, entry := range rawSAs {
+					m, _ := entry.(map[string]any)
+					email, _ := m["email"].(string)
+					var scopes []string
+					for _, s := range m["scopes"].([]any) {
+						scopes = append(scopes, s.(string))
+					}
+					lastAttached = append(lastAttached, ServiceAccount{Email: email, Scopes: scopes})
+				}
+			}
+			return jsonResp(200, ComputeOperation{Name: "op-create-zero-gsa", Status: "DONE"}), nil
+		case strings.Contains(p, "/operations/"):
+			return jsonResp(200, ComputeOperation{Name: "op-create-zero-gsa", Status: "DONE"}), nil
+		case strings.Contains(p, "/instances/") && req.Method == http.MethodGet:
+			resp := map[string]any{
+				"id":          "888",
+				"name":        "vm-zero-gsa",
+				"zone":        "zones/us-central1-a",
+				"status":      "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/e2-standard-2",
+			}
+			if len(lastAttached) > 0 {
+				resp["serviceAccounts"] = lastAttached
+			}
+			return jsonResp(200, resp), nil
+		}
+		return jsonResp(404, nil), nil
+	})
+	httpClient := NewComputeHTTPClient("example-gcp-project", StaticTokenProvider{Token: "tok"}, rt)
+	httpClient.PollInterval = time.Millisecond
+	vmClient := NewGCEVmClient(httpClient)
+
+	for _, tc := range []struct {
+		name string
+		opts VmCreateOpts
+	}{
+		{
+			name: "empty ServiceAccount",
+			opts: VmCreateOpts{Name: "vm-empty", Zone: "us-central1-a", MachineType: "e2-standard-2", BootImage: "projects/octogee/global/images/vm-os-1"},
+		},
+		{
+			name: "none ServiceAccount sentinel",
+			opts: VmCreateOpts{Name: "vm-none", Zone: "us-central1-a", MachineType: "e2-standard-2", BootImage: "projects/octogee/global/images/vm-os-1", ServiceAccount: "none"},
+		},
+		{
+			name: "NONE uppercase ServiceAccount sentinel",
+			opts: VmCreateOpts{Name: "vm-none-upper", Zone: "us-central1-a", MachineType: "e2-standard-2", BootImage: "projects/octogee/global/images/vm-os-1", ServiceAccount: " NONE "},
+		},
+		{
+			name: "empty ServiceAccountEmail field",
+			opts: VmCreateOpts{Name: "vm-email-empty", Zone: "us-central1-a", MachineType: "e2-standard-2", BootImage: "projects/octogee/global/images/vm-os-1", ServiceAccountEmail: ""},
+		},
+		{
+			name: "DisableServiceAccount overrides non-empty ServiceAccountEmail",
+			opts: VmCreateOpts{Name: "vm-disabled-sa", Zone: "us-central1-a", MachineType: "e2-standard-2", BootImage: "projects/octogee/global/images/vm-os-1", ServiceAccountEmail: "vm@example.iam.gserviceaccount.com", DisableServiceAccount: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies = nil
+			vm, err := vmClient.PlaceAcrossZones(t.Context(), []string{"us-central1-a"}, tc.opts, false)
+			if err != nil {
+				t.Fatalf("PlaceAcrossZones failed: %v", err)
+			}
+			if len(bodies) != 1 {
+				t.Fatalf("expected 1 insert call, got %d", len(bodies))
+			}
+			if saField, present := bodies[0]["serviceAccounts"]; present {
+				t.Fatalf("expected serviceAccounts omitted for zero-GSA VM, got %+v", saField)
+			}
+			if len(vm.ServiceAccounts) != 0 {
+				t.Fatalf("expected zero attached ServiceAccounts, got %+v", vm.ServiceAccounts)
+			}
+			if !vm.HasIdentity("") || !vm.HasIdentity("none") {
+				t.Fatalf("expected zero-GSA VM to satisfy HasIdentity(\"\") and HasIdentity(\"none\")")
+			}
+			if vm.HasIdentity("vm@example.iam.gserviceaccount.com") {
+				t.Fatal("zero-GSA VM must not match non-empty GSA identity")
+			}
+		})
+	}
+
+	// Explicit ServiceAccountEmail attaches GSA and fails zero-GSA HasIdentity("").
+	bodies = nil
+	explicitVM, err := vmClient.Create(t.Context(), VmCreateOpts{
+		Name:                "vm-explicit-sa",
+		Zone:                "us-central1-a",
+		MachineType:         "e2-standard-2",
+		BootImage:           "projects/octogee/global/images/vm-os-1",
+		ServiceAccountEmail: "vm@example.iam.gserviceaccount.com",
+	})
+	if err != nil {
+		t.Fatalf("explicit GSA Create failed: %v", err)
+	}
+	if !explicitVM.HasIdentity("vm@example.iam.gserviceaccount.com") || explicitVM.HasIdentity("") || explicitVM.HasIdentity("none") {
+		t.Fatalf("unexpected HasIdentity on explicit GSA VM: %+v", explicitVM.ServiceAccounts)
+	}
+
+	// Never permit "default" to attach the Compute Engine default service account.
+	bodies = nil
+	if _, err := vmClient.Create(t.Context(), VmCreateOpts{
+		Name:           "vm-default-sa",
+		Zone:           "us-central1-a",
+		MachineType:    "e2-standard-2",
+		BootImage:      "projects/octogee/global/images/vm-os-1",
+		ServiceAccount: "default",
+	}); err == nil || len(bodies) != 0 {
+		t.Fatalf("expected default Compute Engine service account to be rejected before insert, err=%v calls=%d", err, len(bodies))
 	}
 }

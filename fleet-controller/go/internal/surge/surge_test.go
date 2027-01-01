@@ -45,13 +45,14 @@ func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			calledPaths = append(calledPaths, req.URL.Path)
 			raw, _ := io.ReadAll(req.Body)
-			sig := req.Header.Get(heartbeat.SignatureHeader)
 			rec := httptest.NewRecorder()
-			if stringsContains := len(raw) > 0 && sig != ""; !stringsContains {
-				rec.WriteHeader(400)
-				return rec.Result(), nil
+			var signed struct {
+				MigrationID string `json:"migrationId"`
 			}
-			_ = pubPEM
+			_ = json.Unmarshal(raw, &signed)
+			if len(raw) == 0 || !heartbeat.VerifyFleetHTTPRequest(pubPEM, heartbeat.FleetHTTPRequest{Method: req.Method, Path: req.URL.Path, JobID: heartbeat.GatewayScopedJobID(signed.MigrationID, "shared-1"), RawBody: string(raw)}, req.Header.Get(heartbeat.SignatureHeader), time.Now().UnixMilli()) {
+				t.Errorf("%s %s is not signed by the fleet key", req.Method, req.URL.Path)
+			}
 			rec.WriteHeader(200)
 			if req.URL.Path == "/scheduler/shared-1" {
 				var body struct {

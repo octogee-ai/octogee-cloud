@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,40 +13,13 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
 func TestPostgresProductBroker(t *testing.T) {
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	settings, err := platformstate.SettingsFromOS()
-	must(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-product-broker-test")
-	must(err)
-	defer pool.Close()
-	schema := randomPlatformID("broker_test_")
-	defer func() {
-		_, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-		if err != nil {
-			t.Error(err)
-		}
-	}()
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
-	must(err)
-	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
-	must(err)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	ctx, db, must, enc := t.Context(), serialPostgresStore(t), mustSucceed(t), fixtureEncryptor(t)
 	s := &FullPlatformStateAdapter{Store: db}
 	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: s})
 	check := func(method, path, body string, code int, contains string) {
@@ -193,6 +165,25 @@ func TestPostgresProductBroker(t *testing.T) {
 		}
 		checkTerminationAfterReturn(t, h)
 	})
+	// A retained assignment is meaningful only on an explicit operator hold.
+	{
+		const uid = "held"
+		must(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, Persona: map[string]any{"name": uid}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		must(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "shared-held", "gatewayClass": "shared", "createdAt": 1, "createdBy": "op", "updatedAt": 1, "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "imageProfile": "standard"}))
+		must(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{UID: uid, Slug: uid, GatewayID: "shared-held", State: "serving", Source: "onboarding", Epoch: 0, CreatedAt: 3, UpdatedAt: 3}))
+		check("POST", "/users/held/self-deletion", `{}`, 409, "conflict")
+		must(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete", "managedBy": "operator"}}, nil))
+		check("POST", "/users/held/self-deletion", `{}`, 200, `"status":"scheduled"`)
+		u, err := db.Users.Get(ctx, uid)
+		must(err)
+		job, err := db.Jobs.GetDeletion(ctx, u.AccountLifecycle.DeletionID)
+		must(err)
+		rows, err := db.Gateways.ListAssignmentsForUID(ctx, uid)
+		must(err)
+		if len(rows) != 0 || job == nil || job.CurrentGatewayID == nil || *job.CurrentGatewayID != "shared-held" {
+			t.Fatalf("lost operator hold during deletion: %+v %+v", job, rows)
+		}
+	}
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }

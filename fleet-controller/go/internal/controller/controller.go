@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,17 +97,28 @@ func parsePositiveDurationMs(env map[string]string, key string, fallback time.Du
 }
 
 func fleetEncryptor(env map[string]string) (secretstore.Encryptor, error) {
-	if key := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); key != "" {
-		return secretstore.NewCloudKMSEncryptor(key)
-	}
 	root := strings.TrimSpace(env["ENCRYPTION_ROOT_KEY"])
 	if root == "" {
 		root = strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"])
 	}
+	prev := strings.TrimSpace(env["ENCRYPTION_ROOT_KEY_PREVIOUS"])
+	if key := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); key != "" {
+		var fallback secretstore.Encryptor
+		if root != "" {
+			var err error
+			fallback, err = secretstore.NewRootKeyEncryptor(root, prev)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return secretstore.NewCloudKMSEncryptorWithOptions(key, secretstore.CloudKMSOptions{
+			Fallback: fallback,
+		})
+	}
 	if root == "" {
 		return nil, nil
 	}
-	return secretstore.NewRootKeyEncryptor(root, strings.TrimSpace(env["ENCRYPTION_ROOT_KEY_PREVIOUS"]))
+	return secretstore.NewRootKeyEncryptor(root, prev)
 }
 
 func openStoreFromEnv(ctx context.Context, env map[string]string, appName string) (*platformstate.Store, error) {
@@ -380,6 +392,25 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		ownsStore = true
 	}
 
+	// Runtime cannot read the migration ledger. Check the validated table
+	// contract before any worker relies on a persisted lease or receipt.
+	if pool := store.Pool(); pool != nil {
+		var one int
+		if err := pool.QueryRow(ctx, `SELECT 1 FROM pg_catalog.pg_constraint c
+			JOIN pg_catalog.pg_class r ON r.oid = c.conrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+			WHERE n.nspname = $1 AND c.convalidated AND (r.relname, c.conname, c.contype) IN (
+				('migration_transfer_tasks', 'gateway_transfer_lease', 'c'),
+				('gateways', 'gateway_allocation_owner', 'c'),
+				('users', 'users_assignment_fk', 'f'))
+			HAVING count(*) = 3`, store.Schema()).Scan(&one); err != nil {
+			if ownsStore {
+				store.Close()
+			}
+			return nil, fmt.Errorf("gateway ownership and transfer lease constraints must be validated before controller startup (migration 46): %w", err)
+		}
+	}
+
 	usage := opts.UsageLedger
 	if usage == nil && store.Pool() != nil {
 		schema := strings.TrimSpace(env["PLATFORM_STATE_SCHEMA"])
@@ -566,6 +597,19 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 	targetGatewayNS := deployments.gatewayNS()
+	if warmDrv, ok := drv.(*sleepdriver.WarmPoolGCSDriver); ok {
+		warmDrv.SetControlPlaneNamespace(namespace)
+		if store != nil {
+			warmDrv.SetLifecycleHooks(
+				func(bCtx context.Context, info sleepdriver.WarmPodBindInfo) error {
+					return bindWarmPodSlotInStore(bCtx, store, nowFn, info)
+				},
+				func(fCtx context.Context, gatewayID, slotID, podUID string) error {
+					return unbindWarmPodSlotInStore(fCtx, store, gatewayID, slotID, podUID)
+				},
+			)
+		}
+	}
 	sleepSupervisor := &SupervisorSleepClient{
 		PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"],
 		Port:       valueOr(env["FLEET_CONTROLLER_PORT"], "3003"),
@@ -662,6 +706,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 		if k8sClient != nil && informerCache != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "isolated-pod-blocker", Interval: time.Minute, Tick: deployments.observePodBlockers})
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "shared-state-store-cleanup", Interval: 10 * time.Minute, Tick: deployments.sharedStateCleanup(logFn).tick})
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			observer.onDisruption = func() {
 				runner.Trigger("convergence-reconcile")
@@ -744,6 +789,33 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 					return iErr
 				},
 			})
+		}
+		if drv.Name() == sleepdriver.WarmPoolGCSDriverName && k8sClient != nil {
+			if targetReplicas := loops.ParseWarmPoolReplicas(env); targetReplicas > 0 {
+				warmPoolCtrl := loops.NewWarmPoolController(loops.WarmPoolConfig{
+					Client:                deployments.k8sForNamespace(targetGatewayNS),
+					Namespace:             targetGatewayNS,
+					ControlPlaneNamespace: namespace,
+					SharedSecretsEnsurer:  sharedSecrets,
+					ChartPath:             chartPath,
+					ReleaseEnvironment:    releaseEnv,
+					TargetReplicas:        targetReplicas,
+					Env:                   env,
+					Logger:                logger,
+					Now:                   nowFn,
+					ResolveCurrentImages: func(rCtx context.Context) (string, string, error) {
+						return resolveCurrentWarmPoolImages(rCtx, store, platformArtifact)
+					},
+				})
+				_ = runner.Register(loops.BackgroundLoopSpec{
+					Name:     "warm-pool-s",
+					Interval: parsePositiveDurationMs(env, "WARM_POOL_RECONCILE_MS", loops.DefaultWarmPoolReconcilePeriod),
+					Tick: func(tCtx context.Context) error {
+						_, wErr := warmPoolCtrl.ReconcileOnce(tCtx)
+						return wErr
+					},
+				})
+			}
 		}
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "retired-shared-gateway-sweep",
@@ -834,6 +906,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			QuarantineOrphanedAgentsRPC:    deployments.quarantineOrphanedAgentsRPC,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
+			SharedTargetHolds:              deployments.sharedTargetHolds,
 			Store:                          store,
 			UsageLedger:                    usage,
 			Identity:                       identity,
@@ -871,7 +944,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReadSizingKey: readSizingKey,
 			VerifyHome:    deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
-				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, gatewayNamespace, id, "", "")
+				if store != nil && store.Pool() != nil {
+					if root, rErr := store.Gateways.GetRoot(ctx, id); rErr == nil && root != nil {
+						return deployments.prepareGateway(withGatewayNamespace(ctx, targetGatewayNS), *root)
+					}
+				}
+				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, targetGatewayNS, id, "", "")
 				return err
 			},
 			Log:      logFn,
@@ -1212,7 +1290,14 @@ func vmDiskSample(rt platformstate.FleetRegistryRecord) (adminapi.VMDiskUsageSam
 		size != float64(int64(size)) || free != float64(int64(free)) || observed != float64(int64(observed)) {
 		return sample, false
 	}
-	return adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}, true
+	sample = adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}
+	// Agents on older images report the home disk alone.
+	bootSize, _ := rt.VMDisk["bootSizeBytes"].(float64)
+	bootFree, _ := rt.VMDisk["bootFreeBytes"].(float64)
+	if bootSize > 0 && bootSize <= 1<<53-1 && bootFree >= 0 && bootFree <= bootSize && bootSize == float64(int64(bootSize)) && bootFree == float64(int64(bootFree)) {
+		sample.BootSizeBytes, sample.BootFreeBytes = int64(bootSize), int64(bootFree)
+	}
+	return sample, true
 }
 
 func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, cache *kube.FleetInformerCache) error {
@@ -1260,7 +1345,14 @@ func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, m
 		if runtime != "cluster" && !(runtime == "" && root.GatewayClass == "shared") {
 			continue
 		}
-		_, avail, _, _ := cache.ReadDeploymentReplicas("octogee-gateway-" + root.GatewayID)
+		_, avail, _, depOK := cache.ReadDeploymentReplicas("octogee-gateway-" + root.GatewayID)
+		if !depOK && root.GatewayClass == "isolated" && value(root.SizingTier) == "s" {
+			for _, pod := range cache.ListGatewayPods(root.GatewayID) {
+				if pod.Metadata.Labels["octogee.ai/pool-state"] == "claimed" && podConditionReady(pod) {
+					avail++
+				}
+			}
+		}
 		samples = append(samples, adminapi.GatewayHealthSample{
 			GatewayID:           root.GatewayID,
 			AvailableReplicas:   avail,
@@ -1336,4 +1428,154 @@ func inspectTurnCapabilityGatewayState(ctx context.Context, store *platformstate
 		GatewayRetiring: retiring,
 		RegisteredKeyID: registeredKID,
 	}, nil
+}
+
+func bindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, nowFn func() time.Time, info sleepdriver.WarmPodBindInfo) error {
+	if store == nil || store.Pool() == nil {
+		return nil
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return store.Transaction(ctx, platformstate.TransactionOptions{Label: "warm-pool.pre-bind"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, info.GatewayID)
+		if err != nil {
+			return err
+		}
+		if root == nil {
+			return &platformstate.MissingRecordError{Record: platformstate.RecordKey{Aggregate: "gateway", Key: info.GatewayID}}
+		}
+		if root.DesiredStatus == "retired" || root.RetirementClaim != nil {
+			return fmt.Errorf("gateway %s is retiring and cannot bind warm slot %s", info.GatewayID, info.SlotID)
+		}
+		existingRT, err := tx.FleetRegistry.Get(ctx, info.GatewayID)
+		if err != nil {
+			return err
+		}
+		if info.TurnCapabilityKeyID != "" && info.TurnCapabilityPublicKeyPEM != "" {
+			if err := tx.Gateways.PutTurnCapabilityKey(ctx, info.GatewayID, info.TurnCapabilityKeyID, info.TurnCapabilityPublicKeyPEM, nowFn().UnixMilli(), root.Revision); err != nil {
+				return err
+			}
+		}
+		if existingRT == nil {
+			rtRow := initialRegistry(info.GatewayID, nowFn().UnixMilli())
+			rtRow["release"] = root.DesiredRelease
+			rtRow["lifecycle"] = "serving"
+			rtRow["runtime"] = "cluster"
+			if err := tx.FleetRegistry.Create(ctx, rtRow); err != nil {
+				return err
+			}
+		}
+		nextWriter := map[string]any{}
+		if root.EphemeralWriter != nil {
+			nextWriter = maps.Clone(root.EphemeralWriter)
+		}
+		nextWriter["podName"] = info.PodName
+		nextWriter["podUid"] = info.PodUID
+		nextWriter["warmServiceAccountUid"] = info.ServiceAccountUID
+		nextWriter["warmTurnSecretUid"] = info.TurnSecretUID
+		nextWriter["warmRelease"] = info.Release
+		delete(nextWriter, "exclusion")
+		delete(nextWriter, "node")
+
+		patch := map[string]any{
+			"ephemeralWriter": nextWriter,
+		}
+		if strings.TrimSpace(info.ServiceAccountName) != "" {
+			patch["serviceAccountName"] = strings.TrimSpace(info.ServiceAccountName)
+		}
+		return tx.Gateways.PatchRoot(ctx, info.GatewayID, patch, &platformstate.GatewayRootFence{Revision: root.Revision})
+	})
+}
+
+func unbindWarmPodSlotInStore(ctx context.Context, store *platformstate.Store, gatewayID, slotID, podUID string) error {
+	if store == nil || store.Pool() == nil {
+		return nil
+	}
+	return store.Transaction(ctx, platformstate.TransactionOptions{Label: "warm-pool.post-freeze"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil || root == nil {
+			return err
+		}
+		if slotID == "" || podUID == "" || root.EphemeralWriter["podName"] != sleepdriver.WarmSlotPodPrefix+slotID ||
+			root.EphemeralWriter["podUid"] != podUID {
+			return errors.New("warm slot changed before unbind")
+		}
+		defaultSA := helm.ReleaseNameForGateway(gatewayID)
+		if value(root.ServiceAccountName) == defaultSA {
+			return nil
+		}
+		return tx.Gateways.PatchRoot(ctx, gatewayID, map[string]any{
+			"serviceAccountName": defaultSA,
+		}, &platformstate.GatewayRootFence{Revision: root.Revision})
+	})
+}
+
+func formatWarmImageRef(repo, tag string) string {
+	return sleepdriver.FormatImageRef(repo, tag)
+}
+
+func resolveCurrentWarmPoolImages(ctx context.Context, store *platformstate.Store, platformArtifact map[string]any) (string, string, error) {
+	extract := func(payload map[string]any) (string, string) {
+		if payload == nil {
+			return "", ""
+		}
+		var gwImg, edgeImg string
+		if profiles, ok := payload["profileImages"].(map[string]any); ok {
+			iso, ok := profiles["isolated"].(map[string]any)
+			if !ok {
+				iso, _ = profiles["builder"].(map[string]any)
+			}
+			if iso != nil {
+				gwImg = formatWarmImageRef(textField(iso, "imageRepository"), textField(iso, "imageTag"))
+			}
+		}
+		if gwImg == "" {
+			gwImg = formatWarmImageRef(textField(payload, "imageRepository"), textField(payload, "imageTag"))
+		}
+		if edge, ok := payload["gatewayEdgeImage"].(map[string]any); ok {
+			edgeImg = formatWarmImageRef(textField(edge, "imageRepository"), textField(edge, "imageTag"))
+		}
+		return gwImg, edgeImg
+	}
+	var listErr error
+	if store != nil && store.Pool() != nil {
+		roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+		if err != nil {
+			listErr = err
+		} else {
+			var bestGW, bestEdge string
+			var bestRelCreatedAt, bestRootCreatedAt int64
+			var bestGatewayID string
+			for _, r := range roots {
+				if r.DesiredStatus != "running" || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease {
+					continue
+				}
+				rel, err := store.Gateways.GetRelease(ctx, r.GatewayID, r.DesiredRelease)
+				if err != nil || rel == nil {
+					continue
+				}
+				gw, edge := extract(rel.Payload)
+				if gw == "" || edge == "" {
+					continue
+				}
+				better := bestGW == "" ||
+					rel.CreatedAt > bestRelCreatedAt ||
+					(rel.CreatedAt == bestRelCreatedAt && r.CreatedAt > bestRootCreatedAt) ||
+					(rel.CreatedAt == bestRelCreatedAt && r.CreatedAt == bestRootCreatedAt && r.GatewayID > bestGatewayID)
+				if better {
+					bestGW, bestEdge = gw, edge
+					bestRelCreatedAt, bestRootCreatedAt = rel.CreatedAt, r.CreatedAt
+					bestGatewayID = r.GatewayID
+				}
+			}
+			if bestGW != "" && bestEdge != "" {
+				return bestGW, bestEdge, nil
+			}
+		}
+	}
+	if gw, edge := extract(platformArtifact); gw != "" && edge != "" {
+		return gw, edge, nil
+	}
+	return "", "", listErr
 }

@@ -7,46 +7,44 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { violations } from "./check-backend-typescript.mjs";
 
-test("rejects new services, tests, tools, and renamed or reintroduced backend files", () => {
-  const blocked = [
-    "provisioning-service/conformance/smoke.ts",
-    "core/src/x.spec.cts",
-    "scripts/ops/tool.mts",
+test("backend TypeScript is refused wherever it appears", () => {
+  const refused = [
+    "core/src/index.ts",
+    "fleet-controller/go/sneak.ts",
+    "new-service/index.TS",
+    "new-service/index.d.mts",
+    "new-service/file\nname.ts",
+    "platform-api/src/server.tsx",
+    "provisioning-service/src/index.ts",
+    "scripts/ci/checks.mts",
+    "scripts/deploy.spec.ts",
     "shared/server/writer.ts",
-    "fleet-controller/src/other.tsx",
-    "new-server/index.TS",
-    "new-server/index.d.mts",
-    "new-server/file\nname.ts"
+    "tests/journey.test.cts",
   ];
-  const allowed = [
-    "gateway/openclaw-plugin-types/api.d.ts",
-    "gateway/extensions/platform/tools.ts",
-    "new-server/main.go",
-    "new-server/router_test.go"
+  const kept = [
+    "gateway/extensions/platform/octogee-chat-tools/index.ts",
+    "gateway/openclaw-plugin-types/plugin-sdk/core.d.ts",
+    "new-service/main.go",
+    "shared/server/user-claim.ts",
+    "shared/types/catalog.ts",
   ];
-  const existing = "core/src/legacy.ts";
-  const deleted = "core/src/removed.ts";
-  assert.deepEqual(violations([existing, ...blocked, ...allowed], [existing, deleted]), blocked);
-  assert.deepEqual(violations([deleted], [existing]), [deleted]);
+  assert.deepEqual(violations([...refused, ...kept]), refused);
 });
 
-
-test("the migrated service stays Go-only even against a pre-migration base", () => {
-  const old = ["provisioning-service/conformance/__tests__/api.conformance.ts"];
-  assert.deepEqual(violations(old, old), old);
-});
-
-test("a check from a nested directory includes its siblings", t => {
+test("a check from a nested directory covers the whole repository", t => {
   const root = mkdtempSync(join(tmpdir(), "backend-guard-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) => execFileSync("/usr/bin/git", args, { cwd: root, encoding: "utf8" });
+  const script = fileURLToPath(new URL("./check-backend-typescript.mjs", import.meta.url));
+  const check = () => spawnSync(process.execPath, [script], { cwd: join(root, "nested"), encoding: "utf8" });
   git("init", "-q");
-  const base = git("write-tree").trim();
   mkdirSync(join(root, "nested"));
+  writeFileSync(join(root, "main.go"), "");
+  git("add", "main.go");
+  assert.equal(check().status, 0);
   writeFileSync(join(root, "outside.ts"), "");
   git("add", "outside.ts");
-  const script = fileURLToPath(new URL("./check-backend-typescript.mjs", import.meta.url));
-  const run = spawnSync(process.execPath, [script, base], { cwd: join(root, "nested"), encoding: "utf8" });
+  const run = check();
   assert.equal(run.status, 1);
   assert.match(run.stderr, /"outside[.]ts"/);
 });

@@ -13,7 +13,7 @@ func TestSyncLeaseBelongsToOneLiveWriter(t *testing.T) {
 	lockPath := SystemConfigSyncLockPath(dir, "")
 	acquire := func(want bool) *SyncLease {
 		t.Helper()
-		lease, err := AcquireSyncLease(SyncLeaseOptions{OpenClawDir: dir, HeartbeatMs: 20, StaleAfterMs: 400})
+		lease, err := AcquireSyncLease(SyncLeaseOptions{OpenClawDir: dir, HeartbeatMs: 20, StaleAfterMs: 60_000})
 		if err != nil || (lease != nil) != want {
 			t.Fatalf("acquired %+v, %v, want a lease: %v", lease, err, want)
 		}
@@ -34,7 +34,24 @@ func TestSyncLeaseBelongsToOneLiveWriter(t *testing.T) {
 	past := time.Now().Add(-time.Hour)
 
 	first := acquire(true)
-	time.Sleep(600 * time.Millisecond)
+	owner := filepath.Join(lockPath, first.OwnerToken)
+	for range 3 { // a writer renews for as long as it lives, not once
+		if err := os.Chtimes(owner, past, past); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			info, err := os.Stat(owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.ModTime().After(past.Add(time.Minute)) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("a live writer did not renew its lease")
+			}
+		}
+	}
 	acquire(false)
 	if err := first.Release(); err != nil {
 		t.Fatal(err)

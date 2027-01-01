@@ -42,7 +42,7 @@ func handleListRetiredIsolatedGateways(deps *ServerDeps) http.HandlerFunc {
 			var ids []string
 			for _, root := range roots {
 				a := root.Allocation
-				if root.DesiredStatus != "retired" || a == nil || a.Kind != "disposable-builder" || a.Generation < 1 || ptrStringValue(root.OwnerUID) == "" {
+				if root.DesiredStatus != "retired" || a == nil {
 					continue
 				}
 				q := leaseCommand{uid: *root.OwnerUID, target: root.GatewayID, generation: a.Generation, operation: asString(root.RetirementClaim["operationId"])}
@@ -143,7 +143,7 @@ func (q leaseCommand) finishRetirement(ctx context.Context, tx *platformstate.St
 		return nil, e
 	}
 	id := q.retirementID()
-	if root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "retired" || ptrStringValue(root.OwnerUID) != q.uid || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.Allocation.ClaimedByUID != q.uid || root.Allocation.Generation != q.generation || root.RetirementClaim["operationId"] != id || root.RetirementVersion == nil || *root.RetirementVersion < 1 || rollbackNumber(root.RetirementClaim["version"]) != int64(*root.RetirementVersion) || root.RuntimeRestartFence != nil || *observed != "" && *observed != root.Revision {
+	if root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "retired" || ptrStringValue(root.OwnerUID) != q.uid || root.Allocation == nil || root.Allocation.Generation != q.generation || root.RetirementClaim["operationId"] != id || root.RetirementVersion == nil || *root.RetirementVersion < 1 || rollbackNumber(root.RetirementClaim["version"]) != int64(*root.RetirementVersion) || root.RuntimeRestartFence != nil || *observed != "" && *observed != root.Revision {
 		return block("retired allocation or claim changed")
 	}
 	*observed = root.Revision

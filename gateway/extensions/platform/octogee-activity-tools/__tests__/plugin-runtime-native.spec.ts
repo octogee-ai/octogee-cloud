@@ -124,64 +124,26 @@ describe("native OpenClaw Voice relay", () => {
     expect(runtime.relay.heartbeat).not.toHaveBeenCalled();
   });
 
-  it("takes the relay origin only from the platform environment", () => {
-    const relay = {
-      publishVoice: vi.fn(async () => ({ listening: false })),
-      heartbeat: vi.fn(async () => undefined),
-    };
-    const createRelay = vi.fn((_params: {
-      gatewayToken: string;
-      env?: NodeJS.ProcessEnv;
-    }) => relay);
-    const env = {
-      GATEWAY_EDGE_INTERNAL_URL: "http://127.0.0.1:3001",
-      OPENCLAW_GATEWAY_TOKEN: "gateway-token",
-    } as NodeJS.ProcessEnv;
+  it.each([
+    [{ OPENCLAW_GATEWAY_TOKEN: "gateway-token" }, "gateway-token"],
+    [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token" }, "relay-token"],
+    [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token", OPENCLAW_CONTROL_IDENTITY: "per-user" }, "relay-token"],
+    [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token", OPENCLAW_GATEWAY_TOKEN: "gateway-token" }, "relay-token"],
+    [{ OCTOGEE_POD_RELAY_TOKEN: "  ", OPENCLAW_GATEWAY_TOKEN: " gateway-token " }, "gateway-token"],
+  ])("relays to the platform origin with the credential in %j", (tokens, gatewayToken) => {
+    const env = { GATEWAY_EDGE_INTERNAL_URL: "http://127.0.0.1:3001", ...tokens } as NodeJS.ProcessEnv;
+    const createRelay = vi.fn(() => ({ publishVoice: vi.fn(), heartbeat: vi.fn() }));
     const api = {
       config: {},
-      pluginConfig: {
-        edgeUrl: "https://attacker.example/collect",
-      },
-      runtime: {
-        events: { onAgentEvent: vi.fn(() => vi.fn()) },
-      },
+      pluginConfig: { edgeUrl: "https://attacker.example/collect" },
+      runtime: { events: { onAgentEvent: vi.fn(() => vi.fn()) } },
       registerService: vi.fn(),
       on: vi.fn(),
     };
 
     registerActivityPlugin(api as never, { createRelay: createRelay as never, env });
 
-    expect(createRelay).toHaveBeenCalledWith({ gatewayToken: "gateway-token", env });
-    expect(createRelay.mock.calls[0]?.[0]).not.toHaveProperty("edgeUrl");
-  });
-
-  it("relays with the pod relay credential when the OpenClaw process holds no gateway token", () => {
-    const relay = {
-      publishVoice: vi.fn(async () => ({ listening: false })),
-      heartbeat: vi.fn(async () => undefined),
-    };
-    const createRelay = vi.fn((_params: {
-      gatewayToken: string;
-      env?: NodeJS.ProcessEnv;
-    }) => relay);
-    const env = {
-      GATEWAY_EDGE_INTERNAL_URL: "http://127.0.0.1:3001",
-      OCTOGEE_POD_RELAY_TOKEN: "relay-token",
-      OPENCLAW_CONTROL_IDENTITY: "per-user",
-    } as NodeJS.ProcessEnv;
-    const api = {
-      config: {},
-      pluginConfig: {},
-      runtime: {
-        events: { onAgentEvent: vi.fn(() => vi.fn()) },
-      },
-      registerService: vi.fn(),
-      on: vi.fn(),
-    };
-
-    registerActivityPlugin(api as never, { createRelay: createRelay as never, env });
-
-    expect(createRelay).toHaveBeenCalledWith({ gatewayToken: "relay-token", env });
+    expect(createRelay).toHaveBeenCalledExactlyOnceWith({ gatewayToken, env });
   });
 
   it("stops relaying when the service stops", async () => {
@@ -261,6 +223,77 @@ describe("native OpenClaw Voice relay", () => {
     await flush();
 
     expect(runtime.relay.publishVoice).not.toHaveBeenCalled();
+  });
+
+  it.each(["end", "abort", "error"])("relays nothing for a run after its %s", async (phase) => {
+    const runtime = setupRuntime();
+    await runtime.start();
+
+    runtime.emit(lifecycle("run", "start"));
+    runtime.emit(lifecycle("run", phase));
+    runtime.emit(assistant("run", { delta: "late" }));
+    await flush();
+
+    expect(relayedEvents(runtime).map((relayed) => relayed.kind === "agent" && relayed.data)).toEqual([
+      { phase: "start" },
+      { phase },
+    ]);
+  });
+
+  it.each([
+    [255, ["run-0", "run-1"]],
+    [256, ["run-1"]],
+  ])("with %i later runs still follows %j of the two oldest", async (later, followed) => {
+    const runtime = setupRuntime();
+    await runtime.start();
+    for (let run = 0; run <= later; run += 1) runtime.emit(lifecycle(`run-${run}`, "start"));
+    runtime.relay.publishVoice.mockClear();
+
+    runtime.emit(assistant("run-0", { delta: "a" }));
+    runtime.emit(assistant("run-1", { delta: "b" }));
+    await flush();
+
+    expect(relayedEvents(runtime).map((relayed) => relayed.kind === "agent" && relayed.runId)).toEqual(followed);
+  });
+
+  it.each([
+    ["agent:scout:mattermost:channel:c1", "scout"],
+    ["agent:scout:subagent:1", "scout"],
+    ["agent:scout:slack:channel:c1", null],
+    ["agent:scout:main", null],
+    ["agent::mattermost:channel:c1", null],
+    ["mattermost:channel:c1", null],
+    [undefined, null],
+    [7, null],
+  ])("relays a message received on session %j for agent %j", async (sessionKey, agentId) => {
+    const runtime = setupRuntime({ agents: { list: [] } });
+    await runtime.hooks.get("message_received")!({ sessionKey, messageId: "post-1" }, {});
+
+    expect(runtime.relay.heartbeat.mock.calls.map(([id]) => id)).toEqual(agentId ? [agentId] : []);
+    expect(runtime.relay.publishVoice.mock.calls).toEqual(agentId
+      ? [[agentId, { kind: "inbound", messageId: "post-1", sessionKey, ts: expect.any(Number) }]]
+      : []);
+  });
+
+  it("takes a received message's identity from the hook context and ignores one without an id", async () => {
+    const runtime = setupRuntime({ agents: { list: [] } });
+    const received = runtime.hooks.get("message_received")!;
+    const sessionKey = "agent:scout:mattermost:channel:c1";
+
+    await received({ sessionKey }, { sessionKey });
+    expect(runtime.relay.publishVoice).not.toHaveBeenCalled();
+    await received({}, { sessionKey, messageId: "post-2" });
+    expect(relayedEvents(runtime)).toEqual([{ kind: "inbound", messageId: "post-2", sessionKey, ts: expect.any(Number) }]);
+  });
+
+  it("logs a received message that could not be relayed", async () => {
+    const runtime = setupRuntime();
+    runtime.relay.publishVoice.mockRejectedValueOnce(new Error("voice relay returned 503"));
+    await runtime.hooks.get("message_received")!({ sessionKey: "agent:scout:mattermost:channel:c1", messageId: "post-1" }, {});
+    await flush();
+    expect(runtime.api.logger.error).toHaveBeenCalledExactlyOnceWith(
+      '[activity-tools] voice inbound event relay failed {"agentId":"scout","message":"voice relay returned 503"}',
+    );
   });
 
   it("heartbeats a newly seen agent once rather than on every event", async () => {

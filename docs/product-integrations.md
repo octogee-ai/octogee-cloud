@@ -13,11 +13,10 @@ platform API and the fleet controller.
 | Change a chat connector or the GitHub review flow | [Developer guide](development.md#follow-an-edit-from-chat-to-github) | Checkout, Node.js 24 and Git for the local tests |
 | Build a project page that lists a teammate’s chat and Git links | [Project home API](team-project.md#use-the-same-api-from-your-own-client) | Full Enterprise installation and a user bearer token |
 | Validate names, read shared types or compute channel IDs | [`@octogee/shared`](../shared/README.md) | npm package |
-| Use server-side adapters or test helpers | [`@octogee/core`](../core/README.md) and [`@octogee/core-testing`](../core-testing/README.md) | Matching npm versions and each adapter's dependencies |
+| Use the server-side Go packages | [`core/`](../core/README.md) | Custom build from a pinned checkout |
 | Automate gateway placement from another process | [Admin API](admin-api-automation.md) | A running controller and operator identity |
 | Configure sign-in or storage | [Helm values](requirements.md#plug-in-points) | Release chart and images |
 | Implement a Git or chat host or add service routes | [Service entry points](architecture.md#how-a-product-builds-on-top) | Custom build from a pinned checkout |
-| Register operator commands | [Scripts extension](../scripts/src/main.ts) | Cloud checkout and a module supplied through `OCTOGEE_SCRIPTS_EXTENSION_MODULE` |
 
 ## Match the versions
 
@@ -33,12 +32,11 @@ values and images together. For a build from `main`, follow the
 [tested image selection](kind.md#use-published-images) and
 [Fleet installation](kind.md#operate-the-fleet) for that checkout.
 
-Two [source contracts](../shared/README.md#versioned-contracts-in-the-source-checkout)
-are absent from the published 0.4.3 package. Imports of
-`@octogee/shared/types/fleet-api-v1` and
-`@octogee/shared/server/platform-api-v1` require a checkout that exports
-them and a local library build. The latter describes private service calls.
-Use documented user and Admin API routes for external clients.
+One [source contract](../shared/README.md#versioned-contract-in-the-source-checkout)
+is absent from the published 0.4.3 package. Imports of
+`@octogee/shared/types/fleet-api-v1` require a checkout that exports it and
+a local library build. Use documented user and Admin API routes for external
+clients.
 
 ## Use a library from a clean directory
 
@@ -66,8 +64,7 @@ JS
 
 The channel name is `lin-proj-garden-general`. The parsed object identifies
 a project channel belonging to `lin`. The service still checks membership.
-For the same project, [derive the Git repository path](../core/README.md)
-or [simulate a scheduled job moving between gateways](../core-testing/README.md).
+Read the repository link of the same project from the [Project home API](team-project.md#use-the-same-api-from-your-own-client).
 
 ## Render a sign-in configuration
 

@@ -22,7 +22,7 @@ description: "Debug octogee-cloud Go services (platform-api, llm-broker, fleet-c
 | Tenant DB/role/namespace provisioning, Postgres catalogs | `provisioning-service/go/main.go` |
 | Container boot, pre-boot config, workspace restore, prestop | `gateway-supervisor/go/main.go` |
 | Edge proxy, TLS/routing, browser/websocket forwarding | `gateway-edge/go/cmd/gateway-edge/main.go` |
-| Shared TS contracts, invariants, extensions | `core/`, `shared/`, `gateway/extensions/platform/*` |
+| Shared TS contracts, invariants, extensions | `shared/`, `gateway/extensions/platform/*` |
 
 ## Signals and Probes
 
@@ -31,7 +31,7 @@ description: "Debug octogee-cloud Go services (platform-api, llm-broker, fleet-c
   - TS: `pnpm --filter <pkg> test`
 - **Postgres & catalog issues:** connect read-only when inspecting live/shared databases; check actual role/schema/table counts and run `EXPLAIN (ANALYZE, BUFFERS)` on the exact parameterized query. Copy data into an isolated local Postgres instance before testing migrations or destructive fixes.
 - **Kubernetes / Kind / Fleet:** inspect pod events, container previous logs (`kubectl logs -p`), and `fleet-controller` reconcile output in the isolated namespace before changing Helm charts or manifests. Never restart or mutate live/shared environments without explicit per-task approval.
-- **Build / type boundary:** after changing shared libs (`shared/`, `core/`, `core-testing/`) or extension types, rebuild with `pnpm run build:libs` so consumers see updated outputs.
+- **Build / type boundary:** after changing shared libs (`shared/`) or extension types, rebuild with `pnpm run build:libs` so consumers see updated outputs.
 - **Secrets:** check presence only (`test -n "${VAR:-}"`); never print tokens, KMS keys, connection strings, or customer payloads in logs or PRs.
 - **CI failures:** bind diagnosis to the exact commit SHA and failing job (`gh run view <run-id> --log-failed`). Distinguish product defects, test-harness drift, infra flakes, and superseded runs before changing code.
 

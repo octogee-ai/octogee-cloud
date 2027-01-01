@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/netaddr"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -129,8 +130,11 @@ func publicWebURL(raw string) string {
 		return ""
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {
+		if ip.Unmap().Zone() != "" {
+			return ""
+		}
+		ip = netaddr.Destination(ip)
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
 			return ""
 		}
 		for _, prefix := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4"} {

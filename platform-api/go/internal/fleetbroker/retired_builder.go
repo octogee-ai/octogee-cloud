@@ -13,6 +13,8 @@ import (
 
 const builderLeaseSource = "builder-activation-lease"
 
+var rebuildTerminal = regexp.MustCompile(`^mig-rebuild-[0-9a-f]{64}$`)
+
 var schedulerClaim = regexp.MustCompile(`^[1-9][0-9]*:claim:[1-9][0-9]*$`)
 
 // The allocation generation, not the image release, selects the only two
@@ -32,7 +34,10 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 	// the activation marker. Both receipts require the same committed pair,
 	// except a pre-cutover rollback which only retires its activation marker.
 	activationID, returnID := "builder-activate-"+suffix, "builder-return-"+suffix
-	if rolledBack {
+	rebuilt := !rolledBack && rebuildTerminal.MatchString(terminal)
+	if rebuilt {
+		activationID = strings.TrimPrefix(terminal, "mig-")
+	} else if rolledBack {
 		if terminal != "mig-"+activationID {
 			return false, nil
 		}
@@ -84,6 +89,9 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 			!sameInt(warm.Output["sourceAssignmentEpoch"], int64(current.Epoch)) {
 			return false, nil
 		}
+	}
+	if rebuilt {
+		return completedRebuildReturn(activation, ops, current, u, root, rt, b), nil
 	}
 	if rolledBack {
 		return rolledBackBuilderActivation(activation, returned, u, root, b) && sharedPathAfterRollback(ops, activation, current), nil
@@ -273,4 +281,62 @@ func sharedPath(ops []platformstate.OperationRecord, returned *platformstate.Ope
 		last = op
 	}
 	return epoch == int64(current.Epoch) && last.Input["toGatewayId"] == current.GatewayID && assignmentMatchesFinalMove(last, current)
+}
+
+// A rebuild replaces the guest within an existing allocation. Cancelled
+// requests can consume generations after the return. Follow the promoted
+// assignment through its exact return and every intervening Shared move.
+func completedRebuildReturn(op *platformstate.OperationRecord, ops []platformstate.OperationRecord, current *platformstate.GatewayAssignment, u *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, b middleware.BoundTenant) bool {
+	if !successfulMove(op, u.UID, current.Slug) || op.Input["source"] != "operator-durable-rebuild" || op.Input["durableRebuild"] != true ||
+		str(op.GatewayID) != root.GatewayID || op.Input["toGatewayId"] != root.GatewayID || op.Input["targetInstanceId"] != b.PodUID ||
+		op.Output["rebuildVersion"] != "1" || op.Output["phase"] != "complete" || !releasedAtCompletion(op) ||
+		rt.VMHome["durableRebuildRetiredHome"] != nil || u.Fences.PendingNativeSchedulerRetirement != nil {
+		return false
+	}
+	from, source := stringField(op.Input, "fromGatewayId"), stringField(op.Input, "sourceInstanceId")
+	c, attempt, h := asObject(rt.VMHome["durableRebuildCandidate"]), op.RestoreAttempt, op.SchedulerHandoff
+	epoch, ok := integer(op.Input["expectedSourceEpoch"])
+	if !ok || epoch < 0 || epoch >= int64(current.Epoch)-1 || !numericID.MatchString(source) || source == b.PodUID || op.Input["sourcePodUid"] != nil ||
+		h["migrationId"] != "mig-"+op.ID || h["uid"] != u.UID || h["slug"] != current.Slug || h["fromGatewayId"] != from || h["toGatewayId"] != root.GatewayID || h["stageAfterCutover"] != true ||
+		c["phase"] != "promoted" || c["uid"] != u.UID || c["instanceId"] != b.PodUID || c["sourceGatewayId"] != from || !sameInt(c["sourceAssignmentEpoch"], epoch) {
+		return false
+	}
+	scope, promotion := asObject(attempt["rebuildActivationScope"]), asObject(attempt["durableRebuildHomePromotion"])
+	gen, ok := integer(scope["generation"])
+	dispatched, valid := integer(attempt["dispatchedAt"])
+	disk := u.Home.HomeDisk
+	if !ok || gen < 1 || gen >= int64(root.Allocation.Generation) || scope["status"] != "active" || scope["targetGatewayId"] != from || stringField(scope, "leaseId") == "" || scope["leaseId"] == root.Allocation.LeaseID ||
+		!valid || dispatched < *op.StartedAt || dispatched > *op.CutoverCommittedAt || attempt["operationId"] != op.ID || attempt["phase"] != "acknowledged" ||
+		attempt["uid"] != u.UID || attempt["slug"] != current.Slug || attempt["gatewayId"] != root.GatewayID || attempt["fromGatewayId"] != from ||
+		!sameInt(attempt["assignmentEpoch"], epoch+1) || !sameInt(attempt["acknowledgedAt"], *op.CutoverCommittedAt) ||
+		attempt["freshRuntimeStores"] != true || asObject(attempt["freshRuntimeStoreReceipt"])["podUid"] != b.PodUID ||
+		promotion["sourceInstanceId"] != source || promotion["targetInstanceId"] != b.PodUID || stringField(disk, "id") == "" || stringField(disk, "source") == "" ||
+		!sameRecoveryValue(promotion["targetHome"], disk) || !sameRecoveryValue(c["home"], disk) {
+		return false
+	}
+	returnID := fmt.Sprintf("builder-return-%s-g%d", root.GatewayID, gen)
+	var ret *platformstate.OperationRecord
+	for i := range ops {
+		if ops[i].ID == returnID {
+			ret = &ops[i]
+		}
+	}
+	if !completedBuilderMove(ret, u) || !releasedAtCompletion(ret) || *ret.StartedAt < *op.CompletedAt ||
+		ret.Input["fromGatewayId"] != root.GatewayID || !strings.HasPrefix(stringField(ret.Input, "toGatewayId"), "shared-") ||
+		ret.Output["sharedMoveVersion"] != "1" || ret.Output["sourcePodUid"] != b.PodName || ret.Output["returnInstance"] != b.PodUID ||
+		asObject(ret.Output["nativeSourcePark"])["parked"] != "suspended" || !flushedEpoch(ret, epoch+1) ||
+		!sameInt(rt.VMHome["checkpointAcknowledgedAt"], *ret.CutoverCommittedAt) || asObject(rt.VMHome["lastCheckpoint"])["instanceId"] != b.PodUID {
+		return false
+	}
+	for _, other := range ops {
+		if other.ID != op.ID && other.CutoverCommittedAt != nil && *other.CutoverCommittedAt >= *op.CutoverCommittedAt && *other.CutoverCommittedAt < *ret.CutoverCommittedAt {
+			return false
+		}
+	}
+	return sharedPath(ops, ret, current, epoch+2)
+}
+
+func releasedAtCompletion(op *platformstate.OperationRecord) bool {
+	return op.SchedulerHandoffLost == nil && op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased &&
+		op.SchedulerHandoffReleasedAt != nil && *op.SchedulerHandoffReleasedAt == *op.CompletedAt
 }

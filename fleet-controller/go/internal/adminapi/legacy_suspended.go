@@ -39,16 +39,11 @@ func legacySuspendedReturn(ctx context.Context, tx *platformstate.Store, root *p
 	if err != nil || !confirmed {
 		return false, err
 	}
-	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
-	if err != nil || len(assignments) != 1 {
+	row, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, u.UID, *u.Slug)
+	if err != nil || row == nil || row.Source != "migrate-user" || ptrStringValue(row.UpdatedByOperationID) != op.ID {
 		return false, err
 	}
-	a := assignments[0]
-	if a.State != "serving" || a.Source != "migrate-user" || ptrStringValue(a.UpdatedByOperationID) != op.ID || a.SharedSurgeForwardRecovery != nil ||
-		a.GatewayID != u.Gateway.GatewayID || a.Slug != *u.Slug {
-		return false, nil
-	}
-	return legacyPlacement(ctx, tx, root, u, op, a, claim, now)
+	return legacyPlacement(ctx, tx, root, u, op, *row, claim, now)
 }
 
 // The parked lease remains on the root until allocation. The only other

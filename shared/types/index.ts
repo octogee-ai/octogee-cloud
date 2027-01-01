@@ -17,24 +17,6 @@ export {
 } from './project.js';
 
 export type {
-  ProjectRetentionPlan,
-  ProjectRetentionState,
-  ProjectRetentionStatus,
-} from './project-retention.js';
-export {
-  PROJECT_ARCHIVE_DAYS,
-  PROJECT_ARCHIVE_WARNING_DAYS,
-  parseProjectRetention,
-  planProjectRetention,
-  projectArchiveWarningDue,
-} from './project-retention.js';
-
-export type {
-  Agent,
-  AgentMattermost,
-} from './agent.js';
-
-export type {
   AgentImportApprovalFields,
   AgentImportAuthorizationIntent,
   AgentImportConfigArtifacts,
@@ -111,13 +93,6 @@ export {
   characterSvg,
 } from './agent-characters.js';
 
-export type {
-  Workspace,
-  WorkspaceVisibility,
-  WorkspaceMattermost,
-  WorkspaceGitea,
-} from './workspace.js';
-
 export type { WorkspaceVibe, WorkspaceChannelKind } from './display-names.js';
 export {
   WORKSPACE_VIBE_PRESETS,
@@ -142,17 +117,6 @@ export {
   isDeveloperToolchainStatus,
   parseDeveloperToolchainStatusArtifact,
 } from './developer-toolchain.js';
-
-export type {
-  Channel,
-  ChannelKind,
-  ChannelMattermost,
-} from './channel.js';
-
-export type {
-  Member,
-  MemberRole,
-} from './member.js';
 
 export type {
   PlatformFreeConfig,
@@ -186,10 +150,6 @@ export {
   GATEWAYS_COLLECTION,
 } from './fleet-controller.js';
 
-export {
-  resolveContinuousUserPlacement,
-  resolveLiveActivationTargetGatewayId,
-} from './orchestrator-placement.js';
 export type {
   SharedGatewayAutoscalingConfig,
   SharedGatewayPlacementPurpose,
@@ -427,14 +387,6 @@ export {
 } from './cost-estimator.js';
 
 export { OPENCLAW_PROTOCOL_VERSION } from './openclaw-wire.js';
-
-export { isolatedGatewayIdForSlug, isolatedGatewayId } from './isolated-gateway-id.js';
-
-export {
-  PLACEMENT_RECEIPTS_SUBCOLLECTION,
-  placementReceiptDocId,
-} from './placement-receipts.js';
-export type { PlacementReceipt, PlacementReceiptKind } from './placement-receipts.js';
 
 export type {
   DeviceIdentity,

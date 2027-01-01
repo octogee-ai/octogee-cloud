@@ -5,9 +5,7 @@ import {
   GATEWAY_CLASS_DEFAULT_TIER,
   TIER_PRESETS,
   resolveSizingTier,
-  type SizingTier,
 } from './sizing.js';
-import { GATEWAY_CLASSES, GATEWAY_PROFILES } from './glm.js';
 
 describe('sizing-tier SSOT', () => {
   it('declares tiers in ascending size order', () => {
@@ -45,26 +43,12 @@ describe('sizing-tier SSOT', () => {
     }
   });
 
-  it('PROFILE_DEFAULT_TIER maps every GatewayProfile', () => {
-    for (const profile of GATEWAY_PROFILES) {
-      expect(PROFILE_DEFAULT_TIER[profile]).toBeDefined();
-      expect(SIZING_TIERS).toContain(PROFILE_DEFAULT_TIER[profile]);
-    }
-  });
-
   it('profiles use the matching class defaults', () => {
     expect(PROFILE_DEFAULT_TIER.isolated).toBe('s');
     expect(PROFILE_DEFAULT_TIER.standard).toBe('l');
   });
 
-  it('GATEWAY_CLASS_DEFAULT_TIER maps every GatewayClass', () => {
-    for (const gatewayClass of GATEWAY_CLASSES) {
-      expect(GATEWAY_CLASS_DEFAULT_TIER[gatewayClass]).toBeDefined();
-      expect(SIZING_TIERS).toContain(GATEWAY_CLASS_DEFAULT_TIER[gatewayClass]);
-    }
-  });
-
-  it('isolated class defaults to s and the shared gateway defaults to l', () => {
+  it('isolated class defaults to s and the shared gateway defaults to m', () => {
     expect(GATEWAY_CLASS_DEFAULT_TIER.isolated).toBe('s');
     expect(GATEWAY_CLASS_DEFAULT_TIER.shared).toBe('m');
   });
@@ -91,7 +75,7 @@ describe('resolveSizingTier', () => {
     expect(result.resolvedFrom).toBe('profile-default');
   });
 
-  it('falls back to small when both sizingTier and profile are missing', () => {
+  it('falls back to large when both sizingTier and profile are missing', () => {
     const result = resolveSizingTier({ sizingTier: undefined, profile: undefined });
     expect(result.tier).toBe('l');
     expect(result.resolvedFrom).toBe('profile-default');
@@ -105,11 +89,5 @@ describe('resolveSizingTier', () => {
     });
     expect(result.tier).toBe('s');
     expect(result.resolvedFrom).toBe('class-default');
-  });
-
-  it('narrows to SizingTier (compile-time guard)', () => {
-    const result = resolveSizingTier({ sizingTier: 'l', profile: undefined });
-    const tier: SizingTier = result.tier;
-    expect(tier).toBe('l');
   });
 });

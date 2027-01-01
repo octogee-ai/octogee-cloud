@@ -8,17 +8,18 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -471,6 +472,47 @@ func TestAgentRuntimeReplacementHoldNormal(t *testing.T) {
 				t.Fatal("expected old container preserved on refusal")
 			}
 
+			// A gateway whose supervisor never started, or left a dead socket
+			// behind, has no process to hold. It is replaced once it has stayed
+			// that way; a supervisor that answers with a refusal never is.
+			sockDir, err := os.MkdirTemp("", "hold")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+			dead := filepath.Join(sockDir, "dead.sock")
+			ln, err := net.Listen("unix", dead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+			_ = ln.Close()
+			for _, sock := range []string{filepath.Join(sockDir, "absent.sock"), dead} {
+				hDeaf, _, _, applyDeaf := setup()
+				clock := hDeaf.clock
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				image := func() any { return hDeaf.docker.containers["octogee-gateway"].Config["Image"] }
+				for _, wait := range []int64{0, 59_000} {
+					clock.Add(wait)
+					if err := applyDeaf(); err == nil || image() != "old" {
+						t.Fatalf("%s: gateway replaced %dms after its first unanswered hold: %v", sock, clock.Now(), err)
+					}
+				}
+				hDeaf.d.HoldOpenClaw = func(context.Context, string) error { return errors.New("migration owns Native process") }
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: a refused hold replaced the gateway: %v", sock, err)
+				}
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				clock.Add(60_000)
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: unanswered time was not counted afresh after an answer: %v", sock, err)
+				}
+				clock.Add(60_000)
+				if err := applyDeaf(); err != nil || image() == "old" || !hDeaf.logs.contains("replacing it without a hold") {
+					t.Fatalf("%s: gateway not replaced after a minute of unanswered holds: %v", sock, err)
+				}
+			}
+
 			hStop, bStop, pStop, applyStop := setup()
 			holdCount := 0
 			hStop.d.HoldOpenClaw = func(context.Context, string) error {
@@ -650,6 +692,102 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 		}
 	})
 
+	t.Run("labels host journal forwarder with namespace and builder slug from rendered bundle", func(t *testing.T) {
+		bundle := bundleFixture()
+		bundle.Namespace = strPtr("octogee-staging")
+		bundle.BuilderIdentity = &RuntimeUserIdentity{OwnerUID: "uid-alice", BuilderSlug: "alice"}
+		var converged atomic.Bool
+		h := newAgentHarness(func() (int, any) {
+			converged.Store(true)
+			return runtimeReplyBody(bundle, nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  converged.Load,
+		})
+		journal := h.docker.containers[JournalForwardContainer]
+		if journal == nil || !journal.Running {
+			t.Fatalf("expected running journal forwarder, got %+v", journal)
+		}
+		labels, _ := journal.Config["Labels"].(map[string]any)
+		if labels[NamespaceLabel] != "octogee-staging" {
+			t.Fatalf("journal forwarder %s = %q, want %q", NamespaceLabel, labels[NamespaceLabel], "octogee-staging")
+		}
+		if labels[UserSlugLabel] != "alice" {
+			t.Fatalf("journal forwarder %s = %q, want %q", UserSlugLabel, labels[UserSlugLabel], "alice")
+		}
+		hostCfg, _ := journal.Config["HostConfig"].(map[string]any)
+		logCfg, _ := hostCfg["LogConfig"].(map[string]any)
+		logOpts, _ := logCfg["Config"].(map[string]any)
+		wantLabels := strings.Join([]string{GatewayIDLabel, NamespaceLabel, ContainerNameLabel, ContainerRoleLabel, UserSlugLabel}, ",")
+		if got, _ := logOpts["labels"].(string); got != wantLabels {
+			t.Fatalf("gcplogs labels = %q, want %q", got, wantLabels)
+		}
+	})
+
+	t.Run("preserves running labeled journal forwarder across agent restart", func(t *testing.T) {
+		seedLabeledForwarder := func(h *agentTestHarness) {
+			spec := PlanJournalForward(h.d.GatewayID, *h.docker.agentImage, "octogee-staging", "alice")
+			if err := EnsureJournalForward(context.Background(), h.docker, spec, (&logCapture{}).fn()); err != nil {
+				t.Fatal(err)
+			}
+			h.docker.log = nil
+		}
+
+		// Case 1: Agent restarts and converges on the same bundle; labeled forwarder must never be stopped, deleted, or recreated.
+		bundle := bundleFixture()
+		bundle.Namespace = strPtr("octogee-staging")
+		bundle.BuilderIdentity = &RuntimeUserIdentity{OwnerUID: "uid-alice", BuilderSlug: "alice"}
+		var converged atomic.Bool
+		h := newAgentHarness(func() (int, any) {
+			converged.Store(true)
+			return runtimeReplyBody(bundle, nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		seedLabeledForwarder(h)
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  converged.Load,
+		})
+		for _, entry := range h.docker.log {
+			if strings.Contains(entry, JournalForwardContainer) && !strings.HasPrefix(entry, "GET ") {
+				t.Fatalf("agent restart unexpectedly mutated labeled journal forwarder: %v", h.docker.log)
+			}
+		}
+		journal := h.docker.containers[JournalForwardContainer]
+		if journal == nil || !journal.Running {
+			t.Fatalf("expected running journal forwarder, got %+v", journal)
+		}
+		labels, _ := journal.Config["Labels"].(map[string]any)
+		if labels[NamespaceLabel] != "octogee-staging" || labels[UserSlugLabel] != "alice" {
+			t.Fatalf("restart lost forwarder labels: %v", labels)
+		}
+
+		// Case 2: Agent restarts while broker is unavailable (bundle stays nil); existing labeled forwarder stays untouched.
+		var polled atomic.Bool
+		h2 := newAgentHarness(func() (int, any) {
+			polled.Store(true)
+			return 500, map[string]any{"error": "unavailable"}
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		seedLabeledForwarder(h2)
+		h2.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h2.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  polled.Load,
+		})
+		for _, entry := range h2.docker.log {
+			if strings.Contains(entry, JournalForwardContainer) && !strings.HasPrefix(entry, "GET ") {
+				t.Fatalf("nil-bundle restart unexpectedly mutated labeled journal forwarder: %v", h2.docker.log)
+			}
+		}
+		journal2 := h2.docker.containers[JournalForwardContainer]
+		labels2, _ := journal2.Config["Labels"].(map[string]any)
+		if !journal2.Running || labels2[NamespaceLabel] != "octogee-staging" || labels2[UserSlugLabel] != "alice" {
+			t.Fatalf("nil-bundle restart clobbered forwarder: running=%v labels=%v", journal2.Running, labels2)
+		}
+	})
+
 	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
 		clock := newAtomicClock(1_000)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")
@@ -702,48 +840,6 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 		waitUntil(t, 2*time.Second, func() bool { return h.logs.contains("wall-clock jump") })
 		close(releaseMain)
 		<-done
-
-		hQ := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		var audMu sync.Mutex
-		var audiences []string
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		hQ.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
-			audMu.Lock()
-			audiences = append(audiences, aud)
-			n := len(audiences)
-			audMu.Unlock()
-			if n == 1 {
-				close(firstStarted)
-				<-releaseFirst
-			}
-			return "token-" + aud, nil
-		}
-		bundleA := bundleFixture()
-		bundleB := bundleFixture()
-		bundleB.Version = "v2"
-		bundleB.Volumes = append(bundleB.Volumes[:len(bundleB.Volumes)-2],
-			GatewayVmRuntimeVolume{Name: "gateway-broker-sa-token", Kind: "identityToken", Audience: "new-audience"},
-		)
-		refresher := CreateTokenRefresher(hQ.d)
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = refresher.Refresh(context.Background(), bundleA)
-		}()
-		<-firstStarted
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = refresher.Refresh(context.Background(), bundleB)
-		}()
-		time.Sleep(10 * time.Millisecond)
-		close(releaseFirst)
-		wg.Wait()
-		if got := hQ.afs.files["/srv/octogee/tokens/gateway-broker-sa-token/token"].content; got != "token-new-audience" {
-			t.Fatalf("token file = %q, audiences=%v", got, audiences)
-		}
 	})
 }
 
@@ -806,6 +902,31 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 		if !hDiskErr.logs.contains("disk usage unavailable for /srv/octogee: ENOENT: statfs") {
 			t.Fatal("expected disk usage unavailable log")
 		}
+
+		// Images are pulled to the boot disk and the home is kept on the state
+		// disk. A full boot disk must be visible while the home has room.
+		boot := GatewayVmDiskSample{SizeBytes: 42_949_672_960, FreeBytes: 3_221_225_472}
+		for _, tc := range []struct {
+			name string
+			root func() (GatewayVmDiskSample, error)
+			want string
+		}{
+			{"both disks", func() (GatewayVmDiskSample, error) { return boot, nil }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720,"bootSizeBytes":42949672960,"bootFreeBytes":3221225472}`},
+			{"unreadable boot disk", func() (GatewayVmDiskSample, error) { return boot, errors.New("EIO: statfs") }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720}`},
+		} {
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, func(p string) (GatewayVmDiskSample, error) {
+				if p == "/" {
+					return tc.root()
+				}
+				return agentTestDisk, nil
+			}, "")
+			if _, err := FetchRuntimeBundle(context.Background(), h.d, false); err != nil {
+				t.Fatal(err)
+			}
+			if body := h.callsBySuffix("/internal/fleet/vm-runtime")[0].Body; !strings.Contains(body, tc.want) {
+				t.Fatalf("%s: disk report %s", tc.name, body)
+			}
+		}
 	})
 
 	t.Run("headroom checks, preloaded images, per-registry credentials, and secret-ref 404", func(t *testing.T) {
@@ -866,6 +987,22 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 		}
 		if len(pulls) != 3 {
 			t.Fatalf("expected 3 pulls, got %d", len(pulls))
+		}
+		for path, auth := range pulls {
+			raw, err := base64.URLEncoding.DecodeString(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			switch {
+			case strings.Contains(path, "registry.example"):
+				want = `{"username":"robot","password":"s3cret","serveraddress":"registry.example:5000"}`
+			case strings.Contains(path, "pkg.dev"):
+				want = `{"username":"oauth2accesstoken","password":"access-1","serveraddress":"us-central1-docker.pkg.dev"}`
+			}
+			if string(raw) != want {
+				t.Errorf("pull %s signed in with %q, want %q", path, raw, want)
+			}
 		}
 
 		h404 := newAgentHarness(func() (int, any) { return runtimeReplyBody(credBundle, nil) }, newAtomicClock(1_000), nil, nil, nil, "registry.example:5000 secret-ref "+secretPath+"\n")
@@ -1812,7 +1949,7 @@ func TestObserveVmImagesIncludesAgentContainer(t *testing.T) {
 	}
 }
 
-func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
+func TestWriteTokensAndEnsureSudoPrivilegeMode(t *testing.T) {
 	h := newAgentHarness(nil, nil, nil, nil, nil, "")
 	h.d.SudoModeFile = h.d.StateRoot + "/run-octogee/allow-passwordless-sudo"
 	h.d.BuilderIdentityFile = h.d.StateRoot + "/run-octogee/builder-identity.json"
@@ -1821,29 +1958,24 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 	if err := WriteTokens(t.Context(), h.d, b); err != nil {
 		t.Fatalf("WriteTokens failed: %v", err)
 	}
-	lastChown := func(p string) (int, int, bool) {
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 
-	// k8s-api-token is mounted only by gateway-edge (UID 998:998).
+	// k8s-api-token is mounted only by gateway-edge.
 	k8sDir := h.d.StateRoot + "/tokens/k8s-api-token"
 	k8sFile := k8sDir + "/token"
-	if uid, gid, ok := lastChown(k8sFile); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sFile] != 0o600 {
-		t.Fatalf("k8s-api-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[k8sFile], EdgeUID, EdgeGID)
+	wantOwner(t, h.afs, "1000:1000", k8sFile)
+	if mode := h.afs.chmods[k8sFile]; mode != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0o600", k8sFile, mode)
 	}
-	if uid, gid, ok := lastChown(k8sDir); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sDir] != 0o700 {
-		t.Fatalf("k8s-api-token dir owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0700", uid, gid, ok, h.afs.chmods[k8sDir], EdgeUID, EdgeGID)
+	wantOwner(t, h.afs, "1000:1000", k8sDir)
+	if mode := h.afs.chmods[k8sDir]; mode != 0o700 {
+		t.Fatalf("%s mode = %04o, want 0o700", k8sDir, mode)
 	}
-	// gateway-broker-sa-token is mounted only by gateway (UID 999:999).
+	// gateway-broker-sa-token is mounted only by gateway.
 	gwDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
 	gwFile := gwDir + "/token"
-	if uid, gid, ok := lastChown(gwFile); !ok || uid != GatewayUID || gid != GatewayGID || h.afs.chmods[gwFile] != 0o600 {
-		t.Fatalf("gateway-broker-sa-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[gwFile], GatewayUID, GatewayGID)
+	wantOwner(t, h.afs, "1000:1000", gwFile)
+	if mode := h.afs.chmods[gwFile]; mode != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0o600", gwFile, mode)
 	}
 
 	// EnsureSudoPrivilegeMode defaults to disabled (step-up required) and writes builder-identity.json.
@@ -1854,9 +1986,9 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 		t.Fatalf("sudo-mode default = (%v, %+v), want false", exists, got)
 	}
 	identFile, identExists := h.afs.files[h.d.BuilderIdentityFile]
-	uid, gid, hasIdentChown := lastChown(h.d.BuilderIdentityFile)
-	if !identExists || !hasIdentChown || uid != 0 || gid != 0 || h.afs.chmods[h.d.BuilderIdentityFile] != 0o644 {
-		t.Fatalf("builder-identity.json metadata unexpected: exists=%v chown=(%d:%d %v) mode=%o", identExists, uid, gid, hasIdentChown, h.afs.chmods[h.d.BuilderIdentityFile])
+	wantOwner(t, h.afs, "0:0", h.d.BuilderIdentityFile)
+	if !identExists || h.afs.chmods[h.d.BuilderIdentityFile] != 0o644 {
+		t.Fatalf("builder-identity.json metadata unexpected: exists=%v mode=%o", identExists, h.afs.chmods[h.d.BuilderIdentityFile])
 	}
 	var identDoc map[string]string
 	if err := json.Unmarshal([]byte(identFile.content), &identDoc); err != nil {
@@ -1872,9 +2004,9 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 		t.Fatalf("EnsureSudoPrivilegeMode(true): %v", err)
 	}
 	gotTrue, exists := h.afs.files[h.d.SudoModeFile]
-	modeUID, modeGID, hasModeChown := lastChown(h.d.SudoModeFile)
-	if !exists || gotTrue.content != "true\n" || !hasModeChown || modeUID != 0 || modeGID != 0 || h.afs.chmods[h.d.SudoModeFile] != 0o644 {
-		t.Fatalf("sudo-mode opt-in = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, modeUID, modeGID, h.afs.chmods[h.d.SudoModeFile], gotTrue.content)
+	wantOwner(t, h.afs, "0:0", h.d.SudoModeFile)
+	if !exists || gotTrue.content != "true\n" || h.afs.chmods[h.d.SudoModeFile] != 0o644 {
+		t.Fatalf("sudo-mode opt-in = (exists=%v mode=%o content=%q)", exists, h.afs.chmods[h.d.SudoModeFile], gotTrue.content)
 	}
 
 	// Toggling back to false flips mode back to false.
@@ -1884,98 +2016,6 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 	}
 	if got, exists := h.afs.files[h.d.SudoModeFile]; !exists || got.content != "false\n" {
 		t.Fatalf("sudo-mode revoked = (%v, %+v), want false", exists, got)
-	}
-
-	// SyncDesktopVNCAuth mirrors host 1000:1000 VNC password into 999:999 0400 gateway auth dir and tracks rotations.
-	h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-	h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "AbCd1234\n", mode: 0o600}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
-		t.Fatalf("SyncDesktopVNCAuth initial: %v", err)
-	}
-	mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
-	vncUID, vncGID, hasVNCChown := lastChown(mirroredPath)
-	if got, exists := h.afs.files[mirroredPath]; !exists || got.content != "AbCd1234\n" || !hasVNCChown || vncUID != GatewayUID || vncGID != GatewayGID || h.afs.chmods[mirroredPath] != 0o400 {
-		t.Fatalf("mirrored VNC password = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, vncUID, vncGID, h.afs.chmods[mirroredPath], got.content)
-	}
-	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "Rotated99\n", mode: 0o600}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
-		t.Fatalf("SyncDesktopVNCAuth rotated: %v", err)
-	}
-	if got := h.afs.files[mirroredPath]; got.content != "Rotated99\n" {
-		t.Fatalf("rotated VNC password = %q, want Rotated99", got.content)
-	}
-
-	// Matching content with wrong ownership or looser mode must still be repaired without rewriting.
-	h.afs.chmods[mirroredPath] = 0o644
-	h.afs.chownCalls = append(h.afs.chownCalls, struct {
-		path     string
-		uid, gid int
-	}{path: mirroredPath, uid: 1000, gid: 1000})
-	writes := 0
-	h.afs.writeHook = func(p, _ string, _ os.FileMode) {
-		if p == mirroredPath {
-			writes++
-		}
-	}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
-		t.Fatalf("SyncDesktopVNCAuth repair: %v", err)
-	}
-	h.afs.writeHook = nil
-	if writes != 0 {
-		t.Fatalf("expected matching content not to be rewritten, got %d writes", writes)
-	}
-	if uid, gid, ok := lastChown(mirroredPath); !ok || uid != GatewayUID || gid != GatewayGID || h.afs.chmods[mirroredPath] != 0o400 {
-		t.Fatalf("repaired VNC password owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0400", uid, gid, ok, h.afs.chmods[mirroredPath], GatewayUID, GatewayGID)
-	}
-}
-
-func TestEnsureVolumesTightensEmptyDirFrom0770To0700(t *testing.T) {
-	h := newAgentHarness(nil, nil, nil, nil, nil, "")
-	vol := GatewayVmRuntimeVolume{Name: "shared-dir", Kind: "emptyDir"}
-	dir, err := VolumeHostPath(h.d.StateRoot, vol)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sharedBundle := &GatewayVmRuntimeBundle{
-		GatewayID: "b-x",
-		Volumes:   []GatewayVmRuntimeVolume{vol},
-		Containers: []GatewayVmRuntimeContainer{
-			{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
-			{Name: "gateway-edge", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
-		},
-	}
-	if err := EnsureVolumes(t.Context(), h.d, sharedBundle, "vm-1"); err != nil {
-		t.Fatalf("EnsureVolumes shared: %v", err)
-	}
-	if got := h.afs.chmods[dir]; got != os.ModeSetgid|0o770 {
-		t.Fatalf("shared emptyDir mode = %v, want %v", got, os.ModeSetgid|0o770)
-	}
-
-	singleBundle := &GatewayVmRuntimeBundle{
-		GatewayID: "b-x",
-		Volumes:   []GatewayVmRuntimeVolume{vol},
-		Containers: []GatewayVmRuntimeContainer{
-			{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
-		},
-	}
-	if err := EnsureVolumes(t.Context(), h.d, singleBundle, "vm-1"); err != nil {
-		t.Fatalf("EnsureVolumes single-owner: %v", err)
-	}
-	if got := h.afs.chmods[dir]; got != 0o700 {
-		t.Fatalf("tightened emptyDir mode = %o, want 0700", got)
-	}
-	var foundDir bool
-	var dirUID, dirGID int
-	for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-		if h.afs.chownCalls[i].path == dir {
-			dirUID, dirGID, foundDir = h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			break
-		}
-	}
-	if !foundDir || dirUID != GatewayUID || dirGID != GatewayGID {
-		t.Fatalf("tightened emptyDir owner = (%d:%d ok=%v), want %s %d:%d", dirUID, dirGID, foundDir, dir, GatewayUID, GatewayGID)
 	}
 }
 
@@ -2032,118 +2072,12 @@ func TestConvergeOnceRevokesPasswordlessSudoDespiteEnsureVolumesFailure(t *testi
 	}
 }
 
-func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
-	parsePlannedIdentity := func(t *testing.T, spec DockerContainerSpec) (uid, gid int, groups []int) {
-		t.Helper()
-		parts := strings.Split(spec.Config.User, ":")
-		if len(parts) != 2 {
-			t.Fatalf("unexpected User %q for %s", spec.Config.User, spec.Name)
-		}
-		var err error
-		if uid, err = strconv.Atoi(parts[0]); err != nil {
-			t.Fatalf("parse uid %q: %v", parts[0], err)
-		}
-		if gid, err = strconv.Atoi(parts[1]); err != nil {
-			t.Fatalf("parse gid %q: %v", parts[1], err)
-		}
-		for _, g := range spec.Config.HostConfig.GroupAdd {
-			parsed, err := strconv.Atoi(g)
-			if err != nil {
-				t.Fatalf("parse GroupAdd %q: %v", g, err)
-			}
-			groups = append(groups, parsed)
-		}
-		return uid, gid, groups
-	}
-	posixAllows := func(cUID, cGID int, cGroups []int, dirUID, dirGID int, mode, wantBits os.FileMode) bool {
-		if cUID == dirUID {
-			return (mode>>6)&wantBits == wantBits
-		}
-		if cGID == dirGID || slices.Contains(cGroups, dirGID) {
-			return (mode>>3)&wantBits == wantBits
-		}
-		return mode&wantBits == wantBits
-	}
-	posixAnyBits := func(cUID, cGID int, cGroups []int, dirUID, dirGID int, mode, maskBits os.FileMode) bool {
-		if cUID == dirUID {
-			return (mode>>6)&maskBits != 0
-		}
-		if cGID == dirGID || slices.Contains(cGroups, dirGID) {
-			return (mode>>3)&maskBits != 0
-		}
-		return mode&maskBits != 0
-	}
-
-	consumers := []string{"gateway", "gateway-edge", GatewayDesktopNodeContainer}
-	for _, desktop := range []string{"omarchy", "x11"} {
-		for mask := 1; mask < 1<<len(consumers); mask++ {
-			b := bundleFixture()
-			b.Init = nil
-			b.Desktop = strPtr(desktop)
-			b.Volumes = []GatewayVmRuntimeVolume{
-				{Name: "target-vol", Kind: "emptyDir"},
-				{Name: "gw-edge-only", Kind: "emptyDir"},
-			}
-			b.Containers = []GatewayVmRuntimeContainer{
-				{Name: "gateway", Image: "img:gw", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "gw-edge-only", MountPath: "/ge"}}},
-				{Name: "gateway-edge", Image: "img:edge", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "gw-edge-only", MountPath: "/ge"}}},
-				{Name: GatewayDesktopNodeContainer, Image: "img:desk", Env: map[string]string{}},
-			}
-			selected := map[string]bool{}
-			for i, name := range consumers {
-				if mask&(1<<i) != 0 {
-					selected[name] = true
-					b.Containers[i].Mounts = append(b.Containers[i].Mounts, GatewayVmRuntimeMount{Volume: "target-vol", MountPath: "/target"})
-				}
-			}
-
-			plan, err := PlanBundle(b, PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242"})
-			if err != nil {
-				t.Fatalf("desktop=%s mask=%03b PlanBundle: %v", desktop, mask, err)
-			}
-			vUID, vGID, dirMode, fileMode := volumeOwnerIDs(b, "target-vol")
-			if dirMode&0o007 != 0 || fileMode&0o007 != 0 {
-				t.Fatalf("desktop=%s mask=%03b world bits set: dir=%04o file=%04o", desktop, mask, dirMode, fileMode)
-			}
-
-			selectedUIDs := map[int]bool{}
-			for i, name := range consumers {
-				cUID, _, _ := parsePlannedIdentity(t, plan.Services[i])
-				if selected[name] {
-					selectedUIDs[cUID] = true
-				}
-			}
-			for i, name := range consumers {
-				cUID, cGID, cGroups := parsePlannedIdentity(t, plan.Services[i])
-				canDir := posixAllows(cUID, cGID, cGroups, vUID, vGID, dirMode, 0o7)
-				canFile := posixAllows(cUID, cGID, cGroups, vUID, vGID, fileMode, 0o4)
-				if selected[name] {
-					if !canDir || !canFile {
-						t.Fatalf("desktop=%s mask=%03b consumer %s (%d:%d groups=%v) denied on %d:%d dir=%04o file=%04o", desktop, mask, name, cUID, cGID, cGroups, vUID, vGID, dirMode, fileMode)
-					}
-				} else if !selectedUIDs[cUID] {
-					if posixAnyBits(cUID, cGID, cGroups, vUID, vGID, dirMode, 0o7) || posixAnyBits(cUID, cGID, cGroups, vUID, vGID, fileMode, 0o7) {
-						t.Fatalf("desktop=%s mask=%03b non-consumer %s (%d:%d groups=%v) granted access on %d:%d dir=%04o file=%04o", desktop, mask, name, cUID, cGID, cGroups, vUID, vGID, dirMode, fileMode)
-					}
-				}
-			}
-
-			// Even when all three containers join SharedThreeWayVolumeGID (1998) for a 3-way volume on non-X11:
-			// - desktop-node must remain excluded from a separate {gateway, edge}-only volume.
-			// - gateway-edge must have zero POSIX r/w/x permissions on Documents (999:1999 02770).
-			if desktop != "x11" {
-				geUID, geGID, geDirMode, geFileMode := volumeOwnerIDs(b, "gw-edge-only")
-				dUID, dGID, dGroups := parsePlannedIdentity(t, plan.Services[2])
-				if posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geDirMode, 0o7) || posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geFileMode, 0o7) {
-					t.Fatalf("mask=%03b desktop-node (%d:%d groups=%v) leaked access to gw-edge-only (%d:%d)", mask, dUID, dGID, dGroups, geUID, geGID)
-				}
-				eUID, eGID, eGroups := parsePlannedIdentity(t, plan.Services[1])
-				if posixAnyBits(eUID, eGID, eGroups, GatewayUID, SharedVolumeGID, 0o770, 0o7) || posixAnyBits(eUID, eGID, eGroups, GatewayUID, SharedVolumeGID, 0o660, 0o7) {
-					t.Fatalf("mask=%03b gateway-edge (%d:%d groups=%v) leaked access to Documents (%d:%d)", mask, eUID, eGID, eGroups, GatewayUID, SharedVolumeGID)
-				}
-			}
-		}
-	}
+// bindsReach reports whether a bind mounts the path, a parent of it or something inside it.
+func bindsReach(binds []string, path string) bool {
+	return slices.ContainsFunc(binds, func(bind string) bool {
+		host, _, _ := strings.Cut(bind, ":")
+		return host == path || strings.HasPrefix(path, host+"/") || strings.HasPrefix(host, path+"/")
+	})
 }
 
 type hookedAgentFs struct {
@@ -2271,129 +2205,10 @@ func TestEnsureSudoPrivilegeModeOrdersIdentityAndMode(t *testing.T) {
 	}
 }
 
-func TestSyncDesktopVNCAuthSerializesConcurrentUpdates(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		mutateSrc func(afs *fakeAgentFs, src string)
-		wantExist bool
-		wantVal   string
-	}{
-		{
-			name: "overlapping rotation preserves newer password",
-			mutateSrc: func(afs *fakeAgentFs, src string) {
-				afs.mu.Lock()
-				afs.files[src] = fakeAgentFile{content: "new-pass\n", mode: 0o600}
-				afs.mu.Unlock()
-			},
-			wantExist: true,
-			wantVal:   "new-pass\n",
-		},
-		{
-			name: "overlapping deletion does not resurrect stale password",
-			mutateSrc: func(afs *fakeAgentFs, src string) {
-				afs.mu.Lock()
-				delete(afs.files, src)
-				afs.mu.Unlock()
-			},
-			wantExist: false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newAgentHarness(nil, nil, nil, nil, nil, "")
-			srcDir := "/run/octogee-desktop/octogee-openclaw-vnc"
-			srcFile := srcDir + "/password"
-			targetFile := GatewayMirroredDesktopAuthDir + "/password"
-			h.d.DesktopVNCAuthSourceDir = srcDir
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-			h.afs.files[srcFile] = fakeAgentFile{content: "old-pass\n", mode: 0o600}
-
-			firstReadDone := make(chan struct{})
-			releaseFirst := make(chan struct{})
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
-			defer release()
-			var srcReads atomic.Int32
-			var firstCompleted atomic.Bool
-			var secondSawFirstComplete atomic.Bool
-			h.d.Fs = &hookedAgentFs{
-				AgentFs: h.afs,
-				readFileFn: func(p string) (*string, error) {
-					val, err := h.afs.ReadFile(p)
-					if p == srcFile {
-						n := srcReads.Add(1)
-						if n == 1 {
-							close(firstReadDone)
-							<-releaseFirst
-						} else if n == 2 {
-							secondSawFirstComplete.Store(firstCompleted.Load())
-						}
-					}
-					return val, err
-				},
-				chmodFn: func(p string, mode os.FileMode) error {
-					err := h.afs.Chmod(p, mode)
-					if p == targetFile && srcReads.Load() == 1 {
-						firstCompleted.Store(true)
-					}
-					return err
-				},
-			}
-
-			err1 := make(chan error, 1)
-			go func() { err1 <- SyncDesktopVNCAuth(h.d) }()
-			<-firstReadDone
-
-			// Mutate source while the first sync is mid-flight, then launch a second sync.
-			tc.mutateSrc(h.afs, srcFile)
-			secondStarted := make(chan struct{})
-			err2 := make(chan error, 1)
-			go func() {
-				close(secondStarted)
-				err2 <- SyncDesktopVNCAuth(h.d)
-			}()
-			<-secondStarted
-
-			// Before releasing the first caller, the second caller must not have entered ReadFile(srcFile)
-			// or completed early.
-			if got := srcReads.Load(); got != 1 {
-				t.Fatalf("srcReads while first sync holds lock = %d, want 1", got)
-			}
-			select {
-			case err := <-err2:
-				t.Fatalf("second SyncDesktopVNCAuth completed concurrently before first released (err=%v)", err)
-			default:
-			}
-
-			release()
-			if err := <-err1; err != nil {
-				t.Fatalf("first SyncDesktopVNCAuth: %v", err)
-			}
-			if err := <-err2; err != nil {
-				t.Fatalf("second SyncDesktopVNCAuth: %v", err)
-			}
-			if !secondSawFirstComplete.Load() {
-				t.Fatal("second SyncDesktopVNCAuth entered critical section before first completed targetFile chmod")
-			}
-
-			h.afs.mu.Lock()
-			got, exists := h.afs.files[targetFile]
-			h.afs.mu.Unlock()
-			if exists != tc.wantExist {
-				t.Fatalf("target exists = %v, want %v (content=%q)", exists, tc.wantExist, got.content)
-			}
-			if tc.wantExist && got.content != tc.wantVal {
-				t.Fatalf("target password = %q, want %q", got.content, tc.wantVal)
-			}
-		})
-	}
-}
-
 func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing.T) {
 	t.Run("preserves live volume ownership on pre-stop failure and orders stop before chown before start", func(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
 		h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
 			Running: true,
 			Config:  map[string]any{"Image": "old-uid-1000-image", "HostConfig": map[string]any{}},
@@ -2401,15 +2216,9 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 
 		var mu sync.Mutex
 		var timeline []string
-		failVNC := true
+		failPull := true
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
-			readFileFn: func(p string) (*string, error) {
-				if failVNC && strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
-					return nil, errors.New("simulated VNC auth read failure")
-				}
-				return h.afs.ReadFile(p)
-			},
 			chownFn: func(p string, uid, gid int) error {
 				if strings.HasPrefix(p, h.d.StateRoot+"/volumes/") || strings.HasSuffix(p, "/desktop-home/Documents") {
 					mu.Lock()
@@ -2420,6 +2229,9 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 			},
 		}
 		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+			if failPull && method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create") {
+				return nil, true, errors.New("simulated pull failure")
+			}
 			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?") {
 				mu.Lock()
 				timeline = append(timeline, "stop:octogee-gateway")
@@ -2434,21 +2246,21 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 		}
 
 		// Failure before stopping the old container must leave both container and volume dirs untouched.
-		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "VNC auth") {
-			t.Fatalf("expected VNC auth error, got %v", err)
+		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "simulated pull failure") {
+			t.Fatalf("expected the pull to fail, got %v", err)
 		}
 		if !h.docker.containers["octogee-gateway"].Running || h.docker.containers["octogee-gateway"].Config["Image"] != "old-uid-1000-image" {
-			t.Fatalf("expected old container still running after VNC sync failure")
+			t.Fatalf("expected old container still running after the pull failure")
 		}
 		if len(timeline) != 0 {
 			t.Fatalf("expected zero volume chowns or container stops on pre-stop failure, got %v", timeline)
 		}
 
-		// Once VNC auth succeeds, old container must be stopped before volume ownership changes,
+		// Once the pull succeeds, the old container must be stopped before volume ownership changes,
 		// and replacement container must start only after volume ownership converges.
-		failVNC = false
+		failPull = false
 		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-			t.Fatalf("ConvergeOnce after VNC recovery: %v", err)
+			t.Fatalf("ConvergeOnce after the pull recovered: %v", err)
 		}
 		firstStop := slices.Index(timeline, "stop:octogee-gateway")
 		firstChown := slices.IndexFunc(timeline, func(s string) bool { return strings.HasPrefix(s, "chown:") })
@@ -2473,21 +2285,6 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 		var mu sync.Mutex
 		var events []string
 		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
 			mu.Lock()
 			switch {
 			case method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?"):
@@ -2547,15 +2344,7 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 	})
 }
 
-func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
+func TestEnsureVolumesMigratesEmptyDir(t *testing.T) {
 
 	t.Run("migrates populated legacy 1000:1000 emptyDir to 999:999 without following symlinks", func(t *testing.T) {
 		h := newAgentHarness(nil, nil, nil, nil, nil, "")
@@ -2598,17 +2387,12 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
 			t.Fatalf("EnsureVolumes: %v", err)
 		}
-		for _, target := range []string{rootDir, subDir, privFile} {
-			uid, gid, ok := lastChownOf(h.afs, target)
-			if !ok || uid != GatewayUID || gid != GatewayGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, GatewayUID, GatewayGID)
-			}
-		}
+		wantOwner(t, h.afs, "1000:1000", rootDir, subDir, privFile)
 		if got := h.afs.chmods[rootDir]; got != 0o700 {
 			t.Fatalf("rootDir mode = %v, want 0700", got)
 		}
 		for _, untouched := range []string{linkPath, outsideFile} {
-			if _, _, ok := lastChownOf(h.afs, untouched); ok {
+			if lastOwner(h.afs, untouched) != "" {
 				t.Fatalf("expected symlink/outside path %s not to be chowned", untouched)
 			}
 		}
@@ -2647,242 +2431,27 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 			t.Fatalf("realOutside mutated via symlink: perm=%04o, want 0600", info.Mode().Perm())
 		}
 	})
-
-	t.Run("shared Documents on non-X11 sets 999:1999 setgid 02770 and enables bidirectional 0660 access", func(t *testing.T) {
-		h := newAgentHarness(nil, nil, nil, nil, nil, "")
-		docsDir := h.d.StateRoot + "/desktop-home/Documents"
-		subDir := docsDir + "/notes"
-		f600 := subDir + "/private.md"
-		f644 := subDir + "/draft.md"
-		f400 := subDir + "/readonly.md"
-		linkPath := docsDir + "/ext-link"
-
-		h.afs.dirs[docsDir] = true
-		h.afs.dirs[subDir] = true
-		h.afs.files[f600] = fakeAgentFile{content: "a", mode: 0o600}
-		h.afs.files[f644] = fakeAgentFile{content: "b", mode: 0o644}
-		h.afs.files[f400] = fakeAgentFile{content: "c", mode: 0o400}
-		h.afs.files[linkPath] = fakeAgentFile{content: "/etc/hosts", mode: 0o777}
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				if p == linkPath {
-					return fakeFileInfo{name: path.Base(p), mode: os.ModeSymlink | 0o777}, nil
-				}
-				if p == subDir {
-					return fakeFileInfo{name: path.Base(p), mode: os.ModeDir | 0o700, isDir: true}, nil
-				}
-				return h.afs.Lstat(p)
-			},
-		}
-
-		b := bundleFixture()
-		b.Desktop = strPtr("omarchy")
-		b.Containers = append(b.Containers, GatewayVmRuntimeContainer{
-			Name:  GatewayDesktopNodeContainer,
-			Image: b.Containers[0].Image,
-			Env:   map[string]string{},
-		})
-		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
-			t.Fatalf("EnsureVolumes(non-X11 Documents): %v", err)
-		}
-		for _, target := range []string{docsDir, subDir, f600, f644, f400} {
-			uid, gid, ok := lastChownOf(h.afs, target)
-			if !ok || uid != GatewayUID || gid != SharedVolumeGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, GatewayUID, SharedVolumeGID)
-			}
-		}
-		if _, _, ok := lastChownOf(h.afs, linkPath); ok {
-			t.Fatal("expected symlink inside Documents not to be chowned")
-		}
-		if got := h.afs.chmods[docsDir]; got != os.ModeSetgid|0o770 {
-			t.Fatalf("Documents mode = %v, want %v", got, os.ModeSetgid|0o770)
-		}
-		if got := h.afs.chmods[subDir]; got != os.ModeSetgid|0o770 {
-			t.Fatalf("Documents/notes mode = %v, want %v", got, os.ModeSetgid|0o770)
-		}
-		for p, want := range map[string]os.FileMode{f600: 0o660, f644: 0o664, f400: 0o440} {
-			if got := h.afs.chmods[p]; got != want {
-				t.Fatalf("%s mode = %04o, want %04o", p, got, want)
-			}
-		}
-
-		// Verify planned container GroupAdd and POSIX bidirectional 0660 creation/access
-		// between desktop (1000) and gateway (999) in the setgid 02770 999:1999 Documents dir.
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
-			t.Fatalf("PlanBundle: %v", err)
-		}
-		parseIDs := func(spec DockerContainerSpec) (uid, gid int, groups []int) {
-			parts := strings.Split(spec.Config.User, ":")
-			uid, _ = strconv.Atoi(parts[0])
-			gid, _ = strconv.Atoi(parts[1])
-			for _, g := range spec.Config.HostConfig.GroupAdd {
-				parsed, err := strconv.Atoi(g)
-				if err != nil {
-					t.Fatalf("parse GroupAdd %q: %v", g, err)
-				}
-				groups = append(groups, parsed)
-			}
-			return uid, gid, groups
-		}
-		posixRW := func(actorUID, actorGID int, actorGroups []int, fileUID, fileGID int, mode os.FileMode) bool {
-			if actorUID == fileUID {
-				return (mode>>6)&0o6 == 0o6
-			}
-			if actorGID == fileGID || slices.Contains(actorGroups, fileGID) {
-				return (mode>>3)&0o6 == 0o6
-			}
-			return mode&0o6 == 0o6
-		}
-		gwUID, gwGID, gwGroups := parseIDs(plan.Services[0])
-		edgeUID, edgeGID, edgeGroups := parseIDs(plan.Services[1])
-		deskUID, deskGID, deskGroups := parseIDs(plan.Services[2])
-		if !slices.Contains(gwGroups, SharedVolumeGID) || !slices.Contains(deskGroups, SharedVolumeGID) {
-			t.Fatalf("expected both gateway (%v) and desktop (%v) to hold shared GID %d", gwGroups, deskGroups, SharedVolumeGID)
-		}
-		if slices.Contains(edgeGroups, SharedVolumeGID) {
-			t.Fatalf("expected gateway-edge (%v) not to hold shared GID %d", edgeGroups, SharedVolumeGID)
-		}
-		// Under POSIX setgid (02770) on a directory owned by 999:1999, new files inherit GID 1999.
-		_, docGID, _ := lastChownOf(h.afs, docsDir)
-		// 1) Desktop (1000:1000, groups=[1999]) creates 0660 file -> owned 1000:1999 0660.
-		if !posixRW(gwUID, gwGID, gwGroups, deskUID, docGID, 0o660) {
-			t.Fatalf("gateway (%d:%d %v) denied rw on desktop-created 0660 file (%d:%d)", gwUID, gwGID, gwGroups, deskUID, docGID)
-		}
-		if posixRW(edgeUID, edgeGID, edgeGroups, deskUID, docGID, 0o660) {
-			t.Fatalf("gateway-edge (%d:%d %v) unexpectedly granted rw on Documents file (%d:%d)", edgeUID, edgeGID, edgeGroups, deskUID, docGID)
-		}
-		// 2) Gateway (999:999, groups=[1999]) creates 0660 file -> owned 999:1999 0660.
-		if !posixRW(deskUID, deskGID, deskGroups, gwUID, docGID, 0o660) {
-			t.Fatalf("desktop (%d:%d %v) denied rw on gateway-created 0660 file (%d:%d)", deskUID, deskGID, deskGroups, gwUID, docGID)
-		}
-		if posixRW(edgeUID, edgeGID, edgeGroups, gwUID, docGID, 0o660) {
-			t.Fatalf("gateway-edge (%d:%d %v) unexpectedly granted rw on Documents file (%d:%d)", edgeUID, edgeGID, edgeGroups, gwUID, docGID)
-		}
-
-		// Verify real osAgentFs shared Documents migration sets POSIX setgid and bidirectional write bits.
-		realDocs := filepath.Join(t.TempDir(), "desktop-home", "Documents")
-		realSub := filepath.Join(realDocs, "notes")
-		realOutside := filepath.Join(t.TempDir(), "outside-doc")
-		if err := os.MkdirAll(realSub, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		for name, mode := range map[string]os.FileMode{"a.md": 0o600, "b.md": 0o644, "c.md": 0o400} {
-			p := filepath.Join(realSub, name)
-			if err := os.WriteFile(p, []byte("x"), mode); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(p, mode); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(realOutside, []byte("secret"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(realOutside, filepath.Join(realDocs, "link")); err != nil {
-			t.Fatal(err)
-		}
-		if err := ensureHostDir(osAgentFs{}, realDocs, os.Getuid(), os.Getgid(), 0o770, true, nil); err != nil {
-			t.Fatalf("ensureHostDir(osAgentFs, 0770): %v", err)
-		}
-		checkSetgid := fsSupportsSetgid(t)
-		for _, d := range []string{realDocs, realSub} {
-			assertSharedDirMode(t, d, checkSetgid)
-		}
-		for name, want := range map[string]os.FileMode{"a.md": 0o660, "b.md": 0o664, "c.md": 0o440} {
-			info, err := os.Stat(filepath.Join(realSub, name))
-			if err != nil {
-				t.Fatalf("stat %s: %v", name, err)
-			}
-			if info.Mode().Perm() != want {
-				t.Fatalf("%s perm = %04o, want %04o", name, info.Mode().Perm(), want)
-			}
-		}
-		if info, err := os.Stat(realOutside); err != nil {
-			t.Fatalf("stat realOutside: %v", err)
-		} else if info.Mode().Perm() != 0o600 {
-			t.Fatalf("realOutside mutated via Documents symlink: perm=%04o, want 0600", info.Mode().Perm())
-		}
-
-		// X11 keeps Documents single-owner 1000:1000 0700 without setgid.
-		b.Desktop = strPtr("x11")
-		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
-			t.Fatalf("EnsureVolumes(x11 Documents): %v", err)
-		}
-		uid, gid, ok := lastChownOf(h.afs, docsDir)
-		if !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[docsDir] != 0o700 {
-			t.Fatalf("x11 Documents = (%d:%d ok=%v mode=%v), want %d:%d 0700", uid, gid, ok, h.afs.chmods[docsDir], DesktopUID, DesktopGID)
-		}
-	})
 }
 
 func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		afs.mu.Lock()
-		defer afs.mu.Unlock()
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
-	inspectWithUser := func(docker *fakeDocker) func(context.Context, string, string, any, map[string]string) (*DockerResponse, bool, error) {
-		return func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				parts := strings.Split(strings.TrimSuffix(reqPath, "/json"), "/")
-				if len(parts) == 3 {
-					name := parts[2]
-					docker.mu.Lock()
-					c, ok := docker.containers[name]
-					docker.mu.Unlock()
-					if !ok {
-						return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-					}
-					cfg := map[string]any{
-						"Image":  c.Config["Image"],
-						"Labels": c.Config["Labels"],
-						"User":   c.Config["User"],
-					}
-					body := map[string]any{
-						"Id":     name,
-						"Image":  "sha256:" + repeatChar("b", 64),
-						"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-						"Config": cfg,
-					}
-					if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
-						body["HostConfig"] = hc
-					}
-					return &DockerResponse{Status: 200, Body: body}, true, nil
-				}
-			}
-			return nil, false, nil
-		}
-	}
-
 	for _, tc := range []struct {
 		name        string
 		failStage   string
 		wantErrText string
 	}{
-		{name: "image pull failure keeps legacy 1000 token ownership", failStage: "pull", wantErrText: "simulated pull failure"},
-		{name: "VNC sync failure keeps legacy 1000 token ownership", failStage: "vnc", wantErrText: "simulated VNC sync failure"},
+		{name: "image pull failure leaves the tokens to the running containers", failStage: "pull", wantErrText: "simulated pull failure"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := homeBundleFixture()
 			clock := newAtomicClock(1_000)
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, clock, nil, nil, nil, "")
-			h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-			h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "vnc-pass\n", mode: 0o600}
 
-			// Previous-version gateway and gateway-edge are still running under UID 1000:1000.
+			// Previous-version gateway and gateway-edge are still running as separate users.
 			h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
 				Running: true,
 				Config: map[string]any{
-					"Image":      "old-gateway:1000",
-					"User":       "1000:1000",
+					"Image":      "old-gateway:999",
+					"User":       "999:999",
 					"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "old-gw", InitSpecLabel: "old-init"},
 					"HostConfig": map[string]any{},
 				},
@@ -2890,8 +2459,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
 				Running: true,
 				Config: map[string]any{
-					"Image":      "old-edge:1000",
-					"User":       "1000:1000",
+					"Image":      "old-edge:999",
+					"User":       "999:998",
 					"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "old-edge", InitSpecLabel: "old-init"},
 					"HostConfig": map[string]any{},
 				},
@@ -2900,7 +2469,6 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			failActive := true
 			var mu sync.Mutex
 			var events []string
-			baseInspect := inspectWithUser(h.docker)
 			h.docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
 				if failActive && tc.failStage == "pull" && method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create") {
 					return nil, true, errors.New("simulated pull failure")
@@ -2915,18 +2483,12 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 					events = append(events, "start:"+strings.TrimSuffix(strings.TrimPrefix(reqPath, "/containers/"), "/start"))
 					mu.Unlock()
 				}
-				return baseInspect(ctx, method, reqPath, body, headers)
+				return nil, false, nil
 			}
 			h.d.Fs = &hookedAgentFs{
 				AgentFs: h.afs,
-				readFileFn: func(p string) (*string, error) {
-					if failActive && tc.failStage == "vnc" && strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
-						return nil, errors.New("simulated VNC sync failure")
-					}
-					return h.afs.ReadFile(p)
-				},
 				chownFn: func(p string, uid, gid int) error {
-					if strings.HasPrefix(p, h.d.StateRoot+"/tokens/") && (uid == GatewayUID || uid == EdgeUID) {
+					if strings.HasPrefix(p, h.d.StateRoot+"/tokens/") && uid == DesktopUID {
 						mu.Lock()
 						events = append(events, "token-stepup:"+p)
 						mu.Unlock()
@@ -2968,10 +2530,9 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 				t.Fatalf("expected %q error, got %v", tc.wantErrText, err)
 			}
 
-			// Both old 1000:1000 containers must still be running and all private token dirs/files
-			// must remain owned by 1000:1000 so the surviving containers retain uninterrupted access.
-			for _, cname := range []string{"octogee-gateway", "octogee-gateway-edge"} {
-				if !h.docker.containers[cname].Running || h.docker.containers[cname].Config["User"] != "1000:1000" {
+			// Both old containers must still be running and keep their own tokens.
+			for cname, user := range map[string]string{"octogee-gateway": "999:999", "octogee-gateway-edge": "999:998"} {
+				if !h.docker.containers[cname].Running || h.docker.containers[cname].Config["User"] != user {
 					t.Fatalf("%s unexpectedly disturbed during %s failure: %+v", cname, tc.failStage, h.docker.containers[cname])
 				}
 			}
@@ -2980,12 +2541,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			edgeTokDir := h.d.StateRoot + "/tokens/k8s-api-token"
 			edgeTokFile := edgeTokDir + "/token"
 			edgeCAFile := edgeTokDir + "/ca.crt"
-			for _, p := range []string{gwTokDir, gwTokFile, edgeTokDir, edgeTokFile, edgeCAFile} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != DesktopUID || gid != DesktopGID {
-					t.Fatalf("during %s failure, %s owner = (%d:%d ok=%v), want %d:%d", tc.failStage, p, uid, gid, ok, DesktopUID, DesktopGID)
-				}
-			}
+			wantOwner(t, h.afs, "999:999", gwTokDir, gwTokFile)
+			wantOwner(t, h.afs, "999:998", edgeTokDir, edgeTokFile, edgeCAFile)
 			mu.Lock()
 			if len(events) != 0 {
 				t.Fatalf("expected zero container stops or token step-ups during %s failure, got %v", tc.failStage, events)
@@ -3003,18 +2560,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			if gotID, gotWrites := idTokenFetches.Load(), tokenFileWrites.Load(); gotID != idFetchesBeforeTick2 || gotWrites != tokenWritesBeforeTick2 {
 				t.Fatalf("tick 2 unexpectedly re-fetched/rewrote tokens (identity fetches %d->%d, token file writes %d->%d); want zero so reconcileTokenOwnership alone steps up ownership", idFetchesBeforeTick2, gotID, tokenWritesBeforeTick2, gotWrites)
 			}
-			for _, p := range []string{gwTokDir, gwTokFile} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != GatewayUID || gid != GatewayGID {
-					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, GatewayGID)
-				}
-			}
-			for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
-				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != EdgeUID || gid != EdgeGID {
-					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, EdgeUID, EdgeGID)
-				}
-			}
+			wantOwner(t, h.afs, "1000:1000", gwTokDir, gwTokFile)
+			wantOwner(t, h.afs, "1000:1000", edgeTokDir, edgeTokFile, edgeCAFile)
 			mu.Lock()
 			gotEvents := append([]string(nil), events...)
 			mu.Unlock()
@@ -3035,50 +2582,6 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			}
 		})
 	}
-
-	t.Run("partial service replacement only steps up stopped container token while keeping running 1000 peer on 1000", func(t *testing.T) {
-		b := homeBundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		initSpec := PlanInitSpec(plan)
-		edgeSpec := SpecVersion(plan.Services[1])
-		// gateway has stale spec (will be replaced by applyServices); gateway-edge matches spec but still runs as 1000:1000.
-		h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-			Running: true,
-			Config: map[string]any{
-				"Image":      "old-gateway:1000",
-				"User":       "1000:1000",
-				"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-gw", InitSpecLabel: initSpec},
-				"HostConfig": map[string]any{},
-			},
-		}
-		h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-			Running: true,
-			Config: map[string]any{
-				"Image":      plan.Services[1].Config.Image,
-				"User":       "1000:1000",
-				"Labels":     map[string]string{BundleVersionLabel: "v1", ContainerSpecLabel: edgeSpec, InitSpecLabel: initSpec},
-				"HostConfig": map[string]any{},
-			},
-		}
-		// Pre-warm shared data dir in hostDirCache so replacing gateway does not quiesce gateway-edge.
-		dataUID, dataGID, dataMode, _ := volumeOwnerIDs(b, "data")
-		h.d.hostDirCache.Record(h.d.StateRoot+"/volumes/data", fmt.Sprintf("%d:%d:%04o", dataUID, dataGID, sharedDirRootMode(dataMode)))
-		h.docker.override = inspectWithUser(h.docker)
-
-		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-			t.Fatalf("ConvergeOnce partial service replacement: %v", err)
-		}
-		if uid, gid, ok := lastChownOf(h.afs, h.d.StateRoot+"/tokens/gateway-broker-sa-token/token"); !ok || uid != GatewayUID || gid != GatewayGID {
-			t.Fatalf("gateway token owner = (%d:%d ok=%v), want %d:%d", uid, gid, ok, GatewayUID, GatewayGID)
-		}
-		if uid, gid, ok := lastChownOf(h.afs, h.d.StateRoot+"/tokens/k8s-api-token/token"); !ok || uid != DesktopUID || gid != DesktopGID {
-			t.Fatalf("running 1000 gateway-edge token owner = (%d:%d ok=%v), want %d:%d", uid, gid, ok, DesktopUID, DesktopGID)
-		}
-	})
 }
 
 func TestConvergeOncePreflightsVolumesBeforeStoppingContainers(t *testing.T) {
@@ -3235,665 +2738,10 @@ func TestConvergeOncePreflightsVolumesBeforeStoppingContainers(t *testing.T) {
 	}
 }
 
-func TestEnsureHostDirVerifiesRecursivePrivateMigrationWithMatchingRoot(t *testing.T) {
-	uid, gid := os.Getuid(), os.Getgid()
-
-	t.Run("private 0700 dir with matching root metadata still walks children on cold cache and caches only after clean walk", func(t *testing.T) {
-		root := filepath.Join(t.TempDir(), "volumes", "private-data")
-		nested := filepath.Join(root, "nested")
-		child := filepath.Join(nested, "legacy.json")
-		if err := os.MkdirAll(nested, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(child, []byte("legacy-1000"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		// Root metadata ALREADY matches target uid:gid 0700 (simulating an interrupted upgrade).
-		if err := os.Chmod(root, 0o700); err != nil {
-			t.Fatal(err)
-		}
-
-		// Deterministic mid-walk failure injection via hookedAgentFs (works identically for root and non-root):
-		// root metadata already matches target uid:gid 0700, child has stale UID so compliance fails,
-		// and chown fails mid-walk on child -> must return error and NOT populate hostDirPermissionCache.
-		h := newAgentHarness(nil, nil, nil, nil, nil, "")
-		hookRoot := h.d.StateRoot + "/volumes/private-data"
-		hookNested := hookRoot + "/nested"
-		hookChild := hookNested + "/legacy.json"
-		h.afs.dirs[hookRoot] = true
-		h.afs.dirs[hookNested] = true
-		h.afs.files[hookChild] = fakeAgentFile{content: "legacy-1000", mode: 0o600}
-		failMidWalk := true
-		childUID := uint32(DesktopUID)
-		hookFs := &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				info, err := h.afs.Lstat(p)
-				if err != nil {
-					return nil, err
-				}
-				st := &syscall.Stat_t{Dev: 7, Ino: 42, Uid: GatewayUID, Gid: GatewayGID, Mode: 0o700}
-				if p == hookChild {
-					st.Uid = childUID
-					st.Mode = 0o600
-				}
-				return statFileInfo{FileInfo: info, st: st}, nil
-			},
-			chownFn: func(p string, u, g int) error {
-				if failMidWalk && p == hookChild {
-					return errors.New("simulated mid-walk chown failure")
-				}
-				if p == hookChild {
-					childUID = uint32(u)
-				}
-				return h.afs.Chown(p, u, g)
-			},
-		}
-		var hookCache hostDirPermissionCache
-		hookWalkCount := 0
-		hookBefore := func() error {
-			hookWalkCount++
-			return nil
-		}
-		if err := ensureHostDirWithCache(hookFs, &hookCache, h.d.StateRoot, hookRoot, GatewayUID, GatewayGID, 0o700, false, hookBefore); err == nil || !strings.Contains(err.Error(), "simulated mid-walk") {
-			t.Fatalf("expected deterministic mid-walk failure, got %v", err)
-		}
-		if hookWalkCount != 1 {
-			t.Fatalf("deterministic mid-walk hookWalkCount = %d, want 1", hookWalkCount)
-		}
-		rootHookInfo, err := hookFs.Lstat(hookRoot)
-		if err != nil {
-			t.Fatalf("lstat hookRoot: %v", err)
-		}
-		if hookCache.Has(hookRoot, hostDirCacheShape(GatewayUID, GatewayGID, 0o700, rootHookInfo)) {
-			t.Fatal("failed mid-walk must not populate hostDirPermissionCache")
-		}
-		failMidWalk = false
-		if err := ensureHostDirWithCache(hookFs, &hookCache, h.d.StateRoot, hookRoot, GatewayUID, GatewayGID, 0o700, false, hookBefore); err != nil {
-			t.Fatalf("recovery ensureHostDirWithCache: %v", err)
-		}
-		if hookWalkCount != 2 {
-			t.Fatalf("recovery hookWalkCount = %d, want 2", hookWalkCount)
-		}
-		if !hookCache.Has(hookRoot, hostDirCacheShape(GatewayUID, GatewayGID, 0o700, rootHookInfo)) {
-			t.Fatal("expected recovery walk to populate hostDirPermissionCache")
-		}
-
-		// Real OS path check: cold-cache compliance -> warm-cache skip -> shape-change re-walk.
-		var cache hostDirPermissionCache
-		walkCount := 0
-		before := func() error {
-			walkCount++
-			return nil
-		}
-		if os.Geteuid() != 0 {
-			if err := os.Chmod(nested, 0o000); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(nested, 0o700) })
-			if err := ensureHostDirWithCache(osAgentFs{}, &cache, "", root, uid, gid, 0o700, false, before); err == nil {
-				t.Fatal("expected recursive walk to fail on unreadable nested child even when root matches 0700")
-			}
-			if walkCount != 1 {
-				t.Fatalf("cold-cache attempt walkCount = %d, want 1", walkCount)
-			}
-			rootInfo, err := os.Lstat(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cache.Has(root, hostDirCacheShape(uid, gid, 0o700, rootInfo)) {
-				t.Fatal("failed walk must not populate hostDirPermissionCache")
-			}
-			if err := os.Chmod(nested, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// Compliant cold-cache walk populates cache WITHOUT calling beforeMigrate (no unnecessary quiescing).
-		beforeBeforeCompliant := walkCount
-		if err := ensureHostDirWithCache(osAgentFs{}, &cache, "", root, uid, gid, 0o700, false, before); err != nil {
-			t.Fatalf("second ensureHostDirWithCache: %v", err)
-		}
-		if walkCount != beforeBeforeCompliant {
-			t.Fatalf("compliant cold-cache call should not invoke beforeMigrate: walkCount = %d, want %d", walkCount, beforeBeforeCompliant)
-		}
-
-		// Subsequent steady call with matching root metadata and warm cache must perform
-		// zero recursive subtree walks (making nested unreadable proves no traversal occurred).
-		if err := os.Chmod(nested, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		if err := ensureHostDirWithCache(osAgentFs{}, &cache, "", root, uid, gid, 0o700, false, before); err != nil {
-			t.Fatalf("warm-cache ensureHostDirWithCache traversed subtree unexpectedly: %v", err)
-		}
-		if err := os.Chmod(nested, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if walkCount != beforeBeforeCompliant {
-			t.Fatalf("warm steady call walked again: walkCount=%d, want %d", walkCount, beforeBeforeCompliant)
-		}
-
-		// Changing target owner shape (0700 -> 0770) invalidates cache before mutation and re-walks children.
-		if err := ensureHostDirWithCache(osAgentFs{}, &cache, "", root, uid, gid, 0o770, false, before); err != nil {
-			t.Fatalf("shape-change ensureHostDirWithCache: %v", err)
-		}
-		if walkCount != beforeBeforeCompliant+1 {
-			t.Fatalf("shape-change walkCount = %d, want %d", walkCount, beforeBeforeCompliant+1)
-		}
-		info, err := os.Stat(child)
-		if err != nil {
-			t.Fatalf("stat child after shape-change: %v", err)
-		}
-		if info.Mode().Perm() != 0o660 {
-			t.Fatalf("child perm after shape-change recursive walk = %04o, want 0660", info.Mode().Perm())
-		}
-	})
-
-	t.Run("matching root metadata with forceShared=false still migrates unmigrated 0600 child on cold cache", func(t *testing.T) {
-		root := filepath.Join(t.TempDir(), "volumes", "partial-upgrade")
-		child := filepath.Join(root, "secret.json")
-		if err := os.MkdirAll(root, 0o770); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(child, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(child, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(root, os.ModeSetgid|0o770); err != nil {
-			t.Fatal(err)
-		}
-
-		var cache hostDirPermissionCache
-		if err := ensureHostDirWithCache(osAgentFs{}, &cache, "", root, uid, gid, 0o770, false, nil); err != nil {
-			t.Fatalf("ensureHostDirWithCache: %v", err)
-		}
-		info, err := os.Stat(child)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o660 {
-			t.Fatalf("child perm = %04o, want 0660 after cold-cache recursive migration", info.Mode().Perm())
-		}
-	})
-}
-
-func TestEnsureVolumesRestartsQuiescedContainersOnLaterVolumeError(t *testing.T) {
-	t.Run("restarts quiesced gateway when an unrelated second volume fails", func(t *testing.T) {
-		b := bundleFixture()
-		b.Volumes = append(b.Volumes,
-			GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"},
-			GatewayVmRuntimeVolume{Name: "edge-broken", Kind: "emptyDir"},
-		)
-		b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
-		b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "edge-broken", MountPath: "/edge-cache"})
-
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		var (
-			evMu      sync.Mutex
-			events    []string
-			recordEvs bool
-		)
-		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
-			evMu.Lock()
-			if recordEvs {
-				if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?") {
-					events = append(events, "stop:octogee-gateway")
-				}
-				if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
-					events = append(events, "start:octogee-gateway")
-				}
-			}
-			evMu.Unlock()
-			return nil, false, nil
-		}
-
-		// Initial converge brings up running gateway and gateway-edge.
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("initial ConvergeOnce: %v", err)
-		}
-
-		// Cold caches force steady tick to quiesce gateway for builder-cache,
-		// then fail on gateway-edge's unrelated emptyDir volume edge-broken.
-		h.d.scratchCache = ScratchPermissionCache{}
-		h.d.hostDirCache = hostDirPermissionCache{}
-		evMu.Lock()
-		recordEvs = true
-		evMu.Unlock()
-		edgeBrokenDir := h.d.StateRoot + "/volumes/edge-broken"
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if p == edgeBrokenDir {
-					evMu.Lock()
-					events = append(events, "fail:edge-broken")
-					evMu.Unlock()
-					return errors.New("simulated edge-broken chown failure")
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
-		}
-
-		_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "edge-broken") {
-			t.Fatalf("expected edge-broken error, got %v", err)
-		}
-		if gw := h.docker.containers["octogee-gateway"]; gw == nil || !gw.Running {
-			t.Fatalf("expected quiesced octogee-gateway to be restarted after unrelated volume failure, got %+v", gw)
-		}
-		evMu.Lock()
-		gotEvents := append([]string(nil), events...)
-		evMu.Unlock()
-		stopIdx := slices.Index(gotEvents, "stop:octogee-gateway")
-		failIdx := slices.Index(gotEvents, "fail:edge-broken")
-		startIdx := slices.Index(gotEvents, "start:octogee-gateway")
-		if stopIdx < 0 || failIdx < 0 || startIdx < 0 || !(stopIdx < failIdx && failIdx < startIdx) {
-			t.Fatalf("expected stop -> fail -> restart recovery order, got %v", gotEvents)
-		}
-	})
-
-	t.Run("does not restart container whose own volume failed and joins restart errors", func(t *testing.T) {
-		b := bundleFixture()
-		b.Volumes = append(b.Volumes,
-			GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"},
-			GatewayVmRuntimeVolume{Name: "edge-broken", Kind: "emptyDir"},
-		)
-		b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
-		b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "edge-broken", MountPath: "/edge-cache"})
-
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		failGatewayStart := false
-		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodPost && reqPath == "/volumes/create" {
-				m := body.(map[string]any)
-				name := m["Name"].(string)
-				vol := map[string]any{
-					"Name":       name,
-					"Driver":     m["Driver"],
-					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
-					"Labels":     m["Labels"],
-					"Options":    map[string]any{},
-				}
-				h.docker.mu.Lock()
-				h.docker.volumes[name] = vol
-				h.docker.mu.Unlock()
-				return &DockerResponse{Status: 201, Body: vol}, true, nil
-			}
-			if failGatewayStart && method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
-				return nil, true, errors.New("simulated gateway restart failure")
-			}
-			return nil, false, nil
-		}
-
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("initial ConvergeOnce: %v", err)
-		}
-
-		// When restarting the ready quiesced gateway fails, both volume error and restart error are joined.
-		h.d.scratchCache = ScratchPermissionCache{}
-		h.d.hostDirCache = hostDirPermissionCache{}
-		failGatewayStart = true
-		edgeBrokenDir := h.d.StateRoot + "/volumes/edge-broken"
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if p == edgeBrokenDir {
-					return errors.New("simulated edge-broken chown failure")
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
-		}
-		_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "edge-broken") || !strings.Contains(err.Error(), "gateway restart failure") {
-			t.Fatalf("expected joined volume + restart errors, got %v", err)
-		}
-
-		// When gateway's OWN volume (data) fails after builder-cache quiesced gateway, gateway must NOT be restarted.
-		failGatewayStart = false
-		h.docker.containers["octogee-gateway"].Running = true
-		h.d.scratchCache = ScratchPermissionCache{}
-		h.d.hostDirCache = hostDirPermissionCache{}
-		dataDir := h.d.StateRoot + "/volumes/data"
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if p == dataDir {
-					return errors.New("simulated data volume chown failure")
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
-		}
-		_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "data volume chown failure") {
-			t.Fatalf("expected data volume error, got %v", err)
-		}
-		if gw := h.docker.containers["octogee-gateway"]; gw != nil && gw.Running {
-			t.Fatalf("expected gateway NOT to be restarted when its own volume failed, got %+v", gw)
-		}
-	})
-}
-
-func TestConvergeOnceSkipsMandatoryVNCAuthSyncOnX11(t *testing.T) {
-	t.Run("X11 bundle succeeds even when VNC auth mirror fails", func(t *testing.T) {
-		b := homeBundleFixture()
-		b.Desktop = strPtr("x11")
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		vncTouched := false
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) || strings.HasPrefix(p, h.d.DesktopVNCAuthTargetDir) {
-					vncTouched = true
-					return nil, errors.New("VNC mirror unavailable on X11")
-				}
-				return h.afs.ReadFile(p)
-			},
-			writeFileFn: func(p, content string, mode os.FileMode) error {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthTargetDir) {
-					vncTouched = true
-					return errors.New("VNC mirror write unavailable on X11")
-				}
-				return h.afs.WriteFile(p, content, mode)
-			},
-		}
-
-		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-			t.Fatalf("expected X11 ConvergeOnce to skip VNC mirror sync, got %v", err)
-		}
-		if vncTouched {
-			t.Fatal("expected VNC mirror files not to be read or written for X11 bundle")
-		}
-		if gw := h.docker.containers["octogee-gateway"]; gw == nil || !gw.Running {
-			t.Fatalf("expected X11 octogee-gateway to be running, got %+v", gw)
-		}
-	})
-
-	t.Run("non-X11 bundle without host desktop auth skips VNC auth mirror", func(t *testing.T) {
-		b := homeBundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
-					return nil, errors.New("VNC mirror unavailable without host reflector")
-				}
-				return h.afs.ReadFile(p)
-			},
-		}
-		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-			t.Fatalf("expected ConvergeOnce without host desktop auth to skip VNC mirror sync, got %v", err)
-		}
-	})
-}
-
-func TestSharedTokenVolumePreservesGIDAndDistinguishesDesktopFromLegacy(t *testing.T) {
-	inspectWithUser := func(docker *fakeDocker) func(context.Context, string, string, any, map[string]string) (*DockerResponse, bool, error) {
-		return func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				parts := strings.Split(strings.TrimSuffix(reqPath, "/json"), "/")
-				if len(parts) == 3 {
-					name := parts[2]
-					docker.mu.Lock()
-					c, ok := docker.containers[name]
-					docker.mu.Unlock()
-					if !ok {
-						return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-					}
-					return &DockerResponse{
-						Status: 200,
-						Body: map[string]any{
-							"Id":     name,
-							"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-							"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"], "User": c.Config["User"]},
-						},
-					}, true, nil
-				}
-			}
-			return nil, false, nil
-		}
-	}
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		afs.mu.Lock()
-		defer afs.mu.Unlock()
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
-	posixCanTraverseRead := func(cUID, cGID int, cGroups []int, ownerUID, ownerGID int, dirMode, fileMode os.FileMode) bool {
-		check := func(mode, want os.FileMode) bool {
-			if cUID == ownerUID {
-				return (mode>>6)&want == want
-			}
-			if cGID == ownerGID || slices.Contains(cGroups, ownerGID) {
-				return (mode>>3)&want == want
-			}
-			return mode&want == want
-		}
-		return check(dirMode, 0o5) && check(fileMode, 0o4)
-	}
-
-	t.Run("shared token volume with legacy 1000 container preserves shared GID for non-legacy co-mounters", func(t *testing.T) {
-		cases := []struct {
-			name      string
-			consumers []string
-			running   map[string]string // container name -> running User
-			wantUID   int
-			wantGID   int
-			actors    []struct {
-				name   string
-				uid    int
-				gid    int
-				groups []int
-			}
-		}{
-			{
-				name:      "gateway+edge with legacy gateway 1000 and upgraded edge 998",
-				consumers: []string{"gateway", "gateway-edge"},
-				running:   map[string]string{"octogee-gateway": "1000:1000", "octogee-gateway-edge": "998:998"},
-				wantUID:   DesktopUID,
-				wantGID:   EdgeGID,
-				actors: []struct {
-					name   string
-					uid    int
-					gid    int
-					groups []int
-				}{
-					{"legacy-gw", 1000, 1000, nil},
-					{"upgraded-edge", 998, 998, nil},
-				},
-			},
-			{
-				name:      "gateway+edge with upgraded gateway 999 and legacy edge 1000",
-				consumers: []string{"gateway", "gateway-edge"},
-				running:   map[string]string{"octogee-gateway": "999:999", "octogee-gateway-edge": "1000:1000"},
-				wantUID:   GatewayUID,
-				wantGID:   DesktopGID,
-				actors: []struct {
-					name   string
-					uid    int
-					gid    int
-					groups []int
-				}{
-					{"upgraded-gw", 999, 999, []int{SharedVolumeGID}},
-					{"legacy-edge", 1000, 1000, nil},
-				},
-			},
-			{
-				name:      "gateway+desktop with legacy gateway 1000 preserves SharedVolumeGID 1999",
-				consumers: []string{"gateway", GatewayDesktopNodeContainer},
-				running:   map[string]string{"octogee-gateway": "1000:1000", "octogee-desktop-node": "1000:1000"},
-				wantUID:   DesktopUID,
-				wantGID:   SharedVolumeGID,
-				actors: []struct {
-					name   string
-					uid    int
-					gid    int
-					groups []int
-				}{
-					{"legacy-gw", 1000, 1000, nil},
-					{"desktop", 1000, 1000, []int{SharedVolumeGID}},
-					{"upgraded-gw", 999, 999, []int{SharedVolumeGID}},
-				},
-			},
-			{
-				name:      "3-way gateway+edge+desktop with legacy edge 1000 preserves SharedThreeWayVolumeGID 1998",
-				consumers: []string{"gateway", "gateway-edge", GatewayDesktopNodeContainer},
-				running:   map[string]string{"octogee-gateway": "999:999", "octogee-gateway-edge": "1000:1000", "octogee-desktop-node": "1000:1000"},
-				wantUID:   DesktopUID,
-				wantGID:   SharedThreeWayVolumeGID,
-				actors: []struct {
-					name   string
-					uid    int
-					gid    int
-					groups []int
-				}{
-					{"upgraded-gw", 999, 999, []int{SharedThreeWayVolumeGID, SharedVolumeGID}},
-					{"legacy-edge", 1000, 1000, nil},
-					{"upgraded-edge", 998, 998, []int{SharedThreeWayVolumeGID}},
-					{"desktop", 1000, 1000, []int{SharedThreeWayVolumeGID, SharedVolumeGID}},
-				},
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				h := newAgentHarness(nil, nil, nil, nil, nil, "")
-				h.docker.override = inspectWithUser(h.docker)
-				for cname, user := range tc.running {
-					h.docker.containers[cname] = &fakeContainerEntry{
-						Running: true,
-						Config:  map[string]any{"User": user},
-					}
-				}
-				b := &GatewayVmRuntimeBundle{
-					Version:   "v1",
-					GatewayID: "b-x",
-					Desktop:   strPtr("omarchy"),
-					Volumes:   []GatewayVmRuntimeVolume{{Name: "shared-tok", Kind: "identityToken", Audience: "aud"}},
-				}
-				for _, name := range tc.consumers {
-					b.Containers = append(b.Containers, GatewayVmRuntimeContainer{
-						Name:   name,
-						Mounts: []GatewayVmRuntimeMount{{Volume: "shared-tok", MountPath: "/tok"}},
-					})
-				}
-				if err := WriteTokens(t.Context(), h.d, b); err != nil {
-					t.Fatalf("WriteTokens: %v", err)
-				}
-				tokDir := h.d.StateRoot + "/tokens/shared-tok"
-				tokFile := tokDir + "/token"
-				for _, p := range []string{tokDir, tokFile} {
-					uid, gid, ok := lastChownOf(h.afs, p)
-					if !ok || uid != tc.wantUID || gid != tc.wantGID {
-						t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, tc.wantUID, tc.wantGID)
-					}
-					if mode := h.afs.chmods[p]; mode&0o007 != 0 {
-						t.Fatalf("%s has world permission bits set: mode=%04o", p, mode)
-					}
-				}
-				for _, actor := range tc.actors {
-					if !posixCanTraverseRead(actor.uid, actor.gid, actor.groups, tc.wantUID, tc.wantGID, h.afs.chmods[tokDir], h.afs.chmods[tokFile]) {
-						t.Fatalf("actor %s (%d:%d %v) denied on %d:%d dir=%04o file=%04o", actor.name, actor.uid, actor.gid, actor.groups, tc.wantUID, tc.wantGID, h.afs.chmods[tokDir], h.afs.chmods[tokFile])
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("non-X11 gateway 999 + desktop 1000 shared token volume does not treat desktop as legacy in WriteTokens or reconcileTokenOwnership", func(t *testing.T) {
-		for _, desktopName := range []string{GatewayDesktopNodeContainer, "desktop"} {
-			t.Run(desktopName, func(t *testing.T) {
-				h := newAgentHarness(nil, nil, nil, nil, nil, "")
-				h.docker.override = inspectWithUser(h.docker)
-				h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-					Running: true,
-					Config:  map[string]any{"User": "999:999"},
-				}
-				h.docker.containers[ContainerName(desktopName)] = &fakeContainerEntry{
-					Running: true,
-					Config:  map[string]any{"User": "1000:1000"},
-				}
-				b := &GatewayVmRuntimeBundle{
-					Version:   "v1",
-					GatewayID: "b-x",
-					Desktop:   strPtr("omarchy"),
-					Volumes:   []GatewayVmRuntimeVolume{{Name: "gw-desk-tok", Kind: "identityToken", Audience: "aud"}},
-					Containers: []GatewayVmRuntimeContainer{
-						{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: "gw-desk-tok", MountPath: "/tok"}}},
-						{Name: desktopName, Mounts: []GatewayVmRuntimeMount{{Volume: "gw-desk-tok", MountPath: "/tok"}}},
-					},
-				}
-
-				tokDir := h.d.StateRoot + "/tokens/gw-desk-tok"
-				tokFile := tokDir + "/token"
-
-				if err := WriteTokens(t.Context(), h.d, b); err != nil {
-					t.Fatalf("WriteTokens: %v", err)
-				}
-				for _, p := range []string{tokDir, tokFile} {
-					uid, gid, ok := lastChownOf(h.afs, p)
-					if !ok || uid != GatewayUID || gid != SharedVolumeGID {
-						t.Fatalf("WriteTokens %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, SharedVolumeGID)
-					}
-				}
-
-				// Simulate stale 1000:1000 ownership and verify reconcileTokenOwnership repairs it to 999:1999.
-				_ = h.afs.Chown(tokDir, DesktopUID, DesktopGID)
-				_ = h.afs.Chown(tokFile, DesktopUID, DesktopGID)
-				if err := reconcileTokenOwnership(t.Context(), h.d, b); err != nil {
-					t.Fatalf("reconcileTokenOwnership: %v", err)
-				}
-				for _, p := range []string{tokDir, tokFile} {
-					uid, gid, ok := lastChownOf(h.afs, p)
-					if !ok || uid != GatewayUID || gid != SharedVolumeGID {
-						t.Fatalf("reconcileTokenOwnership %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, SharedVolumeGID)
-					}
-				}
-			})
-		}
-	})
-}
-
 func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
-	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
-		afs.mu.Lock()
-		defer afs.mu.Unlock()
-		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
-			if afs.chownCalls[i].path == target {
-				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
 
 	t.Run("aborts stale WriteTokens without clobbering newer bundle transitioned concurrently", func(t *testing.T) {
-		// b1 uses X11 ownership (gateway=1000:1000) and CA-V1; b2 uses non-X11 (gateway=999:999, edge=998:998) and CA-V2.
+		// b1 uses X11 ownership (gateway=1000:1000) and CA-V1; b2 uses non-X11 (gateway=999:999, edge=999:998) and CA-V2.
 		b1 := homeBundleFixture()
 		b1.Version = "v1"
 		b1.Desktop = strPtr("x11")
@@ -3965,16 +2813,8 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 		if got := h.afs.files[edgeCAFile].content; got != "CA-V2" {
 			t.Fatalf("edge CA cert = %q, want CA-V2", got)
 		}
-		for _, p := range []string{gwTokDir, gwTokFile} {
-			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != GatewayUID || gid != GatewayGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, GatewayGID)
-			}
-		}
-		for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
-			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != EdgeUID || gid != EdgeGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, EdgeUID, EdgeGID)
-			}
-		}
+		wantOwner(t, h.afs, "1000:1000", gwTokDir, gwTokFile)
+		wantOwner(t, h.afs, "1000:1000", edgeTokDir, edgeTokFile, edgeCAFile)
 	})
 
 	t.Run("commits successful independent identity tokens during repeated partial AccessToken failures while preserving existing access token", func(t *testing.T) {
@@ -4021,12 +2861,20 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 			if got := h.afs.files[edgeCAFile].content; got != "CA-PEM" {
 				t.Fatalf("attempt %d: existing CA cert mutated to %q", attempt, got)
 			}
-			if uid, gid, ok := lastChownOf(h.afs, edgeTokFile); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[edgeTokFile] != 0o600 {
-				t.Fatalf("attempt %d: existing access token owner/mode = (%d:%d ok=%v mode=%04o), want %d:%d 0600", attempt, uid, gid, ok, h.afs.chmods[edgeTokFile], EdgeUID, EdgeGID)
+			wantOwner(t, h.afs, "1000:1000", edgeTokFile)
+			if mode := h.afs.chmods[edgeTokFile]; mode != 0o600 {
+				t.Fatalf("%s mode = %04o, want 0o600", edgeTokFile, mode)
 			}
 		}
 	})
 }
+
+type fixedDiskOsFs struct {
+	osAgentFs
+	disk GatewayVmDiskSample
+}
+
+func (f fixedDiskOsFs) DiskUsage(string) (GatewayVmDiskSample, error) { return f.disk, nil }
 
 func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 	t.Run("steady ConvergeOnce rejects symlinked desktop-home ancestor without mutating external target", func(t *testing.T) {
@@ -4045,7 +2893,7 @@ func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 		h.d.StateRoot = stateRoot
-		h.d.Fs = osAgentFs{}
+		h.d.Fs = fixedDiskOsFs{disk: agentTestDisk}
 		// Mark containers as already running with current spec so ConvergeOnce takes the steady path.
 		plan, err := PlanBundle(b, PlanContext{StateRoot: stateRoot, InstanceID: "4242", DesktopAuth: true})
 		if err != nil {
@@ -4067,8 +2915,7 @@ func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 		state.TokensWrittenAt = &now
 		// Pre-warm non-Documents volume dirs in cache so only Documents runs on this steady tick.
 		for _, name := range []string{"data", "secret-resolver"} {
-			vUID, vGID, vMode, _ := volumeOwnerIDs(b, name)
-			h.d.hostDirCache.Record(filepath.Join(stateRoot, "volumes", name), fmt.Sprintf("%d:%d:%04o", vUID, vGID, sharedDirRootMode(vMode)))
+			h.d.hostDirCache.Record(filepath.Join(stateRoot, "volumes", name), fmt.Sprintf("%d:%d:%04o", DesktopUID, DesktopGID, 0o700))
 		}
 
 		_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
@@ -4079,436 +2926,6 @@ func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 			t.Fatalf("expected nothing created inside external symlink target, statErr=%v", statErr)
 		}
 	})
-}
-
-func TestEnsureHostDirAvoidsStoppingConvergedGatewayAndQuiescesFakeFs(t *testing.T) {
-	t.Run("agent restart with cold cache and already-converged OS volumes leaves running gateway untouched", func(t *testing.T) {
-		uid, gid := os.Getuid(), os.Getgid()
-		stateRoot := t.TempDir()
-
-		// 1) Private 0700 volume (works on all POSIX filesystems regardless of setgid support).
-		dataDir := filepath.Join(stateRoot, "volumes", "data")
-		dataSub := filepath.Join(dataDir, "nested")
-		dataFile := filepath.Join(dataSub, "state.json")
-		if err := os.MkdirAll(dataSub, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(dataFile, []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := MigrateScratchDir(dataDir, uid, gid, 0o700); err != nil {
-			t.Fatalf("initial MigrateScratchDir(data): %v", err)
-		}
-		var freshCache hostDirPermissionCache
-		stoppedGateway := false
-		if err := ensureHostDirWithCache(osAgentFs{}, &freshCache, stateRoot, dataDir, uid, gid, 0o700, false, func() error {
-			stoppedGateway = true
-			return nil
-		}); err != nil {
-			t.Fatalf("ensureHostDirWithCache(data) after agent restart: %v", err)
-		}
-		if stoppedGateway {
-			t.Fatal("expected running gateway NOT to be stopped when data volume is already converged")
-		}
-		dataInfo, err := os.Lstat(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if wantShape := hostDirCacheShape(uid, gid, sharedDirRootMode(0o700), dataInfo); !freshCache.Has(dataDir, wantShape) {
-			t.Fatalf("expected freshCache to record %s=%s", dataDir, wantShape)
-		}
-
-		// 2) Shared setgid 02770 Documents on real OS filesystem when filesystem supports setgid (Linux).
-		if fsSupportsSetgid(t) {
-			docsDir := filepath.Join(stateRoot, "desktop-home", "Documents")
-			subDir := filepath.Join(docsDir, "notes")
-			docFile := filepath.Join(subDir, "todo.md")
-			if err := os.MkdirAll(subDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(docFile, []byte("hello"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := MigrateScratchDir(docsDir, uid, gid, 0o770); err != nil {
-				t.Fatalf("initial MigrateScratchDir(Documents): %v", err)
-			}
-			var docsCache hostDirPermissionCache
-			stoppedDocs := false
-			if err := ensureHostDirWithCache(osAgentFs{}, &docsCache, stateRoot, docsDir, uid, gid, 0o770, false, func() error {
-				stoppedDocs = true
-				return nil
-			}); err != nil {
-				t.Fatalf("ensureHostDirWithCache(Documents) after agent restart: %v", err)
-			}
-			if stoppedDocs {
-				t.Fatal("expected running gateway NOT to be stopped when Documents is already converged")
-			}
-			docsInfo, err := os.Lstat(docsDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if wantShape := hostDirCacheShape(uid, gid, sharedDirRootMode(0o770), docsInfo); !docsCache.Has(docsDir, wantShape) {
-				t.Fatalf("expected docsCache to record %s=%s", docsDir, wantShape)
-			}
-		}
-	})
-
-	t.Run("non-OS fake AgentFs invokes beforeMigrate before migrateAgentFsDir and skips when Documents is compliant", func(t *testing.T) {
-		h := newAgentHarness(nil, nil, nil, nil, nil, "")
-		dir := h.d.StateRoot + "/desktop-home/Documents"
-		sub := dir + "/notes"
-		child := sub + "/todo.md"
-		h.afs.dirs[dir] = true
-		h.afs.dirs[sub] = true
-		h.afs.files[child] = fakeAgentFile{content: "x", mode: 0o600}
-
-		var order []string
-		afs := &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				order = append(order, "chown:"+p)
-				return h.afs.Chown(p, uid, gid)
-			},
-		}
-		var cache hostDirPermissionCache
-		err := ensureHostDirWithCache(afs, &cache, h.d.StateRoot, dir, GatewayUID, SharedVolumeGID, 0o770, false, func() error {
-			order = append(order, "beforeMigrate")
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ensureHostDirWithCache(fakeAgentFs): %v", err)
-		}
-		if len(order) < 2 || order[0] != "beforeMigrate" || !strings.HasPrefix(order[1], "chown:") {
-			t.Fatalf("expected beforeMigrate before chowns on fake AgentFs, got %v", order)
-		}
-
-		// Agent restart (cold cache) with already-converged Documents (999:1999, 02770 dirs, 0660 file) skips beforeMigrate.
-		var coldCache hostDirPermissionCache
-		childNonCompliant := false
-		compliantFs := &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				info, err := h.afs.Lstat(p)
-				if err != nil {
-					return nil, err
-				}
-				st := &syscall.Stat_t{Uid: GatewayUID, Gid: SharedVolumeGID}
-				if info.IsDir() {
-					st.Mode = 0o2770
-				} else if childNonCompliant {
-					st.Mode = 0o600
-				} else {
-					st.Mode = 0o660
-				}
-				return statFileInfo{FileInfo: info, st: st}, nil
-			},
-		}
-		beforeCalled := false
-		err = ensureHostDirWithCache(compliantFs, &coldCache, h.d.StateRoot, dir, GatewayUID, SharedVolumeGID, 0o770, false, func() error {
-			beforeCalled = true
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ensureHostDirWithCache(compliant Documents): %v", err)
-		}
-		if beforeCalled {
-			t.Fatal("expected already-converged Documents to skip beforeMigrate on cold cache")
-		}
-
-		// With an unmigrated 0600 child on cold cache, beforeMigrate MUST be invoked.
-		var coldCache2 hostDirPermissionCache
-		childNonCompliant = true
-		err = ensureHostDirWithCache(compliantFs, &coldCache2, h.d.StateRoot, dir, GatewayUID, SharedVolumeGID, 0o770, false, func() error {
-			beforeCalled = true
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ensureHostDirWithCache(non-compliant child): %v", err)
-		}
-		if !beforeCalled {
-			t.Fatal("expected non-compliant 0600 child in Documents to trigger beforeMigrate")
-		}
-	})
-}
-
-type statFileInfo struct {
-	fs.FileInfo
-	st *syscall.Stat_t
-}
-
-func (s statFileInfo) Sys() any { return s.st }
-
-func TestWatchTokenFreshnessGatesVNCSyncOnDesktopAuthAndBundle(t *testing.T) {
-	h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
-	h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-	h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-	h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "pw\n", mode: 0o600}
-
-	var vncReads atomic.Int32
-	h.d.Fs = &hookedAgentFs{
-		AgentFs: h.afs,
-		readFileFn: func(p string) (*string, error) {
-			if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
-				vncReads.Add(1)
-			}
-			return h.afs.ReadFile(p)
-		},
-	}
-
-	refresher := CreateTokenRefresher(h.d)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	stepCh := make(chan struct{})
-	tickDone := make(chan struct{})
-	sleepFn := func(sctx context.Context, _ time.Duration) {
-		select {
-		case tickDone <- struct{}{}:
-		case <-sctx.Done():
-			return
-		}
-		select {
-		case <-stepCh:
-		case <-sctx.Done():
-		}
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchTokenFreshness(ctx, h.d, refresher, sleepFn)
-	}()
-
-	// 1. bundle == nil: must NOT sync VNC.
-	<-tickDone
-	stepCh <- struct{}{}
-	<-tickDone
-	if got := vncReads.Load(); got != 0 {
-		t.Fatalf("with bundle==nil, vncReads = %d, want 0", got)
-	}
-
-	// 2. non-X11 bundle with hostDesktopAuth == false: must NOT sync VNC.
-	nonX11 := homeBundleFixture()
-	refresher.SetBundle(nonX11)
-	refresher.SetDesktopAuth(false)
-	stepCh <- struct{}{}
-	<-tickDone
-	if got := vncReads.Load(); got != 0 {
-		t.Fatalf("with hostDesktopAuth==false, vncReads = %d, want 0", got)
-	}
-
-	// 3. X11 bundle with hostDesktopAuth == true: must NOT sync VNC.
-	x11 := homeBundleFixture()
-	x11.Desktop = strPtr("x11")
-	refresher.SetBundle(x11)
-	refresher.SetDesktopAuth(true)
-	stepCh <- struct{}{}
-	<-tickDone
-	if got := vncReads.Load(); got != 0 {
-		t.Fatalf("with X11 bundle, vncReads = %d, want 0", got)
-	}
-
-	// 4. non-X11 bundle with hostDesktopAuth == true: MUST sync VNC.
-	refresher.SetBundle(nonX11)
-	refresher.SetDesktopAuth(true)
-	stepCh <- struct{}{}
-	<-tickDone
-	if got := vncReads.Load(); got != 1 {
-		t.Fatalf("with non-X11 bundle and hostDesktopAuth==true, vncReads = %d, want 1", got)
-	}
-
-	cancel()
-	<-done
-}
-
-func TestPartialServiceReplacementPreservesSharedTwoWayTokenAccess(t *testing.T) {
-	b := homeBundleFixture()
-	// Share gateway-broker-sa-token across BOTH gateway and gateway-edge (2-way shared token volume).
-	b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{
-		Volume:    "gateway-broker-sa-token",
-		MountPath: "/var/run/secrets/shared-broker",
-		ReadOnly:  true,
-	})
-	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	initSpec := PlanInitSpec(plan)
-	edgeSpec := SpecVersion(plan.Services[1])
-
-	// gateway has a stale spec (will be replaced by applyServices to 999:999),
-	// while gateway-edge keeps running as legacy 1000:1000.
-	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-		Running: true,
-		Config: map[string]any{
-			"Image":      "old-gw:1000",
-			"User":       "1000:1000",
-			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-gw", InitSpecLabel: initSpec},
-			"HostConfig": map[string]any{},
-		},
-	}
-	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-		Running: true,
-		Config: map[string]any{
-			"Image":      plan.Services[1].Config.Image,
-			"User":       "1000:1000",
-			"Labels":     map[string]string{BundleVersionLabel: "v1", ContainerSpecLabel: edgeSpec, InitSpecLabel: initSpec},
-			"HostConfig": map[string]any{},
-		},
-	}
-	// Pre-warm shared data dir so replacing gateway does not quiesce gateway-edge.
-	dataUID, dataGID, dataMode, _ := volumeOwnerIDs(b, "data")
-	h.d.hostDirCache.Record(h.d.StateRoot+"/volumes/data", fmt.Sprintf("%d:%d:%04o", dataUID, dataGID, sharedDirRootMode(dataMode)))
-
-	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			parts := strings.Split(strings.TrimSuffix(reqPath, "/json"), "/")
-			if len(parts) == 3 {
-				name := parts[2]
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-						"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"], "User": c.Config["User"]},
-					},
-				}, true, nil
-			}
-		}
-		return nil, false, nil
-	}
-
-	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-		t.Fatalf("ConvergeOnce partial gateway replacement: %v", err)
-	}
-
-	lastChownOf := func(target string) (int, int, bool) {
-		h.afs.mu.Lock()
-		defer h.afs.mu.Unlock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == target {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
-	sharedTokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
-	sharedTokFile := sharedTokDir + "/token"
-	// Newly started gateway (999) needs owner access (999) and still-running legacy gateway-edge (1000:1000) needs group access (1000).
-	for _, p := range []string{sharedTokDir, sharedTokFile} {
-		uid, gid, ok := lastChownOf(p)
-		if !ok || uid != GatewayUID || gid != DesktopGID {
-			t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, DesktopGID)
-		}
-	}
-	if got := h.afs.chmods[sharedTokDir]; got != 0o770 {
-		t.Fatalf("sharedTokDir mode = %04o, want 0770", got)
-	}
-	if got := h.afs.chmods[sharedTokFile]; got != 0o640 {
-		t.Fatalf("sharedTokFile mode = %04o, want 0640", got)
-	}
-}
-
-func TestConvergeOncePreservesGateway999TokensDuringFailedX11Transition(t *testing.T) {
-	bX11 := homeBundleFixture()
-	bX11.Desktop = strPtr("x11")
-	clock := newAtomicClock(1_000)
-	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bX11, nil) }, clock, nil, nil, nil, "")
-
-	// Gateway is currently running non-X11 as 999:999 while transitioning to X11 (planned 1000:1000).
-	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-		Running: true,
-		Config: map[string]any{
-			"Image":      "old-non-x11-gateway:999",
-			"User":       "999:999",
-			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "non-x11-gw", InitSpecLabel: "non-x11-init"},
-			"HostConfig": map[string]any{},
-		},
-	}
-	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-		Running: true,
-		Config: map[string]any{
-			"Image":      "old-edge:998",
-			"User":       "998:998",
-			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "non-x11-edge", InitSpecLabel: "non-x11-init"},
-			"HostConfig": map[string]any{},
-		},
-	}
-
-	failPull := true
-	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if failPull && method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create") {
-			return nil, true, errors.New("simulated X11 image pull failure")
-		}
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			parts := strings.Split(strings.TrimSuffix(reqPath, "/json"), "/")
-			if len(parts) == 3 {
-				name := parts[2]
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-						"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"], "User": c.Config["User"]},
-					},
-				}, true, nil
-			}
-		}
-		return nil, false, nil
-	}
-
-	lastChownOf := func(target string) (int, int, bool) {
-		h.afs.mu.Lock()
-		defer h.afs.mu.Unlock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == target {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
-		}
-		return 0, 0, false
-	}
-
-	refresher := CreateTokenRefresher(h.d)
-	state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
-	if err == nil || !strings.Contains(err.Error(), "X11 image pull failure") {
-		t.Fatalf("expected X11 image pull failure, got %v", err)
-	}
-
-	gwTokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
-	gwTokFile := gwTokDir + "/token"
-	// While 999 gateway survives the failed X11 pull, its private token must remain owned by 999:999!
-	for _, p := range []string{gwTokDir, gwTokFile} {
-		uid, gid, ok := lastChownOf(p)
-		if !ok || uid != GatewayUID || gid != GatewayGID {
-			t.Fatalf("during failed X11 pull, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, GatewayGID)
-		}
-	}
-
-	// Once pull recovers, old 999 gateway stops and token ownership transitions to X11 1000:1000 before starting X11 gateway.
-	failPull = false
-	clock.Add(30_000)
-	if _, err := ConvergeOnce(t.Context(), h.d, state, nil, refresher); err != nil {
-		t.Fatalf("ConvergeOnce after X11 pull recovery: %v", err)
-	}
-	for _, p := range []string{gwTokDir, gwTokFile} {
-		uid, gid, ok := lastChownOf(p)
-		if !ok || uid != DesktopUID || gid != DesktopGID {
-			t.Fatalf("after X11 replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, DesktopGID)
-		}
-	}
 }
 
 func TestTokenRefresherMaintainsConsistentLockOrderWithActiveBundle(t *testing.T) {
@@ -4580,6 +2997,43 @@ func TestTokenRefresherMaintainsConsistentLockOrderWithActiveBundle(t *testing.T
 		}
 		if got := h.afs.files[h.d.StateRoot+"/tokens/k8s-api-token/ca.crt"].content; got != "CA-B" {
 			t.Fatalf("final CA cert = %q, want CA-B", got)
+		}
+	})
+
+	t.Run("a newer bundle replaces the one whose refresh is still running", func(t *testing.T) {
+		h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
+		started, release := make(chan struct{}), make(chan struct{})
+		var fetches atomic.Int32
+		h.meta.identityTokenFn = func(_ context.Context, audience string) (string, error) {
+			if fetches.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return "token-" + audience, nil
+		}
+		newer := bundleFixture()
+		newer.Volumes = []GatewayVmRuntimeVolume{{Name: "gateway-broker-sa-token", Kind: "identityToken", Audience: "new-audience"}}
+		refresher := CreateTokenRefresher(h.d)
+		done := make(chan error, 2)
+		refresh := func(b *GatewayVmRuntimeBundle) {
+			writtenAt, err := refresher.Refresh(t.Context(), b)
+			if err == nil && writtenAt == nil {
+				err = errors.New("refresh reported no write")
+			}
+			done <- err
+		}
+		go refresh(bundleFixture())
+		<-started
+		go refresh(newer)
+		waitUntil(t, 2*time.Second, func() bool { return refresher.LatestBundle() == newer })
+		close(release)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := h.afs.files[h.d.StateRoot+"/tokens/gateway-broker-sa-token/token"].content; got != "token-new-audience" {
+			t.Fatalf("token = %q, want the newer bundle's", got)
 		}
 	})
 
@@ -4778,675 +3232,66 @@ func TestConvergeOnceRevokesSudoBeforeReplacementWhenBuilderIdentityChanges(t *t
 	})
 }
 
-func TestEnsureHostDirDetectsRootDriftOnWarmNonOSCacheAndSkipsSubtreeWalk(t *testing.T) {
-	h := newAgentHarness(nil, nil, nil, nil, nil, "")
-	dir := h.d.StateRoot + "/volumes/data"
-	sub := dir + "/nested"
-	child := sub + "/file.txt"
-	h.afs.dirs[dir] = true
-	h.afs.dirs[sub] = true
-	h.afs.files[child] = fakeAgentFile{content: "x", mode: 0o600}
-
-	rootUID := uint32(GatewayUID)
-	rootGID := uint32(GatewayGID)
-	rootMode := uint32(0o700)
-	var readDirCalls, lstatCalls int
-	afs := &hookedAgentFs{
-		AgentFs: h.afs,
-		readDirFn: func(p string) ([]string, error) {
-			readDirCalls++
-			return h.afs.ReadDir(p)
-		},
-		lstatFn: func(p string) (fs.FileInfo, error) {
-			lstatCalls++
-			info, err := h.afs.Lstat(p)
-			if err != nil {
-				return nil, err
-			}
-			st := &syscall.Stat_t{Uid: GatewayUID, Gid: GatewayGID}
-			if p == dir {
-				st.Uid = rootUID
-				st.Gid = rootGID
-				if rootMode == 0o700 {
-					st.Mode = 0o700
-				} else {
-					st.Mode = 0o755
-				}
-			} else if info.IsDir() {
-				st.Mode = 0o700
-			} else {
-				st.Mode = 0o600
-			}
-			return statFileInfo{FileInfo: info, st: st}, nil
-		},
-	}
-
-	var cache hostDirPermissionCache
-	beforeCalls := 0
-	before := func() error {
-		beforeCalls++
-		return nil
-	}
-
-	// Cold cache: compliant tree records cache without calling beforeMigrate.
-	if err := ensureHostDirWithCache(afs, &cache, h.d.StateRoot, dir, GatewayUID, GatewayGID, 0o700, false, before); err != nil {
-		t.Fatalf("cold cache ensureHostDirWithCache: %v", err)
-	}
-	if beforeCalls != 0 {
-		t.Fatalf("cold compliant tree called beforeMigrate %d times, want 0", beforeCalls)
-	}
-
-	// Warm cache hit with intact root metadata: zero ReadDir calls (no subtree walk) and no beforeMigrate.
-	readDirCalls = 0
-	lstatCalls = 0
-	if err := ensureHostDirWithCache(afs, &cache, h.d.StateRoot, dir, GatewayUID, GatewayGID, 0o700, false, before); err != nil {
-		t.Fatalf("warm cache ensureHostDirWithCache: %v", err)
-	}
-	if readDirCalls != 0 {
-		t.Fatalf("warm cache hit performed %d ReadDir calls, want 0", readDirCalls)
-	}
-	if lstatCalls == 0 {
-		t.Fatal("expected warm cache hit to Lstat root directory for drift detection")
-	}
-	if beforeCalls != 0 {
-		t.Fatalf("warm cache hit called beforeMigrate %d times, want 0", beforeCalls)
-	}
-
-	// Mutate root metadata on fake AgentFs between converges (mode 0755, uid 1000):
-	// warm cache hit MUST detect root drift via Lstat, invoke beforeMigrate, and re-migrate!
-	rootUID = DesktopUID
-	rootMode = 0o755
-	if err := ensureHostDirWithCache(afs, &cache, h.d.StateRoot, dir, GatewayUID, GatewayGID, 0o700, false, before); err != nil {
-		t.Fatalf("drifted root ensureHostDirWithCache: %v", err)
-	}
-	if beforeCalls != 1 {
-		t.Fatalf("drifted root beforeCalls = %d, want 1", beforeCalls)
-	}
-	if readDirCalls == 0 {
-		t.Fatal("expected drifted root to trigger recursive migration walk")
-	}
-}
-
-func TestConvergeOnceRemovesMirroredVNCPasswordOnDisableOrX11Switch(t *testing.T) {
-	t.Run("removes stale mirrored VNC password when hostDesktopAuth transitions enabled to disabled", func(t *testing.T) {
-		b := homeBundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
-
-		// Tick 1: desktop auth enabled -> mirrored password is created.
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("tick 1 (enabled): %v", err)
-		}
-		if got, ok := h.afs.files[mirroredPath]; !ok || got.content != "secret-vnc\n" {
-			t.Fatalf("tick 1 mirrored password = (%v, %q), want secret-vnc", ok, got.content)
-		}
-
-		// Tick 2: host desktop auth disabled (re-probed as false) -> stale mirrored password MUST be removed.
-		h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-		state.HostDesktopAuth = nil
-		if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
-			t.Fatalf("tick 2 (disabled): %v", err)
-		}
-		if _, exists := h.afs.files[mirroredPath]; exists {
-			t.Fatal("expected stale mirrored VNC password to be removed when desktop auth is disabled")
-		}
-	})
-
-	t.Run("removes stale mirrored VNC password when switching from non-X11 to X11", func(t *testing.T) {
-		b := homeBundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
-
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("tick 1 (omarchy): %v", err)
-		}
-		if _, exists := h.afs.files[mirroredPath]; !exists {
-			t.Fatal("expected mirrored VNC password after non-X11 converge")
-		}
-
-		// Switch bundle to X11 -> stale mirrored password must be removed even if source dir is unreadable.
-		b.Version = "v2"
-		b.Desktop = strPtr("x11")
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
-					return nil, errors.New("source dir unavailable on X11")
-				}
-				return h.afs.ReadFile(p)
-			},
-		}
-		if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
-			t.Fatalf("tick 2 (x11): %v", err)
-		}
-		if _, exists := h.afs.files[mirroredPath]; exists {
-			t.Fatal("expected stale mirrored VNC password to be removed when switching to X11")
-		}
-	})
-}
-
-func TestTokenVolumeOwnerIDsWithBothEdgeAndNonEdgeMismatchOrderIndependent(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		edgeFirst bool
-	}{
-		{name: "gateway-edge listed first", edgeFirst: true},
-		{name: "non-edge gateway listed first", edgeFirst: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := homeBundleFixture()
-			b.Desktop = strPtr("x11")
-			// Share gateway-broker-sa-token across BOTH gateway and gateway-edge (2-way EdgeGID share).
-			var gwC, edgeC GatewayVmRuntimeContainer
-			for _, c := range b.Containers {
-				if c.Name == "gateway" {
-					gwC = c
-				} else if c.Name == "gateway-edge" {
-					edgeC = c
-				}
-			}
-			edgeC.Mounts = append(edgeC.Mounts, GatewayVmRuntimeMount{
-				Volume:    "gateway-broker-sa-token",
-				MountPath: "/var/run/secrets/shared-broker",
-				ReadOnly:  true,
-			})
-			if tc.edgeFirst {
-				b.Containers = []GatewayVmRuntimeContainer{edgeC, gwC}
-			} else {
-				b.Containers = []GatewayVmRuntimeContainer{gwC, edgeC}
-			}
-
-			h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
-			h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-				Running: true,
-				Config:  map[string]any{"User": "999:999"},
-			}
-			h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-				Running: true,
-				Config:  map[string]any{"User": "1000:1000"},
-			}
-			h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-				if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-					name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-					h.docker.mu.Lock()
-					c, ok := h.docker.containers[name]
-					h.docker.mu.Unlock()
-					if !ok {
-						return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-					}
-					return &DockerResponse{
-						Status: 200,
-						Body: map[string]any{
-							"Id":     name,
-							"State":  map[string]any{"Running": c.Running},
-							"Config": map[string]any{"User": c.Config["User"]},
-						},
-					}, true, nil
-				}
-				return nil, false, nil
-			}
-
-			uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(t.Context(), h.d, b, "gateway-broker-sa-token")
-			if err != nil {
-				t.Fatalf("tokenVolumeOwnerIDs: %v", err)
-			}
-			if uid != GatewayUID || gid != DesktopGID || dirMode != 0o770 || fileMode != 0o640 {
-				t.Fatalf("got (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, GatewayUID, DesktopGID)
-			}
-		})
-	}
-}
-
-func TestConvergeOnceColdCacheWithSymlinkInVolumeDoesNotRemoveContainers(t *testing.T) {
-	t.Run("OS compliance walk skips valid and dangling symlinks on cold cache after migration", func(t *testing.T) {
-		uid, gid := os.Getuid(), os.Getgid()
-		stateRoot := t.TempDir()
-		dataDir := filepath.Join(stateRoot, "volumes", "data")
-		if err := os.MkdirAll(dataDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dataDir, "state.json"), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("state.json", filepath.Join(dataDir, "current.json")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("nonexistent-target", filepath.Join(dataDir, "dangling.link")); err != nil {
-			t.Fatal(err)
-		}
-		if err := MigrateScratchDir(dataDir, uid, gid, 0o700); err != nil {
-			t.Fatalf("MigrateScratchDir: %v", err)
-		}
-
-		var coldCache hostDirPermissionCache
-		beforeCalled := false
-		if err := ensureHostDirWithCache(osAgentFs{}, &coldCache, stateRoot, dataDir, uid, gid, 0o700, false, func() error {
-			beforeCalled = true
-			return nil
-		}); err != nil {
-			t.Fatalf("ensureHostDirWithCache on cold cache with symlinks: %v", err)
-		}
-		if beforeCalled {
-			t.Fatal("expected cold-cache compliance check to pass on migrated tree containing symlinks without invoking beforeMigrate")
-		}
-		dataInfo, err := os.Lstat(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if wantShape := hostDirCacheShape(uid, gid, sharedDirRootMode(0o700), dataInfo); !coldCache.Has(dataDir, wantShape) {
-			t.Fatalf("expected coldCache to record %s=%s", dataDir, wantShape)
-		}
-	})
-
-	t.Run("steady ConvergeOnce with cold cache and symlink inside volume removes zero containers", func(t *testing.T) {
-		b := bundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-
-		// Tick 1 converges normally so containers match the runtime bundle and HostDesktopAuth is cached.
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("initial ConvergeOnce: %v", err)
-		}
-
-		dataDir := h.d.StateRoot + "/volumes/data"
-		docsDir := h.d.StateRoot + "/desktop-home/Documents"
-		h.afs.dirs[dataDir] = true
-		h.afs.files[dataDir+"/state.json"] = fakeAgentFile{content: "{}", mode: 0o600}
-		h.afs.files[dataDir+"/latest.json"] = fakeAgentFile{content: "", mode: os.ModeSymlink | 0o777}
-		h.afs.dirs[docsDir] = true
-		h.afs.files[docsDir+"/link.md"] = fakeAgentFile{content: "", mode: os.ModeSymlink | 0o777}
-
-		type dirSpec struct {
-			prefix   string
-			uid, gid int
-			dirMode  os.FileMode
-		}
-		var specs []dirSpec
-		for _, vol := range b.Volumes {
-			if vol.Kind != "emptyDir" {
-				continue
-			}
-			vDir, err := VolumeHostPath(h.d.StateRoot, vol)
-			if err != nil {
-				t.Fatal(err)
-			}
-			vUID, vGID, vMode, _ := volumeOwnerIDs(b, vol.Name)
-			specs = append(specs, dirSpec{prefix: vDir, uid: vUID, gid: vGID, dirMode: vMode})
-		}
-		specs = append(specs, dirSpec{prefix: docsDir, uid: GatewayUID, gid: SharedVolumeGID, dirMode: 0o770})
-
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				info, err := h.afs.Lstat(p)
-				if err != nil {
-					return nil, err
-				}
-				if info.Mode()&os.ModeSymlink != 0 {
-					// Symlink with distinct UID/GID must still be skipped so post-migration trees pass.
-					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: 0, Gid: 0, Mode: syscall.S_IFLNK | 0o777}}, nil
-				}
-				for _, sp := range specs {
-					if p == sp.prefix || strings.HasPrefix(p, sp.prefix+"/") {
-						st := &syscall.Stat_t{Uid: uint32(sp.uid), Gid: uint32(sp.gid)}
-						if info.IsDir() {
-							if sp.dirMode&0o070 == 0o070 {
-								st.Mode = 0o2770
-							} else {
-								st.Mode = 0o700
-							}
-						} else if sp.dirMode&0o070 == 0o070 {
-							st.Mode = 0o660
-						} else {
-							st.Mode = 0o600
-						}
-						return statFileInfo{FileInfo: info, st: st}, nil
-					}
-				}
-				return info, nil
-			},
-		}
-
-		// Cold cache on restart: must NOT remove any running container.
-		h.d.hostDirCache = hostDirPermissionCache{}
-		var removed []string
-		var rmMu sync.Mutex
-		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/") {
-				rmMu.Lock()
-				removed = append(removed, reqPath)
-				rmMu.Unlock()
-			}
+// Docker refuses a bind in Mounts whose source the host lacks. VM images from
+// before the user split do not share /run/octogee with the agent.
+func TestConvergeStartsServicesOnAnOlderVMImage(t *testing.T) {
+	b := homeBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+	h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method != http.MethodPost || !strings.HasPrefix(reqPath, "/containers/create") {
 			return nil, false, nil
 		}
-
-		if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
-			t.Fatalf("steady ConvergeOnce with cold cache and symlink: %v", err)
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, true, err
 		}
-		if len(removed) != 0 {
-			t.Fatalf("expected zero container removals on cold-cache steady converge with symlinks, removed=%v", removed)
-		}
-
-		// Root directory being a symlink must still fail compliance.
-		symlinkRootFs := &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				if p == dataDir {
-					return fakeFileInfo{name: "data", mode: os.ModeSymlink | 0o777}, nil
-				}
-				return h.afs.Lstat(p)
-			},
-		}
-		if compliant, err := hostDirTreeCompliantAgentFs(symlinkRootFs, dataDir, GatewayUID, GatewayGID, 0o700); err != nil || compliant {
-			t.Fatalf("symlink root compliance = (%v, %v), want (false, nil)", compliant, err)
-		}
-	})
-}
-
-func TestConvergeOncePartialVolumeFailureStillStartsUnrelatedSelectedService(t *testing.T) {
-	b := bundleFixture()
-	b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "edge-broken", Kind: "emptyDir"})
-	b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "edge-broken", MountPath: "/edge-cache"})
-
-	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	initSpec := PlanInitSpec(plan)
-	// Both gateway and gateway-edge have stale specs and run as legacy 1000:1000, so WriteTokens
-	// initially sets gateway token ownership to 1000:1000 and DecideConvergence selects BOTH for applyServices.
-	for _, svc := range plan.Services {
-		h.docker.containers[svc.Name] = &fakeContainerEntry{
-			Running: true,
-			Config: map[string]any{
-				"Image":      "old:v0",
-				"User":       "1000:1000",
-				"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-" + svc.Name, InitSpecLabel: initSpec},
-				"HostConfig": map[string]any{},
-			},
-		}
-	}
-
-	var evMu sync.Mutex
-	var events []string
-	tokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
-	tokFile := tokDir + "/token"
-	edgeBrokenDir := h.d.StateRoot + "/volumes/edge-broken"
-	h.d.Fs = &hookedAgentFs{
-		AgentFs: h.afs,
-		chownFn: func(p string, uid, gid int) error {
-			if p == edgeBrokenDir {
-				return errors.New("simulated edge-broken chown failure")
+		var config struct {
+			HostConfig struct {
+				Mounts []struct{ Type, Source string }
 			}
-			if (p == tokDir || p == tokFile) && uid == GatewayUID && gid == GatewayGID {
-				evMu.Lock()
-				events = append(events, "token-reconcile:"+p)
-				evMu.Unlock()
-			}
-			return h.afs.Chown(p, uid, gid)
-		},
-	}
-	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-				},
-			}, true, nil
 		}
-		if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
-			evMu.Lock()
-			events = append(events, "start:octogee-gateway")
-			evMu.Unlock()
+		if err := json.Unmarshal(raw, &config); err != nil {
+			return nil, true, err
+		}
+		for _, mount := range config.HostConfig.Mounts {
+			if mount.Type == "bind" && strings.HasPrefix(mount.Source, "/run/octogee/") {
+				return &DockerResponse{Status: 400, Body: map[string]any{"message": "bind source path does not exist: " + mount.Source}}, true, nil
+			}
 		}
 		return nil, false, nil
 	}
-
-	_, err = ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "edge-broken") {
-		t.Fatalf("expected edge-broken volume error, got %v", err)
+	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, CreateTokenRefresher(h.d)); err != nil {
+		t.Fatal(err)
 	}
-	gw := h.docker.containers["octogee-gateway"]
-	if gw == nil || !gw.Running {
-		t.Fatalf("expected unrelated selected service octogee-gateway to start cleanly, got %+v", gw)
-	}
-	gwLabels, _ := gw.Config["Labels"].(map[string]any)
-	if gotSpec, wantSpec := fmt.Sprint(gwLabels[ContainerSpecLabel]), SpecVersion(plan.Services[0]); gotSpec != wantSpec {
-		t.Fatalf("octogee-gateway ContainerSpecLabel = %q, want planned %q", gotSpec, wantSpec)
-	}
-	if edge := h.docker.containers["octogee-gateway-edge"]; edge != nil && edge.Running {
-		t.Fatalf("expected failed-volume service octogee-gateway-edge NOT to start, got %+v", edge)
-	}
-	// Token ownership must have stepped up from 1000:1000 to 999:999 strictly BEFORE starting octogee-gateway.
-	for _, p := range []string{tokDir, tokFile} {
-		var uid, gid int
-		var ok bool
-		h.afs.mu.Lock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				uid, gid, ok = h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-				break
-			}
-		}
-		h.afs.mu.Unlock()
-		if !ok || uid != GatewayUID || gid != GatewayGID {
-			t.Fatalf("%s final owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, GatewayGID)
-		}
-	}
-	evMu.Lock()
-	gotEvents := append([]string(nil), events...)
-	evMu.Unlock()
-	reconcileDirIdx := slices.Index(gotEvents, "token-reconcile:"+tokDir)
-	reconcileFileIdx := slices.Index(gotEvents, "token-reconcile:"+tokFile)
-	startIdx := slices.Index(gotEvents, "start:octogee-gateway")
-	if reconcileDirIdx < 0 || reconcileFileIdx < 0 || startIdx < 0 || !(reconcileDirIdx < startIdx && reconcileFileIdx < startIdx) {
-		t.Fatalf("expected token ownership reconciliation before starting octogee-gateway, got %v", gotEvents)
+	if c := h.docker.containers["octogee-gateway"]; c == nil || !c.Running {
+		t.Fatalf("gateway did not start: %+v", c)
 	}
 }
 
-func TestWatchTokenFreshnessDoesNotRecreateRemovedVNCPasswordAfterDisableOrX11(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		transition func(t *testing.T, b *GatewayVmRuntimeBundle, h *agentTestHarness, state VmAgentState) VmAgentState
-		reenable   bool
-	}{
-		{
-			name: "desktop auth disabled and removed after stale snapshot",
-			transition: func(t *testing.T, _ *GatewayVmRuntimeBundle, h *agentTestHarness, state VmAgentState) VmAgentState {
-				h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-				state.HostDesktopAuth = nil
-				return state
-			},
-		},
-		{
-			name: "bundle switched to X11 and removed after stale snapshot",
-			transition: func(t *testing.T, b *GatewayVmRuntimeBundle, _ *agentTestHarness, state VmAgentState) VmAgentState {
-				b.Version = "v2"
-				b.Desktop = strPtr("x11")
-				return state
-			},
-		},
-		{
-			name: "disabled, removed, and re-enabled after stale snapshot",
-			transition: func(t *testing.T, _ *GatewayVmRuntimeBundle, h *agentTestHarness, state VmAgentState) VmAgentState {
-				h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-				state.HostDesktopAuth = nil
-				return state
-			},
-			reenable: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestTheGatewayOwnsItsUserClaim(t *testing.T) {
+	for _, desktop := range []string{"omarchy", "x11"} {
+		t.Run(desktop, func(t *testing.T) {
 			b := homeBundleFixture()
+			b.Desktop = strPtr(desktop)
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-			h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-			h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-			mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
-
-			refresher := CreateTokenRefresher(h.d)
-			state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
-			if err != nil {
-				t.Fatalf("tick 1 (enabled): %v", err)
+			if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, CreateTokenRefresher(h.d)); err != nil {
+				t.Fatal(err)
 			}
-			if _, ok := h.afs.files[mirroredPath]; !ok {
-				t.Fatal("expected mirrored VNC password after tick 1")
-			}
-
-			// Watcher reads enabled state + generation right before ConvergeOnce disables mirroring.
-			latest, desktopAuth, staleGen := refresher.desktopAuthStateWithGen()
-			if latest == nil || !bundleUsesMirroredDesktopVNCAuth(latest, desktopAuth) {
-				t.Fatalf("expected enabled snapshot before transition, got latest=%v desktopAuth=%v", latest != nil, desktopAuth)
-			}
-
-			// ConvergeOnce disables mirroring (or switches to X11) and calls RemoveDesktopVNCAuth.
-			state = tc.transition(t, b, h, state)
-			state, err = ConvergeOnce(t.Context(), h.d, state, nil, refresher)
-			if err != nil {
-				t.Fatalf("tick 2 (transition): %v", err)
-			}
-			if _, exists := h.afs.files[mirroredPath]; exists {
-				t.Fatal("expected mirrored VNC password to be removed by tick 2")
-			}
-
-			if tc.reenable {
-				h.docker.hostBin["octo-desktop-openclaw-vnc"] = true
-				state.HostDesktopAuth = nil
-				if _, err := ConvergeOnce(t.Context(), h.d, state, nil, refresher); err != nil {
-					t.Fatalf("tick 3 (re-enable): %v", err)
+			user, _ := h.docker.containers["octogee-gateway"].Config["User"].(string)
+			home := h.d.StateRoot + "/volumes/data/.openclaw"
+			for _, path := range []string{home, home + "/" + UserClaimFile} {
+				var owner string
+				for _, call := range h.afs.chownCalls {
+					if call.path == path {
+						owner = fmt.Sprintf("%d:%d", call.uid, call.gid)
+					}
 				}
-				if err := h.afs.Remove(mirroredPath); err != nil {
-					t.Fatalf("remove mirrored password before stale sync: %v", err)
+				if owner != user {
+					t.Fatalf("%s belongs to %q, the gateway runs as %s", path, owner, user)
 				}
-			}
-
-			// Resumed watcher tick with stale snapshot/generation must NOT recreate targetDir/password.
-			if err := syncDesktopVNCAuthIfCurrent(h.d, staleGen); err != nil {
-				t.Fatalf("syncDesktopVNCAuthIfCurrent(staleGen): %v", err)
-			}
-			if _, exists := h.afs.files[mirroredPath]; exists {
-				t.Fatal("stale watcher tick must NOT recreate targetDir/password")
 			}
 		})
 	}
-
-	t.Run("concurrent watchTokenFreshness and ConvergeOnce disable never resurrect removed password", func(t *testing.T) {
-		b := homeBundleFixture()
-		var fetchCalls atomic.Int32
-		tick2Fetched := make(chan struct{})
-		var tick2Once sync.Once
-		h := newAgentHarness(func() (int, any) {
-			if fetchCalls.Add(1) == 2 {
-				tick2Once.Do(func() { close(tick2Fetched) })
-			}
-			return runtimeReplyBody(b, nil)
-		}, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
-
-		refresher := CreateTokenRefresher(h.d)
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
-		if err != nil {
-			t.Fatalf("tick 1 (enabled): %v", err)
-		}
-
-		srcFile := h.d.DesktopVNCAuthSourceDir + "/password"
-		watcherInSync := make(chan struct{})
-		releaseWatcher := make(chan struct{})
-		var watcherPauseOnce sync.Once
-		var releaseOnce sync.Once
-		releaseW := func() { releaseOnce.Do(func() { close(releaseWatcher) }) }
-		defer releaseW()
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			readFileFn: func(p string) (*string, error) {
-				if p == srcFile {
-					watcherPauseOnce.Do(func() {
-						close(watcherInSync)
-						<-releaseWatcher
-					})
-				}
-				return h.afs.ReadFile(p)
-			},
-		}
-
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		tickCh := make(chan struct{}, 1)
-		stepCh := make(chan struct{})
-		sleepFn := func(sctx context.Context, _ time.Duration) {
-			select {
-			case tickCh <- struct{}{}:
-			default:
-			}
-			select {
-			case <-stepCh:
-			case <-sctx.Done():
-			}
-		}
-		watchDone := make(chan struct{})
-		go func() {
-			defer close(watchDone)
-			watchTokenFreshness(ctx, h.d, refresher, sleepFn)
-		}()
-
-		// Advance watcher into an active syncDesktopVNCAuthIfCurrent call and pause it mid-flight.
-		<-tickCh
-		stepCh <- struct{}{}
-		<-watcherInSync
-
-		// Concurrently disable desktop auth via ConvergeOnce while watcher's sync is paused in-flight.
-		h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-		state.HostDesktopAuth = nil
-		convergeErr := make(chan error, 1)
-		go func() {
-			_, err := ConvergeOnce(t.Context(), h.d, state, nil, refresher)
-			convergeErr <- err
-		}()
-		<-tick2Fetched
-
-		// Release the paused in-flight watcher sync; ConvergeOnce must serialize after it and remove the password.
-		releaseW()
-		if err := <-convergeErr; err != nil {
-			t.Fatalf("tick 2 (disabled): %v", err)
-		}
-		<-tickCh
-		// Drive several more watcher ticks after disable; password must stay removed.
-		for i := 0; i < 5; i++ {
-			stepCh <- struct{}{}
-			<-tickCh
-		}
-		cancel()
-		<-watchDone
-
-		h.afs.mu.Lock()
-		_, exists := h.afs.files[mirroredPath]
-		h.afs.mu.Unlock()
-		if exists {
-			t.Fatal("mirrored VNC password must remain absent after desktop auth disable and subsequent watcher ticks")
-		}
-	})
 }
 
 func TestEnsureSudoPrivilegeModeSerializesConcurrentEnableAndRevoke(t *testing.T) {
@@ -5568,109 +3413,9 @@ func TestEnsureSudoPrivilegeModeSerializesConcurrentEnableAndRevoke(t *testing.T
 	})
 }
 
-func TestTokenVolumeOwnerIDsX11ThreeWayMigrationPreservesAllConsumers(t *testing.T) {
-	b := &GatewayVmRuntimeBundle{
-		Version:   "v2",
-		GatewayID: "b-x",
-		Desktop:   strPtr("x11"),
-		Volumes:   []GatewayVmRuntimeVolume{{Name: "shared-tok", Kind: "identityToken", Audience: "aud"}},
-		Containers: []GatewayVmRuntimeContainer{
-			{Name: "gateway", Image: "img:gw", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "shared-tok", MountPath: "/tok"}}},
-			{Name: GatewayDesktopNodeContainer, Image: "img:desk", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "shared-tok", MountPath: "/tok"}}},
-			{Name: "gateway-edge", Image: "img:edge", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "shared-tok", MountPath: "/tok"}}},
-		},
-	}
-
-	plan, err := PlanBundle(b, PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242"})
-	if err != nil {
-		t.Fatalf("PlanBundle: %v", err)
-	}
-	wantGroup := strconv.Itoa(SharedThreeWayVolumeGID)
-	for _, svc := range plan.Services {
-		if !slices.Contains(svc.Config.HostConfig.GroupAdd, wantGroup) {
-			t.Fatalf("X11 3-way %s GroupAdd = %v, want %s included", svc.Name, svc.Config.HostConfig.GroupAdd, wantGroup)
-		}
-	}
-
-	h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
-	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "999:999"},
-	}
-	h.docker.containers[ContainerName(GatewayDesktopNodeContainer)] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "1000:1000"},
-	}
-	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "998:998"},
-	}
-	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"]},
-				},
-			}, true, nil
-		}
-		return nil, false, nil
-	}
-
-	// Transition: gateway still runs at 999 while desktop (1000) and edge (998) are at target X11 UIDs.
-	uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
-	if err != nil {
-		t.Fatalf("tokenVolumeOwnerIDs(transition): %v", err)
-	}
-	if uid != GatewayUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
-		t.Fatalf("transition owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, GatewayUID, SharedThreeWayVolumeGID)
-	}
-	if dirMode&0o007 != 0 || fileMode&0o007 != 0 {
-		t.Fatalf("world permission bits set on shared token: dir=%04o file=%04o", dirMode, fileMode)
-	}
-	posixCanRead := func(aUID, aGID int, groups []int) bool {
-		canDir := (aUID == uid && dirMode&0o500 == 0o500) || ((aGID == gid || slices.Contains(groups, gid)) && dirMode&0o050 == 0o050)
-		canFile := (aUID == uid && fileMode&0o400 == 0o400) || ((aGID == gid || slices.Contains(groups, gid)) && fileMode&0o040 == 0o040)
-		return canDir && canFile
-	}
-	for _, actor := range []struct {
-		name   string
-		uid    int
-		gid    int
-		groups []int
-	}{
-		{name: "gateway-999", uid: GatewayUID, gid: GatewayGID},
-		{name: "desktop-1000", uid: DesktopUID, gid: DesktopGID, groups: []int{SharedThreeWayVolumeGID}},
-		{name: "edge-998", uid: EdgeUID, gid: EdgeGID, groups: []int{SharedThreeWayVolumeGID}},
-	} {
-		if !posixCanRead(actor.uid, actor.gid, actor.groups) {
-			t.Fatalf("transition denied %s on %d:%d %04o/%04o", actor.name, uid, gid, dirMode, fileMode)
-		}
-	}
-
-	// Converged: gateway restarts at X11 DesktopUID (1000).
-	h.docker.containers["octogee-gateway"].Config["User"] = "1000:1000"
-	uid, gid, dirMode, fileMode, err = tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
-	if err != nil {
-		t.Fatalf("tokenVolumeOwnerIDs(converged): %v", err)
-	}
-	if uid != DesktopUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
-		t.Fatalf("converged owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, DesktopUID, SharedThreeWayVolumeGID)
-	}
-}
-
 func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *testing.T) {
 	b := homeBundleFixture()
-	// Share gateway-broker-sa-token across gateway (target 999) and gateway-edge (target 998).
+	// The gateway and the edge share one token.
 	b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{
 		Volume:    "gateway-broker-sa-token",
 		MountPath: "/var/run/secrets/shared-broker",
@@ -5678,19 +3423,19 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	})
 
 	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	initSpec := PlanInitSpec(plan)
 	edgeSpec := SpecVersion(plan.Services[1])
 
-	// gateway is stale (will be replaced at 999); gateway-edge matches spec but still runs as legacy 1000:1000.
+	// The gateway is about to be replaced. The edge matches the plan but still runs as an earlier version's user.
 	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
 		Running: true,
 		Config: map[string]any{
-			"Image":      "old-gw:1000",
-			"User":       "1000:1000",
+			"Image":      "old-gw:v0",
+			"User":       "999:999",
 			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-gw", InitSpecLabel: initSpec},
 			"HostConfig": map[string]any{},
 		},
@@ -5699,13 +3444,12 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 		Running: true,
 		Config: map[string]any{
 			"Image":      plan.Services[1].Config.Image,
-			"User":       "1000:1000",
+			"User":       "999:998",
 			"Labels":     map[string]string{BundleVersionLabel: "v1", ContainerSpecLabel: edgeSpec, InitSpecLabel: initSpec},
 			"HostConfig": map[string]any{},
 		},
 	}
-	dataUID, dataGID, dataMode, _ := volumeOwnerIDs(b, "data")
-	h.d.hostDirCache.Record(h.d.StateRoot+"/volumes/data", fmt.Sprintf("%d:%d:%04o", dataUID, dataGID, sharedDirRootMode(dataMode)))
+	h.d.hostDirCache.Record(h.d.StateRoot+"/volumes/data", fmt.Sprintf("%d:%d:%04o", DesktopUID, DesktopGID, 0o700))
 
 	gwCreateReached := make(chan struct{})
 	releaseGwCreate := make(chan struct{})
@@ -5715,23 +3459,6 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	failGwStart := false
 
 	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-				},
-			}, true, nil
-		}
 		if method == http.MethodPost && strings.HasPrefix(reqPath, "/containers/create") && strings.Contains(reqPath, "name=octogee-gateway") {
 			createOnce.Do(func() {
 				close(gwCreateReached)
@@ -5747,15 +3474,12 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	refresher := CreateTokenRefresher(h.d)
 	tokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
 	tokFile := tokDir + "/token"
-	lastChown := func(p string) (int, int, bool) {
-		h.afs.mu.Lock()
-		defer h.afs.mu.Unlock()
-		for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
-			if h.afs.chownCalls[i].path == p {
-				return h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
-			}
+	wantToken := func(owner string, dirMode, fileMode os.FileMode) {
+		t.Helper()
+		wantOwner(t, h.afs, owner, tokDir, tokFile)
+		if dir, file := h.afs.chmods[tokDir], h.afs.chmods[tokFile]; dir != dirMode || file != fileMode {
+			t.Fatalf("token modes = %04o and %04o, want %04o and %04o", dir, file, dirMode, fileMode)
 		}
-		return 0, 0, false
 	}
 
 	convergeDone := make(chan error, 1)
@@ -5767,19 +3491,13 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	// Pause right between pre-start reconcileTokenOwnership and octogee-gateway container creation/start.
 	<-gwCreateReached
 
-	// Interleaved background token refresh while octogee-gateway (999) is stopped & pending start
-	// and legacy gateway-edge (1000) is running must KEEP 999:1000 (never clobber to 1000:998).
+	// The old edge and the gateway that is about to start must both be able to read the token.
 	if _, err := refresher.Refresh(t.Context(), nil); err != nil {
 		t.Fatalf("interleaved background Refresh: %v", err)
 	}
-	for _, p := range []string{tokDir, tokFile} {
-		uid, gid, ok := lastChown(p)
-		if !ok || uid != GatewayUID || gid != DesktopGID {
-			t.Fatalf("during pending gateway start, background refresh set %s = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, DesktopGID)
-		}
-	}
+	wantToken("999:1000", 0o770, 0o640)
 
-	// Simulate gateway start failure: pending entry must be cleared so subsequent refresh sees only legacy edge 1000.
+	// The gateway did not start, so only the old edge needs the token.
 	failGwStart = true
 	release()
 	if err := <-convergeDone; err == nil || !strings.Contains(err.Error(), "simulated gateway start failure") {
@@ -5788,468 +3506,274 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	if _, err := refresher.Refresh(t.Context(), nil); err != nil {
 		t.Fatalf("post-failure Refresh: %v", err)
 	}
-	for _, p := range []string{tokDir, tokFile} {
-		uid, gid, ok := lastChown(p)
-		if !ok || uid != DesktopUID || gid != EdgeGID {
-			t.Fatalf("after failed gateway start cleared pending entry, %s = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, DesktopUID, EdgeGID)
-		}
-	}
+	wantToken("999:998", 0o700, 0o600)
 }
 
-func TestHostDirComplianceSharedGroupAllowsCoMounterUIDAcrossRestart(t *testing.T) {
-	t.Run("AgentFs and steady ConvergeOnce accept DesktopUID:SharedVolumeGID 0660/02770 descendants without stopping containers", func(t *testing.T) {
-		b := bundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+const agentTestGiB = int64(1) << 30
 
-		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err != nil {
-			t.Fatalf("initial ConvergeOnce: %v", err)
-		}
-
-		docsDir := h.d.StateRoot + "/desktop-home/Documents"
-		coSub := docsDir + "/from-desktop"
-		coFile := coSub + "/note.txt"
-		h.afs.dirs[coSub] = true
-		h.afs.files[coFile] = fakeAgentFile{content: "from desktop", mode: 0o660}
-
-		type volSpec struct {
-			prefix   string
-			uid, gid int
-			dirMode  os.FileMode
-		}
-		var volSpecs []volSpec
-		for _, vol := range b.Volumes {
-			if vol.Kind != "emptyDir" {
-				continue
-			}
-			vDir, err := VolumeHostPath(h.d.StateRoot, vol)
-			if err != nil {
-				t.Fatal(err)
-			}
-			vUID, vGID, vMode, _ := volumeOwnerIDs(b, vol.Name)
-			volSpecs = append(volSpecs, volSpec{prefix: vDir, uid: vUID, gid: vGID, dirMode: vMode})
-		}
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			lstatFn: func(p string) (fs.FileInfo, error) {
-				info, err := h.afs.Lstat(p)
-				if err != nil {
-					return nil, err
-				}
-				switch p {
-				case docsDir:
-					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: GatewayUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
-				case coSub:
-					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
-				case coFile:
-					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o660}}, nil
-				}
-				for _, sp := range volSpecs {
-					if p == sp.prefix || strings.HasPrefix(p, sp.prefix+"/") {
-						st := &syscall.Stat_t{Uid: uint32(sp.uid), Gid: uint32(sp.gid)}
-						if info.IsDir() {
-							if sp.dirMode&0o070 == 0o070 {
-								st.Mode = 0o2770
-							} else {
-								st.Mode = 0o700
-							}
-						} else if sp.dirMode&0o070 == 0o070 {
-							st.Mode = 0o660
-						} else {
-							st.Mode = 0o600
-						}
-						return statFileInfo{FileInfo: info, st: st}, nil
-					}
-				}
-				return info, nil
-			},
-		}
-
-		// Simulate agent restart (cold hostDirCache).
-		h.d.hostDirCache = hostDirPermissionCache{}
-		var removed []string
-		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/") {
-				removed = append(removed, reqPath)
-			}
-			return nil, false, nil
-		}
-
-		if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
-			t.Fatalf("steady ConvergeOnce after restart with co-mounter file: %v", err)
-		}
-		if len(removed) != 0 {
-			t.Fatalf("expected zero container stops on steady restart with compliant co-mounter files, got %v", removed)
-		}
-
-		// World-readable (0664) or wrong-GID (1000:1000) co-mounter descendant must fail compliance.
-		for _, bad := range []struct {
-			name string
-			st   syscall.Stat_t
-		}{
-			{name: "world-bits-0664", st: syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o664}},
-			{name: "wrong-gid", st: syscall.Stat_t{Uid: DesktopUID, Gid: DesktopGID, Mode: 0o660}},
-			{name: "missing-group-rw", st: syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o600}},
-		} {
-			badSt := bad.st
-			badFs := &hookedAgentFs{
-				AgentFs: h.afs,
-				lstatFn: func(p string) (fs.FileInfo, error) {
-					info, err := h.afs.Lstat(p)
-					if err != nil {
-						return nil, err
-					}
-					switch p {
-					case docsDir:
-						return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: GatewayUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
-					case coSub:
-						return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
-					case coFile:
-						stCopy := badSt
-						return statFileInfo{FileInfo: info, st: &stCopy}, nil
-					}
-					return info, nil
-				},
-			}
-			if ok, err := hostDirTreeCompliantAgentFs(badFs, docsDir, GatewayUID, SharedVolumeGID, 0o770); err != nil || ok {
-				t.Fatalf("%s: hostDirTreeCompliantAgentFs = (%v, %v), want (false, nil)", bad.name, ok, err)
-			}
-		}
-	})
-
-	t.Run("OS compliance rejects world permission bits on shared directory descendants", func(t *testing.T) {
-		if !fsSupportsSetgid(t) {
-			t.Skip("filesystem does not preserve setgid bit")
-		}
-		uid, gid := os.Getuid(), os.Getgid()
-		dir := filepath.Join(t.TempDir(), "Documents")
-		child := filepath.Join(dir, "world.txt")
-		if err := os.MkdirAll(dir, 0o770); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(dir, os.ModeSetgid|0o770); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(child, []byte("x"), 0o664); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(child, 0o664); err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := hostDirTreeCompliantOS(dir, uid, gid, 0o770); err != nil || ok {
-			t.Fatalf("hostDirTreeCompliantOS(0664 child) = (%v, %v), want (false, nil)", ok, err)
-		}
-		if err := os.Chmod(child, 0o660); err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := hostDirTreeCompliantOS(dir, uid, gid, 0o770); err != nil || !ok {
-			t.Fatalf("hostDirTreeCompliantOS(0660 child) = (%v, %v), want (true, nil)", ok, err)
-		}
-	})
+type fakeImageDisk struct {
+	mu        sync.Mutex
+	docker    *fakeDocker
+	otherData int64
+	sizes     map[string]int64
+	present   map[string]bool
+	pulls     map[string]int
+	initExit  int
+	loseReply bool
 }
 
-func TestHostDirCacheInvalidatesOnReplacedDirectoryInode(t *testing.T) {
-	uid, gid := os.Getuid(), os.Getgid()
-	base := t.TempDir()
-	dir := filepath.Join(base, "volumes", "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+func fakeImageID(ref string) string { return ref[strings.IndexByte(ref, '@')+1:] }
 
-	var cache hostDirPermissionCache
-	beforeCalls := 0
-	before := func() error {
-		beforeCalls++
-		return nil
+func (d *fakeImageDisk) add(repository string, gib int64) string {
+	id := "sha256:" + fmt.Sprintf("%064x", len(d.sizes)+1)
+	d.sizes[id] = gib * agentTestGiB
+	return repository + "@" + id
+}
+
+func (d *fakeImageDisk) refsByID() map[string][]string {
+	refs := map[string][]string{}
+	for ref := range d.present {
+		refs[fakeImageID(ref)] = append(refs[fakeImageID(ref)], ref)
 	}
-	if err := ensureHostDirWithCache(osAgentFs{}, &cache, base, dir, uid, gid, 0o700, false, before); err != nil {
-		t.Fatalf("initial ensureHostDirWithCache: %v", err)
+	return refs
+}
+
+func (d *fakeImageDisk) freeBytes() int64 {
+	free := 80*agentTestGiB - d.otherData
+	for id := range d.refsByID() {
+		free -= d.sizes[id]
 	}
-	if beforeCalls != 0 {
-		t.Fatalf("compliant initial walk beforeCalls = %d, want 0", beforeCalls)
+	return free
+}
+
+func (d *fakeImageDisk) usage(string) (GatewayVmDiskSample, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return GatewayVmDiskSample{SizeBytes: 80 * agentTestGiB, FreeBytes: d.freeBytes()}, nil
+}
+
+func (d *fakeImageDisk) usedByContainer(id string) bool {
+	d.docker.mu.Lock()
+	defer d.docker.mu.Unlock()
+	for _, c := range d.docker.containers {
+		if fakeImageID(c.Config["Image"].(string)) == id {
+			return true
+		}
 	}
-	firstInfo, err := os.Lstat(dir)
+	return false
+}
+
+func (d *fakeImageDisk) images() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Sorted(maps.Keys(d.present))
+}
+
+func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	parsed, err := url.Parse(reqPath)
 	if err != nil {
-		t.Fatal(err)
+		return nil, true, err
 	}
-
-	// Replace the directory tree at the exact same path with a new directory (distinct inode)
-	// holding a non-compliant child (0600 inside a 0770-like or unreadable/replaced dir).
-	replaced := filepath.Join(base, "volumes", "data-restored")
-	if err := os.MkdirAll(replaced, 0o700); err != nil {
-		t.Fatal(err)
+	image := strings.TrimPrefix(parsed.Path, "/images/")
+	missing := &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}
+	switch {
+	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0 && !strings.Contains(parsed.Path, "/"+EdgeViewContainer+"/"):
+		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
+	case strings.HasSuffix(parsed.Path, "/logs"):
+		return &DockerResponse{Status: 200, Body: ""}, true, nil
+	case method == http.MethodPost && image == "create":
+		ref := parsed.Query().Get("fromImage") + "@" + parsed.Query().Get("tag")
+		if d.sizes[fakeImageID(ref)] == 0 {
+			return nil, true, fmt.Errorf("unknown image %s", ref)
+		}
+		d.pulls[ref]++
+		d.present[ref] = true
+		if d.freeBytes() < 0 {
+			return nil, true, errors.New("no space left on device")
+		}
+		return &DockerResponse{Status: 200, Body: `{"status":"ok"}`}, true, nil
+	case method == http.MethodPost && image == "prune":
+		for ref := range d.present {
+			if !d.usedByContainer(fakeImageID(ref)) {
+				delete(d.present, ref)
+			}
+		}
+		return &DockerResponse{Status: 200, Body: map[string]any{}}, true, nil
+	case method == http.MethodGet && image == "json":
+		list := []map[string]any{}
+		for id, refs := range d.refsByID() {
+			list = append(list, map[string]any{"Id": id, "RepoDigests": refs})
+		}
+		return &DockerResponse{Status: 200, Body: list}, true, nil
+	case method == http.MethodGet && strings.HasPrefix(parsed.Path, "/images/"):
+		ref := strings.TrimSuffix(image, "/json")
+		if !d.present[ref] {
+			return missing, true, nil
+		}
+		return &DockerResponse{Status: 200, Body: map[string]any{"Id": fakeImageID(ref), "RepoDigests": []string{ref}}}, true, nil
+	case method == http.MethodDelete && strings.HasPrefix(parsed.Path, "/images/"):
+		refs := d.refsByID()[fakeImageID(image)]
+		byID := strings.HasPrefix(image, "sha256:")
+		if len(refs) == 0 || !byID && !d.present[image] {
+			return missing, true, nil
+		}
+		if byID && len(refs) > 1 || len(refs) == 1 && d.usedByContainer(fakeImageID(image)) {
+			return &DockerResponse{Status: 409, Body: map[string]any{"message": "conflict: unable to delete"}}, true, nil
+		}
+		if byID {
+			image = refs[0]
+		}
+		delete(d.present, image)
+		if d.loseReply {
+			return nil, true, io.ErrUnexpectedEOF
+		}
+		return &DockerResponse{Status: 200, Body: []any{}}, true, nil
 	}
-	if err := os.Chmod(replaced, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// Keep old directory alive during replacement so filesystem allocates a distinct inode.
-	oldBackup := filepath.Join(base, "volumes", "data-old")
-	if err := os.Rename(dir, oldBackup); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(replaced, dir); err != nil {
-		t.Fatal(err)
-	}
-	secondInfo, err := os.Lstat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if firstShape, secondShape := hostDirCacheShape(uid, gid, 0o700, firstInfo), hostDirCacheShape(uid, gid, 0o700, secondInfo); firstShape == secondShape {
-		t.Fatalf("expected replaced directory to have a distinct cache shape (got %s)", secondShape)
-	}
-	if cache.Has(dir, hostDirCacheShape(uid, gid, 0o700, secondInfo)) {
-		t.Fatal("warm cache must miss when directory at same path is replaced with a new inode")
-	}
-
-	// Put a nested subdir that fails compliance if non-root, or verify cache updates to new inode after re-validation.
-	if err := ensureHostDirWithCache(osAgentFs{}, &cache, base, dir, uid, gid, 0o700, false, before); err != nil {
-		t.Fatalf("ensureHostDirWithCache on replaced directory: %v", err)
-	}
-	if !cache.Has(dir, hostDirCacheShape(uid, gid, 0o700, secondInfo)) {
-		t.Fatal("expected cache to record new inode shape after re-validating replaced directory")
-	}
+	return nil, false, nil
 }
 
-func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testing.T) {
-	t.Run("full applyBundle starts unaffected ready service after init on partial volumePrepError", func(t *testing.T) {
-		b := homeBundleFixture()
-		b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "edge-broken", Kind: "emptyDir"})
-		b.Containers[1].Mounts = append(b.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "edge-broken", MountPath: "/edge-cache"})
-
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
-			t.Fatal(err)
+func TestImagesOfFailedUpdatesDoNotBlockTheNextUpdate(t *testing.T) {
+	newComputer := func(otherGiB int64) (*agentTestHarness, *fakeImageDisk, **GatewayVmRuntimeBundle) {
+		served := new(*GatewayVmRuntimeBundle)
+		disk := &fakeImageDisk{
+			otherData: otherGiB * agentTestGiB,
+			sizes:     map[string]int64{},
+			present:   map[string]bool{},
+			pulls:     map[string]int{},
 		}
-		edgeBrokenDir := h.d.StateRoot + "/volumes/edge-broken"
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if p == edgeBrokenDir {
-					return errors.New("simulated edge-broken chown failure")
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
-		}
-
-		// No running containers -> DecideConvergence selects "full" (applyBundle).
-		_, err = ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "edge-broken") {
-			t.Fatalf("expected edge-broken error from full applyBundle, got %v", err)
-		}
-		gw := h.docker.containers["octogee-gateway"]
-		if gw == nil || !gw.Running {
-			t.Fatalf("expected unaffected octogee-gateway to start on full applyBundle partial failure, got %+v", gw)
-		}
-		gwLabels, _ := gw.Config["Labels"].(map[string]any)
-		if got, want := fmt.Sprint(gwLabels[ContainerSpecLabel]), SpecVersion(plan.Services[0]); got != want {
-			t.Fatalf("octogee-gateway ContainerSpecLabel = %q, want %q", got, want)
-		}
-		if edge := h.docker.containers["octogee-gateway-edge"]; edge != nil && edge.Running {
-			t.Fatalf("expected tainted octogee-gateway-edge NOT to start, got %+v", edge)
-		}
-	})
-
-	t.Run("full applyBundle skips WriteBundleUserClaim and starts unaffected gateway-edge when data volume fails", func(t *testing.T) {
-		b := homeBundleFixture()
-		b.Init = nil
-		// Remove "data" mount from gateway-edge so gateway-edge is unaffected by a "data" volume failure.
-		var edgeMounts []GatewayVmRuntimeMount
-		for _, m := range b.Containers[1].Mounts {
-			if m.Volume != HomeVolumeName {
-				edgeMounts = append(edgeMounts, m)
-			}
-		}
-		b.Containers[1].Mounts = edgeMounts
-
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		dataDir := h.d.StateRoot + "/volumes/" + HomeVolumeName
-		claimWriteAttempted := false
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if p == dataDir {
-					return errors.New("simulated data volume chown failure")
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
-			writeFileFn: func(p, content string, mode os.FileMode) error {
-				if strings.HasPrefix(p, dataDir+"/") {
-					claimWriteAttempted = true
-					return errors.New("unexpected WriteBundleUserClaim write on failed data volume")
-				}
-				return h.afs.WriteFile(p, content, mode)
-			},
-		}
-
-		_, err = ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "simulated data volume chown failure") {
-			t.Fatalf("expected data volume error from full applyBundle, got %v", err)
-		}
-		if claimWriteAttempted {
-			t.Fatal("expected applyBundle to skip WriteBundleUserClaim when data volume failed preparation")
-		}
-		edge := h.docker.containers["octogee-gateway-edge"]
-		if edge == nil || !edge.Running {
-			t.Fatalf("expected unaffected octogee-gateway-edge to start cleanly, got %+v", edge)
-		}
-		edgeLabels, _ := edge.Config["Labels"].(map[string]any)
-		if got, want := fmt.Sprint(edgeLabels[ContainerSpecLabel]), SpecVersion(plan.Services[1]); got != want {
-			t.Fatalf("octogee-gateway-edge ContainerSpecLabel = %q, want %q", got, want)
-		}
-		if gw := h.docker.containers["octogee-gateway"]; gw != nil && gw.Running {
-			t.Fatalf("expected tainted octogee-gateway NOT to start, got %+v", gw)
-		}
-	})
-
-	t.Run("applyServices recovers already-removed service when subsequent removal fails", func(t *testing.T) {
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(*served, nil) }, newAtomicClock(1_000), nil, nil, disk.usage, "")
+		disk.docker = h.docker
+		h.docker.override = disk.request
+		return h, disk, served
+	}
+	release := func(disk *fakeImageDisk, version string) *GatewayVmRuntimeBundle {
 		b := bundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		initSpec := PlanInitSpec(plan)
-		for _, svc := range plan.Services {
-			h.docker.containers[svc.Name] = &fakeContainerEntry{
-				Running: true,
-				Config: map[string]any{
-					"Image":      "old:v0",
-					"User":       "1000:1000",
-					"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "stale-" + svc.Name, InitSpecLabel: initSpec},
-					"HostConfig": map[string]any{},
-				},
-			}
-		}
-		// Shared volume "data" is already converged/usable without needing to stop gateway-edge.
-		dataUID, dataGID, dataMode, _ := volumeOwnerIDs(b, "data")
-		h.d.hostDirCache.Record(h.d.StateRoot+"/volumes/data", fmt.Sprintf("%d:%d:%04o", dataUID, dataGID, sharedDirRootMode(dataMode)))
+		b.Version = version
+		b.Init.Image = disk.add("registry.example/init", 1)
+		b.Containers[0].Image = disk.add("registry.example/gateway", 12)
+		b.Containers[1].Image = disk.add("registry.example/edge", 4)
+		return b
+	}
+	sorted := func(refs ...string) []string { return slices.Sorted(slices.Values(refs)) }
+	converge := func(h *agentTestHarness) error {
+		_, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+		return err
+	}
 
-		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway-edge?") {
-				return &DockerResponse{Status: 500, Body: map[string]any{"message": "simulated edge remove failure"}}, true, nil
+	t.Run("a working version starts after failed versions filled the disk", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		disk.initExit = 1
+		for _, version := range []string{"v1", "v2"} {
+			*served = release(disk, version)
+			if err := converge(h); err == nil || !strings.Contains(err.Error(), "init") {
+				t.Fatalf("%s: expected its init to fail, got %v", version, err)
 			}
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running},
-						"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-					},
-				}, true, nil
+		}
+		mirrored := "mirror.example/gateway@" + fakeImageID((*served).Containers[0].Image)
+		disk.present[mirrored] = true
+		disk.initExit = 0
+		fixed := release(disk, "v3")
+		*served = fixed
+		if err := converge(h); err != nil {
+			t.Fatalf("v3 did not start: %v", err)
+		}
+		for _, name := range []string{"octogee-gateway", "octogee-gateway-edge"} {
+			if c := h.docker.containers[name]; c == nil || !c.Running {
+				t.Fatalf("%s is not running", name)
 			}
-			return nil, false, nil
 		}
-
-		_, err = ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
-			t.Fatalf("expected HTTP 500 remove error, got %v", err)
+		if slices.Contains(disk.images(), mirrored) {
+			t.Fatal("the failed gateway image stayed under its second name")
 		}
-		gw := h.docker.containers["octogee-gateway"]
-		if gw == nil || !gw.Running {
-			t.Fatalf("expected previously removed octogee-gateway to be recovered and running, got %+v", gw)
-		}
-		gwLabels, _ := gw.Config["Labels"].(map[string]any)
-		if got, want := fmt.Sprint(gwLabels[ContainerSpecLabel]), SpecVersion(plan.Services[0]); got != want {
-			t.Fatalf("recovered octogee-gateway ContainerSpecLabel = %q, want %q", got, want)
+		for _, ref := range ImagesToPull(fixed) {
+			if disk.pulls[ref] != 1 {
+				t.Fatalf("%s pulled %d times", ref, disk.pulls[ref])
+			}
 		}
 	})
 
-	t.Run("quiesced container restart reconciles token ownership before restarting container", func(t *testing.T) {
-		b := bundleFixture()
-		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
-		if err != nil {
+	t.Run("a disk filled by other data reports the shortfall without pulling again", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		working := release(disk, "v1")
+		*served = working
+		if err := converge(h); err != nil {
 			t.Fatal(err)
 		}
-		// Steady containers matching planned labels, but gateway still runs as legacy 1000:1000.
-		for _, svc := range plan.Services {
-			user := svc.Config.User
-			if svc.Name == "octogee-gateway" {
-				user = "1000:1000"
-			}
-			h.docker.containers[svc.Name] = &fakeContainerEntry{
-				Running: true,
-				Config: map[string]any{
-					"Image":      svc.Config.Image,
-					"User":       user,
-					"Labels":     svc.Config.Labels,
-					"HostConfig": map[string]any{},
-				},
+		disk.present[disk.add("registry.example/leftover", 2)] = true
+		disk.otherData += 16 * agentTestGiB
+		next := release(disk, "v2")
+		*served = next
+		for range 3 {
+			if err := converge(h); err == nil || !strings.Contains(err.Error(), "boot disk needs at least 16 GiB free") {
+				t.Fatalf("expected the headroom error, got %v", err)
 			}
 		}
+		cached := []string{next.Init.Image, next.Containers[0].Image}
+		for _, ref := range cached {
+			if disk.pulls[ref] != 1 {
+				t.Fatalf("%s pulled %d times", ref, disk.pulls[ref])
+			}
+		}
+		want := sorted(append(cached, working.Containers[0].Image, working.Containers[1].Image)...)
+		if got := disk.images(); !slices.Equal(got, want) {
+			t.Fatalf("images on disk = %v, want %v", got, want)
+		}
+		if c := h.docker.containers["octogee-gateway"]; c == nil || !c.Running || c.Config["Image"] != working.Containers[0].Image {
+			t.Fatal("the working gateway was stopped")
+		}
+	})
 
-		var evMu sync.Mutex
-		var events []string
-		tokDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
-		tokFile := tokDir + "/token"
-		h.d.Fs = &hookedAgentFs{
-			AgentFs: h.afs,
-			chownFn: func(p string, uid, gid int) error {
-				if (p == tokDir || p == tokFile) && uid == GatewayUID && gid == GatewayGID {
-					evMu.Lock()
-					events = append(events, "token-reconcile:"+p)
-					evMu.Unlock()
-				}
-				return h.afs.Chown(p, uid, gid)
-			},
+	t.Run("replacing one service keeps every image of the bundle", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		b := release(disk, "v1")
+		*served = b
+		if err := converge(h); err != nil {
+			t.Fatal(err)
 		}
-		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-			if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-				name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-				h.docker.mu.Lock()
-				c, ok := h.docker.containers[name]
-				h.docker.mu.Unlock()
-				if !ok {
-					return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
-				}
-				return &DockerResponse{
-					Status: 200,
-					Body: map[string]any{
-						"Id":     name,
-						"State":  map[string]any{"Running": c.Running},
-						"Config": map[string]any{"User": c.Config["User"], "Labels": c.Config["Labels"]},
-					},
-				}, true, nil
-			}
-			if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
-				evMu.Lock()
-				events = append(events, "start:octogee-gateway")
-				evMu.Unlock()
-			}
-			return nil, false, nil
+		disk.present[disk.add("registry.example/leftover", 25)] = true
+		b.Containers[1].Image = disk.add("registry.example/edge", 4)
+		if err := converge(h); err != nil {
+			t.Fatal(err)
 		}
+		if disk.pulls[b.Init.Image] != 1 || disk.pulls[b.Containers[0].Image] != 1 || !slices.Contains(disk.images(), b.Init.Image) {
+			t.Fatalf("bundle images were not kept: %v", disk.images())
+		}
+	})
 
-		// Cold hostDirCache causes steady tick's ensureVolumes to quiesce and restart octogee-gateway.
-		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
-			t.Fatalf("steady ConvergeOnce with quiesced gateway: %v", err)
+	t.Run("a delete that freed the disk counts even when its reply is lost", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		*served = release(disk, "v1")
+		disk.present[disk.add("registry.example/leftover", 40)] = true
+		disk.loseReply = true
+		if err := converge(h); err != nil {
+			t.Fatal(err)
 		}
-		evMu.Lock()
-		gotEvents := append([]string(nil), events...)
-		evMu.Unlock()
-		recDir := slices.Index(gotEvents, "token-reconcile:"+tokDir)
-		recFile := slices.Index(gotEvents, "token-reconcile:"+tokFile)
-		startIdx := slices.Index(gotEvents, "start:octogee-gateway")
-		if recDir < 0 || recFile < 0 || startIdx < 0 || !(recDir < startIdx && recFile < startIdx) {
-			t.Fatalf("expected token ownership reconciliation before restarting quiesced octogee-gateway, got %v", gotEvents)
+	})
+
+	t.Run("standby keeps its prefetched images", func(t *testing.T) {
+		h, disk, _ := newComputer(28)
+		h.d.GatewayID, h.d.APIUrl = "", ""
+		prefetched := disk.add("registry.example/gateway", 12)
+		offered := disk.add("registry.example/gateway", 12)
+		disk.present[disk.add("registry.example/leftover", 26)] = true
+		h.d.PrefetchImages = []string{prefetched}
+		polls := 0
+		h.d.WaitForBinding = func(context.Context) (*WarmStandbyBinding, error) {
+			polls++
+			return &WarmStandbyBinding{GatewayImage: offered}, nil
+		}
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Interval: time.Second,
+			Sleep:    func(context.Context, time.Duration) {},
+			Stop:     func() bool { return polls == 3 },
+		})
+		if got, want := disk.images(), sorted(prefetched, offered); !slices.Equal(got, want) {
+			t.Fatalf("images on disk = %v, want %v", got, want)
+		}
+		if disk.pulls[prefetched] != 1 || disk.pulls[offered] != 1 {
+			t.Fatalf("images were pulled again: %v", disk.pulls)
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,7 +98,7 @@ func TestConfigPreflightTransientVsPermanentHTTP(t *testing.T) {
 		}
 	})
 
-	t.Run("validation deadline exceeded returns 503 transient", func(t *testing.T) {
+	t.Run("validation deadline exceeded is transient", func(t *testing.T) {
 		m, _ := makeFixture(t)
 		p, err := m.configPreflight(&SignedMigrationEnvelope{
 			Slug:        slug,
@@ -124,40 +125,47 @@ func TestConfigPreflightTransientVsPermanentHTTP(t *testing.T) {
 			return nil, context.DeadlineExceeded
 		}
 		_, runErr := p.run(t.Context())
-		if !errors.Is(runErr, context.DeadlineExceeded) {
-			t.Fatalf("got %v; want wrapped context.DeadlineExceeded", runErr)
+		if !errors.Is(runErr, context.DeadlineExceeded) || !isTransientPreflightError(runErr) {
+			t.Fatalf("got %v; want a deadline that is reported as transient", runErr)
 		}
 	})
 
-	t.Run("authority transient 503 preserves transient error", func(t *testing.T) {
-		m, _ := makeFixture(t)
-		p, err := m.configPreflight(&SignedMigrationEnvelope{
-			Slug:        slug,
-			MigrationID: migID,
-			Parsed: map[string]any{
-				"gatewayId":                  gatewayID,
-				"uid":                        "u-alice",
-				"expectedSystemConfigCommit": rev,
-				"targetOpenClawSourceSha":    sha,
-				"plannedShared": map[string]any{
-					"targetPodUid":  podUID,
-					"targetRelease": map[string]any{"openclawSourceSha": sha},
+	for status, transient := range map[int]bool{
+		http.StatusBadRequest: false, http.StatusForbidden: false, http.StatusConflict: false,
+		http.StatusTooManyRequests: true, http.StatusInternalServerError: true, http.StatusBadGateway: true,
+		http.StatusServiceUnavailable: true, http.StatusGatewayTimeout: true,
+	} {
+		t.Run(fmt.Sprintf("authority answering %d is transient: %v", status, transient), func(t *testing.T) {
+			m, _ := makeFixture(t)
+			p, err := m.configPreflight(&SignedMigrationEnvelope{
+				Slug:        slug,
+				MigrationID: migID,
+				Parsed: map[string]any{
+					"gatewayId":                  gatewayID,
+					"uid":                        "u-alice",
+					"expectedSystemConfigCommit": rev,
+					"targetOpenClawSourceSha":    sha,
+					"plannedShared": map[string]any{
+						"targetPodUid":  podUID,
+						"targetRelease": map[string]any{"openclawSourceSha": sha},
+					},
 				},
-			},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.installed = func(string) (string, error) { return sha, nil }
+			p.authority = func(context.Context, string, map[string]any) (fleetbroker.ConfigPreflightAuthority, error) {
+				return fleetbroker.ConfigPreflightAuthority{}, &fleetbroker.HTTPError{Status: status}
+			}
+			_, runErr := p.run(t.Context())
+			var httpErr *fleetbroker.HTTPError
+			kept := errors.As(runErr, &httpErr) && httpErr.Status == status
+			if runErr == nil || kept != transient || isTransientPreflightError(runErr) != transient {
+				t.Fatalf("got %v; want transient %v", runErr, transient)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.installed = func(string) (string, error) { return sha, nil }
-		p.authority = func(context.Context, string, map[string]any) (fleetbroker.ConfigPreflightAuthority, error) {
-			return fleetbroker.ConfigPreflightAuthority{}, &fleetbroker.HTTPError{Status: http.StatusServiceUnavailable}
-		}
-		_, runErr := p.run(t.Context())
-		var httpErr *fleetbroker.HTTPError
-		if !errors.As(runErr, &httpErr) || httpErr.Status != http.StatusServiceUnavailable {
-			t.Fatalf("got %v; want preserved transient 503 fleetbroker.HTTPError", runErr)
-		}
-	})
+	}
 
 	t.Run("permanent refusal returns 409 durable_config_preflight_unavailable", func(t *testing.T) {
 		m, _ := makeFixture(t)

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -17,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgproto3"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
@@ -43,7 +40,9 @@ func TestModelValidation(t *testing.T) {
 			t.Errorf("%s expected valid=%t", tc.provider, tc.valid)
 		}
 	}
-	for _, addr := range []string{"[::1]:443", "[::ffff:10.0.0.1]:443", "169.254.169.254:443", "100.64.0.1:443", "[fd00::1]:443"} {
+	for _, addr := range []string{"[::1]:443", "[::ffff:10.0.0.1]:443", "169.254.169.254:443", "100.64.0.1:443", "[fd00::1]:443",
+		// The cluster's own service range is public address space.
+		"34.118.224.1:443", "34.118.224.2:3002", "34.118.239.254:443", "[::ffff:34.118.224.2]:443"} {
 		if !errors.Is(compatibleDial(t.Context(), "tcp", addr, nil), errProbeHost) {
 			t.Errorf("accepted %s", addr)
 		}
@@ -55,291 +54,54 @@ func TestModelValidation(t *testing.T) {
 	}
 }
 
-func TestModelKeyBaseURLDialAndShortFingerprintHardening(t *testing.T) {
-	// 1. Non-empty baseUrl MUST be rejected whenever provider != "openai-compatible".
-	for _, provider := range []string{"openai", "anthropic", "openrouter", "grok", "minimax"} {
-		key := "xai-" + strings.Repeat("k", 32)
-		if provider == "openai" {
-			key = "sk-" + strings.Repeat("k", 34)
-		} else if provider == "anthropic" {
-			key = "sk-ant-" + strings.Repeat("k", 34)
-		}
-		if _, why := validateKey(provider, map[string]any{"baseUrl": "https://evil.example.org/v1", "apiKey": key}); why == "" {
-			t.Errorf("validateKey(%s) accepted non-empty baseUrl", provider)
-		}
-	}
-
-	// 2. Plaintext http:// baseUrl MUST be rejected even for openai-compatible.
-	compatKey := "compat-" + strings.Repeat("a", 24)
-	if _, why := validateKey("openai-compatible", map[string]any{"baseUrl": "http://models.example.org/v1", "apiKey": compatKey}); why == "" {
-		t.Error("validateKey(openai-compatible) accepted http:// baseUrl")
-	}
-	if got, why := validateKey("openai-compatible", map[string]any{"baseUrl": "https://models.example.org/v1", "apiKey": compatKey}); why != "" || got == "" {
-		t.Errorf("validateKey(openai-compatible) rejected valid https:// baseUrl: %s", why)
-	}
-
-	// 3. GKE Service ClusterIP CIDR 34.118.224.0/20 MUST be rejected inside compatibleDial itself (preventing DNS-rebinding bypass).
-	for _, clusterAddr := range []string{"34.118.224.1:443", "34.118.224.2:3002", "34.118.239.254:443", "[::ffff:34.118.224.2]:443"} {
-		if !errors.Is(compatibleDial(t.Context(), "tcp", clusterAddr, nil), errProbeHost) {
-			t.Errorf("compatibleDial accepted GKE Service CIDR address %s", clusterAddr)
-		}
-	}
-
-	// 4. Short key fingerprints (len(key) < 20) MUST be masked as "••••" + last 4 chars through POST /api/model-credentials,
-	//    connector grants/fields MUST bind per-user/connector/column AAD, and disconnect MUST emit "connector.disconnected".
-	pool := newInMemoryConnectionsPool(t)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: "platform"})
+func TestConnectorGrantsBindTheirOwnerAndColumnOnlyWhenEnabled(t *testing.T) {
 	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	if err != nil {
 		t.Fatal(err)
 	}
-	memSecrets := &inMemSecretWriter{values: map[string]string{}}
-	var emittedEvent string
-	var emittedPayload map[string]any
-	deps := Deps{
-		Store:     db,
-		Secrets:   memSecrets,
-		Encryptor: enc,
-		Now:       func() time.Time { return time.UnixMilli(1700000000000) },
-		ProductEvents: func(_ context.Context, event string, payload map[string]any) error {
-			emittedEvent = event
-			emittedPayload = payload
-			return nil
-		},
-		Client: &http.Client{Transport: modelTransport(func(_ *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-		})},
-	}
-
-	slug := "alice"
-	user := &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug}
-	for _, tc := range []struct {
-		key, wantFP string
-		noEcho      bool
-	}{
-		{"abc", "••••", true},
-		{"shortkey88", "••••", true},
-		{"elevenchars", "••••", true},
-		{"xai-short-1234", "••••1234", true},
-		{"xai-12345678901234567890", "xai-12…7890", true},
-	} {
-		body, _ := json.Marshal(map[string]any{"provider": "grok", "apiKey": tc.key})
-		req := httptest.NewRequest(http.MethodPost, modelCredentials, bytes.NewReader(body))
-		rec := httptest.NewRecorder()
-		deps.modelKey(rec, req, user)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("modelKey(%q) status = %d: %s", tc.key, rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+	encode := func(enabled, connector string, g grant, fields map[string]string) platformstate.UserSecret {
+		t.Helper()
+		deps := Deps{Encryptor: enc, Now: time.Now, Getenv: func(k string) string {
+			return map[string]string{"OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE": enabled}[k]
+		}}
+		secret, err := deps.encodeGrant(t.Context(), "u1", connector, g, fields)
+		if err != nil {
 			t.Fatal(err)
 		}
-		fpStr, _ := out["fingerprint"].(string)
-		if fpStr != tc.wantFP {
-			t.Errorf("modelKey(%q) fingerprint = %q, want %q", tc.key, fpStr, tc.wantFP)
+		return secret
+	}
+	wantOpens := func(ciphertext, version, column, want string) {
+		t.Helper()
+		if !strings.HasPrefix(ciphertext, "aes256gcm:"+version+":") {
+			t.Errorf("%s: wrote %q, want version %s", column, ciphertext, version)
 		}
-		if tc.noEcho && strings.Contains(fpStr, tc.key) {
-			t.Errorf("modelKey(%q) leaked full submitted key inside fingerprint %q", tc.key, fpStr)
+		bound := ""
+		if column != "" {
+			bound, _ = secretstore.SecretEncryptionContext("user_secrets", "u1", column)
 		}
-	}
-
-	// Verify default encodeGrant writes AAD-bound v2 unless OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false.
-	deps.Getenv = func(string) string { return "" }
-	defaultSec, err := deps.encodeGrant(t.Context(), "u1", "github", grant{Access: "gh-acc", Refresh: "gh-ref"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(*defaultSec.EncryptedAccessToken, "aes256gcm:v2:") || !strings.HasPrefix(*defaultSec.EncryptedRefreshToken, "aes256gcm:v2:") {
-		t.Fatalf("expected default encodeGrant writes to use aes256gcm:v2:, got access=%q refresh=%q", *defaultSec.EncryptedAccessToken, *defaultSec.EncryptedRefreshToken)
-	}
-
-	// Verify explicit OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=false stays rollback-safe v1.
-	deps.Getenv = func(k string) string {
-		if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
-			return "false"
-		}
-		return ""
-	}
-	legacySec, err := deps.encodeGrant(t.Context(), "u1", "github", grant{Access: "gh-acc", Refresh: "gh-ref"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(*legacySec.EncryptedAccessToken, "aes256gcm:v1:") || !strings.HasPrefix(*legacySec.EncryptedRefreshToken, "aes256gcm:v1:") {
-		t.Fatalf("expected explicit false encodeGrant writes to stay aes256gcm:v1:, got access=%q refresh=%q", *legacySec.EncryptedAccessToken, *legacySec.EncryptedRefreshToken)
-	}
-
-	// Verify OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE=true binds per-user/connector/column AAD on OAuth tokens and field secrets.
-	deps.Getenv = func(k string) string {
-		if k == "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE" {
-			return "true"
-		}
-		return ""
-	}
-	oauthSec, err := deps.encodeGrant(t.Context(), "u1", "github", grant{Access: "gh-acc", Refresh: "gh-ref"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(*oauthSec.EncryptedAccessToken, "aes256gcm:v2:") || !strings.HasPrefix(*oauthSec.EncryptedRefreshToken, "aes256gcm:v2:") {
-		t.Fatalf("expected aes256gcm:v2: grant ciphertexts, got access=%q refresh=%q", *oauthSec.EncryptedAccessToken, *oauthSec.EncryptedRefreshToken)
-	}
-	accAAD, _ := secretstore.SecretEncryptionContext("user_secrets", "u1", "connector:github:access_token")
-	refAAD, _ := secretstore.SecretEncryptionContext("user_secrets", "u1", "connector:github:refresh_token")
-	if got, err := enc.Decrypt(t.Context(), *oauthSec.EncryptedAccessToken, accAAD); err != nil || got != "gh-acc" {
-		t.Fatalf("decrypt access with expected AAD failed: %q %v", got, err)
-	}
-	if _, err := enc.Decrypt(t.Context(), *oauthSec.EncryptedAccessToken, refAAD); err == nil {
-		t.Fatal("expected cross-column AAD failure between access_token and refresh_token")
-	}
-	fieldSec, err := deps.encodeGrant(t.Context(), "u1", "docker", grant{}, map[string]string{"token": "dkr-pat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fieldMap, _ := fieldSec.Detail["fields"].(map[string]string)
-	fieldAAD, _ := secretstore.SecretEncryptionContext("user_secrets", "u1", "connector:docker:field:token")
-	if !strings.HasPrefix(fieldMap["token"], "aes256gcm:v2:") {
-		t.Fatalf("expected aes256gcm:v2: field ciphertext, got %q", fieldMap["token"])
-	}
-	if got, err := enc.Decrypt(t.Context(), fieldMap["token"], fieldAAD); err != nil || got != "dkr-pat" {
-		t.Fatalf("decrypt field with expected AAD failed: %q %v", got, err)
-	}
-
-	// Verify disconnect emits "connector.disconnected" via d.ProductEvents.
-	discReq := httptest.NewRequest(http.MethodPost, "/api/connect/disconnect", strings.NewReader(`{"connector":"github"}`))
-	discRec := httptest.NewRecorder()
-	deps.disconnect(discRec, discReq, user)
-	if discRec.Code != http.StatusOK {
-		t.Fatalf("disconnect status = %d: %s", discRec.Code, discRec.Body.String())
-	}
-	if emittedEvent != "connector.disconnected" || emittedPayload["uid"] != "u1" || emittedPayload["connectorId"] != "github" {
-		t.Fatalf("expected connector.disconnected event for u1/github, got event=%q payload=%+v", emittedEvent, emittedPayload)
-	}
-}
-
-type inMemSecretWriter struct {
-	secretstore.SecretStore
-	values map[string]string
-}
-
-func (m *inMemSecretWriter) WriteSecret(_ context.Context, in secretstore.SecretWrite) (string, error) {
-	m.values[in.Name] = in.Value
-	return "v1", nil
-}
-func (m *inMemSecretWriter) ArchiveSecret(_ context.Context, _ string) (int, error) { return 0, nil }
-
-func newInMemoryConnectionsPool(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	cfg, err := pgxpool.ParseConfig("postgres://mock:mock@127.0.0.1:5432/mock?sslmode=disable&pool_max_conns=2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.DialFunc = func(_ context.Context, _, _ string) (net.Conn, error) {
-		clientConn, serverConn := net.Pipe()
-		go serveMockConnectionsPG(serverConn)
-		return clientConn, nil
-	}
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
-
-func serveMockConnectionsPG(conn net.Conn) {
-	defer conn.Close()
-	backend := pgproto3.NewBackend(conn, conn)
-	if _, err := backend.ReceiveStartupMessage(); err != nil {
-		return
-	}
-	backend.Send(&pgproto3.AuthenticationOk{})
-	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-	_ = backend.Flush()
-
-	stmts := map[string]string{}
-	lastSQL := ""
-	txStatus := byte('I')
-
-	describe := func(sql string) {
-		up := strings.ToUpper(strings.TrimSpace(sql))
-		switch {
-		case strings.Contains(up, "PG_TRY_ADVISORY_XACT_LOCK"):
-			backend.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
-				{Name: []byte("pg_try_advisory_xact_lock"), DataTypeOID: 16, DataTypeSize: 1, TypeModifier: -1, Format: 1},
-			}})
-		case strings.HasPrefix(up, "SELECT"):
-			backend.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
-				{Name: []byte("uid"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1, Format: 1},
-			}})
-		default:
-			backend.Send(&pgproto3.NoData{})
+		if got, err := enc.Decrypt(t.Context(), ciphertext, bound); err != nil || got != want {
+			t.Errorf("%s: opened as %q, %v, want %q", column, got, err, want)
 		}
 	}
+	tokens := grant{Access: "gh-acc", Refresh: "gh-ref"}
 
-	execute := func(sql string) {
-		up := strings.ToUpper(strings.TrimSpace(sql))
-		switch {
-		case strings.HasPrefix(up, "BEGIN"):
-			txStatus = 'T'
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
-		case strings.HasPrefix(up, "COMMIT"), strings.HasPrefix(up, "ROLLBACK"):
-			txStatus = 'I'
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
-		case strings.Contains(up, "PG_TRY_ADVISORY_XACT_LOCK"):
-			backend.Send(&pgproto3.DataRow{Values: [][]byte{{1}}})
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
-		case strings.HasPrefix(up, "SELECT"):
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
-		default:
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("INSERT 0 1")})
-		}
-	}
+	defaultBound := encode("", "github", tokens, nil)
+	wantOpens(*defaultBound.EncryptedAccessToken, "v2", "connector:github:access_token", "gh-acc")
+	wantOpens(*defaultBound.EncryptedRefreshToken, "v2", "connector:github:refresh_token", "gh-ref")
 
-	for {
-		msg, err := backend.Receive()
-		if err != nil {
-			return
-		}
-		switch m := msg.(type) {
-		case *pgproto3.Query:
-			describe(m.String)
-			execute(m.String)
-			backend.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
-			_ = backend.Flush()
-		case *pgproto3.Parse:
-			stmts[m.Name] = m.Query
-			lastSQL = m.Query
-			backend.Send(&pgproto3.ParseComplete{})
-		case *pgproto3.Describe:
-			sql := lastSQL
-			if m.ObjectType == 'S' {
-				sql = stmts[m.Name]
-			}
-			var params []uint32
-			for i := 1; i <= 20; i++ {
-				if strings.Contains(sql, fmt.Sprintf("$%d", i)) {
-					params = append(params, 0)
-				}
-			}
-			if m.ObjectType == 'S' {
-				backend.Send(&pgproto3.ParameterDescription{ParameterOIDs: params})
-			}
-			describe(sql)
-		case *pgproto3.Bind:
-			if q, ok := stmts[m.PreparedStatement]; ok {
-				lastSQL = q
-			}
-			backend.Send(&pgproto3.BindComplete{})
-		case *pgproto3.Execute:
-			execute(lastSQL)
-		case *pgproto3.Sync:
-			backend.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
-			_ = backend.Flush()
-		case *pgproto3.Close:
-			backend.Send(&pgproto3.CloseComplete{})
-		case *pgproto3.Terminate:
-			return
-		}
+	unbound := encode("false", "github", tokens, nil)
+	wantOpens(*unbound.EncryptedAccessToken, "v1", "", "gh-acc")
+	wantOpens(*unbound.EncryptedRefreshToken, "v1", "", "gh-ref")
+
+	bound := encode("true", "github", tokens, nil)
+	wantOpens(*bound.EncryptedAccessToken, "v2", "connector:github:access_token", "gh-acc")
+	wantOpens(*bound.EncryptedRefreshToken, "v2", "connector:github:refresh_token", "gh-ref")
+	refreshColumn, _ := secretstore.SecretEncryptionContext("user_secrets", "u1", "connector:github:refresh_token")
+	if _, err := enc.Decrypt(t.Context(), *bound.EncryptedAccessToken, refreshColumn); err == nil {
+		t.Error("an access token opened as a refresh token")
 	}
+	fields, _ := encode("true", "docker", grant{}, map[string]string{"token": "dkr-pat"}).Detail["fields"].(map[string]string)
+	wantOpens(fields["token"], "v2", "connector:docker:field:token", "dkr-pat")
 }
 
 type modelTransport func(*http.Request) (*http.Response, error)
@@ -385,7 +147,7 @@ func TestPostgresModelRoutes(t *testing.T) {
 	}))
 	check(s.Users.AddAgents(ctx, uid, []string{agent}))
 	broker := brokers.NewByokBrokerHandler(brokers.ByokBrokerDeps{Store: &brokers.PlatformStateByokStore{Store: s}, Secrets: secrets, TokenStore: &brokers.PlatformStateTokenStore{Store: s}, Now: func() time.Time { return time.UnixMilli(500) }})
-	status, syncs := 200, 0
+	status, syncs, probed := 200, 0, "openai"
 	handler := NewHandler(Deps{
 		Store: s, Secrets: secrets, Now: func() time.Time { return time.UnixMilli(1000) },
 		VerifyToken: func(context.Context, string) (middleware.AuthUser, error) { return middleware.AuthUser{UID: uid}, nil },
@@ -397,7 +159,7 @@ func TestPostgresModelRoutes(t *testing.T) {
 			return nil
 		},
 		Client: &http.Client{Transport: modelTransport(func(req *http.Request) (*http.Response, error) {
-			if req.URL.String() != staticEndpoints["openai"] || req.Header.Get("Authorization") == "" {
+			if req.URL.String() != staticEndpoints[probed] || req.Header.Get("Authorization") == "" {
 				t.Fatal("unexpected probe")
 			}
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
@@ -538,6 +300,16 @@ func TestPostgresModelRoutes(t *testing.T) {
 		t.Fatal(out)
 	}
 	sub("revoke", anthropic, 200)
+
+	probed = "grok"
+	for key, want := range map[string]string{
+		"abc": "••••", "shortkey88": "••••", "elevenchars": "••••", "twelve-chars": "••••hars", "xai-short-1234": "••••1234",
+		"nineteen-characters": "••••ters", "twenty-characters-ok": "twenty…s-ok", "xai-12345678901234567890": "xai-12…7890",
+	} {
+		if out := request("POST", modelCredentials, "", obj{"provider": "grok", "apiKey": key}, 200); out["fingerprint"] != want {
+			t.Errorf("a %d-character key is shown as %q, want %q", len(key), out["fingerprint"], want)
+		}
+	}
 }
 
 func TestCompatibleProviderResolvesOnce(t *testing.T) {
@@ -556,6 +328,35 @@ func TestCompatibleProviderResolvesOnce(t *testing.T) {
 	ips = append(ips, netip.MustParseAddr("10.1.1.2"))
 	if _, _, _, err := compatibleEndpoint(t.Context(), base, resolve); !errors.Is(err, errProbeHost) {
 		t.Fatal("mixed destinations accepted")
+	}
+}
+
+func TestCompatibleProviderClassifiesEmbeddedIPv4(t *testing.T) {
+	public := netip.MustParseAddr("192.0.2.25")
+	for _, tc := range []struct {
+		addr    string
+		allowed bool
+	}{
+		{"::7f00:1", false}, {"::127.0.0.1", false}, {"::a00:1", false}, {"::808:808", true},
+		{"::ffff:0:7f00:1", false}, {"::ffff:0:808:808", true},
+		{"64:ff9b::7f00:1", false}, {"64:ff9b::a9fe:a9fe", false}, {"64:ff9b::2276:e002", false}, {"64:ff9b::808:808", true},
+		{"64:ff9b:1::a00:1", false}, {"64:ff9b:1::808:808", false}, {"64:ff9b:2::a00:1", true},
+		{"2002:7f00:1::", false}, {"2002:a00:1::", false}, {"2002:808:808::a00:1", true},
+	} {
+		t.Run(tc.addr, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.addr)
+			for _, answers := range [][]netip.Addr{{ip}, {public, ip}, {ip, public}} {
+				lookup := func(context.Context, string, string) ([]netip.Addr, error) { return answers, nil }
+				_, _, _, err := compatibleEndpoint(t.Context(), "https://models.example.org/v1", lookup)
+				if tc.allowed && err != nil || !tc.allowed && !errors.Is(err, errProbeHost) {
+					t.Errorf("answers %v: err=%v, want allowed=%t", answers, err, tc.allowed)
+				}
+			}
+			err := compatibleDial(t.Context(), "tcp", netip.AddrPortFrom(ip, 443).String(), nil)
+			if tc.allowed && err != nil || !tc.allowed && !errors.Is(err, errProbeHost) {
+				t.Errorf("dial: err=%v, want allowed=%t", err, tc.allowed)
+			}
+		})
 	}
 }
 

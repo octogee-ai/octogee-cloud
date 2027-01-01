@@ -99,6 +99,7 @@ func retained(t *testing.T, c live.Config, n int64) []producer.Confirmation {
 }
 
 func TestStalePreflightNeverStarts(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
 		invalid := q
@@ -204,6 +205,7 @@ func TestStopDuringAnotherAdmission(t *testing.T) {
 	}
 }
 func TestCancellationOwnsSlotThroughCleanup(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	ctx, end := context.WithTimeout(t.Context(), 10*time.Second)
 	defer end()
@@ -254,6 +256,7 @@ func TestCancellationOwnsSlotThroughCleanup(t *testing.T) {
 }
 
 func TestCallbackFailureAndSameBootRestart(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	for _, work := range []func(context.Context) error{
 		func(context.Context) error { panic("unexpected") },
@@ -268,6 +271,7 @@ func TestCallbackFailureAndSameBootRestart(t *testing.T) {
 }
 
 func TestFailedConfirmationBlocksRestart(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	h.lookup = func(seq int64) error {
 		if seq == 3 {
@@ -314,6 +318,7 @@ func assertUnchangedCheckpoint(t *testing.T, cfg live.Config, want []producer.Co
 }
 
 func TestUnconfirmedFirstEventBlocksAdmissionAfterRestart(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	h.lookup = func(int64) error { return pool.ErrStale }
 	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
@@ -353,8 +358,10 @@ func (h dispatchHistory) Admit(ctx context.Context, id string, epoch uint64) (po
 }
 
 func TestDispatchRechecksAfterStaging(t *testing.T) {
+	t.Parallel()
 	for _, why := range []error{pool.ErrStale, context.Canceled} {
 		t.Run(why.Error(), func(t *testing.T) {
+			t.Parallel()
 			cfg, source, first := setupRuntime(t)
 			second := first
 			second.PlacementID, second.WorkspaceID = "other", "workspace-2"
@@ -408,6 +415,7 @@ func TestDispatchRechecksAfterStaging(t *testing.T) {
 }
 
 func TestAdmissionDeadlines(t *testing.T) {
+	t.Parallel()
 	cfg, h, q := setupRuntime(t)
 	h.lease.ExpiresAt = time.Now().Add(2 * time.Second)
 	var calls int
@@ -428,6 +436,7 @@ func TestAdmissionDeadlines(t *testing.T) {
 }
 
 func TestShutdownDrainsAcceptedWorkAndFencesNewJobs(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	c.MaxConcurrent = 1
 	ctx, end := context.WithTimeout(t.Context(), 10*time.Second)
@@ -494,6 +503,7 @@ func TestShutdownDrainsAcceptedWorkAndFencesNewJobs(t *testing.T) {
 }
 
 func TestCancellationBeforeDispatchAndAfterCompletion(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	ctx, end := context.WithTimeout(t.Context(), 10*time.Second)
 	defer end()
@@ -528,6 +538,7 @@ func TestCancellationBeforeDispatchAndAfterCompletion(t *testing.T) {
 }
 
 func TestSameWorkspaceCannotBeUsedAcrossActivePlacements(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
 		return r.Do(ctx, q, func(ctx context.Context) error {
@@ -546,6 +557,7 @@ func TestSameWorkspaceCannotBeUsedAcrossActivePlacements(t *testing.T) {
 }
 
 func TestShutdownPreservesFailedStop(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -564,6 +576,7 @@ func TestShutdownPreservesFailedStop(t *testing.T) {
 	}
 }
 func TestRestartKeepsBootRealm(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
 		return r.Do(ctx, q, func(context.Context) error { return nil })
@@ -576,6 +589,7 @@ func TestRestartKeepsBootRealm(t *testing.T) {
 	}
 }
 func TestLeaseExpiryCancelsUntilWorkReturns(t *testing.T) {
+	t.Parallel()
 	c, h, q := setupRuntime(t)
 	h.lease.ExpiresAt = time.Now().Add(time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)

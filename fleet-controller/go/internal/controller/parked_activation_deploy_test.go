@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,11 +199,12 @@ func (k *parkedDeployKubeTransport) Request(ctx context.Context, req kube.HTTPRe
 }
 
 func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
+	t.Run("before claim", func(t *testing.T) { testParkedDeploy(t, true) })
+	t.Run("during import", func(t *testing.T) { testParkedDeploy(t, false) })
+}
+
+func testParkedDeploy(t *testing.T, unclaimed bool) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -213,16 +216,7 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	}
 	type rec = map[string]any
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-parked-activation-deploy-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_parked_deploy_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db, dsn := testStore(t), testDSN(t)
 
 	dir := t.TempDir()
 	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
@@ -649,11 +643,11 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
 		},
 	}
-	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 		if err := checkClaim(ctx); err != nil {
 			return nil, err
 		}
-		h, _, err := d.resolveHandoff(ctx, in)
+		h, _, err := d.resolveHandoff(ctx, in, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -697,54 +691,99 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 		},
 	}, nil))
 
-	// 0. Run actual builder-activate move on release 1 until final-sync-state repeatedly fails and gets stall-parked.
-	metrics := adminapi.NewMetricsRegistry()
-	for range 10 {
-		now += 600_000
-		proc := rec{"state": prelaunchState}
-		if prelaunchState == "hydrated" {
-			proc["migrationId"] = migID
-		}
-		check(db.FleetRegistry.Patch(ctx, id, rec{
-			"vmBootRecovery": rec{
-				"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
-				"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
-			},
-			"heartbeat": rec{
-				"status": "booting", "startedAt": 85, "lastHeartbeatAt": now,
-				"mountedCustomers":  []string{},
-				"openclawProcess":   proc,
-				"configuredBuilder": rec{"state": "claimed", "generation": gen},
-			},
-			"vmImages": rec{
-				"instanceId": "123", "observedAt": now,
-				"containers": []any{
-					container("gateway", "octogee-gateway-builder", digest1),
-					container("gateway-edge", "gateway-edge", digest1),
-				},
-			},
-		}, nil))
-		_ = d.operationTick(ctx)
-		check(d.observeStalls(ctx, metrics))
+	var priorAttempt int
+	if unclaimed {
 		op, e := db.Journal.GetOperation(ctx, moveID)
 		check(e)
-		if isParked(*op) {
-			break
+		check(d.journalStall(ctx, *op, operationStall{reason: "repeated-failure", attempts: 3, streak: 3, stuck: 96, stalled: 99, cause: "target readiness unavailable"}, now, true))
+		for _, field := range []string{"sourceAssignmentEpoch", "sourceGatewayId", "activationOperationId", "generation", "leaseId"} {
+			stale := *user1
+			stale.ActivationLease = maps.Clone(user1.ActivationLease)
+			delete(stale.ActivationLease, field)
+			_, ok, e := parkedActivationTarget(ctx, db, *root, &stale)
+			check(e)
+			if ok {
+				t.Fatalf("permitted rollout without %s", field)
+			}
 		}
-	}
-	parkedOp, err := db.Journal.GetOperation(ctx, moveID)
-	check(err)
-	if !isParked(*parkedOp) || parkedOp.Status != "running" || finalImportFailures < 3 {
-		t.Fatalf("expected %s to stall-park at final-sync-state, got status=%s stallPark=%v waitingOn=%v history=%+v failures=%d", moveID, parkedOp.Status, parkedOp.StallPark, value(parkedOp.WaitingOn), parkedOp.AttemptHistory, finalImportFailures)
-	}
-	lastStep, _ := parkedOp.Steps[len(parkedOp.Steps)-1].(map[string]any)
-	if lastStep["name"] != "final-sync-state" || lastStep["status"] != "running" {
-		t.Fatalf("expected last step final-sync-state running, got %+v", lastStep)
-	}
-	failedFinalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
-	check(err)
-	if failedFinalTask == nil || failedFinalTask.Status != "failed" || failedFinalTask.Attempt < 3 {
-		t.Fatalf("expected failed final transfer task before upgrade, got %+v", failedFinalTask)
+		parked, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		for name, mutate := range map[string]func(*platformstate.OperationRecord){
+			"cancelled":    func(o *platformstate.OperationRecord) { o.CancellationRequestedAt = &now },
+			"superseded":   func(o *platformstate.OperationRecord) { o.SupersededBy = rec{} },
+			"claimed":      func(o *platformstate.OperationRecord) { o.FirstStartedAt = &now },
+			"transfer":     func(o *platformstate.OperationRecord) { o.SourceTransferExecution = rec{} },
+			"resumed":      func(o *platformstate.OperationRecord) { o.StallPark["resumedAt"] = now },
+			"unrelated":    func(o *platformstate.OperationRecord) { o.Input["source"] = "operator-isolated-gateway" },
+			"wrong target": func(o *platformstate.OperationRecord) { o.GatewayID = &source },
+		} {
+			other := *parked
+			other.Input = maps.Clone(parked.Input)
+			other.StallPark = maps.Clone(parked.StallPark)
+			mutate(&other)
+			if unclaimedActivationTarget(other) != "" {
+				t.Fatalf("unexpected exception for %s", name)
+			}
+		}
+		competing := platformstate.OperationRecord{ID: "other", Kind: "restart-gateway", Status: "running", GatewayID: &id, Input: rec{"gatewayId": id}}
+		roll := platformstate.OperationRecord{ID: "roll", Kind: "rollout", Status: "pending", GatewayID: &id, Input: rec{"gatewayId": id}}
+		for _, op := range selectOperations([]platformstate.OperationRecord{*parked, competing, roll}, now) {
+			if op.ID == roll.ID {
+				t.Fatal("admitted rollout beside competing target work")
+			}
+		}
+	} else {
+		// 0. Run actual builder-activate move on release 1 until final-sync-state repeatedly fails and gets stall-parked.
+		metrics := adminapi.NewMetricsRegistry()
+		for range 10 {
+			now += 600_000
+			proc := rec{"state": prelaunchState}
+			if prelaunchState == "hydrated" {
+				proc["migrationId"] = migID
+			}
+			check(db.FleetRegistry.Patch(ctx, id, rec{
+				"vmBootRecovery": rec{
+					"instanceId": "123", "observedAt": now, "retainedPoints": 1, "ready": false,
+					"freeBytes": int64(3 << 30), "bundleVersion": "unavailable", "currentPointId": "boot-" + strings.Repeat("a", 32),
+				},
+				"heartbeat": rec{
+					"status": "booting", "startedAt": 85, "lastHeartbeatAt": now,
+					"mountedCustomers":  []string{},
+					"openclawProcess":   proc,
+					"configuredBuilder": rec{"state": "claimed", "generation": gen},
+				},
+				"vmImages": rec{
+					"instanceId": "123", "observedAt": now,
+					"containers": []any{
+						container("gateway", "octogee-gateway-builder", digest1),
+						container("gateway-edge", "gateway-edge", digest1),
+					},
+				},
+			}, nil))
+			_ = d.operationTick(ctx)
+			check(d.observeStalls(ctx, metrics))
+			op, e := db.Journal.GetOperation(ctx, moveID)
+			check(e)
+			if isParked(*op) {
+				break
+			}
+		}
+		parkedOp, err := db.Journal.GetOperation(ctx, moveID)
+		check(err)
+		if !isParked(*parkedOp) || parkedOp.Status != "running" || finalImportFailures < 3 {
+			t.Fatalf("expected %s to stall-park at final-sync-state, got status=%s stallPark=%v waitingOn=%v history=%+v failures=%d", moveID, parkedOp.Status, parkedOp.StallPark, value(parkedOp.WaitingOn), parkedOp.AttemptHistory, finalImportFailures)
+		}
+		lastStep, _ := parkedOp.Steps[len(parkedOp.Steps)-1].(map[string]any)
+		if lastStep["name"] != "final-sync-state" || lastStep["status"] != "running" {
+			t.Fatalf("expected last step final-sync-state running, got %+v", lastStep)
+		}
+		failedFinalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
+		check(err)
+		if failedFinalTask == nil || failedFinalTask.Status != "failed" || failedFinalTask.Attempt < 3 {
+			t.Fatalf("expected failed final transfer task before upgrade, got %+v", failedFinalTask)
+		}
+
+		priorAttempt = failedFinalTask.Attempt
 	}
 
 	releases := map[string]adminapi.ResolvedGatewayRelease{
@@ -846,6 +885,161 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	check(err)
 	if roll2.Status != "succeeded" {
 		t.Fatalf("expected rollout2 succeeded, got %+v", roll2)
+	}
+
+	if unclaimed {
+		op, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		owner, e := db.Users.Get(ctx, uid)
+		check(e)
+		if !parkedUnstartedSharedMove(*op) || owner.Fences.Migration != nil || owner.Gateway.GatewayID != source {
+			t.Fatal("rollout disturbed the pending activation or Shared owner")
+		}
+		if rCode, body := resumeParked("resume-unclaimed"); rCode != 202 {
+			t.Fatalf("expected resume after convergence, got %d: %s", rCode, body)
+		}
+		op, e = db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		state, e := migration.ReadMove(ctx, db, *op)
+		check(e)
+		rel, e := db.Gateways.GetRelease(ctx, id, 2)
+		check(e)
+		for name, mutate := range map[string]func(*migration.MoveState, *platformstate.GatewayRelease, rec){
+			"wrong parent family": func(_ *migration.MoveState, _ *platformstate.GatewayRelease, p rec) {
+				p["profileImages"] = payload3["profileImages"]
+			},
+			"changed OpenClaw": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				r.Payload["openclawSourceSha"] = openclawSHA3
+				r.PayloadHash = helm.CanonicalFingerprint(r.Payload)
+			},
+			"missing predecessor": func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.SourceRelease = nil },
+			"bad hash":            func(_ *migration.MoveState, r *platformstate.GatewayRelease, _ rec) { r.PayloadHash = "stale" },
+			"late park": func(s *migration.MoveState, r *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["parkedAt"] = r.CreatedAt + 1
+			},
+			"premature resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.StallPark["resumedAt"] = *roll2.CompletedAt - 1
+			},
+			"missing resume receipt": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				delete(s.Operation.StallPark, "resumeAuditId")
+			},
+			"running before resume": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				start := number(s.Operation.StallPark["resumedAt"]) - 1
+				s.Operation.Status = "running"
+				s.Operation.FirstStartedAt, s.Operation.StartedAt, s.Request.ClaimStartedAt = &start, &start, start
+			},
+			"earlier claim": func(s *migration.MoveState, _ *platformstate.GatewayRelease, _ rec) {
+				s.Operation.FirstStartedAt = &now
+			},
+		} {
+			bad, r, shared := state, *rel, maps.Clone(payload1)
+			bad.Operation.StallPark = maps.Clone(state.Operation.StallPark)
+			r.Payload = maps.Clone(rel.Payload)
+			mutate(&bad, &r, shared)
+			ok, e := d.upgradedParkedBuilderFamily(ctx, bad, shared, &r)
+			check(e)
+			if ok {
+				t.Fatalf("accepted %s", name)
+			}
+		}
+		for name, mutate := range map[string]func(*platformstate.OperationRecord){
+			"failed":       func(r *platformstate.OperationRecord) { r.Status = "failed" },
+			"unrelated":    func(r *platformstate.OperationRecord) { r.Input["gatewayId"] = source },
+			"automatic":    func(r *platformstate.OperationRecord) { r.Origin = new("automatic") },
+			"wrong source": func(r *platformstate.OperationRecord) { r.Input["sourceSha"] = buildSHA3 },
+			"wrong image":  func(r *platformstate.OperationRecord) { r.Output["imageTag"] = "stale" },
+			"superseded":   func(r *platformstate.OperationRecord) { r.SupersededBy = rec{} },
+		} {
+			bad := *roll2
+			bad.Input, bad.Output = maps.Clone(roll2.Input), maps.Clone(roll2.Output)
+			mutate(&bad)
+			if completedPreclaimDeploy(bad, rel, now) {
+				t.Fatalf("accepted %s rollout", name)
+			}
+		}
+		// A release pin is part of the durable handoff identity. Reconstruct
+		// that identity with release 2 at both sides of the scheduler retry.
+		assertPinned := func(op *platformstate.OperationRecord) {
+			t.Helper()
+			if op.StartedAt == nil || op.Output["reboundTargetRelease"] != nil {
+				t.Fatal("expected first claim without a rebind")
+			}
+			var src, dst surge.SurgePod
+			for key, pod := range map[string]*surge.SurgePod{"sourceEndpoint": &src, "targetEndpoint": &dst} {
+				raw, e := json.Marshal(op.Output[key])
+				check(e)
+				check(json.Unmarshal(raw, pod))
+			}
+			req := state.Request
+			req.ClaimStartedAt, req.ToRelease = *op.StartedAt, 2
+			dst.Ready = true
+			raw, e := json.Marshal([]any{req, src, dst})
+			check(e)
+			if op.Output["identity"] != fmt.Sprintf("%x", sha256.Sum256(raw)) || !strings.Contains(dst.ObservedGatewayImage, digest2) || !strings.Contains(dst.ObservedEdgeImage, digest2) {
+				t.Fatal("durable claim is not bound to release 2")
+			}
+		}
+		// The audited deployment must be found even outside the recent activity window.
+		for i := range 51 {
+			check(db.Journal.CreateOperation(ctx, rec{
+				"id": fmt.Sprintf("later-%d", i), "kind": "restart-gateway", "origin": "operator", "status": "succeeded",
+				"createdAt": now + 1, "createdBy": "fixture", "gatewayId": id, "input": rec{"gatewayId": id}, "steps": []any{},
+			}))
+		}
+		// A first claim pins release 2 directly. It never rebinds a prior
+		// endpoint. Keep the target on this same build through the retry.
+		openclawSHA3 = openclawSHA
+		failFinalImport = false
+		now += 10
+		tickErr := d.operationTick(ctx)
+		moved, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		if moved.Status != "running" || moved.Output["reboundTargetRelease"] != nil || moved.CutoverCommittedAt == nil || moved.SchedulerHandoff["builderAcknowledgment"] == nil {
+			t.Fatalf("expected first claim and cutover on upgraded target, got %s cutover=%v ack=%v: %v", moved.Status, moved.CutoverCommittedAt, moved.SchedulerHandoff["builderAcknowledgment"] != nil, tickErr)
+		}
+		assertPinned(moved)
+		// A different release with identical images must not inherit the claim.
+		next, e := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+			GatewayID: id, ExpectedLatestRelease: 2, SourceRelease: new(2), Payload: rel.Payload, PayloadHash: rel.PayloadHash,
+			CreatedAt: now + 1, CreatedBy: "fixture", UpdatedBy: "fixture", Activate: true,
+		})
+		check(e)
+		setLive := func(n int) {
+			check(db.Gateways.PatchRoot(ctx, id, rec{"desiredRelease": n, "liveRelease": n}, nil))
+			check(db.FleetRegistry.Patch(ctx, id, rec{"release": n}, nil))
+		}
+		setLive(next)
+		now += 60_000
+		if err := d.operationTick(ctx); err == nil || !strings.Contains(err.Error(), "migration checkpoint mismatch") {
+			t.Fatalf("expected refusal of release %d during recovery, got %v", next, err)
+		}
+		blocked, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		assertPinned(blocked)
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		assignment, e := db.Gateways.GetAssignment(ctx, id, uid)
+		check(e)
+		if blocked.Status != "running" || blocked.Output["identity"] != moved.Output["identity"] || blocked.CutoverCommittedAt == nil || *blocked.CutoverCommittedAt != *moved.CutoverCommittedAt ||
+			owner.Gateway.GatewayID != id || assignment == nil || assignment.State != "serving" || assignment.Epoch != epoch+1 ||
+			sends["schedules-restore"] != 1 || sends["unmount"] != 0 || sends["resume"] != 1 {
+			t.Fatalf("unexpected effects while release changed: status=%s sends=%v", blocked.Status, sends)
+		}
+		setLive(2)
+		now += 60_000
+		check(d.operationTick(ctx))
+		done, e := db.Journal.GetOperation(ctx, moveID)
+		check(e)
+		assertPinned(done)
+		if done.Output["identity"] != moved.Output["identity"] {
+			t.Fatal("claim changed across retry")
+		}
+		owner, e = db.Users.Get(ctx, uid)
+		check(e)
+		if done.Status != "succeeded" || done.SchedulerHandoffReleased == nil || !*done.SchedulerHandoffReleased || owner.Gateway.GatewayID != id || owner.ActivationLease["status"] != "active" || sends["schedules-restore"] != 2 || sends["unmount"] != 1 {
+			t.Fatalf("expected serving Builder after schedule retry, got %s sends=%v", done.Status, sends)
+		}
+		return
 	}
 
 	// 4. Resume moveID on release 2, then simulate octo-gateway-agent crash-looping on release 2
@@ -1104,8 +1298,8 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 	}
 	finalTask, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migID, "final"))
 	check(err)
-	if finalTask == nil || finalTask.Status != "succeeded" || finalTask.Attempt != failedFinalTask.Attempt+1 {
-		t.Fatalf("expected final transfer task recovered and succeeded on next attempt, got %+v (prior=%d)", finalTask, failedFinalTask.Attempt)
+	if finalTask == nil || finalTask.Status != "succeeded" || finalTask.Attempt != priorAttempt+1 {
+		t.Fatalf("expected final transfer task recovered and succeeded on next attempt, got %+v (prior=%d)", finalTask, priorAttempt)
 	}
 	tr, err := db.ScheduleTransfers.Get(ctx, uid, migID)
 	check(err)
@@ -1131,10 +1325,6 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 
 func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -1142,16 +1332,7 @@ func TestPostgresRebindUpgradedBuilderTargetGuardsAndContainerRestart(t *testing
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rebind-guards-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_rebind_guards_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	digest1 := "sha256:" + strings.Repeat("1", 64)
 	digest2 := "sha256:" + strings.Repeat("2", 64)

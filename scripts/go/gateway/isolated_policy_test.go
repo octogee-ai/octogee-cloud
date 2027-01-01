@@ -116,6 +116,11 @@ func TestIsolatedSecretsStayWithinTheTenant(t *testing.T) {
 			"passEnv": ["FLEET_BROKER_URL", "OCTOGEE_API_URL", "OCTOGEE_API_SA_TOKEN_PATH", "INTERNAL_SERVICE_KEY", "OPENCLAW_AGENTS_DIR", "OPENCLAW_DIR", "GATEWAY_ID", "HOME"]}`,
 	})
 	h.settled()
+
+	wants(t, newHome(t, "isolated", `{}`).boot(), map[string]string{
+		"secrets providers gcp-secret-manager command": `"/octogee/scripts/secret-resolver.mjs"`,
+		"secrets providers octogee-mattermost source":  `"file"`,
+	})
 }
 
 func TestOnlyTheClaimedOwnerAdministersAnIsolatedGateway(t *testing.T) {
@@ -159,9 +164,19 @@ func TestHeldRebuildAcceptsOnlyThePublicOrigin(t *testing.T) {
 	t.Parallel()
 	h := claimed(t, `{"gateway": {"controlUi": {"allowedOrigins": ["https://unrelated.example"]}}}`)
 	h.refuses("requires API_PUBLIC_URL to be an HTTP(S) origin", "OCTOGEE_DURABLE_REBUILD_HELD=true", "API_PUBLIC_URL=https://api.example.com/path")
-	wants(t, h.boot("OCTOGEE_DURABLE_REBUILD_HELD=true", "API_PUBLIC_URL=https://api.example.com/"), map[string]string{
-		"gateway controlUi allowedOrigins": `["https://api.example.com"]`,
-	})
+	h.refuses("requires API_PUBLIC_URL to be an HTTP(S) origin", "OCTOGEE_DURABLE_REBUILD_HELD=true", "API_PUBLIC_URL=https://api.example.com:99999")
+	for given, want := range map[string]string{
+		"https://api.example.com/":     `["https://api.example.com"]`,
+		"https://API.Example.COM:443/": `["https://api.example.com"]`,
+		"http://API.Example.COM:80":    `["http://api.example.com"]`,
+		"https://API.Example.COM:8443": `["https://api.example.com:8443"]`,
+		"http://[::1]:80/":             `["http://[::1]"]`,
+		"http://[2001:DB8::1]:8080/":   `["http://[2001:db8::1]:8080"]`,
+	} {
+		wants(t, h.boot("OCTOGEE_DURABLE_REBUILD_HELD=true", "API_PUBLIC_URL="+given), map[string]string{
+			"gateway controlUi allowedOrigins": want,
+		})
+	}
 }
 
 func TestVoiceUsesThePlatformBrokerUnlessTheOwnerChoseOtherwise(t *testing.T) {

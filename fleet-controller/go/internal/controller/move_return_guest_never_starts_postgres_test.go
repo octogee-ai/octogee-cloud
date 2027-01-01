@@ -65,8 +65,8 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			adminapi.NewServer(adminapi.ServerDeps{Store: c.db, InternalServiceKey: "fixture", Now: func() time.Time { return *c.clock }}).Handler().ServeHTTP(rec, req)
-			if rec.Code != 200 {
-				t.Fatalf("unassign refused after the return: %d %s", rec.Code, rec.Body.String())
+			if rec.Code != 409 || !strings.Contains(rec.Body.String(), "placement-required") {
+				t.Fatalf("unassign must keep the completed return on Shared: %d %s", rec.Code, rec.Body.String())
 			}
 			if tc.restarted {
 				if end.restarts != 1 || c.vm.state.Status != "SUSPENDED" || rt.VMHome["checkpointAcknowledgedAt"] == nil {

@@ -81,31 +81,40 @@ func dispatchFixture() RestoreAuthority {
 	return RestoreAuthority{UID: "owner", Slug: "alice", GatewayID: "gw-test", FromGatewayID: "source", OperationID: "op", AttemptID: "attempt", MigrationID: "mig-1", Phase: "dispatched", AssignmentEpoch: 8, ClaimStartedAt: 5, DispatchedAt: 6, DispatchClaimStartedAt: 5, FreshRuntimeStores: true, ExpectedSystemConfigCommit: strings.Repeat("f", 40)}
 }
 
+func writeStoreFile(t *testing.T, path, value string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func freshStoreFixture(t *testing.T, failure string, isolated bool) (*freshStores, *storeFixture, fleetbroker.AgentAnchor) {
+	t.Helper()
+	src := fleetbroker.AgentAnchor{AgentID: freshCoach, StoreID: "11111111-1111-4111-8111-111111111111", Schema: "source"}
+	f := &storeFixture{failure: failure, agent: fleetbroker.AgentAnchor{AgentID: freshCoach, StoreID: "22222222-2222-4222-8222-222222222222", Schema: "new_agent"}, state: fleetbroker.AgentAnchor{StoreID: "33333333-3333-4333-8333-333333333333", Schema: "new_state"}}
+	f.observed = fleetbroker.AgentAnchorsResponse{FreshRuntimeStoreState: "new", Anchors: []fleetbroker.AgentAnchor{}, TranscriptSources: []fleetbroker.AgentAnchor{src}, SourceAnchorFingerprints: fingerprints(src.StoreID, src.Schema)}
+	s := &freshStores{root: t.TempDir(), authority: dispatchFixture(), ids: []string{freshCoach}, isolated: isolated, broker: f, ops: f, current: func() error {
+		if failure == "expired" && f.transferred {
+			return errFreshDispatch
+		}
+		return nil
+	}}
+	if isolated {
+		writeStoreFile(t, runtimerestore.LocalStateStorePath(s.root), "state")
+	}
+	return s, f, src
+}
+
 func TestFreshAnchorReceipt(t *testing.T) {
 	for _, name := range []string{"isolated", "shared", "transfer", "corrupt", "prior", "owner", "source schema", "source ID", "abandoned", "expired", "unexpected store", "replay changed"} {
 		t.Run(name, func(t *testing.T) {
-			src := fleetbroker.AgentAnchor{AgentID: freshCoach, StoreID: "11111111-1111-4111-8111-111111111111", Schema: "source"}
-			f := &storeFixture{failure: name, agent: fleetbroker.AgentAnchor{AgentID: freshCoach, StoreID: "22222222-2222-4222-8222-222222222222", Schema: "new_agent"}, state: fleetbroker.AgentAnchor{StoreID: "33333333-3333-4333-8333-333333333333", Schema: "new_state"}}
-			f.observed = fleetbroker.AgentAnchorsResponse{FreshRuntimeStoreState: "new", Anchors: []fleetbroker.AgentAnchor{}, TranscriptSources: []fleetbroker.AgentAnchor{src}, SourceAnchorFingerprints: fingerprints(src.StoreID, src.Schema)}
-			root := t.TempDir()
-			s := freshStores{root: root, authority: dispatchFixture(), ids: []string{freshCoach}, isolated: name != "shared", broker: f, ops: f, current: func() error {
-				if name == "expired" && f.transferred {
-					return errFreshDispatch
-				}
-				return nil
-			}}
-			write := func(path, value string) {
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(value), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
+			s, f, src := freshStoreFixture(t, name, name != "shared")
+			root := s.root
+			write := func(path, value string) { writeStoreFile(t, path, value) }
 			path := runtimerestore.AgentStorePath(root, freshCoach)
-			if s.isolated {
-				write(runtimerestore.LocalStateStorePath(root), "state")
-			}
 			switch name {
 			case "prior":
 				write(path, "previous occupant")
@@ -150,6 +159,66 @@ func TestFreshAnchorReceipt(t *testing.T) {
 				t.Fatal("bound replay", err)
 			}
 		})
+	}
+}
+
+func TestFreshStoreRefusalNamesTheFailedCheck(t *testing.T) {
+	bind := func(t *testing.T, s *freshStores, f *storeFixture) {
+		t.Helper()
+		if err := s.prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		writeStoreFile(t, runtimerestore.AgentStorePath(s.root, freshCoach), "initialized")
+		if err := s.report(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		f.observed.FreshRuntimeStoreState, f.observed.Anchors, f.observed.TranscriptSources = "bound", f.receipt.Anchors, []fleetbroker.AgentAnchor{}
+	}
+	for _, test := range []struct {
+		name, reason string
+		arrange      func(*testing.T, *freshStores, *storeFixture, fleetbroker.AgentAnchor)
+	}{
+		{"store file left open by another process", "leftover-store-file", func(t *testing.T, s *freshStores, _ *storeFixture, _ fleetbroker.AgentAnchor) {
+			writeStoreFile(t, runtimerestore.AgentStorePath(s.root, freshCoach)+"-wal", "open")
+		}},
+		{"stores present without this restore's marker", "marker-missing", func(t *testing.T, s *freshStores, _ *storeFixture, _ fleetbroker.AgentAnchor) {
+			writeStoreFile(t, runtimerestore.AgentStorePath(s.root, freshCoach), "previous occupant")
+		}},
+		{"marker from another restore", "marker-changed", func(t *testing.T, s *freshStores, _ *storeFixture, _ fleetbroker.AgentAnchor) {
+			writeStoreFile(t, s.marker(), `{"uid":"another"}`)
+		}},
+		{"platform refuses the anchor read", "read-anchors", func(_ *testing.T, s *freshStores, _ *storeFixture, _ fleetbroker.AgentAnchor) {
+			s.authority.AttemptID = "superseded"
+		}},
+		{"platform lists stores for a restore that has none", "store-state", func(_ *testing.T, _ *freshStores, f *storeFixture, src fleetbroker.AgentAnchor) {
+			f.observed.Anchors = []fleetbroker.AgentAnchor{src}
+		}},
+		{"history sources for a different roster", "transcript-source-count", func(_ *testing.T, _ *freshStores, f *storeFixture, src fleetbroker.AgentAnchor) {
+			f.observed.TranscriptSources = []fleetbroker.AgentAnchor{src, src}
+		}},
+		{"bound restore repeated after its store went missing", "bound-store-count", func(t *testing.T, s *freshStores, f *storeFixture, _ fleetbroker.AgentAnchor) {
+			bind(t, s, f)
+			if err := os.Remove(runtimerestore.AgentStorePath(s.root, freshCoach)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"bound restore repeated after its store changed", "bound-anchors-changed", func(t *testing.T, s *freshStores, f *storeFixture, _ fleetbroker.AgentAnchor) {
+			bind(t, s, f)
+			f.agent.Schema = "unrelated"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, f, src := freshStoreFixture(t, "", false)
+			test.arrange(t, s, f, src)
+			err := s.prepare(t.Context())
+			want := "[fresh-restore] failed step=prepare-stores reason=" + test.reason
+			if err == nil || restoreFailureLine("prepare-stores", err) != want {
+				t.Fatalf("got %q for %v, want %q", restoreFailureLine("prepare-stores", err), err, want)
+			}
+		})
+	}
+	if line := restoreFailureLine("validate-runtime", errFreshDispatch); line != "[fresh-restore] failed step=validate-runtime" {
+		t.Fatalf("unexpected line without a named check: %q", line)
 	}
 }
 

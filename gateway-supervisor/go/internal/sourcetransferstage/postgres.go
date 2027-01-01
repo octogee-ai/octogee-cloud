@@ -50,7 +50,9 @@ type PostgresHandoff struct {
 	Current func(context.Context) error
 	Ops     runtimerestore.AnchorOps
 
-	RefuseUnrecognizedFiles bool
+	// FirstActivation refuses files and identities that only an earlier lease
+	// could have left behind.
+	FirstActivation bool
 }
 
 func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
@@ -71,21 +73,36 @@ func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
 }
 
 func (h PostgresHandoff) verify(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
-	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
-		return err
-	}
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytesLimit {
-		return errHandoff
-	}
-	a, err := h.Ops.ReadPostgresAgentAnchor(ctx, file)
+	a, err := h.readAnchor(ctx, root, file)
 	if err != nil {
 		return err
 	}
-	if a == nil || a.StoreID != expected.StoreID || a.Schema != expected.Schema {
+	if !sameAnchor(a, expected) {
 		return errHandoff
 	}
 	return nil
+}
+
+func (h PostgresHandoff) readAnchor(ctx context.Context, root, file string) (*runtimerestore.PostgresAnchor, error) {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytesLimit {
+		return nil, errHandoff
+	}
+	a, err := h.Ops.ReadPostgresAgentAnchor(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, errHandoff
+	}
+	return a, nil
+}
+
+func sameAnchor(a *runtimerestore.PostgresAnchor, expected fleetbroker.AgentAnchor) bool {
+	return a.StoreID == expected.StoreID && a.Schema == expected.Schema
 }
 
 func handoffFile(root, file string, limit int64) (*os.File, os.FileInfo, error) {
@@ -335,7 +352,8 @@ func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing,
 }
 
 // VerifyRetainedAgentReason performs VerifyRetainedAgent and returns a bounded
-// static reason tag when verification refuses an existing agent directory.
+// static reason tag when verification refuses an existing agent directory, or
+// SupersededIdentity without an error when it accepts one.
 func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, landing, id string) (string, error) {
 	rows, err := h.roster()
 	if err != nil || rows[id].AgentID != id || id == "" {
@@ -365,15 +383,26 @@ func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, la
 }
 
 func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
-	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+	a, err := h.readStandaloneAnchor(ctx, root, file)
+	if err != nil {
 		return err
+	}
+	if !sameAnchor(a, expected) {
+		return errHandoff
+	}
+	return nil
+}
+
+func (h PostgresHandoff) readStandaloneAnchor(ctx context.Context, root, file string) (*runtimerestore.PostgresAnchor, error) {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return nil, err
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Lstat(file + suffix); !errors.Is(err, os.ErrNotExist) {
-			return errHandoff
+			return nil, errHandoff
 		}
 	}
-	return h.verify(ctx, root, file, expected)
+	return h.readAnchor(ctx, root, file)
 }
 
 func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackupDir bool, isBackupFile bool) {
@@ -414,6 +443,10 @@ func unrecognizedAgentFileKind(name string) string {
 	}
 	return "other"
 }
+
+// SupersededIdentity is the reason returned without an error when every held
+// identity of a retained agent differs from the broker's current one.
+const SupersededIdentity = "held-superseded"
 
 type detachedAgent struct {
 	needsHeldAnchor  bool
@@ -518,7 +551,7 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 	if err != nil {
 		return failReason, err
 	}
-	if h.RefuseUnrecognizedFiles && found.unrecognizedFile != "" {
+	if h.FirstActivation && found.unrecognizedFile != "" {
 		return "detached-file", &UnrecognizedAgentFileError{Kind: found.unrecognizedFile, Err: errHandoff}
 	}
 	if !found.needsHeldAnchor {
@@ -537,8 +570,9 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 
 // preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
-// Require at least one matching backup and reject conflicting same-agent evidence.
-// Never choose by age or restore anything from the archive.
+// A Shared rebuild gives every agent a new store, so a computer parked before it
+// holds only superseded identities. The publication journal archives that agent's
+// files. Never choose by age or restore anything from the archive.
 func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
 	base := filepath.Join(root, ".octogee-prelaunch-anchors")
 	if err := runtimerestore.AssertUserStorePath(root, base); err != nil {
@@ -551,7 +585,7 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 		}
 		return "held-dir", err
 	}
-	found := false
+	matched, superseded := false, false
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return "held-dir", err
@@ -565,13 +599,23 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 		} else if err != nil {
 			return "held-dir", err
 		}
-		if err := h.verifyStandaloneAnchor(ctx, root, file, expected); err != nil {
-			return "held-mismatch", err
+		anchor, err := h.readStandaloneAnchor(ctx, root, file)
+		if err != nil {
+			return "held-invalid", err
 		}
-		found = true
+		if sameAnchor(anchor, expected) {
+			matched = true
+		} else {
+			superseded = true
+		}
 	}
-	if !found {
-		return "held-missing", errHandoff
+	switch {
+	case matched:
+		return "", nil
+	case superseded && h.FirstActivation:
+		return "held-mismatch", errHandoff
+	case superseded:
+		return SupersededIdentity, nil
 	}
-	return "", nil
+	return "held-missing", errHandoff
 }

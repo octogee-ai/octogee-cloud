@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
@@ -14,95 +14,62 @@ import (
 )
 
 func TestHomeSnapshotHelper(t *testing.T) {
-	newFixture := func() (*fakeDocker, SnapshotDeps, *sync.Mutex, *[]string, *bool, *int, *bool) {
-		var mu sync.Mutex
-		var callLog []string
-		code := 0
-		hangWait := false
-		cleanupFailed := false
+	type fixture struct {
+		deps                    SnapshotDeps
+		calls                   []string
+		bodies                  []map[string]any
+		exitCode                int
+		hangWait, cleanupFailed bool
+	}
+	newFixture := func() *fixture {
+		f := &fixture{}
+		fs := newMockHomeFs()
+		fs.existsFn = func(string) (bool, error) { return true, nil }
 		deletes := 0
-		existsVal := true
-		var shellCalls []string
-
-		eng := &fakeDocker{}
-		var createBodies []map[string]any
-		mfs := newMockHomeFs()
-		mfs.existsFn = func(string) (bool, error) { return existsVal, nil }
-
-		var mockReq func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (int, []byte, error)
-		mockReq = func(ctx context.Context, method, reqPath string, body any, _ map[string]string) (int, []byte, error) {
-			mu.Lock()
-			callLog = append(callLog, method+" "+reqPath)
-			isDel := method == http.MethodDelete
-			delFail := cleanupFailed
-			waitHang := hangWait
-			statusCode := code
-			if isDel {
-				deletes++
-			}
-			curDeletes := deletes
-			mu.Unlock()
-
-			if strings.HasSuffix(reqPath, "/json") {
-				b, _ := json.Marshal(map[string]any{"Image": "sha256:agent-image"})
-				return 200, b, nil
-			}
-			if isDel {
-				if curDeletes > 1 && delFail {
-					return 0, nil, errors.New("remove failed")
-				}
-				return 204, nil, nil
-			}
-			if strings.HasSuffix(reqPath, "/wait") {
-				if waitHang {
-					<-ctx.Done()
-					return 0, nil, ctx.Err()
-				}
-				b, _ := json.Marshal(map[string]any{"StatusCode": statusCode})
-				return 200, b, nil
-			}
-			if strings.HasPrefix(reqPath, "/containers/create") {
-				if m, ok := body.(map[string]any); ok {
-					mu.Lock()
-					createBodies = append(createBodies, m)
-					mu.Unlock()
-				}
-				return 201, []byte(`{"Id":"helper"}`), nil
-			}
-			return 204, nil, nil
-		}
-		_ = mockReq
-
-		customEng := &snapshotMockEngine{fn: func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (int, []byte, error) {
-			return mockReq(ctx, method, reqPath, body, headers)
-		}, bodies: &createBodies}
-
-		deps := SnapshotDeps{
-			Engine:    customEng,
+		// A request that timed out may still be running when the next one starts.
+		var mu sync.Mutex
+		f.deps = SnapshotDeps{
 			StateRoot: "/srv/octogee",
-			Fs:        mfs,
-			Shell: &mockShell{fn: func(cmd string, args ...string) (ShellResult, error) {
+			Fs:        fs,
+			Shell:     &mockShell{fn: func(string, ...string) (ShellResult, error) { return ShellResult{Code: 0}, nil }},
+			Engine: snapshotMockEngine(func(ctx context.Context, method, reqPath string, body any) (int, string, error) {
 				mu.Lock()
-				shellCalls = append(shellCalls, cmd+" "+strings.Join(args, " "))
+				f.calls = append(f.calls, method+" "+reqPath)
 				mu.Unlock()
-				return ShellResult{Code: 0}, nil
-			}},
+				switch {
+				case strings.HasSuffix(reqPath, "/json"):
+					return 200, `{"Image":"sha256:agent-image"}`, nil
+				case method == http.MethodDelete:
+					if deletes++; deletes > 1 && f.cleanupFailed {
+						return 0, "", errors.New("remove failed")
+					}
+				case strings.HasSuffix(reqPath, "/wait"):
+					if f.hangWait {
+						<-ctx.Done()
+						return 0, "", ctx.Err()
+					}
+					return 200, fmt.Sprintf(`{"StatusCode":%d}`, f.exitCode), nil
+				case strings.HasPrefix(reqPath, "/containers/create"):
+					f.bodies = append(f.bodies, body.(map[string]any))
+					return 201, `{"Id":"helper"}`, nil
+				}
+				return 204, "", nil
+			}),
 		}
-		return eng, deps, &mu, &callLog, &hangWait, &code, &cleanupFailed
+		return f
 	}
 
 	t.Run("captures read-only btrfs snapshot with running agent image", func(t *testing.T) {
-		_, deps, _, callLog, _, _, _ := newFixture()
-		customEng := deps.Engine.(*snapshotMockEngine)
+		f := newFixture()
 		var synced bool
 		var mkdirPath string
-		deps.Shell = &mockShell{fn: func(cmd string, args ...string) (ShellResult, error) {
+		f.deps.Shell = &mockShell{fn: func(cmd string, args ...string) (ShellResult, error) {
 			if cmd == "sync" && len(args) == 2 && args[0] == "-f" && args[1] == "/srv/octogee" {
 				synced = true
 			}
 			return ShellResult{}, nil
 		}}
-		deps.Fs = &mockHomeFs{
+		f.deps.Fs = &mockHomeFs{
 			mkdirFn: func(p string, _ os.FileMode) error {
 				mkdirPath = p
 				return nil
@@ -110,7 +77,7 @@ func TestHomeSnapshotHelper(t *testing.T) {
 			existsFn: func(string) (bool, error) { return true, nil },
 		}
 
-		if err := CaptureHomeSnapshot(context.Background(), deps); err != nil {
+		if err := CaptureHomeSnapshot(context.Background(), f.deps); err != nil {
 			t.Fatalf("CaptureHomeSnapshot: %v", err)
 		}
 		if !synced {
@@ -119,10 +86,10 @@ func TestHomeSnapshotHelper(t *testing.T) {
 		if mkdirPath != "/srv/octogee/.home-checkpoint" {
 			t.Fatalf("mkdir = %q", mkdirPath)
 		}
-		if len(*customEng.bodies) != 1 {
-			t.Fatalf("expected 1 container create, got %d", len(*customEng.bodies))
+		if len(f.bodies) != 1 {
+			t.Fatalf("expected 1 container create, got %d", len(f.bodies))
 		}
-		body := (*customEng.bodies)[0]
+		body := f.bodies[0]
 		if body["Image"] != "sha256:agent-image" || body["User"] != "0:0" || body["NetworkDisabled"] != true {
 			t.Fatalf("unexpected container create body: %+v", body)
 		}
@@ -130,68 +97,59 @@ func TestHomeSnapshotHelper(t *testing.T) {
 		if !reflect.DeepEqual(hc["CapDrop"], []string{"ALL"}) || !reflect.DeepEqual(hc["CapAdd"], []string{"SYS_ADMIN"}) || hc["ReadonlyRootfs"] != true {
 			t.Fatalf("unexpected HostConfig: %+v", hc)
 		}
-		if last := (*callLog)[len(*callLog)-1]; last != "DELETE /containers/"+HomeSnapshotContainer+"?force=true&v=false" {
+		if last := f.calls[len(f.calls)-1]; last != "DELETE /containers/"+HomeSnapshotContainer+"?force=true&v=false" {
 			t.Fatalf("last call = %q", last)
 		}
 	})
 
 	t.Run("deletes fixed snapshot and skips absent snapshot", func(t *testing.T) {
-		_, deps, _, callLog, _, _, _ := newFixture()
-		customEng := deps.Engine.(*snapshotMockEngine)
+		f := newFixture()
 		exists := true
-		deps.Fs = &mockHomeFs{existsFn: func(string) (bool, error) { return exists, nil }}
+		f.deps.Fs = &mockHomeFs{existsFn: func(string) (bool, error) { return exists, nil }}
 
-		if err := DiscardHomeSnapshot(context.Background(), deps); err != nil {
+		if err := DiscardHomeSnapshot(context.Background(), f.deps); err != nil {
 			t.Fatalf("DiscardHomeSnapshot: %v", err)
 		}
-		if len(*customEng.bodies) != 1 || !reflect.DeepEqual((*customEng.bodies)[0]["Cmd"], []string{"subvolume", "delete", "/octogee-home/.home-checkpoint/snapshot"}) {
-			t.Fatalf("unexpected delete cmd: %+v", *customEng.bodies)
+		if len(f.bodies) != 1 || !reflect.DeepEqual(f.bodies[0]["Cmd"], []string{"subvolume", "delete", "/octogee-home/.home-checkpoint/snapshot"}) {
+			t.Fatalf("unexpected delete cmd: %+v", f.bodies)
 		}
-		*callLog = nil
+		f.calls = nil
 		exists = false
-		if err := DiscardHomeSnapshot(context.Background(), deps); err != nil {
+		if err := DiscardHomeSnapshot(context.Background(), f.deps); err != nil {
 			t.Fatalf("DiscardHomeSnapshot absent: %v", err)
 		}
-		if len(*callLog) != 0 {
-			t.Fatalf("expected no docker calls when absent, got %+v", *callLog)
+		if len(f.calls) != 0 {
+			t.Fatalf("expected no docker calls when absent, got %+v", f.calls)
 		}
 	})
 
 	t.Run("keeps snapshot failure and cleanup failure visible", func(t *testing.T) {
-		_, deps, _, _, _, code, cleanupFailed := newFixture()
-		*code = 1
-		*cleanupFailed = true
-		err := CaptureHomeSnapshot(context.Background(), deps)
+		f := newFixture()
+		f.exitCode, f.cleanupFailed = 1, true
+		err := CaptureHomeSnapshot(context.Background(), f.deps)
 		if err == nil || !strings.Contains(err.Error(), "exited 1") || !strings.Contains(err.Error(), "remove failed") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 
 	t.Run("removes helper when wait exceeds deadline", func(t *testing.T) {
-		_, deps, mu, callLog, hangWait, _, _ := newFixture()
-		mu.Lock()
-		*hangWait = true
-		mu.Unlock()
-		deps.SnapshotTimeout = 20 * time.Millisecond
-		err := CaptureHomeSnapshot(context.Background(), deps)
+		f := newFixture()
+		f.hangWait = true
+		f.deps.SnapshotTimeout = 20 * time.Millisecond
+		err := CaptureHomeSnapshot(context.Background(), f.deps)
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("expected timeout error, got %v", err)
 		}
-		mu.Lock()
-		last := (*callLog)[len(*callLog)-1]
-		mu.Unlock()
+		last := f.calls[len(f.calls)-1]
 		if !strings.HasPrefix(last, "DELETE ") {
 			t.Fatalf("expected final DELETE cleanup, got %q", last)
 		}
 	})
 }
 
-type snapshotMockEngine struct {
-	fn     func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (int, []byte, error)
-	bodies *[]map[string]any
-}
+type snapshotMockEngine func(ctx context.Context, method, reqPath string, body any) (int, string, error)
 
-func (s *snapshotMockEngine) Request(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, error) {
-	status, raw, err := s.fn(ctx, method, reqPath, body, headers)
-	return &DockerResponse{Status: status, Raw: raw, Body: parseDockerBody(raw)}, err
+func (s snapshotMockEngine) Request(ctx context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, error) {
+	status, raw, err := s(ctx, method, reqPath, body)
+	return &DockerResponse{Status: status, Raw: []byte(raw), Body: parseDockerBody([]byte(raw))}, err
 }

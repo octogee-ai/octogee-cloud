@@ -166,6 +166,8 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	message := failureMessage(op.Kind, cause)
 	classification := "transient"
 	switch {
+	case untouchedEnvironmentPrewarm(op) && errors.Is(cause, errControlPlaneSecretForbidden):
+		classification = "terminal"
 	case errors.Is(cause, errGatewayConflict) && op.Status == "pending":
 		classification, message = "terminal", errGatewayConflict.Error()
 	case op.Kind == "erase-user" && op.Status == "running" && errors.Is(cause, errOpenShellCleanupScope):

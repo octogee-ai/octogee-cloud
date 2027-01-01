@@ -52,20 +52,19 @@ function setup(env: NodeJS.ProcessEnv = { OPENROUTER_BASE_URL: "http://broker/op
     await handler!({ params, context: { getRuntimeConfig: () => config }, respond, hasCurrentClientAuthority: current } as never);
     return respond.mock.calls[0];
   };
-  return { store, config, updateStore, registerGatewayMethod, logger, request, beforeUpdate: (callback: () => void) => { beforeUpdate = callback; } };
+  return { store, config, updateStore, logger, request, beforeUpdate: (callback: () => void) => { beforeUpdate = callback; } };
 }
 
 beforeEach(() => vi.clearAllMocks());
 
 describe("Gateway-owned broker profile materialization", () => {
-  it("registers an operator-admin method and writes owner-bound refs through the native transaction", async () => {
+  it("writes owner-bound refs through the native transaction", async () => {
     const h = setup();
     h.store.profiles["oauth:personal"] = { type: "oauth", provider: "openai-codex", access: "preserved", refresh: "preserved", expires: 123 };
     h.store.usageStats = { "oauth:personal": { lastUsed: 42 } };
     h.store.order = { "openai-codex": ["oauth:personal"] };
     const retained = structuredClone(h.store);
     expect(await h.request()).toEqual([true, { ok: true }]);
-    expect(h.registerGatewayMethod).toHaveBeenCalledWith("octogee.brokerProfiles.materialize", expect.any(Function), { scope: "operator.admin" });
     expect(h.updateStore).toHaveBeenCalledWith({ agentDir: `/gateway/agents/${AGENT}/agent`, updater: expect.any(Function) });
     expect(h.store.profiles["anthropic:default"]).toEqual({ type: "api_key", provider: "anthropic", keyRef: { source: "exec", provider: "gcp-secret-manager", id: `agent-model-token-${AGENT}` } });
     expect(h.store.profiles["platform-openrouter:default"]).toEqual({ type: "api_key", provider: "platform-openrouter", keyRef: { source: "exec", provider: "gcp-secret-manager", id: `agent-model-token-openrouter-${AGENT}` } });
@@ -78,26 +77,23 @@ describe("Gateway-owned broker profile materialization", () => {
     expect(h.store).toEqual(once);
   });
 
-  it("installs the platform-vertex profile when the pod carries the Vertex rail", async () => {
-    const h = setup({ PLATFORM_VERTEX_BASE_URL: "http://broker" });
-    await h.request();
-    expect(Object.keys(h.store.profiles)).toEqual(["anthropic:default", "platform-vertex:default"]);
-    expect(h.store.profiles["platform-vertex:default"]).toEqual({ type: "api_key", provider: "platform-vertex", keyRef: { source: "exec", provider: "gcp-secret-manager", id: `agent-model-token-vertex-${AGENT}` } });
-  });
-
-  it("installs a scoped Meta profile for an agent rostered after boot", async () => {
-    const h = setup({ PLATFORM_META_BASE_URL: "http://broker/v1" });
+  it.each([
+    [{}, []],
+    [{ OPENROUTER_BASE_URL: " " }, []],
+    [{ OPENROUTER_BASE_URL: "http://broker/openrouter" }, ["openrouter"]],
+    [{ PLATFORM_OPENAI_BASE_URL: "http://broker/openai" }, ["openai"]],
+    [{ PLATFORM_META_BASE_URL: "http://broker/v1" }, ["meta"]],
+    [{ PLATFORM_VERTEX_BASE_URL: "http://broker" }, ["vertex"]],
+  ])("installs only the providers the pod is configured for: %j", async (env, providers) => {
+    const h = setup(env);
     expect(await h.request()).toEqual([true, { ok: true }]);
-    expect(h.store.profiles["platform-meta:default"]).toEqual({
-      type: "api_key", provider: "platform-meta",
-      keyRef: { source: "exec", provider: "gcp-secret-manager", id: `agent-model-token-meta-${AGENT}` },
+    const keyRef = (id: string) => ({ source: "exec", provider: "gcp-secret-manager", id });
+    expect(h.store.profiles).toEqual({
+      "anthropic:default": { type: "api_key", provider: "anthropic", keyRef: keyRef(`agent-model-token-${AGENT}`) },
+      ...Object.fromEntries(providers.map((name) => [
+        `platform-${name}:default`, { type: "api_key", provider: `platform-${name}`, keyRef: keyRef(`agent-model-token-${name}-${AGENT}`) },
+      ])),
     });
-  });
-
-  it("installs only configured broker provider surfaces", async () => {
-    const h = setup({});
-    await h.request();
-    expect(Object.keys(h.store.profiles)).toEqual(["anthropic:default"]);
   });
 
   it.each([

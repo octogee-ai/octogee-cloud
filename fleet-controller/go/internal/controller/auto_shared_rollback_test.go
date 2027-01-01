@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -129,9 +130,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		check(json.Unmarshal(rec.Body.Bytes(), &reply))
 		return textField(reply, "retryOperationId")
 	}
-	heartbeat := func(id string, mounted ...string) {
-		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
-	}
+	heartbeat := func(id, member string) { recordSharedHeartbeat(t, db, id, member, d.now()) }
 	heartbeat(from, slug)
 	heartbeat(to, slug)
 	retry("", 409)
@@ -141,6 +140,13 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		return
 	}
 	retry("?dryRun=true", 200)
+	// A heartbeat carries the database's time, which can be ahead of the controller's.
+	ahead := d.now().Add(10 * time.Second)
+	recordSharedHeartbeat(t, db, from, slug, ahead)
+	recordSharedHeartbeat(t, db, to, "neighbor", ahead)
+	retry("?dryRun=true", 200)
+	heartbeat(from, slug)
+	heartbeat(to, "neighbor")
 	// Demand can arrive after rollback. Only an unallocated request matching
 	// the original source is eligible for the normal Shared drain.
 	request := recoveryMap{"status": "requested", "generation": 2, "leaseId": "retry-request", "sourceGatewayId": from, "sourceAssignmentEpoch": row.Epoch}
@@ -239,10 +245,14 @@ func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
 }
 
 func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+	return postOperatorAction(srv, id, "retry-shared-rebuild"+query, "retry-"+id, `{"reason":"verified original source restored"}`)
+}
+
+func postOperatorAction(srv *adminapi.Server, id, action, key, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/"+action, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Internal-Service-Key", "fixture")
-	r.Header.Set("Idempotency-Key", "retry-"+id)
+	r.Header.Set("Idempotency-Key", key)
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, r)
 	return rec

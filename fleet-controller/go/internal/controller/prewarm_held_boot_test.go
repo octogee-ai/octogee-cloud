@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -246,10 +245,6 @@ func newHeldGuest(t *testing.T) *heldGuestFixture {
 	t.Helper()
 	type rec = map[string]any
 	f := &heldGuestFixture{t: t, id: "gw-alice", uid: "u-alice", slug: "alice", source: "shared-warm", epoch: 2}
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -261,16 +256,7 @@ func newHeldGuest(t *testing.T) *heldGuestFixture {
 	}
 	f.check = check
 	ctx := t.Context()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-held-prewarm-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := "go_held_prewarm_" + strings.ToLower(rand.Text())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
-	f.db = platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	f.db = testStore(t)
 
 	dir := t.TempDir()
 	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
@@ -615,10 +601,6 @@ func TestPostgresTargetlessParkedLeaseDrain(t *testing.T) {
 
 func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -630,16 +612,7 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 	}
 	type rec = map[string]any
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-rollback-prewarm-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_rollback_prewarm_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	dir := t.TempDir()
 	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")

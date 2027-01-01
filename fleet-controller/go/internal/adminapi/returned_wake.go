@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -16,14 +17,14 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 	return FrozenPrewarmReturn(ctx, tx, root, rt, owner, now, "")
 }
 
-// FrozenPrewarmReturn also accepts proven Shared drains after a suspended
-// operator return. Only the paired prewarm carries the original return ID.
+// FrozenPrewarmReturn checks the same custody as a wake. Only a paired
+// operator prewarm can supply the original operator return ID.
 func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, operatorReturn string) (bool, error) {
 	if root == nil || rt == nil || owner == nil || owner.Gateway == nil || owner.UID == "" || ptrStringValue(owner.Slug) == "" ||
 		root.GatewayID != rt.GatewayID || root.GatewayClass != "isolated" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
-		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil || root.Allocation.ClaimedByUID != owner.UID ||
+		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil ||
 		ptrStringValue(root.OwnerUID) != owner.UID || ptrStringValue(root.BuilderSlug) != *owner.Slug ||
-		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug ||
+		!rt.VMOwnedBy(owner.UID, *owner.Slug) ||
 		rt.VMStopOnPark != nil || !CurrentBuilderHome(root, rt, owner) ||
 		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
 		return false, nil
@@ -108,13 +109,11 @@ func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platf
 			}
 		}
 		if op.Input["toGatewayId"] != owner.Gateway.GatewayID {
-			operatorPrewarm := !stopped && !prewarmed
-			if legacy || (operatorPrewarm && (operatorReturn == "" || op.ID != operatorReturn || ptrStringValue(op.Origin) != "operator" ||
-				op.Input["source"] != nil || op.SupersededBy != nil || owner.OpenClaw.ManagedBy != "operator" ||
-				owner.Fences.PendingNativeSchedulerRetirement != nil || root.Allocation.Generation < 2 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-"))) {
+			freshSuspension := !stopped && !prewarmed
+			if legacy {
 				return false, nil
 			}
-			valid, err := movedAfterReturn(ctx, tx, owner, op, ops, operatorPrewarm)
+			valid, err := movedAfterReturn(ctx, tx, root, owner, op, ops, freshSuspension, operatorReturn)
 			if err != nil || !valid {
 				return false, err
 			}
@@ -157,26 +156,60 @@ func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platf
 	return found, nil
 }
 
+// A Shared rollout can move the owner before the first guest update. Bind
+// the suspended return to its own allocation, then prove every later drain.
+// ReturnCheckpointBlocked also checks the VM, owner and checkpoint.
+func suspendedDrainOrigin(root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, op *platformstate.OperationRecord, assignment *platformstate.GatewayAssignment, operatorReturn string) bool {
+	a := root.Allocation
+	if op.SupersededBy != nil || owner.Fences.PendingNativeSchedulerRetirement != nil {
+		return false
+	}
+	if operatorReturn != "" {
+		return op.ID == operatorReturn && ptrStringValue(op.Origin) == "operator" && op.Input["source"] == nil &&
+			owner.OpenClaw.ManagedBy == "operator" && a.Generation >= 2 && strings.HasPrefix(a.LeaseID, "operator-")
+	}
+	if owner.OpenClaw.ManagedBy == "operator" || a.LeaseID == "" || strings.HasPrefix(a.LeaseID, "operator-") ||
+		a.ClaimedByUID != owner.UID || a.EphemeralHomeGiB != nil || ptrStringValue(op.Origin) != "automatic" ||
+		ptrStringValue(op.CreatedBy) != placementActor || ptrStringValue(op.InputUID) != owner.UID ||
+		op.Input["source"] != leaseSource || ptrStringValue(op.GatewayID) == "" || op.Input["toGatewayId"] != *op.GatewayID ||
+		op.Error != nil || op.RolledBack != nil && *op.RolledBack {
+		return false
+	}
+	// Prewarm keeps the parked generation. Wake rechecks after allocation;
+	// unused leases may have advanced the generation more than once.
+	gen, err := strconv.ParseInt(strings.TrimPrefix(op.ID, "builder-return-"+root.GatewayID+"-g"), 10, 64)
+	if err != nil || gen < 1 || op.ID != fmt.Sprintf("builder-return-%s-g%d", root.GatewayID, gen) {
+		return false
+	}
+	l := owner.ActivationLease
+	if l["status"] != "provisioning" {
+		return gen == int64(a.Generation)
+	}
+	return gen < int64(a.Generation) && root.DesiredStatus == "running" &&
+		l["targetGatewayId"] == root.GatewayID && l["leaseId"] == a.LeaseID &&
+		rollbackNumber(l["generation"]) == int64(a.Generation) && l["sourceGatewayId"] == assignment.GatewayID &&
+		rollbackNumber(l["sourceAssignmentEpoch"]) == int64(assignment.Epoch)
+}
+
 // Shared drains may have moved the owner since the return. The current serving
 // assignment must name a completed relocation from the return destination, or
 // end an unbroken chain of drains with one recorded move for every epoch.
-func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, operatorPrewarm bool) (bool, error) {
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
-	if err != nil || len(rows) != 1 {
+func movedAfterReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, freshSuspension bool, operatorReturn string) (bool, error) {
+	row, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, u.UID, ptrStringValue(u.Slug))
+	if err != nil || row == nil || row.Source != "migrate-user" || row.UpdatedByOperationID == nil {
 		return false, err
 	}
-	a := rows[0]
-	if a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || a.GatewayID != u.Gateway.GatewayID || a.Source != "migrate-user" || a.UpdatedByOperationID == nil || a.SharedSurgeForwardRecovery != nil {
-		return false, nil
+	if freshSuspension {
+		return suspendedDrainOrigin(root, u, prior, row, operatorReturn) && drainedAfterReturn(prior, ops, *row), nil
 	}
-	move, err := tx.Journal.GetOperation(ctx, *a.UpdatedByOperationID)
+	move, err := tx.Journal.GetOperation(ctx, *row.UpdatedByOperationID)
 	if err != nil || move == nil {
 		return false, err
 	}
-	if !operatorPrewarm && move.Input["fromGatewayId"] == prior.Input["toGatewayId"] {
-		return relocatedAfter(prior, move, a), nil
+	if move.Input["fromGatewayId"] == prior.Input["toGatewayId"] {
+		return relocatedAfter(prior, move, *row), nil
 	}
-	return drainedAfterReturn(prior, ops, a), nil
+	return drainedAfterReturn(prior, ops, *row), nil
 }
 
 func relocatedAfter(prior, move *platformstate.OperationRecord, a platformstate.GatewayAssignment) bool {

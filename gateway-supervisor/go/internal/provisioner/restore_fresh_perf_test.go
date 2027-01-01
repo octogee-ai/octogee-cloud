@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
@@ -26,10 +27,10 @@ import (
 func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 	var lock configRWLock
 
-	if err := lock.rlock(t.Context()); err != nil {
+	if err := lock.rlock(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.rlock(t.Context()); err != nil {
+	if err := lock.rlock(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -43,7 +44,7 @@ func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 
 	queuedReaderDone := make(chan error, 1)
 	go func() {
-		queuedReaderDone <- lock.rlock(t.Context())
+		queuedReaderDone <- lock.rlock(t.Context(), false)
 	}()
 
 	select {
@@ -79,6 +80,179 @@ func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 		t.Fatalf("writer could not acquire idle lock: %v", err)
 	}
 	lock.unlock()
+}
+
+// A cheap, read-only eligibility check should wait for the active restore
+// and see its result. It must not queue behind every unrelated restore.
+func TestSharedEligibilityBetweenRestores(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "openclaw.json")
+	sha := strings.Repeat("a", 40)
+	m := &MigrationHTTPState{
+		GatewayID: "shared-dst", OpenClawDir: dir,
+		Lifecycle: &LifecycleService{}, Runtime: NewRuntimeTracker(),
+		LookupEnv: func(k string) string {
+			if k == "POD_UID" {
+				return "pod"
+			}
+			return ""
+		},
+	}
+	p, err := m.configPreflight(&SignedMigrationEnvelope{Slug: "bob", MigrationID: "mig-bob", Parsed: map[string]any{
+		"gatewayId": m.GatewayID, "uid": "uid-bob", "targetOpenClawSourceSha": sha,
+		"sharedEligibility": map[string]any{"targetPodUid": "pod"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		reading := false
+		finish := make(chan struct{})
+		p.installed = func(string) (string, error) {
+			reading = true
+			<-finish
+			return sha, nil
+		}
+		ctx := t.Context()
+		if err := m.lockConfig(ctx); err != nil {
+			t.Fatal(err)
+		}
+		writer := make(chan error, 1)
+		go func() { writer <- m.lockConfig(ctx) }()
+		synctest.Wait()
+		check := func(ctx context.Context, request configPreflight) <-chan error {
+			out := make(chan error, 1)
+			go func() { _, err := request.run(ctx); out <- err }()
+			synctest.Wait()
+			return out
+		}
+		ordinary := make(chan error, 1)
+		go func() {
+			err := m.Lifecycle.configLock.rlock(ctx, false)
+			if err == nil {
+				m.runlockConfig()
+			}
+			ordinary <- err
+		}()
+		synctest.Wait()
+		first := check(ctx, p)
+		if reading || len(first) != 0 {
+			t.Error("eligibility overlapped an active write")
+		}
+		if err := os.WriteFile(path, []byte(`{"agents":{"entries":{"octogee-alice-coach":{}}}}`), 0600); err != nil {
+			t.Error(err)
+		}
+		m.unlockConfig()
+		synctest.Wait()
+		if !reading || len(writer) != 0 {
+			t.Error("expected eligibility between the two writers")
+		}
+		third := make(chan error, 1)
+		go func() { third <- m.lockConfig(ctx) }()
+		synctest.Wait()
+		// A later reader must allow the second writer to run, then
+		// join the next group of reads before the third writer.
+		late := p
+		late.installed = func(string) (string, error) { return sha, nil }
+		lateDone := check(ctx, late)
+		if len(lateDone) != 0 {
+			t.Error("late reader overtook waiting writer")
+		}
+		close(finish)
+		synctest.Wait()
+		if err := <-writer; err != nil {
+			t.Fatal(err)
+		}
+		if len(ordinary) != 0 {
+			t.Error("ordinary reader overtook the second writer")
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		// Cancel the middle of three reads queued during this write.
+		before := check(ctx, late)
+		second := check(canceled, late)
+		after := check(ctx, late)
+		cancel()
+		synctest.Wait()
+		if err := <-second; err != context.Canceled {
+			t.Errorf("cancellation returned %v", err)
+		}
+		// The second writer has now mounted Bob. A later eligibility
+		// check must see the newly occupied roster.
+		if err := os.WriteFile(path, []byte(`{"agents":{"entries":{"octogee-bob-coach":{}}}}`), 0600); err != nil {
+			t.Error(err)
+		}
+		m.unlockConfig()
+		if err := <-first; err != nil {
+			t.Errorf("valid eligibility failed: %v", err)
+		}
+		if err := <-ordinary; err != nil {
+			t.Errorf("ordinary reader failed: %v", err)
+		}
+		synctest.Wait()
+		for _, result := range []<-chan error{lateDone, before, after} {
+			select {
+			case err := <-result:
+				if !errors.Is(err, errPreflight) {
+					t.Errorf("expected rejection after roster change, got %v", err)
+				}
+			default:
+				t.Error("eligibility missed its turn before the third writer")
+			}
+		}
+		if err := <-third; err != nil {
+			t.Fatal(err)
+		}
+		m.unlockConfig()
+	})
+}
+
+func TestEligibilityAfterCanceledWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lock configRWLock
+		if err := lock.rlock(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		writer := make(chan error, 1)
+		go func() { writer <- lock.lock(ctx) }()
+		synctest.Wait()
+		reader := make(chan error, 1)
+		go func() { reader <- lock.rlock(t.Context(), true) }()
+		synctest.Wait()
+		if len(reader) != 0 {
+			t.Error("eligibility bypassed queued writer")
+		}
+		// A new writer behind the eligibility read must not take the
+		// canceled writer's place ahead of it.
+		later := make(chan error, 1)
+		go func() { later <- lock.lock(t.Context()) }()
+		synctest.Wait()
+		cancel()
+		if err := <-writer; err != context.Canceled {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(reader) == 0 {
+			t.Error("reader stranded after writer cancellation")
+		}
+		lock.runlock()
+		synctest.Wait()
+		if len(later) != 0 {
+			t.Error("later writer overtook the queued eligibility read")
+			lock.unlock()
+			<-reader
+			lock.runlock()
+			return
+		}
+		if err := <-reader; err != nil {
+			t.Fatal(err)
+		}
+		lock.runlock()
+		if err := <-later; err != nil {
+			t.Fatal(err)
+		}
+		lock.unlock()
+	})
 }
 
 func TestSharedConfigPreflightsRunConcurrently(t *testing.T) {

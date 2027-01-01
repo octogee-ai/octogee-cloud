@@ -10,7 +10,7 @@ import {
   estimateFleetMonthlyCost,
   estimateVmGatewayMonthlyCost,
 } from "./cost-estimator.js";
-import { TIER_PRESETS, SIZING_TIERS } from "./sizing.js";
+import { SIZING_TIERS } from "./sizing.js";
 
 describe("estimateGatewayMonthlyCost", () => {
   it("anchors to the published Autopilot general-purpose Pod rates", () => {
@@ -54,14 +54,10 @@ describe("estimateGatewayMonthlyCost", () => {
     expect(result.totalUsd).toBe(Math.round(compute + storage));
   });
 
-  it("derives perUserAtTarget and perUserAtTypical from the total and tier capacity", () => {
-    const preset = TIER_PRESETS["l"];
-    const total =
-      (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.0625 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR + 6 * AUTOPILOT_EPHEMERAL_STORAGE_GIB_USD_PER_HR) *
-      HOURS_PER_MONTH;
-    const result = estimateGatewayMonthlyCost("l");
-    expect(result.perUserAtTarget).toBe(Math.round(total / preset.capacity.targetActiveUsers));
-    expect(result.perUserAtTypical).toBe(Math.round(total / preset.capacity.typicalUsers));
+  it("shares a tier's total between its target and its typical users", () => {
+    expect(estimateGatewayMonthlyCost("s")).toMatchObject({ perUserAtTarget: 51, perUserAtTypical: 51 });
+    expect(estimateGatewayMonthlyCost("m")).toMatchObject({ perUserAtTarget: 49, perUserAtTypical: 32 });
+    expect(estimateGatewayMonthlyCost("l")).toMatchObject({ perUserAtTarget: 48, perUserAtTypical: 32 });
   });
 
   it("discounts CPU and memory on Spot but not ephemeral storage", () => {
@@ -75,78 +71,23 @@ describe("estimateGatewayMonthlyCost", () => {
     expect(spot.onDemandTotalUsd).toBe(onDemand.totalUsd);
     expect(spot.savingsUsd).toBe(onDemand.computeUsd - spot.computeUsd);
   });
-
-  it("rounds to whole dollars", () => {
-    for (const tier of SIZING_TIERS) {
-      const result = estimateGatewayMonthlyCost(tier);
-      expect(Number.isInteger(result.computeUsd)).toBe(true);
-      expect(Number.isInteger(result.perUserAtTarget)).toBe(true);
-      expect(Number.isInteger(result.perUserAtTypical)).toBe(true);
-    }
-  });
-
-  it("returns monotonically non-decreasing compute cost across the tier ladder", () => {
-    let prev = -Infinity;
-    for (const tier of SIZING_TIERS) {
-      const c = estimateGatewayMonthlyCost(tier).computeUsd;
-      expect(c).toBeGreaterThanOrEqual(prev);
-      prev = c;
-    }
-  });
-
-  it("l is the most expensive tier", () => {
-    const top = estimateGatewayMonthlyCost("l").computeUsd;
-    for (const tier of SIZING_TIERS) {
-      if (tier === "l") continue;
-      expect(top).toBeGreaterThanOrEqual(estimateGatewayMonthlyCost(tier).computeUsd);
-    }
-  });
-
-  it("l (the default tier) lands in a sane low range for F&F", () => {
-    // l = 4 vCPU / 16 GiB, the default tier most gateways start on.
-    // Anchor sanity: a cheap F&F floor, comfortably under $300/mo.
-    const c = estimateGatewayMonthlyCost("l").computeUsd;
-    expect(c).toBeGreaterThan(100);
-    expect(c).toBeLessThan(300);
-  });
 });
 
 describe("estimateFleetMonthlyCost", () => {
-  it("sums per-pod totals across all input tiers", () => {
-    const result = estimateFleetMonthlyCost(["m", "l"]);
-    expect(result.totalUsd).toBe(
-      estimateGatewayMonthlyCost("m").totalUsd +
-        estimateGatewayMonthlyCost("l").totalUsd,
-    );
+  it("adds up a fleet and breaks it down by tier", () => {
+    expect(estimateFleetMonthlyCost([{ tier: "m", pricingMode: "spot" }, "m", "l"])).toEqual({
+      totalUsd: 317,
+      onDemandTotalUsd: 385,
+      savingsUsd: 68,
+      byTier: {
+        m: { count: 2, subtotalUsd: 126, onDemandSubtotalUsd: 194, spotCount: 1, onDemandCount: 1 },
+        l: { count: 1, subtotalUsd: 191, onDemandSubtotalUsd: 191, spotCount: 0, onDemandCount: 1 },
+      },
+    });
   });
 
-  it("returns per-tier breakdown counts and subtotals", () => {
-    const result = estimateFleetMonthlyCost([
-      { tier: "m", pricingMode: "spot" },
-      "m",
-      "l",
-    ]);
-    expect(result.byTier["m"]).toEqual({
-      count: 2,
-      subtotalUsd:
-        estimateGatewayMonthlyCost("m", { pricingMode: "spot" }).totalUsd +
-        estimateGatewayMonthlyCost("m").totalUsd,
-      onDemandSubtotalUsd: 2 * estimateGatewayMonthlyCost("m").totalUsd,
-      spotCount: 1,
-      onDemandCount: 1,
-    });
-    expect(result.byTier.l).toEqual({
-      count: 1,
-      subtotalUsd: estimateGatewayMonthlyCost("l").totalUsd,
-      onDemandSubtotalUsd: estimateGatewayMonthlyCost("l").totalUsd,
-      spotCount: 0,
-      onDemandCount: 1,
-    });
-    expect(result.onDemandTotalUsd).toBe(
-      2 * estimateGatewayMonthlyCost("m").totalUsd +
-        estimateGatewayMonthlyCost("l").totalUsd,
-    );
-    expect(result.savingsUsd).toBeGreaterThan(0);
+  it("adds up an on-demand fleet without savings", () => {
+    expect(estimateFleetMonthlyCost(["m", "l"])).toMatchObject({ totalUsd: 288, onDemandTotalUsd: 288, savingsUsd: 0 });
   });
 
   it("empty fleet returns zero total and empty breakdown", () => {

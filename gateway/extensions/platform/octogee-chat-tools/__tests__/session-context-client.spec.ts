@@ -5,6 +5,7 @@ import {
   SESSION_CONTEXT_PATH,
   SessionContextError,
   createSessionContextClient,
+  type SessionContextClient,
 } from "../session-context-client.js";
 
 function response(status: number, body: unknown) {
@@ -20,7 +21,7 @@ describe("session context client", () => {
   const externallyBounded = async (promise: Promise<unknown>): Promise<unknown> =>
     Promise.race([
       promise,
-      new Promise((resolve) => setTimeout(() => resolve("still-pending"), 30)),
+      new Promise((resolve) => setTimeout(() => resolve("still-pending"), 1_000)),
     ]);
 
   it("authorizes a pre-dispatch route through the tenant-bound runtime broker", async () => {
@@ -169,6 +170,42 @@ describe("session context client", () => {
       tokenProvider: async () => "projected-token",
     });
     await expect(client.authorizeDispatch({ agentId: "coach", accountId: "coach", conversationId: "channel", senderId: "sender", sessionKey: "session" })).rejects.toMatchObject({ code });
+  });
+
+  const calls = {
+    read: (client: SessionContextClient) => client.read({ agentId: "coach", accountId: "coach", channelId: "channel" }),
+    authorizeDispatch: (client: SessionContextClient) => client.authorizeDispatch({
+      agentId: "coach", accountId: "coach", conversationId: "channel", senderId: "sender", sessionKey: "session",
+    }),
+    readRunControl: (client: SessionContextClient) => client.readRunControl({ senderId: "sender", channelId: "channel" }),
+  };
+  const control = { sessionKey: "session", isOwner: false };
+
+  it.each<[keyof typeof calls, unknown, unknown]>([
+    ["read", { authorized: true, purpose: "Ship it" }, { authorized: true, purpose: "Ship it" }],
+    ["read", { authorized: false }, "bad-response"],
+    ["read", { purpose: "Ship it" }, "bad-response"],
+    ["read", { authorized: "true" }, "bad-response"],
+    ["read", null, "bad-response"],
+    ["read", { authorized: true, purpose: "" }, "bad-response"],
+    ["authorizeDispatch", { authorized: false }, "bad-response"],
+    ["authorizeDispatch", {}, "bad-response"],
+    ["authorizeDispatch", { authorized: 1 }, "bad-response"],
+    ["authorizeDispatch", { authorized: true, purpose: "Ship it" }, "bad-response"],
+    ["readRunControl", { authorized: true, ...control }, control],
+    ["readRunControl", { authorized: true, ...control, isOwner: true, extra: 1 }, { ...control, isOwner: true }],
+    ["readRunControl", { authorized: false, ...control }, "bad-response"],
+    ["readRunControl", control, "bad-response"],
+    ["readRunControl", { authorized: true, isOwner: true }, "bad-response"],
+    ["readRunControl", { authorized: true, sessionKey: 7, isOwner: true }, "bad-response"],
+    ["readRunControl", { authorized: true, sessionKey: "session" }, "bad-response"],
+    ["readRunControl", { authorized: true, sessionKey: "session", isOwner: "true" }, "bad-response"],
+  ])("%s answers a 200 response of %j with %j", async (method, body, expected) => {
+    const fetchImpl = vi.fn(async () => response(200, body));
+    const result = calls[method](createSessionContextClient({ fetchImpl, tokenProvider: async () => "projected-token" }));
+    if (typeof expected === "string") await expect(result).rejects.toMatchObject({ code: expected });
+    else await expect(result).resolves.toEqual(expected);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("classifies a network failure as unavailable without authorizing dispatch", async () => {

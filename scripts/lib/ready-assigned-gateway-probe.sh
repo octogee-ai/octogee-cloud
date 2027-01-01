@@ -31,7 +31,7 @@ probe_ready_assigned_gateway_gitea_broker() {
     return 1
   fi
 
-  while IFS= read -r deployment; do
+  while IFS= read -r deployment <&3; do
     [[ -z "$deployment" ]] && continue
     if ! broker_output="$(kubectl --context "$context" exec "deployment/$deployment" -n "$namespace" -c gateway -- \
       sh -c 'node -e "const safe=!!process.env.GITEA_ADMIN_BROKER_URL&&!process.env.GIT_API_TOKEN;process.exit(safe?0:1)" && exec /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/gitea-broker-probe.ts' \
@@ -46,7 +46,7 @@ probe_ready_assigned_gateway_gitea_broker() {
 
     printf '%s\n' "$deployment"
     return 0
-  done <<<"$deployments"
+  done 3<<<"$deployments"
 
   echo "No Ready gateway has an assigned tenant for the Gitea broker probe" >&2
   return 1

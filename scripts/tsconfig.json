@@ -8,10 +8,11 @@
     "outDir": "dist",
     "rootDir": "..",
     "skipLibCheck": true,
+    "types": ["node"],
     "paths": {
       "@shared/*": ["../shared/*"]
     }
   },
-  "include": ["*.ts", "ci/**/*.ts", "lib/**/*.ts", "ops/**/*.ts", "src/**/*.ts", "../shared/types/identity.ts"],
+  "include": ["*.ts", "lib/**/*.ts", "ops/**/*.ts", "../shared/types/identity.ts"],
   "exclude": ["node_modules", "dist", "**/seed-*.ts", "**/generate-*.ts", "**/setup-*.ts", "../shared/**/*.spec.ts"]
 }

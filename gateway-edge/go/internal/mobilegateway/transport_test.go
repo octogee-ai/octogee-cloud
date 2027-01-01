@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
@@ -284,40 +285,42 @@ func (f *pairingFixture) connect(frame map[string]any) (*ws.Conn, map[string]any
 }
 
 func TestMobileSocketPairsAPhoneThroughItsNodeAndOperatorConnections(t *testing.T) {
-	f := newPairingFixture(t)
-	nodeFrame := phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap")
-	_, hello := f.connect(nodeFrame)
-	payload := hello["payload"].(map[string]any)
-	if payload["controlUiBasePath"] != publicBase || payload["controlUiUrl"] != "https://api.example.test"+publicBase ||
-		payload["auth"].(map[string]any)["deviceToken"] != "node-token" {
-		t.Fatalf("node hello %v", hello)
-	}
-	forwarded := <-f.connects
-	if device(forwarded)["signature"] != device(nodeFrame)["signature"] || params(forwarded)["auth"].(map[string]any)["bootstrapToken"] != "bootstrap" {
-		t.Fatalf("gateway received %v", forwarded)
-	}
-	if ops := f.broker.calls(); ops != "inspect,authorize,reserve,commit" {
-		t.Fatalf("broker calls %s", ops)
-	}
-	committed := f.broker.callFields("commit")
-	if tokens := committed["httpTokens"].([]HTTPToken); len(tokens) != 1 || tokens[0].Hash != Digest("operator-token") || committed["nodeTokenIssuedAtMs"] != int64(1) {
-		t.Fatalf("commit %v", committed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newPairingFixture(t)
+		nodeFrame := phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap")
+		_, hello := f.connect(nodeFrame)
+		payload := hello["payload"].(map[string]any)
+		if payload["controlUiBasePath"] != publicBase || payload["controlUiUrl"] != "https://api.example.test"+publicBase ||
+			payload["auth"].(map[string]any)["deviceToken"] != "node-token" {
+			t.Fatalf("node hello %v", hello)
+		}
+		forwarded := <-f.connects
+		if device(forwarded)["signature"] != device(nodeFrame)["signature"] || params(forwarded)["auth"].(map[string]any)["bootstrapToken"] != "bootstrap" {
+			t.Fatalf("gateway received %v", forwarded)
+		}
+		if ops := f.broker.calls(); ops != "inspect,authorize,reserve,commit" {
+			t.Fatalf("broker calls %s", ops)
+		}
+		committed := f.broker.callFields("commit")
+		if tokens := committed["httpTokens"].([]HTTPToken); len(tokens) != 1 || tokens[0].Hash != Digest("operator-token") || committed["nodeTokenIssuedAtMs"] != int64(1) {
+			t.Fatalf("commit %v", committed)
+		}
 
-	operator, hello := f.connect(phoneConnect(f.key, "operator", nativeNonce, "deviceToken", "operator-token"))
-	if state := f.state(); hello["ok"] != true || state != "active" {
-		t.Fatalf("operator hello %v state %s", hello, state)
-	}
+		operator, hello := f.connect(phoneConnect(f.key, "operator", nativeNonce, "deviceToken", "operator-token"))
+		if state := f.state(); hello["ok"] != true || state != "active" {
+			t.Fatalf("operator hello %v state %s", hello, state)
+		}
 
-	f.mu.Lock()
-	f.paired = []any{}
-	f.mu.Unlock()
-	if reason := closedWith(t, operator); reason != "capability-revoked" && reason != "mobile-device-revoked" {
-		t.Fatalf("close %q", reason)
-	}
-	if state := f.state(); state != "revoked" {
-		t.Fatalf("state %s", state)
-	}
+		f.mu.Lock()
+		f.paired = []any{}
+		f.mu.Unlock()
+		if reason := closedWith(t, operator); reason != "capability-revoked" && reason != "mobile-device-revoked" {
+			t.Fatalf("close %q", reason)
+		}
+		if state := f.state(); state != "revoked" {
+			t.Fatalf("state %s", state)
+		}
+	})
 }
 
 func TestMobileSocketRefusesAConnectThatDoesNotProveTheEnrollment(t *testing.T) {
@@ -373,18 +376,20 @@ func TestMobileSocketRefusesAConnectThatDoesNotProveTheEnrollment(t *testing.T) 
 }
 
 func TestMobileSocketEndsAnInterruptedSetup(t *testing.T) {
-	f := newPairingFixture(t)
-	f.omitHandoff = true
-	c, reply := f.connect(phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap"))
-	if reply["ok"] != false || !strings.Contains(reply["error"].(map[string]any)["message"].(string), "Create a new QR code") {
-		t.Fatalf("reply %v", reply)
-	}
-	if reason := closedWith(t, c); reason != "mobile-setup-interrupted" {
-		t.Fatalf("close %q", reason)
-	}
-	if strings.Contains(f.broker.calls(), "commit") {
-		t.Fatalf("broker %s", f.broker.calls())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newPairingFixture(t)
+		f.omitHandoff = true
+		c, reply := f.connect(phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap"))
+		if reply["ok"] != false || !strings.Contains(reply["error"].(map[string]any)["message"].(string), "Create a new QR code") {
+			t.Fatalf("reply %v", reply)
+		}
+		if reason := closedWith(t, c); reason != "mobile-setup-interrupted" {
+			t.Fatalf("close %q", reason)
+		}
+		if strings.Contains(f.broker.calls(), "commit") {
+			t.Fatalf("broker %s", f.broker.calls())
+		}
+	})
 }
 
 func TestMobileSocketRefusesUpgradesOutsideAnEnrollment(t *testing.T) {

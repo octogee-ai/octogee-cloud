@@ -36,7 +36,7 @@
     }
   },
   "dependencies": {
-    "typebox": "^1.4.9"
+    "typebox": "^1.4.13"
   },
   "devDependencies": {
     "vitest": "^5.1.2"

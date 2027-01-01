@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,10 +22,6 @@ var errStopMove = errors.New("stop the move here")
 
 func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -34,16 +29,7 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_replaced_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}

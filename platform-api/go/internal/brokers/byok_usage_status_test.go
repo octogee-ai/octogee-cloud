@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -318,6 +320,53 @@ func TestAgentUsageStatusSpendWindowRailAndGatewayOverride(t *testing.T) {
 	}
 }
 
+func TestAgentUsageStatusAgreesWithTheExactLimit(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		window, week               float64
+		reason                     any
+		windowPercent, weekPercent float64
+		attention                  bool
+	}{
+		{1.99, 19.99, nil, 99, 99, true},
+		{2, 19.99, "window_exhausted", 100, 99, true},
+		{1.99, 20, "week_exhausted", 99, 100, true},
+		{2, 20, "week_exhausted", 100, 100, true},
+		{math.Nextafter(2, 0), math.Nextafter(20, 0), nil, 99, 99, true},
+		{2.5, 30, "week_exhausted", 100, 100, true},
+		{0, 15.99, nil, 0, 79, false},
+		{0.58, 16, nil, 29, 80, true},
+		{0.999, 9.99, nil, 49, 49, false},
+		{1, 10, nil, 50, 50, false},
+	} {
+		store, ctx := usageTestFixture("shared", "u1")
+		store.usageSummary = &usageledger.OwnerUsageSummary{
+			Window: usageledger.WindowedSpendSummary{ChargeUsd: tc.window},
+			Week:   usageledger.WindowedSpendSummary{ChargeUsd: tc.week},
+		}
+		grants := &stubGrantResolver{grant: OwnerModelBrokerGrant{
+			Rail:   "spend_window",
+			Limits: ModelBrokerTokenLimits{SpendWindowUSD: floatPtr(2), SpendWeekUSD: floatPtr(20)},
+			Policy: ModelBrokerTokenPolicy{HouseFallback: true},
+		}}
+		h := NewByokBrokerHandler(ByokBrokerDeps{Store: store, GrantMint: grants, Now: func() time.Time { return now }})
+		code, _, body := postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+		if code != http.StatusOK {
+			t.Fatalf("status %d %v", code, body)
+		}
+		spend := body["spend"].(map[string]any)
+		meter := spend["meter"].(map[string]any)
+		shown := []any{meter["window"].(map[string]any)["percentUsed"], meter["week"].(map[string]any)["percentUsed"], spend["needsAttention"]}
+		if want := []any{tc.windowPercent, tc.weekPercent, tc.attention}; !reflect.DeepEqual(shown, want) {
+			t.Errorf("window spend %v (limit 2), week spend %v (limit 20): window percent, week percent, attention = %v, want %v", tc.window, tc.week, shown, want)
+		}
+		throttle := spend["throttle"].(map[string]any)
+		if throttle["reason"] != tc.reason || throttle["degraded"] != (tc.reason != nil) || throttle["blocked"] != false {
+			t.Errorf("window spend %v (limit 2), week spend %v (limit 20): %v, want reason %v", tc.window, tc.week, throttle, tc.reason)
+		}
+	}
+}
+
 func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
@@ -352,7 +401,8 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 				"nextCapIncreaseAtMs": nextUnlockMs,
 				"unlockSchedule": []map[string]any{
 					{"atMs": nowMs - 3600, "capUsd": 6.0},
-					{"atMs": nextUnlockMs, "capUsd": 8.0},
+					{"atMs": nextUnlockMs, "capUsd": 6.5},
+					{"atMs": nextUnlockMs + 3_600_000, "capUsd": 8.0},
 				},
 			},
 		},
@@ -363,7 +413,7 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 		Now:       func() time.Time { return now },
 	})
 
-	// 1. Unlock schedule raises available cap to 6.0 -> funded (4.9 < 6.0), percentUsed 82 -> needsAttention true.
+	// 1. Unlock schedule raises available cap to 6.0 -> funded (4.9 < 6.0), percentUsed 81 -> needsAttention true.
 	code, _, body := postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
 	if code != http.StatusOK {
 		t.Fatalf("expected 200, got %d %v", code, body)
@@ -375,7 +425,7 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	if spend["rail"] != "funded_budget" || meter["kind"] != "funded_budget" {
 		t.Fatalf("unexpected funded budget meter: %#v", spend)
 	}
-	if meter["usedUsd"] != 4.9 || meter["availableUsd"] != float64(6) || meter["hardCapUsd"] != float64(8) || meter["percentUsed"] != float64(82) {
+	if meter["usedUsd"] != 4.9 || meter["availableUsd"] != float64(6) || meter["hardCapUsd"] != float64(8) || meter["percentUsed"] != float64(81) {
 		t.Fatalf("unexpected funded budget numbers: %#v", meter)
 	}
 	if meter["nextIncreaseAt"] != formatISOMillis(nextUnlockMs) || meter["endsAt"] != formatISOMillis(expiresMs) {
@@ -384,7 +434,7 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	if throttle["blocked"] != false || spend["needsAttention"] != true {
 		t.Fatalf("expected unblocked with needsAttention=true, got %#v", spend)
 	}
-	if win := body["window"].(map[string]any); win["percentUsed"] != float64(82) || win["nextRefillAt"] != formatISOMillis(nextUnlockMs) {
+	if win := body["window"].(map[string]any); win["percentUsed"] != float64(81) || win["nextRefillAt"] != formatISOMillis(nextUnlockMs) {
 		t.Fatalf("unexpected legacy window for funded budget: %#v", win)
 	}
 
@@ -397,6 +447,26 @@ func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	throttle = body["spend"].(map[string]any)["throttle"].(map[string]any)
 	if throttle["blocked"] != true || throttle["reason"] != "funded_budget_waiting" {
 		t.Fatalf("expected funded_budget_waiting, got %#v", throttle)
+	}
+
+	// A partial reset skips the next scheduled step but preserves the later increase.
+	store.fundedLedgers[ledgerKey].ResetFloorUsd = 7
+	code, _, body = postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %v", code, body)
+	}
+	spend = body["spend"].(map[string]any)
+	meter = spend["meter"].(map[string]any)
+	if spend["throttle"].(map[string]any)["blocked"] != false || meter["availableUsd"] != float64(7) || meter["nextIncreaseAt"] != formatISOMillis(nextUnlockMs+3_600_000) {
+		t.Fatalf("unexpected partial reset: %#v", spend)
+	}
+
+	store.fundedLedgers[ledgerKey].ResetFloorUsd = 8
+	code, _, body = postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+	spend = body["spend"].(map[string]any)
+	meter = spend["meter"].(map[string]any)
+	if code != 200 || spend["throttle"].(map[string]any)["blocked"] != false || meter["availableUsd"] != float64(8) || meter["usedUsd"] != float64(6) || meter["nextIncreaseAt"] != nil {
+		t.Fatalf("reset not reflected in usage: %#v", spend)
 	}
 
 	// 3. Spent reaches hard cap (8.0) with positive prepaid balance -> falls back to balance, unblocked.

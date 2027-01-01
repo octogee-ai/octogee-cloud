@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,24 +43,8 @@ func (p *leaseCommandPort) profile(profile placementRow) {
 
 func (p *leaseCommandPort) call(verb, query string, body placementRow, headers ...string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	defer server.Shutdown(context.Background())
 	raw, _ := json.Marshal(body)
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/users/u2/activation-lease/"+verb+query, strings.NewReader(string(raw)))
-	req.Header.Set("Authorization", "Bearer operator")
-	req.Header.Set("Content-Type", "application/json")
-	for i := 0; i+1 < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
-	}
-	server.Handler().ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return adminCall(p.t, ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", "/users/u2/activation-lease/"+verb+query, string(raw), headers...)
 }
 
 func (p *leaseCommandPort) stored() placementRow {
@@ -180,7 +163,7 @@ func TestPostgresLeaseFailTakesOnlyAnUnfinishedActivation(t *testing.T) {
 		p := newLeaseCommandPort(t, true, nil)
 		activation(p, false)
 		for _, query := range []string{"?dryRun=true", ""} {
-			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" {
+			if status, body := p.call("fail", query, failure); status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "source-recovery-pending" {
 				t.Fatalf("%q: %d %v", query, status, body)
 			}
 		}
@@ -239,4 +222,80 @@ func TestPostgresSizingTransitionNeedsTheUsersIsolatedEntitlement(t *testing.T) 
 			t.Fatalf("transition stored %v", lease)
 		}
 	})
+}
+
+func TestPostgresLeaseCompleteKeepsOrParksWaitingDemand(t *testing.T) {
+	demand := placementRow{"cause": "chat", "eventKey": "message-1", "observedAt": 45_000}
+	for name, tc := range map[string]struct {
+		demand  placementRow
+		sizing  string
+		profile placementRow
+		code    string
+	}{
+		"plan still includes an isolated gateway": {demand: demand, sizing: "default"},
+		"plan ended":                       {demand: demand, code: "pending-demand-not-entitled"},
+		"plan without an isolated gateway": {demand: demand, sizing: "default", profile: placementRow{"isolation": "shared", "sizingTier": "s"}, code: "pending-demand-manual-size-required"},
+		"plan with an operator's size":     {demand: demand, sizing: "default", profile: placementRow{"isolation": "isolated", "sizingTier": "xl"}, code: "pending-demand-manual-size-required"},
+		"demand without its event":         {demand: placementRow{"cause": "chat", "observedAt": 45_000}, sizing: "default", code: "pending-demand-invalid"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newLeaseCommandPort(t, true, placementRow{"status": "returning", "pendingDemand": tc.demand})
+			p.sizing = func(context.Context, string) (string, error) { return tc.sizing, nil }
+			if tc.profile != nil {
+				p.profile(tc.profile)
+			}
+			status, body := p.call("complete", "", placementRow{"leaseId": "lease-one", "generation": 1, "targetGatewayId": leaseTarget})
+			lease := p.stored()
+			if status != 200 || p.receipts() != 1 {
+				t.Fatalf("%d %v, lease %v", status, body, lease)
+			}
+			if tc.code == "" {
+				if lease["status"] != "requested" || lease["generation"] != 2.0 || lease["leaseId"] == "lease-one" || lease["eventKey"] != "message-1" || lease["cause"] != "chat" || lease["sourceGatewayId"] != "shared-blue" || lease["sourceAssignmentEpoch"] != 4.0 || lease["pendingDemand"] != nil {
+					t.Fatalf("lease %v", lease)
+				}
+				return
+			}
+			last, _ := lease["lastError"].(map[string]any)
+			if lease["status"] != "parked" || lease["leaseId"] != "lease-one" || last["code"] != tc.code || last["message"] == "" {
+				t.Fatalf("lease %v", lease)
+			}
+		})
+	}
+}
+
+func TestPostgresLeaseReturnReceiptTellsHowTheComputerEnded(t *testing.T) {
+	const operation = "builder-return-" + leaseTarget + "-g1"
+	for name, tc := range map[string]struct {
+		body, lease, want placementRow
+	}{
+		"retired":                 {want: placementRow{"retirementOperationId": "placement-retire-u2-" + leaseTarget + "-g1", "operatorTerminated": false}},
+		"left parked":             {body: placementRow{"parked": true}, want: placementRow{"retirementOperationId": nil, "operatorTerminated": false}},
+		"stopped by the operator": {lease: placementRow{"operatorTerminateRequestedAt": 40_000}, want: placementRow{"operatorTerminated": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lease := placementRow{"status": "returning", "activeAt": 30_000, "returnOperationId": operation}
+			maps.Copy(lease, tc.lease)
+			p := newLeaseCommandPort(t, true, lease)
+			body := placementRow{"leaseId": "lease-one", "generation": 1, "targetGatewayId": leaseTarget}
+			maps.Copy(body, tc.body)
+			if status, out := p.call("complete", "", body); status != 200 {
+				t.Fatalf("%d %v", status, out)
+			}
+			rows, _, err := p.db.Users.ListPlacementReceipts(t.Context(), "u2", 100)
+			p.check(err)
+			if len(rows) != 1 {
+				t.Fatalf("receipts %v", rows)
+			}
+			raw, _ := json.Marshal(rows[0])
+			var receipt map[string]any
+			p.check(json.Unmarshal(raw, &receipt))
+			want := placementRow{"kind": "returned", "at": 50_000.0, "activeDurationMs": 20_000.0, "gatewayId": leaseTarget, "sharedGatewayId": "shared-blue", "operationId": operation}
+			maps.Copy(want, tc.want)
+			for field, value := range want {
+				if receipt[field] != value {
+					t.Errorf("%s is %v, want %v", field, receipt[field], value)
+				}
+			}
+		})
+	}
 }

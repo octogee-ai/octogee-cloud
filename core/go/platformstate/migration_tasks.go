@@ -158,11 +158,41 @@ func (r *MigrationTasksRepo) Get(ctx context.Context, taskID string) (*Migration
 	return &t, nil
 }
 
-func (r *MigrationTasksRepo) ListByStatus(ctx context.Context, statuses []string) ([]MigrationTransferTask, error) {
-	if len(statuses) == 0 {
-		return []MigrationTransferTask{}, nil
+// GetModes reads a move's task keys in one snapshot. IDs normalize punctuation,
+// so a matching row still needs the caller's raw migration identity check.
+func (r *MigrationTasksRepo) GetModes(ctx context.Context, migrationID string, modes []string) (map[string]*MigrationTransferTask, error) {
+	ids := make([]string, len(modes))
+	for i, mode := range modes {
+		ids[i] = MigrationTransferTaskID(migrationID, mode)
 	}
-	rows, err := SelectRecords(ctx, r.session, "migrationTasks.listByStatus", "SELECT * FROM $schema.migration_transfer_tasks WHERE status = ANY($1::text[]) ORDER BY id", statuses)
+	rows, err := SelectRecords(ctx, r.session, "migrationTasks.getModes", "SELECT * FROM $schema.migration_transfer_tasks WHERE id = ANY($1::text[])", ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*MigrationTransferTask, len(rows))
+	for _, row := range rows {
+		task := decodeMigrationTaskRow(row)
+		out[task.Mode] = &task
+	}
+	return out, nil
+}
+
+// InFlight checks both endpoints and the tenant in the caller's snapshot.
+// A nil argument omits that dimension. Only running tasks can hold a lease.
+func (r *MigrationTasksRepo) InFlight(ctx context.Context, gatewayID, slug *string) (bool, error) {
+	if gatewayID == nil && slug == nil {
+		return false, errors.New("transfer check requires a gateway or tenant")
+	}
+	var busy bool
+	err := r.session.QueryRow(ctx, "migrationTasks.inFlight", `SELECT EXISTS (
+		SELECT 1 FROM $schema.migration_transfer_tasks WHERE status = 'running'
+		AND ($1::text IN (source_gateway_id, target_gateway_id) OR slug = $2::text)
+	)`, gatewayID, slug).Scan(&busy)
+	return busy, err
+}
+
+func (r *MigrationTasksRepo) ListRunning(ctx context.Context) ([]MigrationTransferTask, error) {
+	rows, err := SelectRecords(ctx, r.session, "migrationTasks.listRunning", "SELECT * FROM $schema.migration_transfer_tasks WHERE status = 'running' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}

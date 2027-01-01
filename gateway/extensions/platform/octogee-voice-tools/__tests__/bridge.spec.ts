@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SttStreamEvents, TtsRequest } from '@octogee/core/voice-relay-client';
+import type { SttStreamEvents, TtsRequest } from '../voice-relay-client.js';
 import type { RealtimeVoiceBridge, RealtimeVoiceBridgeCreateRequest } from 'openclaw/plugin-sdk/realtime-voice';
 import { latestTalkback, resetVoiceSdk } from './voice-sdk.js';
 vi.mock('openclaw/plugin-sdk/realtime-voice', async () => {

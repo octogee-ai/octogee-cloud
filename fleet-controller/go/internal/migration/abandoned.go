@@ -12,24 +12,19 @@ import (
 )
 
 func sharedHandoffScope(op platformstate.OperationRecord) bool {
-	i, h := op.Input, op.SchedulerHandoff
-	from, _ := i["fromGatewayId"].(string)
-	to, _ := i["toGatewayId"].(string)
+	in, h := moveRequest(&op), op.SchedulerHandoff
 	name, _ := h["migrationId"].(string)
-	uid, _ := i["uid"].(string)
-	slug, _ := i["userSlug"].(string)
-	if uid == "" || !namePattern.MatchString(slug) || !namePattern.MatchString(from) || !namePattern.MatchString(to) {
-		return false
-	}
-	return op.Kind == "migrate-user" && op.CutoverCommittedAt == nil && op.SourceTransferExecution == nil && op.CancellationRequestedAt == nil && op.UserMigrationV2 == nil && op.SchedulerHandoffLost == nil && op.RestoreAttempt == nil && op.SupersededBy == nil &&
-		name != "" && strings.HasPrefix(from, "shared-") && strings.HasPrefix(to, "shared-") && from != to && i["recoverSourceOnly"] == nil && i["sourceTransferMode"] == nil &&
-		h["uid"] == uid && h["slug"] == slug && h["fromGatewayId"] == from && h["toGatewayId"] == to && h["stageAfterCutover"] == nil && h["sourceRecovery"] == nil
+	return op.CutoverCommittedAt == nil && op.SourceTransferExecution == nil && op.CancellationRequestedAt == nil && op.UserMigrationV2 == nil && op.SchedulerHandoffLost == nil && op.RestoreAttempt == nil && op.SupersededBy == nil &&
+		in.UID != "" && namePattern.MatchString(in.Slug) && namePattern.MatchString(in.From) && namePattern.MatchString(in.To) &&
+		name != "" && strings.HasPrefix(in.From, "shared-") && strings.HasPrefix(in.To, "shared-") && in.From != in.To && op.Input["recoverSourceOnly"] == nil && op.Input["sourceTransferMode"] == nil &&
+		h["uid"] == in.UID && h["slug"] == in.Slug && h["fromGatewayId"] == in.From && h["toGatewayId"] == in.To && h["stageAfterCutover"] == nil && h["sourceRecovery"] == nil
 }
 
+// Both callers have validated an unclaimed pending move in sharedHandoffScope.
 func queuedBeforeTransport(op platformstate.OperationRecord, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment) bool {
 	marker, h := u.Fences.Migration, op.SchedulerHandoff
-	if !sharedHandoffScope(op) || op.Status != "pending" || op.StartedAt != nil || op.CompletedAt != nil || op.Output != nil ||
-		op.LastResumedAt != nil || op.ResumeCount != nil && *op.ResumeCount != 0 || op.RolledBack != nil || len(op.Steps) != 0 ||
+	if op.CompletedAt != nil ||
+		op.LastResumedAt != nil || op.ResumeCount != nil && *op.ResumeCount != 0 || op.RolledBack != nil ||
 		op.Attempts == nil || *op.Attempts < 1 || len(op.AttemptHistory) != min(*op.Attempts, 20) || h["stagedAt"] != nil || h["forwardRecovery"] != nil || op.SourceRuntimeRecovery != nil ||
 		marker["operationId"] != op.ID || marker["state"] != "preparing" || marker["phase"] != "preparing" || a.UpdatedByOperationID != nil && (*a.UpdatedByOperationID == "" || *a.UpdatedByOperationID == op.ID) {
 		return false
@@ -61,39 +56,27 @@ func queuedBeforeTransport(op platformstate.OperationRecord, u platformstate.Pla
 	return true
 }
 
-func acknowledgeHeld(ctx context.Context, tx *platformstate.Store, listed platformstate.OperationRecord, at int64) error {
-	op, err := tx.Journal.GetOperation(ctx, listed.ID)
-	if err != nil || op == nil || op.Revision != listed.Revision || !sharedHandoffScope(*op) || op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
-		return err
-	}
+func acknowledgeHeld(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, at int64) error {
 	h := op.SchedulerHandoff
 	uid, _ := h["uid"].(string)
 	slug, _ := h["slug"].(string)
-	if uid == "" || !namePattern.MatchString(slug) {
-		return nil
-	}
 	u, err := tx.Users.Get(ctx, uid)
 	if err != nil || u == nil || u.Gateway == nil || u.Gateway.GatewayID != h["fromGatewayId"] || u.Slug == nil || *u.Slug != slug || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return err
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
-	if err != nil || len(rows) != 1 {
+	a, err := tx.Gateways.StableAssignment(ctx, u.Gateway.GatewayID, uid, slug)
+	if err != nil || a == nil {
 		return err
-	}
-	a := rows[0]
-	if a.State != "serving" || a.GatewayID != u.Gateway.GatewayID || a.Slug != slug || a.Epoch < 0 || a.SharedSurgeForwardRecovery != nil {
-		return nil
 	}
 	transfer, err := tx.ScheduleTransfers.Get(ctx, uid, "mig-"+op.ID)
 	if err != nil {
 		return err
 	}
-	switch op.Status {
-	case "pending":
-		if transfer != nil || u.OpenClaw.Status != "complete" && u.OpenClaw.Status != "provisioning" || !queuedBeforeTransport(*op, *u, a) {
+	if op.Status == "pending" {
+		if transfer != nil || !unclaimedMove(&op) || u.OpenClaw.Status != "complete" && u.OpenClaw.Status != "provisioning" || !queuedBeforeTransport(op, *u, *a) {
 			return nil
 		}
-	case "failed":
+	} else {
 		proof, _ := h["forwardRecovery"].(map[string]any)
 		if h["scheduleTransfer"] != true || proof["schemaVersion"] != float64(1) || proof["phase"] != "source-flushed" || proof["sourceEpoch"] != float64(a.Epoch) || proof["sourceReconcile"] != nil || proof["offlineSourceRecovery"] != nil || proof["sharedTargetImportHold"] != nil || proof["targetReleased"] != nil ||
 			op.CompletedAt == nil || *op.CompletedAt <= 0 || u.Fences.Migration != nil || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != op.ID || a.UpdatedAt < *op.CompletedAt ||
@@ -104,10 +87,16 @@ func acknowledgeHeld(ctx context.Context, tx *platformstate.Store, listed platfo
 		if err != nil || src == nil || src.GatewayClass != "shared" || src.DesiredStatus == "retired" || src.RetirementClaim != nil {
 			return err
 		}
-	default:
+	}
+	// The only effect is the conditional UPDATE. A changed or deleted hold
+	// is a no-op, including after a serializable transaction retry.
+	err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": at}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}})
+	var stale *platformstate.FenceMismatchError
+	var gone *platformstate.MissingRecordError
+	if errors.As(err, &stale) || errors.As(err, &gone) {
 		return nil
 	}
-	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": at}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}})
+	return err
 }
 
 func ReconcileSchedulerHolds(ctx context.Context, db *platformstate.Store, now func() time.Time) error {
@@ -120,7 +109,8 @@ func ReconcileSchedulerHolds(ctx context.Context, db *platformstate.Store, now f
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !sharedHandoffScope(op) {
+		// This query selects only pending or failed migrate-user holds.
+		if op.SchedulerHandoffReleasedAt != nil || !sharedHandoffScope(op) {
 			continue
 		}
 		if err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "scheduler-handoff.release"}, func(tx *platformstate.Store) error { return acknowledgeHeld(ctx, tx, op, now().UnixMilli()) }); err != nil {

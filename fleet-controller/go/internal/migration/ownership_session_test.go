@@ -46,7 +46,7 @@ func TestPostgresRetiredLoginWithOpenSession(t *testing.T) {
 	check := func(ctx context.Context, want bool) {
 		t.Helper()
 		err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-			if err := detachRetiredLogins(ctx, tx, OwnerBinding{Owner: owner, RetiredLogins: []string{old}}); err != nil {
+			if err := detachRetiredLogins(ctx, tx, OwnerBinding{Owner: owner, RetiredLogins: []string{old}}, ""); err != nil {
 				return err
 			}
 			var got bool

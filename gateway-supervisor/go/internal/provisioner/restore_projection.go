@@ -26,7 +26,7 @@ func (l *LifecycleService) heldPatch(ctx context.Context, current func() error, 
 
 // Register each owner with OpenClaw before publishing the final roster. Only
 // Native creates a fresh PostgreSQL agent store and its identity metadata.
-func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string, entries []map[string]any, current func() error) error {
+func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string, entries []map[string]any, current func() error, heldAccounts map[string]any) error {
 	if l.Isolated {
 		if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
 			return map[string]any{"agents": map[string]any{"defaults": map[string]any{"skipBootstrap": true}}}, nil
@@ -55,20 +55,30 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 			}
 		}
 		created, err := l.createMountAgent(ctx, id, workspace)
-		if err != nil && !IsAgentAlreadyExistsRPCError(err) {
+		if err != nil && !IsAgentAlreadyExistsRPCError(err, id) {
 			return err
 		}
 		if err == nil && created != id {
 			return errFreshStore
 		}
+		retry := !l.Isolated && len(heldAccounts) > 0 && err != nil
 		deadline := time.Now().Add(60 * time.Second)
 		for {
 			raw, err := l.RPC.ConfigGet(ctx)
 			if err != nil {
 				return err
 			}
-			if slices.Contains(runtimerestore.AgentIDsFromConfig(preflightObject(raw.Config)), id) && (raw.ConfigRevisionHash == "" || raw.ConfigRevisionHash == raw.AppliedConfigHash) {
-				break
+			cfg := preflightObject(raw.Config)
+			if slices.Contains(runtimerestore.AgentIDsFromConfig(cfg), id) {
+				if raw.ConfigRevisionHash == "" || raw.ConfigRevisionHash == raw.AppliedConfigHash {
+					break
+				}
+				if retry {
+					if err := l.resumeHeldAgent(ctx, raw, id, workspace, heldAccounts, current); err != nil {
+						return err
+					}
+					break
+				}
 			}
 			if time.Now().After(deadline) {
 				return errFreshStore
@@ -80,6 +90,30 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 	}
 	l.ConfigCache.Invalidate()
 	return current()
+}
+
+// A failed roster reload can leave a saved agent behind. A duplicate
+// create won't trigger another reload, and a lone move has no other
+// writer. Only retry the exact saved config under the restore fence.
+func (l *LifecycleService) resumeHeldAgent(ctx context.Context, raw ConfigGetResult, id, workspace string, heldAccounts map[string]any, current func() error) error {
+	cfg := preflightObject(raw.Config)
+	agents := asMap(asMap(cfg["agents"])["entries"])
+	if raw.Hash == "" || asMap(agents[id])["workspace"] != workspace {
+		return errFreshStore
+	}
+	mm := asMap(asMap(cfg["channels"])["mattermost"])
+	accounts := asMap(mm["accounts"])
+	for key := range heldAccounts {
+		// Agent registration can persist before the roster adds its accounts.
+		if account, present := accounts[key]; present && asMap(account)["enabled"] != false {
+			return errFreshStore
+		}
+	}
+	if err := current(); err != nil {
+		return err
+	}
+	_, err := settleConfigNoop(ctx, l.RPC, l.ConfigCache, raw.Hash, 1)
+	return err
 }
 
 func (l *LifecycleService) createMountAgent(ctx context.Context, id, workspace string) (string, error) {

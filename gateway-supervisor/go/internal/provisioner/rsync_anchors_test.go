@@ -2,7 +2,6 @@ package provisioner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -17,8 +16,8 @@ import (
 
 func anchorTransferFixture(t *testing.T) (sourcetransferstage.PostgresHandoff, string, []sourcetransferstage.TransferSource) {
 	t.Helper()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("requires Node 24 SQLite helper")
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("requires sqlite3 CLI")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -111,138 +110,6 @@ func TestNativeRsyncAnchorHandoff(t *testing.T) {
 	}
 }
 
-func TestNativeRsyncTypeScriptAnchors(t *testing.T) {
-	peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER")
-	if peer == "" {
-		t.Skip("requires isolated TypeScript peer")
-	}
-	plan, root, sources := anchorTransferFixture(t)
-	ctx := t.Context()
-	a := plan.Anchors[0]
-	home := filepath.Join("agents", a.AgentID, "agent", "codex-home")
-	if err := os.MkdirAll(filepath.Join(root, home), 0700); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(runtimerestore.AgentStorePath(root, a.AgentID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, home, "state.sqlite"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	checkCodex := func(t *testing.T, landing string) {
-		t.Helper()
-		got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, filepath.Join(landing, home, "state.sqlite"))
-		if err != nil || got == nil || got.StoreID != a.StoreID || got.Schema != a.Schema {
-			t.Fatalf("lost portable SQLite data: %v %v", got, err)
-		}
-	}
-	call := func(op, stage, dir string) {
-		t.Helper()
-		if raw, err := exec.CommandContext(ctx, "node", peer, op, stage, dir).CombinedOutput(); err != nil {
-			t.Fatalf("TS %s: %v %s", op, err, raw)
-		}
-	}
-	check := func(dir string) {
-		t.Helper()
-		got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(dir, a.AgentID))
-		if err != nil || got == nil || got.StoreID != a.StoreID || got.Schema != a.Schema {
-			t.Fatal(got, err)
-		}
-	}
-	t.Run("TS-to-Go", func(t *testing.T) {
-		stage, landing := t.TempDir(), t.TempDir()
-		call("export-anchor", stage, root)
-		if err := plan.Prepare(ctx, stage, landing); err != nil {
-			t.Fatal(err)
-		}
-		check(landing)
-		if err := plan.PreparePortableCodex(ctx, stage, landing, func(s string) { t.Log(s) }); err != nil {
-			t.Fatal(err)
-		}
-		checkCodex(t, landing)
-	})
-	t.Run("Go-to-TS", func(t *testing.T) {
-		stage, landing := t.TempDir(), t.TempDir()
-		if _, err := plan.Export(ctx, root, stage, sources, func(context.Context, []string) error { return nil }); err != nil {
-			t.Fatal(err)
-		}
-		if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, func(s string) { t.Log(s) }); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(landing, home), 0700); err != nil {
-			t.Fatal(err)
-		}
-		call("prepare-anchor", stage, landing)
-		checkCodex(t, landing)
-		check(filepath.Join(landing, ".octogee-import", "mig-test"))
-	})
-}
-func TestNativeRsyncTypeScriptIdentity(t *testing.T) {
-	peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER")
-	if peer == "" {
-		t.Skip("requires isolated TypeScript peer")
-	}
-	ctx := t.Context()
-	root, tmp := t.TempDir(), t.TempDir()
-	call := func(action string) {
-		t.Helper()
-		if raw, err := exec.CommandContext(ctx, "node", peer, action, tmp, root).CombinedOutput(); err != nil {
-			t.Fatalf("TS %s: %v %s", action, err, raw)
-		}
-	}
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	dir := filepath.Join(root, "customers/alice")
-	private := filepath.Join(dir, ".system/project-coaches/app1")
-	check(os.MkdirAll(private, 0700))
-	workspace := filepath.Join(dir, "IDENTITY.md")
-	project := filepath.Join(private, "IDENTITY.md")
-	raw := []byte("original 🪶\n")
-	check(os.WriteFile(workspace, raw, 0600))
-	ids := []string{"octogee-alice-coach", "octogee-alice-proj-app1-coach"}
-	plan := sourcetransferstage.WorkspacePlan{
-		Root: root, Slug: "alice", Agents: ids, Private: map[string]bool{ids[1]: true},
-		Custody: sourcetransferstage.IdentityCustody{MigrationID: "mig-test", UID: "u1", GatewayID: "shared-a", PodUID: "pod1"},
-		Current: func(ctx context.Context) error { return ctx.Err() },
-	}
-	file := filepath.Join(tmp, "witness.json")
-	native, err := plan.Capture(ctx)
-	check(err)
-	call("capture-identity")
-	encoded, err := os.ReadFile(file)
-	check(err)
-	var other sourcetransferstage.WorkspaceIdentities
-	check(json.Unmarshal(encoded, &other))
-	replace := func() {
-		check(os.WriteFile(workspace, []byte("updated"), 0600))
-		check(os.WriteFile(project, []byte("added"), 0600))
-	}
-	verify := func() {
-		data, err := os.ReadFile(workspace)
-		check(err)
-		if !slices.Equal(raw, data) {
-			t.Fatal("lost workspace identity")
-		}
-		if _, err := os.Lstat(project); !os.IsNotExist(err) {
-			t.Fatal("added project identity survived")
-		}
-	}
-	replace()
-	check(plan.Restore(ctx, other))
-	verify()
-	encoded, err = json.Marshal(native)
-	check(err)
-	check(os.WriteFile(file, encoded, 0600))
-	replace()
-	call("restore-identity")
-	verify()
-}
-
 func TestNativeRsyncCodexPreservesExistingAndOmitsCorrupt(t *testing.T) {
 	plan, root, sources := anchorTransferFixture(t)
 	ctx := t.Context()
@@ -295,6 +162,10 @@ func TestNativeRsyncCodexPreservesExistingAndOmitsCorrupt(t *testing.T) {
 	}
 	if file, err := os.Stat(filepath.Join(landing, home, "d.sqlite")); err != nil || file.Size() == 0 || file.Mode().Perm() != 0600 {
 		t.Fatal("verified sibling lost", file, err)
+	}
+	want := plan.Anchors[0]
+	if got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, filepath.Join(landing, home, "d.sqlite")); err != nil || got == nil || got.StoreID != want.StoreID || got.Schema != want.Schema {
+		t.Fatal("verified sibling landed without its rows", got, err)
 	}
 }
 

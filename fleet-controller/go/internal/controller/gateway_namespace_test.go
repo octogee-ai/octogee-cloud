@@ -566,32 +566,26 @@ func TestPodsHoldNothingChecksLegacyControlPlaneNamespaceAndFailsClosed(t *testi
 		k8s:              kube.NewClient("ctrl-ns-gateways", tr),
 	}
 
-	// Live legacy pod in control-plane namespace must report false even when isolated namespace is empty.
-	empty, err := d.podsHoldNothing(t.Context(), "gw1")
-	if err != nil || empty {
-		t.Fatalf("expected podsHoldNothing=false with live legacy pod, got empty=%v err=%v", empty, err)
+	// Live legacy pod in control-plane namespace must block rollback.
+	if err := d.provePodsEmpty(t.Context(), "gw1"); !errors.Is(err, errRollbackPodPresent) {
+		t.Fatalf("expected a live legacy pod, got %v", err)
 	}
 
-	// Truncated legacy pod list must fail closed.
 	legacyResp = &kube.HTTPResponse{
 		Status: http.StatusOK,
 		Body:   []byte(`{"metadata":{"continue":"next-page"},"items":[]}`),
 	}
-	if empty, err := d.podsHoldNothing(t.Context(), "gw1"); err == nil || empty {
-		t.Fatalf("expected incomplete legacy pod list to fail closed, got empty=%v err=%v", empty, err)
+	if err := d.provePodsEmpty(t.Context(), "gw1"); err == nil || errors.Is(err, errRollbackPodPresent) {
+		t.Fatalf("expected incomplete list failure, got %v", err)
 	}
-
-	// API error on legacy namespace must fail closed.
 	legacyErr = errors.New("apiserver unavailable")
-	if empty, err := d.podsHoldNothing(t.Context(), "gw1"); err == nil || empty {
-		t.Fatalf("expected legacy list error to fail closed, got empty=%v err=%v", empty, err)
+	if err := d.provePodsEmpty(t.Context(), "gw1"); !errors.Is(err, legacyErr) {
+		t.Fatalf("expected legacy list error, got %v", err)
 	}
-
-	// Empty lists in both namespaces succeed.
 	legacyErr = nil
 	legacyResp = &kube.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"metadata":{},"items":[]}`)}
-	if empty, err := d.podsHoldNothing(t.Context(), "gw1"); err != nil || !empty {
-		t.Fatalf("expected podsHoldNothing=true when both namespaces empty, got empty=%v err=%v", empty, err)
+	if err := d.provePodsEmpty(t.Context(), "gw1"); err != nil {
+		t.Fatal(err)
 	}
 }
 

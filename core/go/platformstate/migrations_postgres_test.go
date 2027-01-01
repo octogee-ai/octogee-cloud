@@ -108,10 +108,12 @@ func allVersions() []int {
 }
 
 func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
+	t.Parallel()
 	versions := allVersions()
 	latest := versions[len(versions)-1]
 
 	t.Run("resumes after the version it stopped at", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		if got := db.through(1); !reflect.DeepEqual(got, MigrationResult{Applied: []int{1}, Version: 1}) {
 			t.Fatalf("stopped at %+v", got)
@@ -127,6 +129,7 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 
 	t.Run("leaves a newer schema alone when an older release migrates", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(3)
 		if got := db.through(2); len(got.Applied) != 0 || got.Version != 3 {
@@ -135,6 +138,7 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 
 	t.Run("touches nothing for an unknown version or runtime role", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		if _, err := db.migrate(MigrateOptions{Through: latest + 1}); err == nil {
 			t.Error("accepted an unknown version")
@@ -148,6 +152,7 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 
 	t.Run("applies each migration once when migrators race", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		results := make(chan MigrationResult, 3)
 		for range cap(results) {
@@ -173,6 +178,7 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 
 	t.Run("rolls every migration of a failed run back", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(1)
 		before := db.tables()
@@ -189,7 +195,23 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 }
 
+func TestPostgresMigratorRepeatsOnACurrentSchema(t *testing.T) {
+	t.Parallel()
+	db := newMigrationDB(t)
+	versions := allVersions()
+	for _, applied := range [][]int{versions, nil} {
+		got, err := db.migrate(MigrateOptions{DeploymentTargetID: "test-central"})
+		if want := (MigrationResult{Applied: applied, Version: versions[len(versions)-1]}); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("migrated as %+v, %v, want %+v", got, err, want)
+		}
+	}
+	if err := AssertDeploymentTarget(t.Context(), db.pool, "test-central", db.schema); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestPostgresMigratorBindsOneDeploymentTarget(t *testing.T) {
+	t.Parallel()
 	db := newMigrationDB(t)
 	ctx := t.Context()
 	db.through(1)
@@ -200,6 +222,9 @@ func TestPostgresMigratorBindsOneDeploymentTarget(t *testing.T) {
 		if _, err := db.migrate(MigrateOptions{Through: 1, DeploymentTargetID: "prod-central"}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := AssertDeploymentTarget(ctx, db.pool, "prod-central", db.schema); err != nil {
+		t.Errorf("connection to its own target: %v", err)
 	}
 	const refusal = `belongs to deployment target "prod-central", not "test-central"`
 	if err := AssertDeploymentTarget(ctx, db.pool, "test-central", db.schema); err == nil || !strings.Contains(err.Error(), refusal) {
@@ -214,6 +239,7 @@ func TestPostgresMigratorBindsOneDeploymentTarget(t *testing.T) {
 }
 
 func TestPostgresMigratorGrantsTheRuntimeRole(t *testing.T) {
+	t.Parallel()
 	db := newMigrationDB(t)
 	ctx := t.Context()
 	role := fmt.Sprintf("platform_runtime_%d", time.Now().UnixNano())
@@ -261,6 +287,7 @@ func TestPostgresMigratorGrantsTheRuntimeRole(t *testing.T) {
 }
 
 func TestPostgresSchemaIsProductNeutral(t *testing.T) {
+	t.Parallel()
 	db := newMigrationDB(t)
 	db.through(0)
 	names := db.column(`SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1
@@ -290,6 +317,7 @@ const gatewayRow = `INSERT INTO $schema.gateways
 	VALUES ($1, 1, 'ci', 1, 'ci', 0, 0, 'running', 1, NULLIF($3, 'standard'), $2, $3)`
 
 func TestPostgresMigrationsNeutralizeStoredNames(t *testing.T) {
+	t.Parallel()
 	for _, step := range []struct {
 		before, rename int
 		moved          string
@@ -298,6 +326,7 @@ func TestPostgresMigrationsNeutralizeStoredNames(t *testing.T) {
 		{15, 16, "give user an isolated gateway"},
 	} {
 		t.Run(fmt.Sprintf("migration %d", step.rename), func(t *testing.T) {
+			t.Parallel()
 			db := newMigrationDB(t)
 			db.through(step.before)
 			db.exec(gatewayRow, "ada", "builder", "builder")
@@ -350,6 +379,7 @@ func TestPostgresMigrationsNeutralizeStoredNames(t *testing.T) {
 }
 
 func TestPostgresMigration17FoldsTheSmallestSize(t *testing.T) {
+	t.Parallel()
 	profile := func(tier string, home int) map[string]any {
 		return map[string]any{"isolation": "isolated", "sizingTier": tier, "computer": map[string]any{"runtime": "cluster", "homeSizeGiB": home}, "fallbackStorageGb": nil}
 	}
@@ -361,6 +391,7 @@ func TestPostgresMigration17FoldsTheSmallestSize(t *testing.T) {
 		db.exec("INSERT INTO $schema.orchestrator_config (id, sizing_profiles) VALUES ('orchestrator', $1::text::jsonb)", string(raw))
 	}
 	t.Run("rewrites gateways and profiles", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(16)
 		for id, tier := range map[string]any{"g-m": "m", "g-none": nil, "g-xs": "xs"} {
@@ -381,6 +412,7 @@ func TestPostgresMigration17FoldsTheSmallestSize(t *testing.T) {
 		}
 	})
 	t.Run("refuses to merge different computers", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(16)
 		store(db, map[string]any{"small": profile("xs", 10), "roomy": profile("s", 20), "other": profile("m", 30)})
@@ -394,7 +426,9 @@ func TestPostgresMigration17FoldsTheSmallestSize(t *testing.T) {
 }
 
 func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
+	t.Parallel()
 	t.Run("11 adds a model provider beside the existing tokens", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(10)
 		const token = `INSERT INTO $schema.model_broker_tokens (token_hash, gateway_id, provider, purpose, secret_name, created_at, rail_policy)
@@ -409,6 +443,7 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		db.want("SELECT provider FROM $schema.model_broker_tokens ORDER BY token_hash", "openai", "meta")
 	})
 	t.Run("22 admits computer prewarming", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		const operation = "INSERT INTO $schema.operations (id, kind, created_at, status, input, created_by) VALUES ('op', 'prewarm-gateway', 1, 'pending', '{}', 'ci')"
 		db.through(21)
@@ -417,6 +452,7 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		db.exec(operation)
 	})
 	t.Run("32 never claims a team it did not record and keeps tracked grants", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(31)
 		db.exec(`INSERT INTO $schema.workspaces (slug, id, owner_uid) VALUES ('mira', 'mira', 'owner-1');
@@ -431,6 +467,7 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		db.refuses("23503", "DELETE FROM $schema.workspace_projects WHERE project_slug = 'orbit'")
 	})
 	t.Run("35 keeps plaintext tokens readable until they are rewritten", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(34)
 		db.exec("INSERT INTO $schema.users (uid) VALUES ('u1')")
@@ -444,6 +481,7 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		db.refuses("23514", "INSERT INTO $schema.user_secrets (uid, secret_id, detail, encrypted_personal_token) VALUES ('u1', 'google', '{}', 'x')")
 	})
 	t.Run("42 scopes retired project stores to their account", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(41)
 		db.exec("INSERT INTO $schema.users (uid) VALUES ('u1'), ('u10')")
@@ -455,6 +493,7 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 		db.want("SELECT uid FROM $schema.project_store_births", "u10")
 	})
 	t.Run("43 keeps the replay boundary while an older controller cycles the gateway", func(t *testing.T) {
+		t.Parallel()
 		db := newMigrationDB(t)
 		db.through(42)
 		db.exec(gatewayRow, "iso", "isolated", "isolated")
@@ -478,4 +517,71 @@ func TestPostgresMigrationsPreserveExistingRecords(t *testing.T) {
 			db.want("SELECT replay_from_ms::text FROM $schema.gateway_sleep_state", prepared...)
 		}
 	})
+}
+
+func TestPostgresTransferLeaseAndReceipt(t *testing.T) {
+	t.Parallel()
+	db := newMigrationDB(t)
+	db.through(44)
+	db.exec(`INSERT INTO $schema.migration_transfer_tasks
+ (id, kind, migration_id, slug, mode, source_gateway_id, target_gateway_id, status, attempt, attempt_id, created_at, updated_at, started_at, completed_at)
+ SELECT 'move-'||i||'__keys', 'gateway-rsync-transfer', 'move-'||i, 'alice', 'keys',
+        'shared-a', 'shared-b', 'succeeded', 1, 'copy', 10, 20, 10, 20 FROM generate_series(1, 2000) i`)
+	const update = "UPDATE $schema.migration_transfer_tasks SET "
+	const one = " WHERE migration_id = 'move-1'"
+	// Transfer status and paired pod identity are enforced even before migration 45.
+	db.refuses("23514", update+"status = 'pending'"+one)
+	db.refuses("23514", update+"lease_pod_uid = 'stale'"+one)
+	db.exec(update + "completed_at = 9" + one)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade accepted a receipt predating its claim: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "44")
+	db.want("SELECT completed_at::text FROM $schema.migration_transfer_tasks"+one, "9")
+	db.exec(update + "completed_at = 20" + one)
+	db.through(0)
+	for _, bad := range []string{
+		"attempt_id = ''", "completed_at = NULL", "completed_at = 9", "error = 'failed'",
+		"status = 'failed'", "lease_owner = 'stale'", "lease_expires_at = 1",
+		"lease_pod_name = 'stale', lease_pod_uid = 'other'", "lease_restart_count = 0",
+		"status = 'running', completed_at = NULL",
+		"status = 'running', completed_at = NULL, lease_owner = ''",
+		"status = 'running', lease_owner = 'owner'",
+		"status = 'running', completed_at = NULL, lease_owner = 'owner', error = 'failed'",
+	} {
+		db.refuses("23514", update+bad+one)
+	}
+	db.exec(update + "status = 'running', lease_owner = 'owner', completed_at = NULL" + one)
+	db.exec(update + "status = 'failed', lease_owner = NULL, completed_at = 10, error = 'lost reply'" + one)
+	db.want("SELECT count(*)::text FROM $schema.migration_transfer_tasks WHERE status = 'succeeded'", "1999")
+}
+
+func TestPostgresPlacementOwnership(t *testing.T) {
+	t.Parallel()
+	db := newMigrationDB(t)
+	// The version 3 triggers only checked new writes. An earlier selection
+	// can still be dangling even on a version 45 database.
+	db.through(2)
+	db.exec("INSERT INTO $schema.users(uid,gateway_id) VALUES ('alice','shared-old')")
+	db.through(45)
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23503" {
+		t.Fatalf("upgrade with a missing assignment: %v", err)
+	}
+	db.want("SELECT gateway_id FROM $schema.users WHERE uid='alice'", "shared-old")
+	db.exec("UPDATE $schema.users SET gateway_id=NULL WHERE uid='alice'")
+	db.exec(gatewayRow, "iso", "isolated", "isolated")
+	const set = "UPDATE $schema.gateways SET "
+	db.exec(set + "owner_uid='alice', allocation_generation=1, allocation_lease_id='lease', allocation_claimed_by_uid='bob'")
+	if _, err := db.migrate(MigrateOptions{}); SQLState(err) != "23514" {
+		t.Fatalf("upgrade with two owners: %v", err)
+	}
+	db.want("SELECT max(version)::text FROM $schema.platform_state_migrations", "45")
+	// Migration 1 already pairs lease and claimant nullability.
+	db.refuses("23514", set+"allocation_claimed_by_uid=NULL")
+	db.exec(set + "allocation_claimed_by_uid=owner_uid")
+	db.through(0)
+	for _, change := range []string{"owner_uid=NULL", "allocation_claimed_by_uid=''", "owner_uid='bob'", "allocation_claimed_by_uid='bob'", "owner_uid='', allocation_claimed_by_uid=''", "allocation_lease_id=''"} {
+		db.refuses("23514", set+change)
+	}
+	db.exec(set + "allocation_claimed_by_uid=NULL, allocation_generation=NULL, allocation_lease_id=NULL")
 }

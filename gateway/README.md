@@ -67,7 +67,7 @@ virtual machine, the same containers run in Docker on the VM; see
 | The platform API | The provisioner's fleet broker calls (including short-lived Gitea HTTP tokens), and the brokers/ledgers behind the platform's OpenClaw extensions |
 | The LLM broker | Model calls, with the agent's own credential |
 | PostgreSQL | Each agent's store in the user's assigned agent-store cell (`agent_store_01..N`), using per-slot `octogee_shared_<hash>` owner roles on shared gateways and per-gateway logins (80 connections per Shared login and 40 per isolated login) |
-| The fleet controller | It polls the provisioner on the fleet port, 3003 by default, and drives `user-migration-v2` moves through v1 method/path/timestamp-bound HMAC RPCs |
+| The fleet controller | It polls the provisioner on the fleet port, 3003 by default, and drives user moves through v1 method/path/timestamp-bound HMAC RPCs |
 
 ## Test
 
@@ -84,7 +84,7 @@ node gateway/verify-all-plugin-contracts.mjs 2>/dev/null || pnpm --filter @octog
 ```
 
 The Go tests in [`scripts/go/gateway`](../scripts/go/gateway/) run
-`apply-gateway-class-policy.mjs` and `quarantine-user-cron-jobs.mjs` in a
+`octogee-supervisor apply-gateway-class-policy` and `octogee-supervisor quarantine-user-cron-jobs` in a
 temporary home (`cd scripts/go && go test ./gateway`). The image build runs
 `verify-extension-bundles.mjs` and `verify-config-templates.mjs` against what
 it built.
@@ -100,5 +100,4 @@ it built.
 | `openclaw-plugin-types/` | Self-contained `@octogee/openclaw-plugin-types` `.d.ts` declarations emitted from the pinned OpenClaw SDK |
 | `entrypoint.sh` | Container entrypoint: boot steps, the provisioner, then the gateway |
 | `openclaw.template.json`, `openclaw.isolated.template.json` | Gateway configuration seeds for the two kinds of gateway |
-| `apply-gateway-class-policy.mjs` | Re-applies the policy of the gateway's kind at boot (including the 26-tool shared-gateway deny policy and `commands.restart: false`) |
 | `extensions/platform/` | The 9 platform OpenClaw extensions |

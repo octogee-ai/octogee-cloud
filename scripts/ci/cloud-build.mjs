@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, imagePlan } from "./image-build.mjs";
 import { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
@@ -20,16 +21,15 @@ const unpublished = [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE, NODE_BASE_IMAG
 const uncached = [ISOLATED_BASE, ISOLATED_GATEWAY];
 const stageContexts = new Set(unpublished);
 const stagesOf = { "octogee-gateway": [GATEWAY_BASE, GATEWAY_SYSTEM], [ISOLATED_GATEWAY]: [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE] };
-const placeholderBase = `inputs-${"0".repeat(64)}`;
 const placeholderAotBase = `inputs-aot-${"0".repeat(64)}`;
-const RUNTIME_MODES = ["node", "bun-aot"];
+const RUNTIME_MODES = ["bun-aot"];
 const ISOLATED_TOOLCHAIN = "gateway/isolated-toolchain";
 
 function readPinnedRuntimeMode(root) {
   const pinPath = join(root, "gateway/openclaw-tarball/current.json");
-  if (!existsSync(pinPath)) return "node";
+  if (!existsSync(pinPath)) return "bun-aot";
   const pin = JSON.parse(readFileSync(pinPath, "utf8"));
-  return pin.runtimeMode ?? "node";
+  return pin.runtimeMode ?? "bun-aot";
 }
 
 const imagePlatforms = { [ISOLATED_GATEWAY]: ["linux/amd64"] };
@@ -43,7 +43,7 @@ function checkImages(images, platform) {
   if (elsewhere.length) throw new Error(`${elsewhere.join(", ")} is not published for ${platform}`);
 }
 
-function checkInputs({ registry, sha, platform, runtimeMode = "node" }) {
+function checkInputs({ registry, sha, platform, runtimeMode = "bun-aot" }) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(registry ?? "")) throw new Error("Invalid registry repository");
   if (!PLATFORMS.includes(platform)) throw new Error(`Unsupported platform: ${platform}`);
@@ -57,7 +57,7 @@ function toolchainPins(root) {
 
 function gatewayTargets(registry, sha, root, wanted, runtimeMode) {
   const isolated = wanted.has(ISOLATED_GATEWAY);
-  const base = runtimeMode === "bun-aot" ? placeholderAotBase : placeholderBase;
+  const base = placeholderAotBase;
   return gatewayBakePlan({
     repository: registry, sha, base, isolatedBase: `${base}-builder-${"0".repeat(12)}`, runtimeMode,
     toolchain: isolated ? toolchainPins(root) : {},
@@ -97,27 +97,30 @@ function cacheFor(cache, name, platform, registry) {
     const extraFrom = name === GATEWAY_BASE ? [ref("installer")] : [];
     return { "cache-from": [ref(name), ...extraFrom], "cache-to": [`${ref(name)},mode=max`] };
   }
+  if (cache === "registry-main") {
+    const ref = target => `type=registry,ref=${registry}/cache/${CACHE_PREFIX}-${target}-${suffix}:buildcache`;
+    return { "cache-from": [ref(name)], "cache-to": [`${ref(name)},mode=max`] };
+  }
   return {};
 }
 
 const BASE_TAG_PATTERNS = {
-  node: { base: /^inputs-[a-f0-9]{64}$/, isolated: /^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
-  "bun-aot": { base: /^inputs-aot-[a-f0-9]{64}$/, isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/ },
+  base: /^inputs-aot-[a-f0-9]{64}$/,
+  isolated: /^inputs-aot-[a-f0-9]{64}-builder-[a-f0-9]{12}$/,
 };
 
-function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag, runtimeMode = "node" }, wanted) {
+function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
   if (!baseTag && !isolatedBaseTag) return {};
   if (!load && !push) throw new Error("Base image tags require load or push");
   if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
-  const patterns = BASE_TAG_PATTERNS[runtimeMode];
   const tags = {};
   if (baseTag) {
-    if (!patterns.base.test(baseTag)) throw new Error("An immutable gateway base tag is required");
+    if (!BASE_TAG_PATTERNS.base.test(baseTag)) throw new Error("An immutable gateway base tag is required");
     if (!wanted.has(GATEWAY_BASE)) throw new Error(`${GATEWAY_BASE} is not in this build plan`);
     tags[GATEWAY_BASE] = baseTag;
   }
   if (isolatedBaseTag) {
-    if (!patterns.isolated.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
+    if (!BASE_TAG_PATTERNS.isolated.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
     if (baseTag && !isolatedBaseTag.startsWith(`${baseTag}-`)) throw new Error("Isolated gateway base tag must derive from the gateway base tag");
     if (!wanted.has(ISOLATED_BASE)) throw new Error(`${ISOLATED_BASE} is not in this build plan`);
     tags[ISOLATED_BASE] = isolatedBaseTag;
@@ -216,8 +219,14 @@ export function readDigestDirectory(directory) {
   const digests = {};
   for (const file of readdirSync(directory).filter(entry => entry.endsWith(".json"))) {
     const { platform, images } = JSON.parse(readFileSync(join(directory, file), "utf8"));
-    if (!PUBLISHED_PLATFORMS.includes(platform) || digests[platform]) throw new Error(`Unexpected digest file ${file}`);
-    digests[platform] = images;
+    if (!PUBLISHED_PLATFORMS.includes(platform) || !images || typeof images !== "object" || Array.isArray(images)) {
+      throw new Error(`Unexpected digest file ${file}`);
+    }
+    const existing = (digests[platform] ??= {});
+    for (const [name, digest] of Object.entries(images)) {
+      if (Object.hasOwn(existing, name)) throw new Error(`Duplicate ${platform} digest for ${name} in ${file}`);
+      existing[name] = digest;
+    }
   }
   return digests;
 }
@@ -225,7 +234,6 @@ export function readDigestDirectory(directory) {
 const sourceRules = [
   [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/${path}`]],
   [/(?:^|\/)provisioning-service\/dist\/(src\/.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`provisioning-service/${path}.ts`]],
-  [/(?:^|\/)core\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`core/src/${path}.ts`]],
   [/(?:^|\/)shared\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`shared/${path}.ts`]],
   [/^octogee\/extensions\/([^/]+)\//, extension => [`gateway/extensions/platform/${extension}`]],
 ];
@@ -264,6 +272,26 @@ function collect(stream) {
   return () => text;
 }
 
+const REGISTRY_ATTEMPTS = 5;
+const NOT_YET_VISIBLE = /^ERROR: .*[^"]: not found$|^unknown: blob unknown to registry/m;
+
+async function dockerOncePushed(args, { label = `docker ${args.slice(0, 3).join(" ")}`, pause = 60 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const child = tool("docker", args, ["ignore", "pipe", "pipe"]);
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    child.stderr.pipe(process.stderr, { end: false });
+    try {
+      await exited(child, label);
+      return stdout();
+    } catch (error) {
+      if (attempt === REGISTRY_ATTEMPTS || !NOT_YET_VISIBLE.test(stderr())) throw error;
+      process.stderr.write(`${error.message}\nThe registry can take minutes to show what was just pushed. Trying again in ${pause} seconds.\n`);
+      await setTimeout(pause * 1000);
+    }
+  }
+}
+
 export async function imagePaths(image) {
   const create = tool("docker", ["create", image], ["ignore", "pipe", "inherit"]);
   const id = collect(create.stdout);
@@ -273,8 +301,11 @@ export async function imagePaths(image) {
     const exported = tool("docker", ["export", container], ["ignore", "pipe", "inherit"]);
     const tar = tool("tar", ["-t"], ["pipe", "pipe", "inherit"]);
     exported.stdout.pipe(tar.stdin);
+    tar.stdin.on("error", () => {}).on("close", () => exported.stdout.resume());
     const listing = collect(tar.stdout);
-    await Promise.all([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const ends = await Promise.allSettled([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const failed = ends.find(end => end.status === "rejected");
+    if (failed) throw failed.reason;
     const paths = listing().split("\n").filter(Boolean);
     if (!paths.length) throw new Error(`${image} lists no files`);
     return paths;
@@ -283,17 +314,16 @@ export async function imagePaths(image) {
   }
 }
 
-export async function buildkitImagePaths(image, platform) {
+export async function buildkitImagePaths(image, platform, { pause } = {}) {
   if (!/@sha256:[a-f0-9]{64}$/.test(image)) throw new Error("An immutable image digest is required");
   if (!PLATFORMS.includes(platform)) throw new Error(`Unsupported platform: ${platform}`);
   const directory = mkdtempSync(join(tmpdir(), "image-paths-"));
   try {
     const dockerfile = fileURLToPath(new URL("./image-paths.Dockerfile", import.meta.url));
-    const build = tool("docker", [
+    await dockerOncePushed([
       "buildx", "build", `--file=${dockerfile}`, `--platform=${platform}`,
       `--build-context=subject=docker-image://${image}`, `--output=type=local,dest=${directory}`, dirname(dockerfile),
-    ], ["ignore", "ignore", "inherit"]);
-    await exited(build, `Listing ${image}`);
+    ], { label: `Listing ${image}`, pause });
     const paths = JSON.parse(readFileSync(join(directory, "paths.json"), "utf8"));
     if (!Array.isArray(paths) || paths.some(path => typeof path !== "string" || !path)) throw new Error(`Invalid image path inventory for ${image}`);
     if (!paths.length) throw new Error(`${image} lists no files`);
@@ -320,14 +350,22 @@ async function dockerAsync(args) {
 
 async function mapConcurrent(items, limit, worker) {
   const results = new Array(items.length);
+  const errors = [];
   let next = 0;
   const runWorker = async () => {
     while (next < items.length) {
       const index = next++;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        errors[index] = error;
+        next = items.length;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  const failed = errors.find(Boolean);
+  if (failed) throw failed;
   return results;
 }
 
@@ -397,6 +435,8 @@ export async function copyPublishedAsync({ registry, sha, platform, tagPrefix, m
   return { platform, images: digests };
 }
 
+const lookup = opts => (opts.pause === undefined ? {} : { pause: Number(opts.pause) });
+
 const selectedImages = opts => (typeof opts.images === "string" ? { images: opts.images.split(",") } : {});
 
 async function tripwire(opts) {
@@ -405,7 +445,7 @@ async function tripwire(opts) {
   const outcomes = await mapConcurrent(Object.entries(pushed), 4, async ([name, digest]) => {
     const image = `${opts.registry}/${name}@${digest}`;
     if (opts.pull === true && opts.buildkit !== true) await dockerAsync(["pull", "--quiet", image]);
-    const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform) : imagePaths(image));
+    const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform, lookup(opts)) : imagePaths(image));
     const findings = productFindings(paths, path => existsSync(join(root, path)));
     return {
       image,
@@ -419,9 +459,9 @@ async function tripwire(opts) {
 
 async function publish(opts) {
   const digests = readDigestDirectory(opts.digests);
-  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerAsync(args));
+  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerOncePushed(args, lookup(opts)));
   const indexEntries = await mapConcurrent(PLATFORM_IMAGES, 4, async name => [
-    name, JSON.parse(await dockerAsync(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
+    name, JSON.parse(await dockerOncePushed(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"], lookup(opts))).digest,
   ]);
   return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes: Object.fromEntries(indexEntries) });
 }
@@ -435,6 +475,10 @@ const COMMANDS = {
     ...(typeof opts.runtime === "string" ? { runtimeMode: opts.runtime } : {}),
     ...selectedImages(opts),
   }),
+  bake: async opts => {
+    await dockerOncePushed(["buildx", "bake", `--file=${opts.file}`, `--metadata-file=${opts["metadata-file"]}`], lookup(opts));
+    return { metadata: opts["metadata-file"] };
+  },
   digests: opts => {
     if (!PLATFORMS.includes(opts.platform)) throw new Error(`Unsupported platform: ${opts.platform}`);
     return { platform: opts.platform, images: digestsFromMetadata(JSON.parse(readFileSync(opts.metadata, "utf8")), selectedImages(opts).images ?? imagesFor(opts.platform)) };
@@ -446,7 +490,7 @@ const COMMANDS = {
 };
 
 async function cli([command, ...rest]) {
-  if (!Object.hasOwn(COMMANDS, command ?? "")) throw new Error("Usage: cloud-build.mjs plan|digests|resolve|copy|publish|tripwire [--options]");
+  if (!Object.hasOwn(COMMANDS, command ?? "")) throw new Error("Usage: cloud-build.mjs plan|bake|digests|resolve|copy|publish|tripwire [--options]");
   return COMMANDS[command](options(rest));
 }
 

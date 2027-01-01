@@ -609,7 +609,7 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
                 'with open(os.environ["BUILD_CALLS"], "a") as f: f.write(json.dumps(args) + "\\n")\n'
                 'if args[:3] == ["compute", "instances", "describe"]: sys.exit(1)\n'
                 'if "ssh" in args and "tail -n" in args[-1]: print("PIPELINE_DONE")\n'
-                'if "ssh" in args and "omarchy-version" in args[-1]: print("4.6.0-1")\n'
+                'if "ssh" in args and "omarchy-version" in args[-1]: print("4.6.3-1")\n'
             )
             gcloud.chmod(0o755)
             key = root / 'key'
@@ -679,13 +679,13 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
             install_dir.mkdir()
             script = (
                 fn.replace('/etc/octogee-computer.env', str(env_file))
-                + '\nomarchy() { printf "%s\\n" "4.6.0-1"; }\n'
+                + '\nomarchy() { printf "%s\\n" "4.6.3-1"; }\n'
                 + 'record_image_identity\n'
             )
             base_env = {
                 **os.environ,
-                'OMARCHY_VERSION': '4.6.0',
-                'OMARCHY_PACKAGE_VERSION': '4.6.0-1',
+                'OMARCHY_VERSION': '4.6.3',
+                'OMARCHY_PACKAGE_VERSION': '4.6.3-1',
                 'IMAGE_NAME': 'octogee-computer-candidate',
                 'OPENSHELL_VERSION': PINNED_VERSION,
                 'OPENSHELL_INSTALL_DIR': str(install_dir),
@@ -694,7 +694,7 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
             self.assertEqual(absent.returncode, 0, absent.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=octogee-computer-candidate\n',
+                'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=octogee-computer-candidate\n',
             )
 
             openshell_bin = install_dir / 'openshell'
@@ -704,7 +704,7 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
             self.assertEqual(present.returncode, 0, present.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                f'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=octogee-computer-candidate\nOPENSHELL_VERSION={PINNED_VERSION}\n',
+                f'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=octogee-computer-candidate\nOPENSHELL_VERSION={PINNED_VERSION}\n',
             )
 
     def test_opt_out_zero_matches_unset_and_preload_seal_preserves_openshell_version(self):
@@ -719,8 +719,8 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
                 'if args[:3] == ["compute", "instances", "describe"]: sys.exit(1)\n'
                 'if args[:3] == ["compute", "images", "describe"]: sys.exit(1)\n'
                 'if "ssh" in args and "tail -n" in args[-1]: print("PIPELINE_DONE")\n'
-                'if "ssh" in args and "omarchy-version" in args[-1]: print("4.6.0-1")\n'
-                'if "ssh" in args and "omarchy version" in args[-1]: print("4.6.0-1")\n'
+                'if "ssh" in args and "omarchy-version" in args[-1]: print("4.6.3-1")\n'
+                'if "ssh" in args and "omarchy version" in args[-1]: print("4.6.3-1")\n'
                 'if args[:2] == ["auth", "print-access-token"]: print("tok")\n'
             )
             gcloud.chmod(0o755)
@@ -795,39 +795,39 @@ class OpenShellBuilderPolicyTests(unittest.TestCase):
                 'PATH': f'{root}:{os.environ["PATH"]}',
                 'SYSTEMCTL_LOG': str(root / 'systemctl.log'),
                 'IMAGE_NAME': 'octogee-computer-final',
-                'OMARCHY_VERSION': '4.6.0',
-                'INSTALLED_OMARCHY': '4.6.0-1',
+                'OMARCHY_VERSION': '4.6.3',
+                'INSTALLED_OMARCHY': '4.6.3-1',
             }
 
             # Case 1: existing OPENSHELL_VERSION in env file is preserved when binary exists.
             openshell_bin = fake_bin / 'openshell'
             openshell_bin.write_text('#!/bin/sh\necho "openshell 0.1.99"\n')
             openshell_bin.chmod(0o755)
-            env_file.write_text(f'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=base\nOPENSHELL_VERSION={PINNED_VERSION}\n')
+            env_file.write_text(f'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=base\nOPENSHELL_VERSION={PINNED_VERSION}\n')
             res1 = subprocess.run(['bash', '-c', snippet], env=common_env, capture_output=True, text=True, timeout=10)
             self.assertEqual(res1.returncode, 0, res1.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                f'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=octogee-computer-final\nOPENSHELL_VERSION={PINNED_VERSION}\n',
+                f'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=octogee-computer-final\nOPENSHELL_VERSION={PINNED_VERSION}\n',
             )
 
             # Case 2: fallback detects version from /usr/local/bin/openshell --version when env file lacked it.
-            env_file.write_text('OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=base\n')
+            env_file.write_text('OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=base\n')
             res2 = subprocess.run(['bash', '-c', snippet], env=common_env, capture_output=True, text=True, timeout=10)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=octogee-computer-final\nOPENSHELL_VERSION=0.1.99\n',
+                'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=octogee-computer-final\nOPENSHELL_VERSION=0.1.99\n',
             )
 
             # Case 3: without OpenShell binaries, OPENSHELL_VERSION is omitted.
             openshell_bin.unlink()
-            env_file.write_text('OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=base\n')
+            env_file.write_text('OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=base\n')
             res3 = subprocess.run(['bash', '-c', snippet], env=common_env, capture_output=True, text=True, timeout=10)
             self.assertEqual(res3.returncode, 0, res3.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                'OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=octogee-computer-final\n',
+                'OMARCHY_ISO_VERSION=4.6.3\nOMARCHY_VERSION=4.6.3-1\nIMAGE_NAME=octogee-computer-final\n',
             )
 
 

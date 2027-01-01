@@ -9,6 +9,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 const rebuildPreparationTTL = 30 * time.Minute
@@ -40,6 +41,70 @@ func completedDurableRebuildRollback(op platformstate.OperationRecord, gatewayID
 		return false
 	}
 	return true
+}
+
+func matchesFailedRebuild(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any) bool {
+	in := op.Input
+	return op.Kind == "migrate-user" && op.Status == "failed" && op.CompletedAt != nil &&
+		value(op.InputUID) == owner.UID && in["uid"] == owner.UID && cand["uid"] == owner.UID &&
+		in["source"] == "operator-durable-rebuild" && in["durableRebuild"] == true &&
+		value(op.GatewayID) == id && in["toGatewayId"] == id &&
+		textField(cand, "instanceId") != "" && in["targetInstanceId"] == cand["instanceId"] &&
+		textField(cand, "sourceGatewayId") != "" && cand["sourceGatewayId"] != id && in["fromGatewayId"] == cand["sourceGatewayId"] &&
+		number(cand["sourceAssignmentEpoch"]) > 0 && number(in["expectedSourceEpoch"]) == number(cand["sourceAssignmentEpoch"])
+}
+
+// Both decline paths unreserve the target and resume the source before
+// writing the terminal steps with the source's serving assignment.
+func completedRebuildDecline(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any, rt *platformstate.FleetRegistryRecord) bool {
+	in, out := op.Input, op.Output
+	source := textField(in, "sourceInstanceId")
+	// Approval changes have an exact two-field output and no rollback flag.
+	// Never infer this outcome from a missing flush receipt.
+	if value(op.Error) == errRebuildApproval.Error() {
+		if op.RolledBack != nil || len(out) != 2 {
+			return false
+		}
+	} else if op.RolledBack == nil || !*op.RolledBack || out["durableRebuildFlushDeclineCompleted"] != true || out["durableRebuildRollbackCompleted"] != nil {
+		return false
+	}
+	if !matchesFailedRebuild(op, owner, id, cand) || out["rebuildVersion"] != "1" || out["phase"] != "failed" ||
+		in["sourcePodUid"] != nil || in["wakeLease"] != nil || !guestID.MatchString(source) || source == cand["instanceId"] ||
+		!guestID.MatchString(textField(cand, "instanceId")) || rt.VM["instanceId"] != cand["instanceId"] || in["userSlug"] != value(owner.Slug) ||
+		op.CutoverCommittedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.RestoreRuntimeRecovery != nil ||
+		op.SourceTransferExecution != nil || op.UserMigrationV2 != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffLost != nil ||
+		op.SchedulerHandoffReleased != nil || op.SchedulerHandoffReleasedAt != nil || op.SourceRecoveryRequestedAt != nil ||
+		op.SourceRecoverySupersededBy != nil || len(op.NativeReturnSourceRecoveryReceipts) != 0 || op.StallPark != nil ||
+		op.CancellationRequestedAt != nil || op.CancelledByDeletionID != nil || op.SupersededBy != nil || op.RetryRequestedAt != nil {
+		return false
+	}
+	expected := [...]struct{ name, status string }{{"reserve-target", "done"}, {"quiesce-source", "failed"}, {"resume-source", "done"}}
+	if len(op.Steps) != len(expected) || op.StartedAt == nil || *op.StartedAt <= 0 {
+		return false
+	}
+	at := *op.StartedAt
+	for i, want := range expected {
+		step, _ := op.Steps[i].(map[string]any)
+		if step["name"] != want.name || step["status"] != want.status || number(step["startedAt"]) != at || number(step["completedAt"]) < at {
+			return false
+		}
+		at = number(step["completedAt"])
+	}
+	return at == *op.CompletedAt
+}
+
+// Account deletion cancels queued moves in the same transaction as the
+// deletion claim. An unstarted candidate has no rollback receipt. Only the
+// matching deletion may retire it, with all disk and assignment fences intact.
+func cancelledBeforeRebuild(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any) bool {
+	lc := owner.AccountLifecycle
+	if lc == nil || lc.DeletionID == "" || (lc.Status != "deletion_scheduled" && lc.Status != "erasing") || value(op.CancelledByDeletionID) != lc.DeletionID {
+		return false
+	}
+	return matchesFailedRebuild(op, owner, id, cand) && op.RolledBack == nil &&
+		op.LastProgressAt == nil && op.SchedulerHandoffReleased == nil && op.SchedulerHandoffReleasedAt == nil &&
+		op.SourceRecoveryRequestedAt == nil && op.SourceRecoverySupersededBy == nil && len(op.NativeReturnSourceRecoveryReceipts) == 0 &&
+		hasNoMoveExecution(op)
 }
 
 func candidateOwnsOwnerHome(owner *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, cand map[string]any) bool {
@@ -111,26 +176,32 @@ func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, roo
 	if err != nil {
 		return false, err
 	}
-	matchedRollback := false
+	finished := func(op platformstate.OperationRecord) bool {
+		if op.Output["durableRebuildFlushDeclineCompleted"] != nil || value(op.Error) == errRebuildApproval.Error() {
+			return completedRebuildDecline(op, owner, root.GatewayID, cand, rt)
+		}
+		return completedDurableRebuildRollback(op, root.GatewayID, cand) || cancelledBeforeRebuild(op, owner, root.GatewayID, cand)
+	}
+	matched := false
 	for _, op := range ops {
 		if op.Input["toGatewayId"] != root.GatewayID && op.Input["fromGatewayId"] != root.GatewayID && value(op.GatewayID) != root.GatewayID {
 			continue
 		}
-		if !completedDurableRebuildRollback(op, root.GatewayID, cand) {
+		if !finished(op) {
 			return false, nil
 		}
-		matchedRollback = true
+		matched = true
 	}
 	byGateway, err := tx.Journal.ListOperationsByGateway(ctx, root.GatewayID, 0)
 	if err != nil {
 		return false, err
 	}
 	for _, op := range byGateway {
-		if op.Kind == "migrate-user" && !completedDurableRebuildRollback(op, root.GatewayID, cand) {
+		if op.Kind == "migrate-user" && !finished(op) {
 			return false, nil
 		}
 	}
-	return matchedRollback, nil
+	return matched, nil
 }
 
 func rebuildCandidateExpiredOrSuperseded(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, cand map[string]any, now int64) (bool, error) {
@@ -174,7 +245,18 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		return false, nil
 	}
 	now := d.now().UnixMilli()
-	expired := root.CreatedAt > 0 && now-root.CreatedAt >= rebuildPreparationTTL.Milliseconds()
+	initFailure := func(store *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) (string, error) {
+		if root.DesiredStatus != "running" || root.LiveRelease != nil {
+			return "", nil
+		}
+		bundle, _, err := store.Gateways.GetVMRuntime(ctx, root.GatewayID)
+		return vmhealth.RepeatedInitFailure(rt, bundle, now), err
+	}
+	failure, err := initFailure(d.store, &root, rt)
+	if err != nil {
+		return false, err
+	}
+	expired := failure != "" || root.CreatedAt > 0 && now-root.CreatedAt >= rebuildPreparationTTL.Milliseconds()
 	if !expired && (root.DesiredStatus != "running" || root.LiveRelease != nil) {
 		return false, nil
 	}
@@ -193,7 +275,7 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		}
 	}
 	claimed := false
-	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.expire-candidate"}, func(tx *platformstate.Store) error {
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.expire-candidate"}, func(tx *platformstate.Store) error {
 		claimed = false
 		current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
 		if err != nil {
@@ -217,9 +299,15 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		stale, err := rebuildCandidateExpiredOrSuperseded(ctx, tx, current, owner, cand, now)
-		if err != nil || !stale {
+		failure, err := initFailure(tx, current, live)
+		if err != nil {
 			return err
+		}
+		if failure == "" {
+			stale, err := rebuildCandidateExpiredOrSuperseded(ctx, tx, current, owner, cand, now)
+			if err != nil || !stale {
+				return err
+			}
 		}
 		retirable, err := retirableRebuildCandidate(ctx, tx, current, live, owner, cand, uid)
 		if err != nil || !retirable {
@@ -233,10 +321,11 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		if prior != nil {
 			return nil
 		}
-		if err := adminapi.ClaimRetirement(ctx, tx, current, opID, adminapi.ExpiredRebuildPreparationActor, now, map[string]any{
-			"uid":                              uid,
-			"expiredDurableRebuildPreparation": true,
-		}); err != nil {
+		input := map[string]any{"uid": uid, "expiredDurableRebuildPreparation": true}
+		if failure != "" {
+			input["reason"] = failure
+		}
+		if err := adminapi.ClaimRetirement(ctx, tx, current, opID, adminapi.ExpiredRebuildPreparationActor, now, input); err != nil {
 			return err
 		}
 		claimed = true

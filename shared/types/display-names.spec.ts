@@ -183,20 +183,11 @@ describe("computeProjectChannelDisplayName", () => {
   });
 });
 
-describe("TYPING_PHRASES_BY_VIBE", () => {
-  it("has a non-empty phrase list for every preset vibe", () => {
-    for (const vibe of WORKSPACE_VIBE_PRESETS) {
-      expect(Array.isArray(TYPING_PHRASES_BY_VIBE[vibe])).toBe(true);
-      expect(TYPING_PHRASES_BY_VIBE[vibe].length).toBeGreaterThan(0);
-      for (const phrase of TYPING_PHRASES_BY_VIBE[vibe]) {
-        expect(typeof phrase).toBe("string");
-        expect(phrase.length).toBeGreaterThan(0);
-      }
+describe("typing phrases", () => {
+  it("has phrases to show for every preset vibe and for none", () => {
+    for (const phrases of [...WORKSPACE_VIBE_PRESETS.map((vibe) => TYPING_PHRASES_BY_VIBE[vibe]), DEFAULT_TYPING_PHRASES]) {
+      expect(phrases.length).toBeGreaterThan(0);
+      expect(phrases).not.toContain("");
     }
-  });
-
-  it("DEFAULT_TYPING_PHRASES is non-empty (fallback for no-vibe)", () => {
-    expect(Array.isArray(DEFAULT_TYPING_PHRASES)).toBe(true);
-    expect(DEFAULT_TYPING_PHRASES.length).toBeGreaterThan(0);
   });
 });

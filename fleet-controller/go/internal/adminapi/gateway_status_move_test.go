@@ -1,10 +1,7 @@
 package adminapi
 
 import (
-	"encoding/json"
 	"fmt"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +10,10 @@ import (
 )
 
 func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
+	eachServerLifetime(t, checkGatewayStatusChangeRefusedDuringMove)
+}
+
+func checkGatewayStatusChangeRefusedDuringMove(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
 	check := func(err error) {
@@ -21,19 +22,13 @@ func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(900000) }})
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
-		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("%s %s %s: status %d want %d: %s", method, path, body, w.Code, want, w.Body.String())
+		code, out := request(method, path, body)
+		if code != want {
+			t.Fatalf("%s %s %s: status %d want %d: %v", method, path, body, code, want, out)
 		}
-		var out map[string]any
-		check(json.Unmarshal(w.Body.Bytes(), &out))
 		return out
 	}
 	status := func(id string) (string, int64) {

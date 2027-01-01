@@ -32,6 +32,7 @@ func TestResolveCommand(t *testing.T) {
 			want: cmdMigrate,
 		},
 		{name: "desktop publication", args: []string{"controller", "desktop-postgres"}, want: cmdDesktopPostgres},
+		{name: "Gitea access", args: []string{"controller", "verify-gitea"}, want: cmdVerifyGitea},
 		{name: "qualification", args: []string{"controller", "qualify-legacy-shared-recovery"}, want: cmdQualifyLegacy},
 		{name: "explicit controller subcommand", args: []string{"/usr/local/bin/octogee-fleet-controller", "controller"}, want: cmdController},
 		{name: "reject empty argv", args: []string{}, want: cmdUnknown},

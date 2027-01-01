@@ -83,12 +83,22 @@ var GatewayCredentialRoutes = map[string]struct{}{
 	"/internal/fleet/provision-mattermost":                   {},
 }
 
+const (
+	vmHomeHeader           = "x-octogee-vm-home-token"
+	vmHomeAudience         = "octogee-api-vm-home"
+	vmUserIdentityHeader   = "x-octogee-vm-user-identity-token"
+	vmUserIdentityAudience = "octogee-api-vm-user-identity"
+)
+
+var computerHomeRoutes = map[string]struct{}{
+	"/internal/fleet/computer-home/checkpoint-url": {},
+	"/internal/fleet/computer-home/commit":         {},
+	"/internal/fleet/computer-home/download-url":   {},
+	"/internal/fleet/computer-home/prune":          {},
+}
+
 var SidecarBrokerRoutes = map[string]struct{}{
 	"/internal/connectors/access-token":                {},
-	"/internal/fleet/computer-home/checkpoint-url":     {},
-	"/internal/fleet/computer-home/commit":             {},
-	"/internal/fleet/computer-home/download-url":       {},
-	"/internal/fleet/computer-home/prune":              {},
 	"/internal/fleet/blob/project/upload-url":          {},
 	"/internal/fleet/blob/workspace/upload":            {},
 	"/internal/connectors/github-project-clone-access": {},
@@ -461,6 +471,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			}
 		}
 		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
+		origReq := r
 		if mapped.Attached {
 			bound := boundTenantForReview(mapped.Tenant, review)
 			ctx := WithBoundTenant(r.Context(), bound)
@@ -473,6 +484,9 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
+		if origReq != r && r.Pattern != "" {
+			origReq.Pattern = r.Pattern
+		}
 	})
 }
 
@@ -746,14 +760,27 @@ func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid 
 
 var gatewayPodSuffix = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 
-func podBelongsToGateway(gatewayID, podName string) bool {
-	suffix, ok := strings.CutPrefix(podName, "octogee-gateway-"+gatewayID+"-")
-	return ok && gatewayPodSuffix.MatchString(suffix)
+func podBelongsToGateway(root *platformstate.GatewayRoot, gatewayID, podName, podUID string) bool {
+	if suffix, ok := strings.CutPrefix(podName, "octogee-gateway-"+gatewayID+"-"); ok && gatewayPodSuffix.MatchString(suffix) {
+		return true
+	}
+	if root != nil && root.EphemeralWriter != nil && root.EphemeralWriter["exclusion"] == nil {
+		wPodName, _ := root.EphemeralWriter["podName"].(string)
+		wPodUID, _ := root.EphemeralWriter["podUid"].(string)
+		if wPodName != "" && wPodName == podName && podUID != "" && wPodUID != "" && wPodUID == podUID {
+			return true
+		}
+	}
+	return false
 }
 
-func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
+func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string, podUID ...string) bool {
+	uid := ""
+	if len(podUID) > 0 {
+		uid = podUID[0]
+	}
 	return root != nil && root.GatewayID == gatewayID &&
-		podBelongsToGateway(gatewayID, podName) &&
+		podBelongsToGateway(root, gatewayID, podName, uid) &&
 		root.DesiredStatus == "running" &&
 		root.RetireAfter == nil &&
 		root.RetirementClaim == nil &&
@@ -761,8 +788,8 @@ func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podN
 		root.BuilderSlug != nil && *root.BuilderSlug == slug
 }
 
-func ConfiguredCredentialBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug, uid string) bool {
-	return ConfiguredBootstrapAllowed(root, gatewayID, podName, slug) &&
+func ConfiguredCredentialBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug, uid string, podUID ...string) bool {
+	return ConfiguredBootstrapAllowed(root, gatewayID, podName, slug, podUID...) &&
 		root.OwnerUID != nil && *root.OwnerUID == uid
 }
 
@@ -816,7 +843,7 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	if err != nil {
 		return false, err
 	}
-	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug), nil
+	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug, bound.PodUID), nil
 }
 
 func TenantDenialCause(reason string) string {
@@ -852,6 +879,18 @@ func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamP
 	return NewTenantEnforcementMiddleware(policy, routes), nil
 }
 
+func isRoutineNoContentAccessPath(path string) bool {
+	switch path {
+	case "/internal/chat-artifacts/claim",
+		"/internal/fleet/schedule-checkpoint",
+		"/internal/fleet/system-config-status",
+		"/internal/fleet/vm-runtime":
+		return true
+	default:
+		return false
+	}
+}
+
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
 	sleepReader := opts.SleepState
 	if sleepReader == nil && opts.Store != nil {
@@ -868,12 +907,16 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		record := TenantAccessRecord{Method: r.Method, Path: server.RedactRequestPath(r.URL.Path), Tenant: bound, PodName: bound.PodName, Decision: "pending"}
-		if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
+		accessPath := NormalizeTenantPolicyPath(r.URL.Path)
+		if opts.OnAccess != nil && accessPath != "/internal/fleet/assignment-roster" {
 			var status func() int
 			w, status = server.TrackStatus(w)
 			defer func() {
 				record.Status = status()
 				record.ResponseCompleted = record.ResponseCompleted && r.Context().Err() == nil
+				if record.Decision == "admitted" && record.ResponseCompleted && record.Status == http.StatusNoContent && isRoutineNoContentAccessPath(accessPath) {
+					return
+				}
 				opts.OnAccess(record)
 			}()
 		}
@@ -1078,6 +1121,52 @@ type GatewayCredentialAuthOptions struct {
 	Namespace        string
 	GatewayNamespace string
 	Logger           *servicelogger.Logger
+}
+
+// NewBrokerRouteAuth verifies the second credential after tenant binding.
+// Legacy home callers still pass through the configured sidecar policy.
+// A VM home proof is accepted only for the host's checkpoint operations.
+func NewBrokerRouteAuth(reviewers GatewayIdentityReviewers, opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
+	protect := func(reviewer Reviewer, header, audience string) http.Handler {
+		o := opts
+		o.Reviewer, o.TokenHeader, o.Audience = reviewer, header, audience
+		return NewGatewayCredentialAuthMiddleware(o, next)
+	}
+	gateway := protect(reviewers.Gateway, k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience)
+	sidecar := protect(reviewers.Sidecar, k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience)
+	home := protect(reviewers.VMHome, vmHomeHeader, vmHomeAudience)
+	userIdentity := protect(reviewers.VMUserIdentity, vmUserIdentityHeader, vmUserIdentityAudience)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := NormalizeTenantPolicyPath(r.URL.Path)
+		_, isHome := computerHomeRoutes[path]
+		homeProof, userProof := r.Header.Values(vmHomeHeader), r.Header.Values(vmUserIdentityHeader)
+		if len(homeProof)+len(userProof) > 0 {
+			if r.Method != http.MethodPost || len(homeProof)+len(userProof) != 1 ||
+				len(r.Header.Values(k8sauth.SidecarBrokerTokenHeader)) != 0 ||
+				len(r.Header.Values(k8sauth.GatewayCredentialTokenHeader)) != 0 {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			switch {
+			case isHome && len(homeProof) == 1:
+				home.ServeHTTP(w, r)
+			case path == UserIdentityBrokerPath && len(userProof) == 1:
+				userIdentity.ServeHTTP(w, r)
+			default:
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+		if _, ok := GatewayCredentialRoutes[path]; ok {
+			gateway.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := SidecarBrokerRoutes[path]; ok || isHome {
+			sidecar.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {

@@ -102,17 +102,26 @@ providers.
 [`image/README.md`](image/README.md) covers the build
 steps, the pins, acceptance and publication to the image family.
 
-The tests that need no VM run in the `@octogee/scripts` workspace package:
+The Go tests of the session, image build and VM boot scripts need no VM. They
+run the scripts against fake commands, and some of the Python tests under
+`image/` with `python3`. Tests that need Bash 5 or GNU `cp` are skipped on
+macOS:
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm run build:libs
-pnpm --filter @octogee/scripts exec vitest run __tests__/desktop-*.spec.ts __tests__/vm-gateway-agent
+go -C scripts/go test ./desktop ./vm
+go -C scripts/go test -run 'DesktopNode|Hobby' ./gateway
 ```
 
-Those specs run the Python tests under `image/` with `python3` and check the
-session scripts and image build scripts. The VM agent's own specs run in its
-workspace package:
+After a change to a systemd unit or to `octo-scratch-storage`, also run the
+tests that boot the image's units with systemd in a privileged Docker
+container. They are skipped unless the variable is set. In CI, the
+`vm-systemd` check runs them:
+
+```bash
+OCTOGEE_NATIVE_SYSTEMD=1 go -C scripts/go test -run Native ./vm
+```
+
+The VM agent's own specs run in its workspace package:
 
 ```bash
 pnpm --filter @octogee/vm-gateway-agent test

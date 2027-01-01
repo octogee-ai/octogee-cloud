@@ -2,13 +2,11 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,27 +21,10 @@ import (
 
 func newNativeReturnMoveFixture(t *testing.T) (*committedGuestMove, surge.SurgePod, surge.SurgePod, surge.SurgePod) {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	ctx := t.Context()
 	clock := time.UnixMilli(time.Now().UnixMilli())
 	m := &stoppedGuestMove{t: t, ctx: ctx, clock: &clock, iso: "gw-ann", shared: "shared-b", uid: "u-ann", returning: true}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	m.check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-native-return-rebind-test")
-	m.check(err)
-	t.Cleanup(pool.Close)
-	schema := "go_fleet_native_ret_rebind_" + strings.ToLower(rand.Text())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	m.check(err)
-	t.Cleanup(func() {
-		if _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	m.db = db
 	now := func() time.Time { return *m.clock }
 	at := clock.UnixMilli()

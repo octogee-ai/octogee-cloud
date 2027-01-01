@@ -15,16 +15,22 @@ import (
 var ErrSleepUnsupported = errors.New("sandbox sleep driver does not support freeze")
 
 type GatewaySleepTarget struct {
-	GatewayID      string
-	Namespace      string
-	PodName        string
-	PodUID         string
-	Release        int64
-	PayloadHash    string
-	SleepEpoch     int64
-	WakeMode       string // "snapshot" | "cold_upgrade" | "cold_boot"
-	PreviousOrigin string
-	LastSeenPosts  map[string]string
+	GatewayID                     string
+	Namespace                     string
+	PodName                       string
+	PodUID                        string
+	Release                       int64
+	PayloadHash                   string
+	SleepEpoch                    int64
+	WakeMode                      string // "snapshot" | "cold_upgrade" | "cold_boot"
+	PreviousOrigin                string
+	LastSeenPosts                 map[string]string
+	RevisionID                    string
+	OwnerUID                      string
+	BuilderSlug                   string
+	GatewayImage                  string
+	EdgeImage                     string
+	MMInteractionsCallbackBaseURL string
 }
 
 type SnapshotRef struct {
@@ -158,13 +164,16 @@ type SupervisorLifecycleClient interface {
 }
 
 // EnvConfig captures sleep driver configuration parsed from environment variables
-// (SLEEP_DRIVER, SLEEP_IDLE_MS, SLEEP_SNAPSHOT_STORAGE_CONFIG, SLEEP_CHECKPOINT_ENDPOINT).
+// (SLEEP_DRIVER, SLEEP_IDLE_MS, SLEEP_SNAPSHOT_STORAGE_CONFIG,
+// POD_SNAPSHOT_GCS_BUCKET, WARM_POOL_HOME_GCS_BUCKET, SLEEP_CHECKPOINT_ENDPOINT).
 type EnvConfig struct {
-	DriverName            string
-	IdleMs                int64
-	SnapshotStorageConfig string
-	SnapshotGCSBucket     string
-	CheckpointEndpoint    string
+	DriverName                string
+	IdleMs                    int64
+	SnapshotStorageConfig     string
+	SnapshotGCSBucket         string
+	WarmPoolHomeGCSBucket     string
+	CheckpointEndpoint        string
+	FleetControllerPrivateKey string
 }
 
 // ConfigFromLookup parses sleep driver settings from an env lookup function
@@ -180,11 +189,13 @@ func ConfigFromLookup(lookup func(string) string) EnvConfig {
 		}
 	}
 	return EnvConfig{
-		DriverName:            strings.TrimSpace(lookup("SLEEP_DRIVER")),
-		IdleMs:                idleMs,
-		SnapshotStorageConfig: strings.TrimSpace(lookup("SLEEP_SNAPSHOT_STORAGE_CONFIG")),
-		SnapshotGCSBucket:     strings.TrimSpace(lookup("POD_SNAPSHOT_GCS_BUCKET")),
-		CheckpointEndpoint:    strings.TrimSpace(lookup("SLEEP_CHECKPOINT_ENDPOINT")),
+		DriverName:                strings.TrimSpace(lookup("SLEEP_DRIVER")),
+		IdleMs:                    idleMs,
+		SnapshotStorageConfig:     strings.TrimSpace(lookup("SLEEP_SNAPSHOT_STORAGE_CONFIG")),
+		SnapshotGCSBucket:         strings.TrimSpace(lookup("POD_SNAPSHOT_GCS_BUCKET")),
+		WarmPoolHomeGCSBucket:     strings.TrimSpace(lookup("WARM_POOL_HOME_GCS_BUCKET")),
+		CheckpointEndpoint:        strings.TrimSpace(lookup("SLEEP_CHECKPOINT_ENDPOINT")),
+		FleetControllerPrivateKey: strings.TrimSpace(lookup("FLEET_CONTROLLER_PRIVATE_KEY")),
 	}
 }
 
@@ -203,8 +214,14 @@ func (base EnvConfig) Merge(override EnvConfig) EnvConfig {
 	if v := strings.TrimSpace(override.SnapshotGCSBucket); v != "" {
 		out.SnapshotGCSBucket = v
 	}
+	if v := strings.TrimSpace(override.WarmPoolHomeGCSBucket); v != "" {
+		out.WarmPoolHomeGCSBucket = v
+	}
 	if v := strings.TrimSpace(override.CheckpointEndpoint); v != "" {
 		out.CheckpointEndpoint = v
+	}
+	if v := strings.TrimSpace(override.FleetControllerPrivateKey); v != "" {
+		out.FleetControllerPrivateKey = v
 	}
 	return out
 }
@@ -227,8 +244,18 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 			Transport:          transport,
 			CheckpointEndpoint: cfg.CheckpointEndpoint,
 		})
+	case WarmPoolGCSDriverName:
+		bucket := strings.TrimSpace(cfg.WarmPoolHomeGCSBucket)
+		if bucket == "" {
+			bucket = strings.TrimSpace(cfg.SnapshotGCSBucket)
+		}
+		return NewWarmPoolGCSDriver(WarmPoolGCSConfig{
+			Client:                    client,
+			Bucket:                    bucket,
+			FleetControllerPrivateKey: cfg.FleetControllerPrivateKey,
+		})
 	default:
-		return nil, fmt.Errorf("unsupported SLEEP_DRIVER %q (expected %q, %q, or %q)", cfg.DriverName, NoopDriverName, GKEPodSnapshotDriverName, K8sCheckpointDriverName)
+		return nil, fmt.Errorf("unsupported SLEEP_DRIVER %q (expected %q, %q, %q, or %q)", cfg.DriverName, NoopDriverName, GKEPodSnapshotDriverName, K8sCheckpointDriverName, WarmPoolGCSDriverName)
 	}
 }
 

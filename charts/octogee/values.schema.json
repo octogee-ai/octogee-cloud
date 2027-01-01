@@ -90,6 +90,60 @@
         }
       }
     },
+    "pgbouncer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 0 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "serviceAccountName": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "digest": { "type": "string" }
+          }
+        },
+        "poolMode": {
+          "type": "string",
+          "enum": ["transaction", "session", "statement"]
+        },
+        "maxClientConn": { "type": "integer", "minimum": 1 },
+        "defaultPoolSize": { "type": "integer", "minimum": 1 },
+        "minPoolSize": { "type": "integer", "minimum": 0 },
+        "reservePoolSize": { "type": "integer", "minimum": 0 },
+        "upstreamHost": { "type": "string" },
+        "upstreamPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "upstreamDbName": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,62}$"
+        },
+        "authSecretName": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"
+        },
+        "caConfigMapName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "authSecretRevision": { "type": "string" },
+        "tlsMode": {
+          "type": "string",
+          "enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+        },
+        "resources": { "type": "object" }
+      }
+    },
     "octogee-api": {
       "type": "object",
       "properties": {

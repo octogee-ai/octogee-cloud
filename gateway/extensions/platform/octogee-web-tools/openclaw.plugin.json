@@ -15,6 +15,10 @@
         "type": "string",
         "description": "Base URL of the Octogee fleet broker."
       },
+      "edgeUrl": {
+        "type": "string",
+        "description": "Base URL of the local gateway-edge turn-capability endpoint."
+      },
       "gatewayId": {
         "type": "string",
         "description": "Logical gateway identity claimed on each broker request."

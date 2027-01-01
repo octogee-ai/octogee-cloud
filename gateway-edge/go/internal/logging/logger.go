@@ -97,6 +97,7 @@ var routinePaths = map[string]bool{
 	"/internal/fleet/assignment-roster":          true,
 	"/internal/byok/agent-model-token":           true,
 	"/internal/openclaw/activity/agent-identity": true,
+	"/internal/projects/flush":                   true,
 }
 
 var preservedIdentKeys = [...]string{

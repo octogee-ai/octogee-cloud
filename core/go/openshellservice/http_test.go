@@ -231,27 +231,38 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 			t.Fatalf("%s recheck status %d calls %v", role, w.Code, b.calls)
 		}
 	}
-	for _, tc := range []struct{ role, path, body string }{
-		{"", "command", `{"op":"sweep"}`},
-		{"unknown", "command", `{"op":"sweep"}`},
-		{"controller", "verify", `{"id":"proof"}`},
-		{"controller", "command", `{"op":"verify"}`},
-		{"controller", "command", `{"op":"confirm"}`},
-		{"controller", "command", `{"op":"exec"}`},
-		{"controller", "command", `{"op":"sweep","secret":"x"}`},
-		{"controller", "command", `{"op":"sweep"}{}`},
-		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576)},
-		{"controller", "recheck", `{"placementId":"p2"}`},
-		{"controller", "recheck", `{"placementId":""}`},
-		{"reporter", "inspect", `{"placementId":"p1"}`},
-		{"verifier", "command", `{"op":"drain"}`},
-		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`},
-		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`},
-		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`},
+	event := usage.Event{WorkerID: "worker-a", Environment: "test", Version: 1, TenantID: "tenant-a", BuilderID: "b", BootID: "c", Sequence: 1, PlacementID: "p1", Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart}
+	another := event
+	another.WorkerID, another.Sequence = "worker-b", 2
+	mixed, err := json.Marshal([]usage.Event{event, another})
+	requireOK(t, err)
+	for _, tc := range []struct {
+		role, path, body string
+		want             int
+	}{
+		{"", "command", `{"op":"sweep"}`, 403},
+		{"unknown", "command", `{"op":"sweep"}`, 403},
+		{"controller", "verify", `{"id":"proof"}`, 403},
+		{"controller", "command", `{"op":"verify"}`, 403},
+		{"controller", "command", `{"op":"confirm"}`, 403},
+		{"controller", "command", `{"op":"exec"}`, 403},
+		{"controller", "command", `{"op":"sweep","secret":"x"}`, 400},
+		{"controller", "command", `{"op":"sweep"}{}`, 400},
+		{"controller", "command", `{"op":"sweep"}` + strings.Repeat(" ", 1048576), 400},
+		{"controller", "recheck", `{"placementId":"p2"}`, 400},
+		{"controller", "recheck", `{"placementId":""}`, 400},
+		{"reporter", "inspect", `{"placementId":"p1"}`, 403},
+		{"verifier", "command", `{"op":"drain"}`, 403},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`, 403},
+		{"worker", "collect", string(mixed), 403},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`, 400},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"}]`, 400},
+		{"verifier", "verify", "null", 400},
+		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`, 403},
 	} {
 		w := post(h, tc.role, tc.path, tc.body)
-		if w.Code < 400 || len(b.calls) != 0 {
-			t.Fatalf("%s %s status %d calls %v", tc.role, tc.path, w.Code, b.calls)
+		if w.Code != tc.want || len(b.calls) != 0 {
+			t.Errorf("%s %s %.60s: status %d, want %d, calls %v", tc.role, tc.path, tc.body, w.Code, tc.want, b.calls)
 		}
 	}
 }
@@ -1036,15 +1047,6 @@ type watchedDeadline struct {
 
 func (w *watchedDeadline) SetReadDeadline(d time.Time) error  { w.read = d; return nil }
 func (w *watchedDeadline) SetWriteDeadline(d time.Time) error { w.write = d; return nil }
-
-func TestVerifyRejectsNull(t *testing.T) {
-	b := new(backend)
-	h, err := service.NewHandler(b, []service.Principal{principal("verifier")})
-	requireOK(t, err)
-	if w := post(h, "verifier", "verify", "null"); w.Code != 400 || len(b.calls) != 0 {
-		t.Fatalf("status %d, dispatches %v", w.Code, b.calls)
-	}
-}
 
 // A deadline-aware middleware may leave final flushing to net/http.
 type bufferedWriter struct {

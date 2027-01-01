@@ -1,6 +1,7 @@
 package turncap
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -95,9 +96,15 @@ type Claims struct {
 	ChannelID             string     `json:"channelId"`
 	TurnID                string     `json:"turnId"`
 	TaintClass            TaintClass `json:"taintClass"`
+	Tainted               bool       `json:"tainted,omitempty"`
 	IssuedAt              int64      `json:"iat"`
 	ExpiresAt             int64      `json:"exp"`
 	JTI                   string     `json:"jti"`
+}
+
+// IsTainted reports whether the turn capability carries any non-owner or external taint.
+func (c *Claims) IsTainted() bool {
+	return c == nil || c.Tainted || c.TaintClass != TaintTrustedOwner
 }
 
 var (
@@ -175,14 +182,20 @@ func ParsePublicKeyPEM(pemStr string) (ed25519.PublicKey, error) {
 }
 
 // ParsePublicKeysPEM parses one or more concatenated PKIX Ed25519 public key PEM blocks
-// (supporting zero-downtime key rotation), keyed by KeyIDFromPublicKey.
+// (supporting zero-downtime key rotation), keyed by KeyIDFromPublicKey. It refuses
+// a bundle with anything else in it, because pem.Decode skips a damaged block.
 func ParsePublicKeysPEM(pemBundle string) (map[string]ed25519.PublicKey, error) {
 	rest := []byte(strings.TrimSpace(pemBundle))
 	keys := make(map[string]ed25519.PublicKey)
 	for len(rest) > 0 {
 		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		unread := rest
+		block, rest = pem.Decode(unread)
 		if block == nil {
+			return nil, ErrInvalidKey
+		}
+		read := unread[:len(unread)-len(rest)]
+		if !bytes.HasPrefix(read, []byte("-----BEGIN ")) || bytes.Count(read, []byte("-----BEGIN ")) != 1 {
 			return nil, ErrInvalidKey
 		}
 		if block.Type != "PUBLIC KEY" {
@@ -289,6 +302,7 @@ func (s *Signer) Mint(claims Claims) (string, Claims, error) {
 	}
 	claims.Version = TokenVersion
 	claims.KeyID = s.kid
+	claims.Tainted = claims.Tainted || claims.TaintClass != TaintTrustedOwner
 	claims.IssuedAt = now.Unix()
 	claims.ExpiresAt = now.Add(s.ttl).Unix()
 	claims.JTI = hex.EncodeToString(nonce[:])
@@ -423,5 +437,6 @@ func (v *Verifier) VerifyAt(token, expectedGatewayID string, now time.Time) (*Cl
 	if expectedGatewayID != "" && claims.GatewayID != expectedGatewayID {
 		return nil, ErrGatewayMismatch
 	}
+	claims.Tainted = claims.Tainted || claims.TaintClass != TaintTrustedOwner
 	return &claims, nil
 }

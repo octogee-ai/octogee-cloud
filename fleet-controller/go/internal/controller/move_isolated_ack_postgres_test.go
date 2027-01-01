@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -413,10 +412,6 @@ func (a *isolatedActivation) onlyUnmountedSource(t *testing.T, before map[string
 
 func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -424,16 +419,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_ack_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	boot := deploymentReconciler{store: db, now: time.Now}
 	artifact := guestArtifact()
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "shared-a", "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -512,8 +498,11 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
-	t.Run("recover Shared after an interrupted drain if the destination fell asleep", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 77, "cluster")
+	recoverSleep := func(t *testing.T, n int, sourceOnly bool) {
+		// Recovery leaves a resident on Shared. Keep it out of later return capacity checks.
+		db := testStore(t)
+		seedSharedGateways(t, db, "shared-a")
+		a := newIsolatedActivation(t, db, n, "cluster")
 		target := isolatedPod("dst", "10.0.0.2")
 		a.stopAt = "final-sync-state"
 		if err := a.move("fleet", target).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
@@ -527,12 +516,26 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		epoch, err := db.SleepState.BeginSleepPrep(ctx, a.to, "fleet", 10, 100)
 		a.check(err)
 		a.check(db.SleepState.CommitSleeping(ctx, a.to, epoch, "snap", "hash", 1, nil, nil, 20))
+		if sourceOnly {
+			sm := a.move("source-only", surge.SurgePod{})
+			s, err := migration.ReadMove(ctx, db, a.load())
+			a.check(err)
+			a.check(migration.RecoverDrainedBuilder(ctx, sm.Worker, s, sm.Source, sm.CheckPair))
+			if owner, ok := a.served(); !ok || owner != a.from || !migration.RollingBack(a.load()) || a.sends["unmount-"+a.to] != 0 {
+				t.Fatal("wake recovery must reopen only the source and defer target cleanup", owner, a.sends)
+			}
+			wake, err := db.SleepState.BeginWake(ctx, a.to, "fleet", 30, 100)
+			a.check(err)
+			a.check(db.SleepState.CommitAwake(ctx, a.to, wake, "http://10.0.0.2", 40))
+		}
 		err = a.move("new-controller", target).Run(ctx, a.load())
 		owner, serving := a.served()
-		if err != nil || !serving || owner != a.from || a.sends["resume@10.0.0.1"] != 1 || a.sends["finish-rsync-import-final"] != 0 {
+		if err != nil || !serving || owner != a.from || a.sends["resume@10.0.0.1"] != 1 || a.sends["restore@10.0.0.1"] != 1 || a.sends["unmount-"+a.to] != 1 || a.sends["finish-rsync-import-final"] != 0 {
 			t.Fatal("stranded Shared after target sleep", owner, err, a.sends)
 		}
-	})
+	}
+	t.Run("recover Shared after an interrupted drain if the destination fell asleep", func(t *testing.T) { recoverSleep(t, 77, false) })
+	t.Run("recover Shared first and clean up after wake without restoring twice", func(t *testing.T) { recoverSleep(t, 177, true) })
 
 	t.Run("claimed import waits for wake without rolling back", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 78, "cluster")
@@ -570,7 +573,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		initial, err := migration.ReadMove(ctx, db, a.load())
 		a.check(err)
 		for range 2 {
-			err = d.requestVMWakeForMigration(ctx, initial, *root, false)
+			err = d.requestVMWakeForMigration(ctx, initial, *root)
 			if !errors.Is(err, migration.ErrWakePending) {
 				t.Fatalf("return did not wait for VM wake: %v", err)
 			}

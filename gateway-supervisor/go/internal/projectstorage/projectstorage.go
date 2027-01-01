@@ -185,17 +185,20 @@ func CleanUserProjectPlaceholders(openclawDir string, slug string) error {
 	return err
 }
 
-func RunCleanPlaceholders(_ []string) int {
+func RunCleanPlaceholdersWithEnv(lookup func(string) string) int {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
 	logger := servicelogger.New("user-project-cleanup")
-	if !identity.IsIsolatedGatewayClassValue(os.Getenv("GATEWAY_CLASS")) {
+	if !identity.IsIsolatedGatewayClassValue(lookup("GATEWAY_CLASS")) {
 		logger.Error("User project cleanup failed: project cleanup requires an isolated runtime")
 		return 1
 	}
-	openclawDir, ok := os.LookupEnv("OPENCLAW_DIR")
-	if !ok {
+	openclawDir := lookup("OPENCLAW_DIR")
+	if openclawDir == "" {
 		openclawDir = identity.DefaultOpenClawDir
 	}
-	slug, err := identity.UserClaimSlug(os.Getenv)
+	slug, err := identity.UserClaimSlug(lookup)
 	if err != nil {
 		logger.Error(fmt.Sprintf("User project cleanup failed: %s", err.Error()))
 		return 1
@@ -205,6 +208,10 @@ func RunCleanPlaceholders(_ []string) int {
 		return 1
 	}
 	return 0
+}
+
+func RunCleanPlaceholders(_ []string) int {
+	return RunCleanPlaceholdersWithEnv(os.Getenv)
 }
 
 type storageState struct {

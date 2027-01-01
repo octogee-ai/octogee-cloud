@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import os
 from pathlib import Path
@@ -10,6 +11,26 @@ import time
 import unittest
 import unittest.mock as mock
 import uuid
+
+
+class Clock:
+    """Time that passes only when the code under test sleeps."""
+
+    def __init__(self):
+        self.now = 0
+        self.due = []
+
+    def at(self, moment, action):
+        self.due.append((moment, action))
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        for event in [event for event in self.due if event[0] <= self.now]:
+            self.due.remove(event)
+            event[1]()
 
 
 class ShutdownTest(unittest.TestCase):
@@ -87,9 +108,9 @@ exit 0
 
     def test_meter_smoke_reconciles_only_its_container(self):
         checks = Path(__file__).with_name("fixtures.py").resolve()
-        owners = set()
-        for stage, expected in (("normal", 0), ("cancel", 143), ("timeout", 124), ("unexpected", 1)):
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+
+        def smoke(stage, expected):
+            with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 docker = root / "docker"
                 docker.write_text("""#!/bin/sh
@@ -121,7 +142,7 @@ esac
                 cmd = [sys.executable, "-I", checks, "--meter-smoke"]
                 if stage == "timeout":
                     cmd = [sys.executable, "-I", "-c",
-                           'import runpy,sys;sys.exit(runpy.run_path(sys.argv[1])["meter_smoke"](0.5))', checks]
+                           'import runpy,sys;sys.exit(runpy.run_path(sys.argv[1])["meter_smoke"](1.5))', checks]
                 env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], STAGE=stage)
                 with subprocess.Popen(cmd, cwd=root, env=env) as job:
                     try:
@@ -132,17 +153,22 @@ esac
                                 self.assertLess(time.monotonic(), deadline)
                                 time.sleep(0.02)
                             job.terminate()
-                        self.assertEqual(job.wait(timeout=10), expected)
+                        self.assertEqual(job.wait(timeout=10), expected, stage)
                     finally:
                         if job.poll() is None:
                             job.kill()
                 owner = (root / "owner").read_text().strip()
                 self.assertRegex(owner, "^fixture-owner=[a-f0-9-]{36}$")
-                self.assertNotIn(owner, owners)
-                owners.add(owner)
                 self.assertTrue((root / "removed").exists())
                 self.assertTrue((root / "confirmed").exists())
                 self.assertFalse((root / "wrong").exists())
+                return owner
+
+        stages = {"normal": 0, "cancel": 143, "timeout": 124, "unexpected": 1}
+        # Each stage has its own directory and waits out its own settling time.
+        with ThreadPoolExecutor(max_workers=len(stages)) as executor:
+            owners = list(executor.map(smoke, stages, stages.values()))
+        self.assertEqual(len(set(owners)), len(stages))
 
     def test_only_current_startup_output_counts(self):
         library = Path(__file__).with_name("fixture-lib.sh").resolve()
@@ -294,6 +320,8 @@ esac
                 (work / "db/postmaster.pid").touch()
                 os.environ["ONLY"] = "ours"
                 api = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+                clock = Clock()
+                api["recover"].__globals__["time"] = clock
                 with subprocess.Popen(["bash", "-c", "trap '' TERM; touch ready; exec sleep 30"],
                                       cwd=root, start_new_session=True) as job:
                     end = time.monotonic() + 3
@@ -302,10 +330,9 @@ esac
                     (work / "creating-network").touch()
                     api["shutdown"]([job])
                     self.assertEqual(job.returncode, -9)
-                    delayed = threading.Timer(3.2, (root / "ours").touch)
-                    delayed.start()
+                    self.assertAlmostEqual(clock.now, 22, delta=1)
+                    clock.at(clock.now + 3.2, (root / "ours").touch)
                     api["recover"](work, "ours")
-                    delayed.join()
                 self.assertTrue((root / "removed").exists())
                 self.assertTrue((root / "stopped").exists())
                 self.assertFalse(work.exists())

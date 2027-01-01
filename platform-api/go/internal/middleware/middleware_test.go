@@ -3,9 +3,7 @@ package middleware
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -22,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
@@ -118,127 +117,54 @@ func makeWellFormedJWT(issuer string) string {
 	return hdr + "." + pay + "." + sig
 }
 
-func TestTenantBindingAndEnforcement(t *testing.T) {
-	owner := "u1"
-	slug := "alice"
+// Enforcement must decide on the tenant that binding derived from the caller's token and on the request it passed along.
+func TestTenantBindingFeedsEnforcement(t *testing.T) {
+	u1 := platformstate.PlatformUserRecord{UID: "u1", Slug: new("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}
 	store := &mockTenantStore{
 		roots: map[string]*platformstate.GatewayRoot{
-			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated", OwnerUID: &owner, BuilderSlug: &slug},
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated", OwnerUID: &u1.UID, BuilderSlug: u1.Slug},
 			"gw2": {GatewayID: "gw2", DesiredStatus: "running", GatewayClass: "shared"},
 		},
-		users: map[string]*platformstate.PlatformUserRecord{
-			"u1": {UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}},
-			"u2": {UID: "u2", Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw2"}},
-		},
-		slugUsers: map[string]*platformstate.PlatformUserRecord{
-			"alice": {UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}},
-		},
-		gwUsers: map[string][]platformstate.PlatformUserRecord{
-			"gw1": {{UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}},
-		},
+		users:     map[string]*platformstate.PlatformUserRecord{"u1": &u1, "u2": {UID: "u2", Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw2"}}},
+		slugUsers: map[string]*platformstate.PlatformUserRecord{"alice": &u1},
+		gwUsers:   map[string][]platformstate.PlatformUserRecord{"gw1": {u1}},
 	}
-
-	metrics := server.NewMetrics()
-	reviewer := func(_ context.Context, jwt string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
-		if strings.Contains(jwt, "platform") {
-			return ExtendedReviewResult{
-				ReviewResult: k8sauth.ReviewResult{
-					Authenticated: true,
-					SAName:        "octogee-product-api",
-					Namespace:     "octogee",
-					Audiences:     []string{k8sauth.TenantBindingAudience},
-				},
-			}, nil
-		}
-		return ExtendedReviewResult{
-			ReviewResult: k8sauth.ReviewResult{
-				Authenticated: true,
-				SAName:        "octogee-gw-gw1",
-				Namespace:     "octogee",
-				Audiences:     []string{k8sauth.TenantBindingAudience},
-				PodName:       "octogee-gateway-gw1-0",
-				PodUID:        "pod-uid-1",
-			},
-		}, nil
-	}
-
-	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := BoundTenantFromContext(r.Context())
-		server.WriteJSON(w, http.StatusOK, map[string]any{"bound": b})
-	})
-
-	enforced := NewTenantEnforcementMiddleware(TenantEnforcementOptions{
-		Store: store,
-		ReadFlowGateway: func(_ context.Context, flowID string) (string, error) {
-			if flowID == "flow1" {
-				return "gw1", nil
+	h := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Store: store, Namespace: "octogee", Metrics: server.NewMetrics(),
+		Reviewer: func(context.Context, string, ...ReviewOptions) (ExtendedReviewResult, error) {
+			return ExtendedReviewResult{ReviewResult: k8sauth.ReviewResult{
+				Authenticated: true, SAName: "octogee-gw-gw1", Namespace: "octogee", Audiences: []string{k8sauth.TenantBindingAudience},
+				PodName: "octogee-gateway-gw1-0", PodUID: "pod-uid-1",
+			}}, nil
+		},
+	}, NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: store}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	})))
+	for _, tc := range []struct {
+		name, method, path, body string
+		anonymous                bool
+		want                     int
+	}{
+		{"no caller token", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw1"}`, true, http.StatusForbidden},
+		{"own gateway and user", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw1","uid":"u1"}`, false, http.StatusOK},
+		{"another gateway", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw2","uid":"u1"}`, false, http.StatusForbidden},
+		{"no gateway named", http.MethodPost, "/internal/fleet/workspace-access", `{}`, false, http.StatusOK},
+		{"another gateway's workspaces", http.MethodPost, "/internal/fleet/workspace-access", `{"gatewayId":"gw2"}`, false, http.StatusForbidden},
+		{"another gateway's user without a slug", http.MethodPost, "/internal/fleet/set-provisioning-status", `{"uid":"u2"}`, false, http.StatusForbidden},
+		{"platform route", http.MethodGet, "/internal/platform/users/u1", "", false, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			if !tc.anonymous {
+				req.Header.Set(k8sauth.K8sSATokenHeader, makeWellFormedJWT("kubernetes/serviceaccount"))
 			}
-			return "gw2", nil
-		},
-	}, okHandler)
-	boundMW := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
-		Reviewer:  reviewer,
-		Store:     store,
-		Namespace: "octogee",
-		Metrics:   metrics,
-	}, enforced)
-
-	recMissing := httptest.NewRecorder()
-	boundMW.ServeHTTP(recMissing, httptest.NewRequest(http.MethodPost, "/internal/fleet/user-snapshot", strings.NewReader(`{"gatewayId":"gw1"}`)))
-	if recMissing.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when missing SA token, got %d", recMissing.Code)
-	}
-
-	gwJWT := makeWellFormedJWT("kubernetes/serviceaccount")
-	reqMatch := httptest.NewRequest(http.MethodPost, "/internal/fleet/user-snapshot", strings.NewReader(`{"gatewayId":"gw1","uid":"u1"}`))
-	reqMatch.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-	reqMatch.Header.Set("Content-Type", "application/json")
-	recMatch := httptest.NewRecorder()
-	boundMW.ServeHTTP(recMatch, reqMatch)
-	if recMatch.Code != http.StatusOK {
-		t.Fatalf("expected 200 for matching gateway & uid, got %d: %s", recMatch.Code, recMatch.Body.String())
-	}
-
-	reqCrossGw := httptest.NewRequest(http.MethodPost, "/internal/fleet/user-snapshot", strings.NewReader(`{"gatewayId":"gw2","uid":"u1"}`))
-	reqCrossGw.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-	reqCrossGw.Header.Set("Content-Type", "application/json")
-	recCrossGw := httptest.NewRecorder()
-	boundMW.ServeHTTP(recCrossGw, reqCrossGw)
-	if recCrossGw.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for cross-gateway mismatch, got %d", recCrossGw.Code)
-	}
-
-	for body, want := range map[string]int{`{}`: http.StatusOK, `{"gatewayId":"gw2"}`: http.StatusForbidden} {
-		req := httptest.NewRequest(http.MethodPost, "/internal/fleet/workspace-access", strings.NewReader(body))
-		req.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		boundMW.ServeHTTP(rec, req)
-		if rec.Code != want {
-			t.Fatalf("workspace-access %s: expected %d, got %d: %s", body, want, rec.Code, rec.Body.String())
-		}
-	}
-
-	reqForeignUID := httptest.NewRequest(http.MethodPost, "/internal/fleet/set-provisioning-status", strings.NewReader(`{"uid":"u2"}`))
-	reqForeignUID.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-	reqForeignUID.Header.Set("Content-Type", "application/json")
-	recForeignUID := httptest.NewRecorder()
-	boundMW.ServeHTTP(recForeignUID, reqForeignUID)
-	if recForeignUID.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for foreign uid, got %d", recForeignUID.Code)
-	}
-
-	reqPlatform := httptest.NewRequest(http.MethodPost, "/internal/fleet/user-snapshot", strings.NewReader(`{"gatewayId":"gw1"}`))
-	reqPlatform.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-	reqPlatform.Header.Set("Content-Type", "application/json")
-	_ = reqPlatform
-
-	reqPlatOnly := httptest.NewRequest(http.MethodGet, "/internal/platform/users/u1", nil)
-	reqPlatOnly.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
-	recPlatDeny := httptest.NewRecorder()
-	boundMW.ServeHTTP(recPlatDeny, reqPlatOnly)
-	if recPlatDeny.Code != http.StatusForbidden {
-		t.Fatalf("expected gateway caller denied from platform-only route, got %d", recPlatDeny.Code)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || tc.want == http.StatusOK && rec.Body.String() != tc.body {
+				t.Fatalf("%d %s, want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+		})
 	}
 }
 
@@ -260,7 +186,9 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" &&
 				r.Header.Get(k8sauth.K8sSATokenHeader) == "" &&
 				r.Header.Get(k8sauth.GatewayCredentialTokenHeader) == "" &&
-				r.Header.Get(k8sauth.SidecarBrokerTokenHeader) == ""
+				r.Header.Get(k8sauth.SidecarBrokerTokenHeader) == "" &&
+				r.Header.Get("x-octogee-vm-home-token") == "" &&
+				r.Header.Get("x-octogee-vm-user-identity-token") == ""
 			return &http.Response{
 				StatusCode: http.StatusCreated,
 				Header: http.Header{
@@ -285,6 +213,8 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	req.Header.Set(k8sauth.K8sSATokenHeader, "secret-jwt")
 	req.Header.Set(k8sauth.GatewayCredentialTokenHeader, "secret-gw-cred-jwt")
 	req.Header.Set(k8sauth.SidecarBrokerTokenHeader, "secret-sidecar-jwt")
+	req.Header.Set("x-octogee-vm-home-token", "fixture")
+	req.Header.Set("x-octogee-vm-user-identity-token", "fixture")
 	ctx := WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Access-Control-Allow-Origin", "https://client.example")
@@ -513,141 +443,66 @@ func TestInternalUpstreamRouteTimeoutValidationAndOverride(t *testing.T) {
 }
 
 func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
-	key1, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key2, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	enc := base64.RawURLEncoding.EncodeToString
+	for name, clock := range map[string]func() time.Time{
+		"system clock": nil, "its own clock": func() time.Time { return time.Now().Add(-48 * time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const email = "gw-vm@example.iam.gserviceaccount.com"
+				keys := []jwk{publicJWK("valid-k", signingKey())}
+				var fetches atomic.Int32
+				release := make(chan struct{})
+				now := clock
+				if now == nil {
+					now = time.Now
+				}
+				reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
+					Audience: k8sauth.TenantBindingAudience, ProjectID: "example", ServiceAccountEmail: email, Namespace: "octogee", JWKSURL: "https://jwks.example/certs", Now: clock,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						fetches.Add(1)
+						<-release
+						raw, err := json.Marshal(map[string]any{"keys": keys})
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw))}, err
+					})},
+				})
+				review := func(kid string, key *rsa.PrivateKey, want bool) {
+					t.Helper()
+					res, err := reviewer(t.Context(), signJWT(t, kid, key, map[string]any{
+						"iss": "https://accounts.google.com", "aud": k8sauth.TenantBindingAudience, "exp": now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
+						"google": map[string]any{"compute_engine": map[string]any{"project_id": "example", "zone": "us-central1-a", "instance_id": "12345", "instance_name": "vm-12345"}},
+					}))
+					if err != nil || res.Authenticated != want {
+						t.Errorf("%s: authenticated %v, %v, want %v", kid, res.Authenticated, err, want)
+					}
+				}
+				wantFetches := func(want int32) {
+					t.Helper()
+					if got := fetches.Load(); got != want {
+						t.Fatalf("key set fetched %d times, want %d", got, want)
+					}
+				}
 
-	var mu sync.Mutex
-	now := time.Unix(1700000000, 0)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
-	}
+				// Concurrent lookups of unknown keys share one fetch.
+				var lookups sync.WaitGroup
+				for i := range 16 {
+					lookups.Go(func() { review(fmt.Sprintf("unknown-%d", i), otherSigningKey(), false) })
+				}
+				synctest.Wait()
+				close(release)
+				lookups.Wait()
+				wantFetches(1)
 
-	var fetches atomic.Int32
-	var serveKey2 atomic.Bool
-	firstFetchEntered := make(chan struct{})
-	releaseFirstFetch := make(chan struct{})
-	var gateOnce sync.Once
-
-	client := &http.Client{
-		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			fetches.Add(1)
-			gateOnce.Do(func() {
-				close(firstFetchEntered)
-				<-releaseFirstFetch
+				// For 15 seconds another unknown key fetches nothing, and a known one still works.
+				time.Sleep(15*time.Second - time.Nanosecond)
+				keys = append(keys, publicJWK("rotated-k", otherSigningKey()))
+				review("rotated-k", otherSigningKey(), false)
+				review("valid-k", signingKey(), true)
+				wantFetches(1)
+				time.Sleep(time.Nanosecond)
+				review("rotated-k", otherSigningKey(), true)
+				wantFetches(2)
 			})
-			keys := []map[string]any{
-				{"kid": "valid-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key1.N.Bytes()), "e": "AQAB"},
-			}
-			if serveKey2.Load() {
-				keys = append(keys, map[string]any{"kid": "rotated-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key2.N.Bytes()), "e": "AQAB"})
-			}
-			raw, _ := json.Marshal(map[string]any{"keys": keys})
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(bytes.NewReader(raw)),
-			}, nil
-		}),
-	}
-
-	const email = "gw-vm@example.iam.gserviceaccount.com"
-	signWith := func(kid string, k *rsa.PrivateKey) string {
-		hdr := enc([]byte(`{"alg":"RS256","kid":"` + kid + `"}`))
-		claims, _ := json.Marshal(map[string]any{
-			"iss":            "https://accounts.google.com",
-			"aud":            k8sauth.TenantBindingAudience,
-			"exp":            nowFn().Add(time.Hour).Unix(),
-			"email":          email,
-			"email_verified": true,
-			"google": map[string]any{
-				"compute_engine": map[string]any{
-					"project_id":    "example",
-					"zone":          "us-central1-a",
-					"instance_id":   "12345",
-					"instance_name": "vm-12345",
-				},
-			},
 		})
-		pay := enc(claims)
-		digest := sha256.Sum256([]byte(hdr + "." + pay))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, k, crypto.SHA256, digest[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return hdr + "." + pay + "." + enc(sig)
-	}
-
-	reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
-		Audience:            k8sauth.TenantBindingAudience,
-		ProjectID:           "example",
-		ServiceAccountEmail: email,
-		Namespace:           "octogee",
-		HTTPClient:          client,
-		JWKSURL:             "https://jwks.example/certs",
-		Now:                 nowFn,
-	})
-
-	// 16 concurrent unknown-kid lookups coalesce into a single JWKS HTTP fetch via singleflight.
-	const workers = 16
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := range workers {
-		tok := signWith(fmt.Sprintf("unknown-kid-%d", i), key2)
-		go func(jwt string) {
-			defer wg.Done()
-			res, err := reviewer(context.Background(), jwt)
-			if err != nil || res.Authenticated {
-				t.Errorf("unexpected auth for unknown kid: res=%+v err=%v", res, err)
-			}
-		}(tok)
-	}
-	<-firstFetchEntered
-	time.Sleep(15 * time.Millisecond)
-	close(releaseFirstFetch)
-	wg.Wait()
-
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("expected 1 coalesced JWKS fetch for %d concurrent unknown kids, got %d", workers, got)
-	}
-
-	// Within the 15-second negative-lookup cooldown, another unknown kid triggers 0 additional fetches,
-	// while a cached valid kid authenticates immediately.
-	advance(5 * time.Second)
-	resMiss, err := reviewer(context.Background(), signWith("unknown-during-cooldown", key2))
-	if err != nil || resMiss.Authenticated {
-		t.Fatalf("expected rejection for unknown kid during cooldown: %+v %v", resMiss, err)
-	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("expected 0 extra JWKS fetches during 15s cooldown, total fetches = %d", got)
-	}
-	resValid, err := reviewer(context.Background(), signWith("valid-k", key1))
-	if err != nil || !resValid.Authenticated {
-		t.Fatalf("expected cached valid-k to authenticate during cooldown: %+v %v", resValid, err)
-	}
-
-	// After the 15-second negative-lookup cooldown elapses, a newly rotated kid triggers 1 refresh and succeeds.
-	serveKey2.Store(true)
-	advance(11 * time.Second)
-	resRotated, err := reviewer(context.Background(), signWith("rotated-k", key2))
-	if err != nil || !resRotated.Authenticated {
-		t.Fatalf("expected rotated-k to authenticate after 15s cooldown, got res=%+v err=%v", resRotated, err)
-	}
-	if got := fetches.Load(); got != 2 {
-		t.Fatalf("expected 2 total JWKS fetches after post-cooldown rotation, got %d", got)
 	}
 }
 
@@ -898,4 +753,167 @@ func TestMiddlewaresReadGatewayNamespaceEnvWithExplicitNamespace(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected GATEWAY_NAMESPACE env to apply with explicit opts.Namespace, got %d", rec.Code)
 	}
+}
+
+func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAndTenant(t *testing.T) {
+	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "true")
+	store := &mockTenantStore{
+		roots:    map[string]*platformstate.GatewayRoot{"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "shared"}},
+		vmLookup: map[string]string{"1234567890123456789": "gw1"},
+	}
+	jwksBody, err := json.Marshal(map[string]any{"keys": []jwk{publicJWK("k", signingKey())}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(jwksBody)),
+			}, nil
+		}),
+	}
+	sign := func(claims map[string]any) string { return signJWT(t, "k", signingKey(), claims) }
+	file := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const email = "gw-vm@example.iam.gserviceaccount.com"
+	const clusterIssuer = "https://container.googleapis.com/v1/projects/example/locations/region/clusters/fixture"
+
+	gceClaims := func(aud string) map[string]any {
+		return map[string]any{
+			"iss": "https://accounts.google.com", "aud": aud, "exp": time.Now().Add(time.Hour).Unix(),
+			"email": email, "email_verified": true,
+			"google": map[string]any{"compute_engine": map[string]any{
+				"project_id": "example", "zone": "us-central1-a", "instance_id": "1234567890123456789", "instance_name": "vm-1234567890123456789",
+			}},
+		}
+	}
+	gceTenantTok := sign(gceClaims(k8sauth.TenantBindingAudience))
+	gceGatewayTok := sign(gceClaims(k8sauth.GatewayCredentialTokenAudience))
+	gceSidecarTok := sign(gceClaims(k8sauth.SidecarBrokerTokenAudience))
+	k8sTenantTok := makeWellFormedJWT(clusterIssuer) + "tenant"
+	k8sSidecarTok := makeWellFormedJWT(clusterIssuer) + "sidecar"
+
+	k8sCalls := 0
+	kube := k8sauth.KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: file,
+		CAPath:            file,
+		Transport: func(_ context.Context, req k8sauth.TokenReviewHTTPRequest) (k8sauth.TokenReviewHTTPResponse, error) {
+			k8sCalls++
+			spec := req.Body["spec"].(map[string]any)
+			tok := spec["token"].(string)
+			aud := k8sauth.TenantBindingAudience
+			if tok == k8sSidecarTok {
+				aud = k8sauth.SidecarBrokerTokenAudience
+			}
+			return k8sauth.TokenReviewHTTPResponse{
+				Status: 200,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{aud},
+						"user": map[string]any{
+							"username": "system:serviceaccount:gateway-fixture:octogee-gw-gw1",
+							"extra": map[string]any{
+								"authentication.kubernetes.io/pod-name": []any{"octogee-gateway-gw1-0"},
+								"authentication.kubernetes.io/pod-uid":  []any{"pod-1"},
+							},
+						},
+					},
+				},
+			}, nil
+		},
+	}
+	vm := &GCEIdentityReviewerOptions{
+		Namespace:           "gateway-fixture",
+		ProjectID:           "example",
+		ServiceAccountEmail: email,
+		HTTPClient:          jwksClient,
+		JWKSURL:             "https://jwks.example.internal/certs",
+	}
+	newChain := func() http.Handler {
+		reviewers := NewGatewayIdentityReviewers(kube, vm)
+		return NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+			Reviewer:  reviewers.Tenant,
+			Store:     store,
+			Namespace: "gateway-fixture",
+			Metrics:   server.NewMetrics(),
+		}, NewBrokerRouteAuth(reviewers, GatewayCredentialAuthOptions{
+			Store:     store,
+			Namespace: "gateway-fixture",
+		}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })))
+	}
+	chain := newChain()
+	const homeHeader = "x-octogee-vm-home-token"
+	const homePath = "/internal/fleet/computer-home/"
+	const homeAudience = "octogee-api-vm-home"
+	homeToken := sign(gceClaims(homeAudience))
+	other := gceClaims(homeAudience)
+	otherVM := other["google"].(map[string]any)["compute_engine"].(map[string]any)
+	otherVM["instance_id"], otherVM["instance_name"] = "1234567890123456790", "vm-1234567890123456790"
+	otherToken := sign(other)
+
+	check := func(path, tenant string, want int, headers ...string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set(k8sauth.K8sSATokenHeader, tenant)
+		for i := 0; i < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		rec := httptest.NewRecorder()
+		chain.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("%s: got %d, want %d", path, rec.Code, want)
+		}
+	}
+	const connector = "/internal/connectors/access-token"
+	const runtime = "/internal/fleet/vm-runtime"
+	const restore = homePath + "download-url"
+	const identityHeader = "x-octogee-vm-user-identity-token"
+	const identityAudience = "octogee-api-vm-user-identity"
+	proof := sign(gceClaims(identityAudience))
+	other["aud"] = identityAudience
+	check(UserIdentityBrokerPath, gceTenantTok, 200, identityHeader, proof)
+	check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, sign(other))
+	for _, bad := range []string{homeToken, gceGatewayTok, gceSidecarTok} {
+		check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, bad)
+	}
+	for _, header := range []string{homeHeader, identityHeader, k8sauth.SidecarBrokerTokenHeader, k8sauth.GatewayCredentialTokenHeader} {
+		check(UserIdentityBrokerPath, gceTenantTok, 403, identityHeader, proof, header, proof)
+	}
+	check(UserIdentityBrokerPath, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	for _, route := range []string{connector, runtime, restore} {
+		check(route, gceTenantTok, 403, identityHeader, proof)
+	}
+	for _, op := range []string{"download-url", "checkpoint-url", "commit", "prune"} {
+		check(homePath+op, gceTenantTok, 200, homeHeader, homeToken)
+	}
+	check(restore, gceTenantTok, 403)
+	check(restore, gceTenantTok, 403, homeHeader, otherToken)
+	check(restore, gceTenantTok, 403, homeHeader, gceGatewayTok)
+	check(restore, gceTenantTok, 403, homeHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, homeHeader, k8sSidecarTok)
+	check(restore, gceTenantTok, 403, homeHeader, homeToken, homeHeader, homeToken)
+	check(restore, gceTenantTok, 403, homeHeader, homeToken, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(connector, gceTenantTok, 403, homeHeader, homeToken)
+	check(runtime, gceTenantTok, 403, homeHeader, homeToken)
+	check(runtime, gceTenantTok, 403, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok, homeHeader, homeToken)
+	check(connector, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(runtime, gceTenantTok, 200, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
+	if k8sCalls != 0 {
+		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)
+	}
+	check(connector, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+	check(UserIdentityBrokerPath, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+	check(UserIdentityBrokerPath, k8sTenantTok, 403, identityHeader, proof)
+
+	// During an API-first rollout, old agents still use the sidecar audience.
+	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "false")
+	chain = newChain()
+	check(restore, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)
 }

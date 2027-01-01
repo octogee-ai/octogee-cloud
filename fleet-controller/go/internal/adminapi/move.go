@@ -296,7 +296,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			return refuse("diskless writer unavailable")
 		}
 		a := isolated.Allocation
-		if l["targetGatewayId"] != isolated.GatewayID || ptrStringValue(isolated.OwnerUID) != m.UID || ptrStringValue(isolated.BuilderSlug) != m.Slug || a == nil || int64(a.Generation) != gen || a.LeaseID != l["leaseId"] || a.ClaimedByUID != m.UID {
+		if l["targetGatewayId"] != isolated.GatewayID || ptrStringValue(isolated.OwnerUID) != m.UID || ptrStringValue(isolated.BuilderSlug) != m.Slug || a == nil || int64(a.Generation) != gen || a.LeaseID != l["leaseId"] {
 			return refuse("isolated owner changed")
 		}
 	default:
@@ -315,7 +315,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if err != nil {
 				return "", err
 			}
-			if from == nil || to == nil || !SameGuestImages(from.Payload, to.Payload) {
+			if from == nil || to == nil || !ReturnReleasesCompatible(*source, *target, from.Payload, to.Payload) {
 				return refuse("migration endpoints not settled")
 			}
 			// Resume the serving guest before transferring its lease. A

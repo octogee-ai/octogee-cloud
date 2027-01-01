@@ -7,6 +7,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -50,4 +51,23 @@ func (d *deploymentReconciler) cleanupRetargetStores(ctx context.Context, q admi
 		return e
 	})
 	return result, err
+}
+
+// sharedTargetHolds asks the target's planned pod whether it still lists the
+// tenant as mounted or importing. A pod that was replaced cannot say.
+func (d *deploymentReconciler) sharedTargetHolds(ctx context.Context, id, podUID, slug string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pod, err := d.movePod(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if d.surge == nil || pod.UID != podUID {
+		return false, errRebuildOwner
+	}
+	roster, err := d.surge.ErasureRoster(ctx, pod, id)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(roster.Customers, slug) || slices.Contains(roster.MigratingIn, slug), nil
 }

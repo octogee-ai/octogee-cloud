@@ -159,7 +159,9 @@ func openSecretRow(ctx context.Context, keys *KeyRing, row versionRow) (string, 
 	}
 	plaintext, err := enc.Decrypt(ctx, row.ciphertext, secCtx)
 	if err != nil {
-		if !strings.HasPrefix(row.ciphertext, contextualEnvelope) && !strings.HasPrefix(row.ciphertext, kmsAADEnvelope) {
+		if !strings.HasPrefix(row.ciphertext, contextualEnvelope) &&
+			!strings.HasPrefix(row.ciphertext, kmsAADEnvelope) &&
+			!strings.HasPrefix(row.ciphertext, kmsDEKEnvelopeV2) {
 			plaintext, err = enc.Decrypt(ctx, row.ciphertext, "")
 		}
 		if err != nil {

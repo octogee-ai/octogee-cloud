@@ -9,28 +9,92 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestProductPlatformMethods(t *testing.T) {
-	contract, err := os.ReadFile("../../../../shared/server/platform-api-v1.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
+const productRoutes = `
+/agents/:agentId GET
+/channels/by-mattermost/:mattermostChannelId GET
+/config/:key GET PUT
+/connect-flows/:flowId GET PATCH
+/control-sessions POST
+/control-sessions/:sessionHash DELETE
+/control-sessions/by-attachment/:attachmentId DELETE
+/conversations/authorize POST
+/gateways/:gatewayId GET
+/gitea/:org/:repo/collaborators/:username PUT DELETE
+/gitea/:org/:repo/webhook PUT DELETE
+/mattermost/channels/:channelId/members GET POST
+/mattermost/channels/:channelId/members/:mmUserId DELETE
+/mattermost/channels/:channelId/posts GET
+/mattermost/channels/ensure POST
+/mattermost/lookup POST
+/mattermost/posts POST
+/mattermost/teams/:teamId PATCH
+/mattermost/teams/:teamId/members POST
+/mattermost/teams/ensure POST
+/mattermost/users/:mmUserId/avatar POST
+/projects GET
+/schedules/:gatewayId/:agentId/:jobId DELETE
+/schedules/register POST
+/schedules/verify POST
+/sizing-profiles/:sizingKey GET
+/users/:uid GET
+/users/:uid/account PUT PATCH
+/users/:uid/activation-lease POST
+/users/:uid/agent-identity GET PUT
+/users/:uid/byot-sync POST
+/users/:uid/connect-flows POST
+/users/:uid/connectors GET
+/users/:uid/connectors/:connectorId GET PUT DELETE
+/users/:uid/connectors/:connectorId/fresh-token POST
+/users/:uid/github-repos GET
+/users/:uid/model-credentials GET
+/users/:uid/runtime-activity POST
+/users/:uid/secrets/:secretId GET PUT DELETE
+/users/:uid/self-deletion POST
+/users/by-agent/:agentId GET
+/users/by-agent/:gatewayId/:agentId GET
+/users/by-mattermost/:mattermostUserId GET
+/users:batchGet POST
+/workspaces POST
+/workspaces/:slug DELETE GET
+/workspaces/:slug/channels GET
+/workspaces/:slug/channels/:channelId GET PATCH
+/workspaces/:slug/members GET
+/workspaces/:slug/members/:uid GET PUT DELETE
+/workspaces/:slug/projects GET POST
+/workspaces/:slug/projects/:projectSlug GET PATCH DELETE
+/workspaces/:slug/projects/:projectSlug/agent/handoff POST
+/workspaces/:slug/projects/:projectSlug/agent/sync POST
+/workspaces/:slug/projects/:projectSlug/archive POST
+/workspaces/:slug/projects/:projectSlug/commits GET
+/workspaces/:slug/projects/:projectSlug/files GET PUT
+/workspaces/:slug/projects/:projectSlug/git-credential POST
+/workspaces/:slug/projects/:projectSlug/github-export POST
+/workspaces/:slug/projects/:projectSlug/github-sync POST
+/workspaces/:slug/projects/:projectSlug/issues GET POST
+/workspaces/:slug/projects/:projectSlug/issues/:issueNumber GET PATCH
+/workspaces/:slug/projects/:projectSlug/issues/:issueNumber/comments POST
+/workspaces/:slug/projects/:projectSlug/members GET
+/workspaces/:slug/projects/:projectSlug/members/:uid GET PUT DELETE
+/workspaces/:slug/projects/:projectSlug/repository-access GET
+/workspaces/:slug/projects/:projectSlug/restore POST
+/workspaces/:slug/projects/:projectSlug/retry-provisioning POST
+/workspaces/:slug/projects/provision POST
+`
+
+func TestEveryProductRouteIsServed(t *testing.T) {
 	mux := newPlatformRoutes(PlatformStateAPIDeps{})
-	methods := regexp.MustCompile(`(\w+): endpoint\(\s*"(\w+)",\s*"/internal/platform(/[^"]+)"`).FindAllStringSubmatch(string(contract), -1)
-	if len(methods) < 87 {
-		t.Fatalf("only %d platform contracts recognized", len(methods))
-	}
 	param := regexp.MustCompile(`/:\w+`)
-	for _, m := range methods {
-		path := param.ReplaceAllString(m[3], "/sample")
-		_, pattern := mux.Handler(httptest.NewRequest(m[2], path, nil))
-		if pattern == "" {
-			t.Errorf("missing %s: %s %s", m[1], m[2], m[3])
+	for _, line := range strings.Split(strings.TrimSpace(productRoutes), "\n") {
+		route := strings.Fields(line)
+		for _, method := range route[1:] {
+			if _, pattern := mux.Handler(httptest.NewRequest(method, param.ReplaceAllString(route[0], "/sample"), nil)); pattern == "" {
+				t.Errorf("%s %s is not served", method, route[0])
+			}
 		}
 	}
 }

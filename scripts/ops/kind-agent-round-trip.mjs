@@ -384,7 +384,7 @@ async function mattermostSession(origin, username, password) {
   return { token, get: path => call("GET", path), post: (path, body) => call("POST", path, body) };
 }
 
-function jsonSession(origin, authorization, service, includeErrorBody = false) {
+function jsonSession(origin, authorization, service) {
   const call = async (method, path, body) => {
     const response = await fetch(`${origin}${path}`, {
       method,
@@ -394,8 +394,7 @@ function jsonSession(origin, authorization, service, includeErrorBody = false) {
     });
     const text = await response.text();
     if (!response.ok) {
-      const detail = includeErrorBody ? `: ${text.slice(0, 300)}` : "";
-      throw Object.assign(new Error(`${service} ${method} ${path} returned HTTP ${response.status}${detail}`), {
+      throw Object.assign(new Error(`${service} ${method} ${path} returned HTTP ${response.status}: ${text.slice(0, 300)}`), {
         status: response.status,
       });
     }
@@ -452,7 +451,7 @@ export async function kindDependencies(options) {
       platformApi: async token => {
         const api = await portForward(kubectl, "octogee-api", 3001);
         forwards.push(api);
-        return jsonSession(api.origin, `Bearer ${token}`, "Platform API", true);
+        return jsonSession(api.origin, `Bearer ${token}`, "Platform API");
       },
       gitApi: async credentials => {
         command("kubectl", [...kubectl, "exec", "deployment/octogee-gitea", "-c", "gitea", "--",

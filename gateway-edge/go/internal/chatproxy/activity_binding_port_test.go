@@ -2,6 +2,7 @@ package chatproxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -63,6 +64,14 @@ func newActivityBindingProxy(t *testing.T, dm *directChannel) (*ChatProxy, *coun
 			calls.mu.Lock()
 			calls.calls = append(calls.calls, body)
 			calls.mu.Unlock()
+			switch body["path"] {
+			case "agent-identity":
+				_ = json.NewEncoder(w).Encode(fields{"identity": fields{"agentId": activityAgent, "uid": "u-owner", "ownerMmUserId": ownerID, "workspaceSlug": "alice", "coachMmUserId": coachID, "coachToken": "test"}})
+				return
+			case "user-by-mm":
+				_ = json.NewEncoder(w).Encode(fields{"uid": "u-collab"})
+				return
+			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}
 		if dm != nil {
@@ -1234,5 +1243,431 @@ func TestActivityCollaboratorSubagentCannotBindOrRenewActiveOwnerParentRun(t *te
 	now = now.Add(6 * time.Minute)
 	if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, "parent-run"); err != turncap.ErrTurnNotFound {
 		t.Fatalf("expected parent-run to expire unrenewed at T0+16m, got %v", err)
+	}
+}
+
+func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"channel", "group", "direct"} {
+		t.Run(route, func(t *testing.T) {
+			var dm *directChannel
+			peer := ch
+			if route == "direct" {
+				peer = ownerID
+				dm = &directChannel{target: ch, members: []string{ownerID, coachID}}
+			}
+			proxy, f, _ := newActivityBindingProxy(t, dm)
+			now := time.Now()
+			cfg := turncap.RegistryConfig{GatewayID: "gw", Signer: signer, Now: func() time.Time { return now }}
+			reg := turncap.NewRegistry(cfg)
+			proxy.cfg.TurnRegistry = reg
+			f.posts[mainID] = fields{"id": mainID, "channel_id": ch, "user_id": ownerID, "root_id": ""}
+			f.posts[answerID] = fields{"id": answerID, "channel_id": ch, "user_id": foreignID, "root_id": mainID}
+			session := "agent:" + activityAgent + ":mattermost:" + route + ":" + peer
+			if route == "channel" {
+				session += ":thread:" + mainID
+			}
+			start := fields{"schemaVersion": 1, "phase": "started", "agentId": activityAgent, "runId": "native-run", "sessionKey": session, "mainChannelId": ch, "mainRootPostId": mainID, "inputPostId": mainID, "senderId": ownerID}
+			postContext := func(ctx context.Context, change fields, token string) int {
+				t.Helper()
+				body := maps.Clone(start)
+				maps.Copy(body, change)
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/internal/openclaw/activity/v1/native-turn", bytes.NewReader(canonical(body)))
+				req.RemoteAddr = "127.0.0.1:5522"
+				req.Header.Set("Authorization", "Bearer "+token)
+				w := httptest.NewRecorder()
+				if !proxy.HandleHTTP(w, req) {
+					t.Fatal("native turn was not handled")
+				}
+				return w.Code
+			}
+			post := func(change fields, token string) int { t.Helper(); return postContext(t.Context(), change, token) }
+			send := func(change fields) {
+				t.Helper()
+				if status := post(change, "test-token"); status != http.StatusNoContent {
+					t.Fatalf("native turn %v returned %d", change, status)
+				}
+			}
+			missing := func(run string) {
+				t.Helper()
+				if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, run); err == nil {
+					t.Fatalf("minted for %q", run)
+				}
+			}
+			if got := post(nil, "wrong"); got != http.StatusUnauthorized {
+				t.Fatalf("wrong token returned %d", got)
+			}
+			for _, bad := range []fields{
+				{"senderId": foreignID}, {"inputPostId": answerID}, {"mainChannelId": foreignID}, {"mainRootPostId": answerID},
+				{"agentId": childAgent}, {"isOwner": true}, {"origin": "scheduled"}, {"runId": ""}, {"sessionKey": session + ":other"},
+			} {
+				if got := post(bad, "test-token"); got < 400 {
+					t.Fatalf("accepted invalid binding %v", bad)
+				}
+				missing("native-run")
+			}
+			lookup := func(change fields) (coreturncap.Claims, bool) {
+				t.Helper()
+				body := fields{"agentId": activityAgent, "sessionKey": session, "runId": "native-run", "channelId": ch, "senderId": ownerID}
+				maps.Copy(body, change)
+				req := httptest.NewRequest(http.MethodPost, "/token", bytes.NewReader(canonical(body)))
+				req.RemoteAddr = "127.0.0.1:5522"
+				req.Header.Set("Authorization", "Bearer test-token")
+				w := httptest.NewRecorder()
+				turncap.NewLoopbackHandler(turncap.HandlerDeps{Registry: reg, GatewayToken: "test-token"}).ServeHTTP(w, req)
+				if w.Code == http.StatusForbidden {
+					return coreturncap.Claims{}, false
+				}
+				var out fields
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+					t.Fatalf("token response %d", w.Code)
+				}
+				claims, err := verifier.Verify(field(out, "token"), "gw")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return *claims, true
+			}
+			if route == "group" {
+				// Each lifecycle scenario owns a fresh broker ledger, proxy and
+				// registry. In particular a surviving conventional turn must not
+				// authorize the unkeyed lookup in the native-only scenario below.
+				isolate := func(t *testing.T) *countingActivityFixture {
+					originalProxy, originalRegistry := proxy, reg
+					t.Cleanup(func() { proxy, reg = originalProxy, originalRegistry })
+					isolatedProxy, fixture, _ := newActivityBindingProxy(t, nil)
+					fixture.posts[mainID] = f.posts[mainID]
+					fixture.posts[answerID] = f.posts[answerID]
+					proxy, reg = isolatedProxy, turncap.NewRegistry(cfg)
+					proxy.cfg.TurnRegistry = reg
+					return fixture
+				}
+				t.Run("lost acknowledgement", func(t *testing.T) {
+					isolate(t)
+					before := now
+					defer func() { now = before }()
+					run := fields{"runId": "unacknowledged"}
+					// The relay lost the first response after Edge had recorded the grant.
+					_ = post(run, "test-token")
+					if _, ok := lookup(run); !ok {
+						t.Fatal("missing original grant")
+					}
+					now = now.Add(10 * time.Minute)
+					if status := post(run, "test-token"); status != http.StatusNoContent {
+						t.Fatalf("identical live retry: %d", status)
+					}
+					if got := post(fields{"runId": run["runId"], "inputPostId": answerID, "senderId": foreignID}, "test-token"); got < 400 {
+						t.Fatal("acknowledged a different sender and input")
+					}
+					now = now.Add(6 * time.Minute)
+					if _, ok := lookup(run); ok {
+						t.Fatal("duplicate extended grant")
+					}
+					if status := post(run, "test-token"); status != http.StatusConflict {
+						t.Fatalf("expired retry: %d", status)
+					}
+				})
+				t.Run("escalated lost acknowledgement", func(t *testing.T) {
+					isolate(t)
+					send(fields{"runId": "first"})
+					body := fields{"agentId": activityAgent, "turnId": mainID, "taintClass": coreturncap.TaintUntrustedExternal}
+					req := httptest.NewRequest(http.MethodPost, "/taint", bytes.NewReader(canonical(body)))
+					req.RemoteAddr = "127.0.0.1:5522"
+					req.Header.Set("Authorization", "Bearer test-token")
+					w := httptest.NewRecorder()
+					turncap.NewLoopbackHandler(turncap.HandlerDeps{Registry: reg, GatewayToken: "test-token"}).ServeHTTP(w, req)
+					if w.Code != http.StatusOK {
+						t.Fatalf("taint status %d", w.Code)
+					}
+					run := fields{"runId": "second"}
+					_ = post(run, "test-token")
+					for attempt := 0; attempt < 2; attempt++ {
+						if attempt > 0 {
+							if status := post(run, "test-token"); status != http.StatusNoContent {
+								t.Fatalf("retry after escalation: %d", status)
+							}
+						}
+						if claims, ok := lookup(run); !ok || claims.ActorUID != "u-owner" || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+							t.Fatalf("attempt %d lost inherited taint: %+v", attempt, claims)
+						}
+					}
+				})
+				userLookupResponse := func(status int) *http.Client {
+					return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
+							return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+						}
+						return http.DefaultTransport.RoundTrip(req)
+					})}
+				}
+				for _, tc := range []struct {
+					name                               string
+					status                             int
+					nativeFirst, wrongSession, allowed bool
+				}{
+					{"native first", http.StatusServiceUnavailable, true, false, true},
+					{"conventional first", http.StatusServiceUnavailable, false, false, true},
+					{"different session", http.StatusServiceUnavailable, false, true, false},
+					{"confirmed external", http.StatusNotFound, false, false, false},
+					{"denied", http.StatusForbidden, false, false, false},
+				} {
+					t.Run("mixed "+tc.name, func(t *testing.T) {
+						isolate(t)
+						broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+						run := fields{"runId": "mixed", "senderId": foreignID, "inputPostId": answerID}
+						if tc.nativeFirst {
+							send(run)
+						}
+						broker.client = userLookupResponse(tc.status)
+						if !tc.nativeFirst && tc.allowed {
+							if got := post(run, "test-token"); got != http.StatusServiceUnavailable {
+								t.Fatalf("native during outage: %d", got)
+							}
+						}
+						ref := fields{"runId": "mixed", "inputPostId": answerID}
+						if tc.wrongSession {
+							ref["sessionKey"] = session + ":thread:" + mainID
+						}
+						if status, body := postActivity(t, proxy, startWith(ref)); status != http.StatusCreated {
+							t.Fatalf("conventional start: %d %v", status, body)
+						}
+						broker.client = nil
+						if !tc.nativeFirst {
+							code := post(run, "test-token")
+							if (code == http.StatusNoContent) != tc.allowed {
+								t.Fatalf("native after lookup recovered: %d", code)
+							}
+						}
+						expected := "mm:" + foreignID
+						if tc.allowed {
+							expected = "u-collab"
+							if got := post(run, "test-token"); got != http.StatusNoContent {
+								t.Fatalf("lost acknowledgement: %d", got)
+							}
+						}
+						claims, ok := lookup(fields{"runId": "mixed", "senderId": foreignID})
+						if ok != tc.allowed || ok && (claims.ActorUID != expected || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal) {
+							t.Fatalf("native authorization: %+v %t", claims, ok)
+						}
+						if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "mixed"); err != nil || claims.ActorUID != expected || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+							t.Fatalf("conventional authorization: %+v %v", claims, err)
+						}
+					})
+				}
+				t.Run("actor lookup", func(t *testing.T) {
+					fixture := isolate(t)
+					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+					reply := fields{"runId": "uid-lookup", "inputPostId": answerID, "senderId": foreignID}
+					for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusNotFound} {
+						broker.client = userLookupResponse(status)
+						if status == http.StatusNotFound {
+							external := maps.Clone(reply)
+							external["runId"] = "external"
+							send(external)
+							claims, ok := lookup(fields{"runId": "external", "senderId": foreignID})
+							if !ok || claims.ActorUID != "mm:"+foreignID || claims.TaintClass != coreturncap.TaintUntrustedExternal || claims.IsOwner {
+								t.Fatalf("not-found fallback %+v", claims)
+							}
+							continue
+						}
+						if code := post(reply, "test-token"); code != http.StatusServiceUnavailable {
+							t.Fatalf("lookup status %d returned %d", status, code)
+						}
+						if _, ok := lookup(fields{"runId": "uid-lookup", "senderId": foreignID}); ok {
+							t.Fatal("failed lookup granted access")
+						}
+						for _, path := range fixture.seen() {
+							if strings.HasSuffix(path, "/write-receipts/claim") {
+								t.Fatal("failed lookup claimed a receipt")
+							}
+						}
+					}
+					// The conventional activity path historically permits only an
+					// external identity during an outage, without a native grant.
+					broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
+							return nil, context.DeadlineExceeded
+						}
+						return http.DefaultTransport.RoundTrip(req)
+					})}
+					if status, body := postActivity(t, proxy, startWith(fields{"runId": "conventional-outage", "inputPostId": answerID})); status != http.StatusCreated {
+						t.Fatalf("conventional start: %d %v", status, body)
+					}
+					if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "conventional-outage"); err != nil || claims.ActorUID != "mm:"+foreignID || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+						t.Fatalf("conventional fallback: %+v %v", claims, err)
+					}
+					if _, ok := lookup(fields{"runId": "conventional-outage", "senderId": foreignID}); ok {
+						t.Fatal("conventional outage issued native access")
+					}
+					broker.client = nil
+					if status, body := postActivity(t, proxy, startWith(fields{"runId": "uid-lookup", "inputPostId": answerID})); status != http.StatusCreated {
+						t.Fatalf("conventional start: %d %v", status, body)
+					}
+					if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "uid-lookup"); err != nil || claims.ActorUID != "u-collab" {
+						t.Fatalf("conventional retry: %+v %v", claims, err)
+					}
+					send(reply)
+					if claims, ok := lookup(fields{"runId": "uid-lookup", "senderId": foreignID}); !ok || claims.ActorUID != "u-collab" || claims.TaintClass != coreturncap.TaintCollaborator {
+						t.Fatalf("native retry: %+v", claims)
+					}
+				})
+				t.Run("conventional start before native finish", func(t *testing.T) {
+					isolate(t)
+					run := "early"
+					status, body := postActivity(t, proxy, startWith(fields{"runId": run}))
+					if status != http.StatusCreated {
+						t.Fatalf("activity start: %d %v", status, body)
+					}
+					if code := post(fields{"phase": "finished", "runId": run}, "test-token"); code != http.StatusNoContent {
+						t.Fatalf("finish returned %d", code)
+					}
+					if code := post(fields{"runId": run}, "test-token"); code != http.StatusConflict {
+						t.Fatalf("delayed start returned %d", code)
+					}
+					if _, ok := lookup(fields{"runId": run}); ok {
+						t.Fatal("finished native grant reopened")
+					}
+					if _, _, err := reg.MintForTurnRun(activityAgent, ch, mainID, run); err != nil {
+						t.Fatalf("lost conventional grant: %v", err)
+					}
+				})
+				t.Run("cancel after commit", func(t *testing.T) {
+					isolate(t)
+					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+					for _, interruption := range []string{"finish", "restart", "retry"} {
+						ctx, cancel := context.WithCancel(t.Context())
+						broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							resp, err := http.DefaultTransport.RoundTrip(req)
+							if err == nil && strings.HasSuffix(req.URL.Path, "/write-receipts/commit") && resp.StatusCode == http.StatusNoContent {
+								cancel()
+							}
+							return resp, err
+						})}
+						run := fields{"runId": interruption}
+						status := postContext(ctx, run, "test-token")
+						broker.client = nil
+						if ctx.Err() == nil || status < 400 {
+							t.Fatalf("start not interrupted at commit: %d", status)
+						}
+						if _, ok := lookup(run); ok {
+							t.Fatal("interrupted start granted before retry")
+						}
+						switch interruption {
+						case "finish":
+							send(fields{"phase": "finished", "runId": interruption})
+						case "restart":
+							reg = turncap.NewRegistry(cfg)
+							proxy.cfg.TurnRegistry = reg
+							proxy = NewChatProxy(proxy.cfg)
+						}
+						code := post(run, "test-token")
+						_, ok := lookup(run)
+						if ok != (interruption == "retry") || ok != (code == http.StatusNoContent) {
+							t.Fatalf("after %s: retry status %d, granted %t", interruption, code, ok)
+						}
+					}
+				})
+			}
+			journalPosts := createdJournalPosts(f)
+			send(nil)
+			for _, bad := range []fields{{"senderId": foreignID}, {"runId": "other"}, {"runId": ""}, {"sessionKey": session + ":other"}, {"channelId": foreignID}, {"agentId": childAgent}} {
+				if _, ok := lookup(bad); ok {
+					t.Fatalf("native lookup accepted %v", bad)
+				}
+			}
+			checkOwner := func() {
+				t.Helper()
+				claims, ok := lookup(nil)
+				if !ok || claims.ActorUID != "u-owner" || !claims.IsOwner || claims.TaintClass != coreturncap.TaintTrustedOwner || claims.TurnID != mainID || claims.ChannelID != ch {
+					t.Fatalf("unexpected owner claims %+v", claims)
+				}
+			}
+			checkOwner()
+			// A native-only grant is never available via the legacy token path.
+			missing("")
+			missing("native-run")
+			missing("other")
+			reply := fields{"runId": "reply", "senderId": foreignID, "inputPostId": answerID}
+			if route == "direct" {
+				if got := post(reply, "test-token"); got < 400 {
+					t.Fatal("accepted a non-peer direct sender")
+				}
+			} else {
+				send(reply)
+				claims, ok := lookup(fields{"runId": "reply", "senderId": foreignID})
+				if !ok || claims.ActorUID != "u-collab" || claims.IsOwner || claims.TaintClass != coreturncap.TaintCollaborator {
+					t.Fatalf("reply inherited root author %+v", claims)
+				}
+				reply["phase"] = "finished"
+				send(reply)
+				if _, ok := lookup(fields{"runId": "reply", "senderId": foreignID}); ok {
+					t.Fatal("finished reply still authorized")
+				}
+				checkOwner()
+			}
+			if got := post(fields{"phase": "finished", "senderId": foreignID}, "test-token"); got < 400 {
+				t.Fatal("accepted a mismatched finish")
+			}
+			checkOwner()
+			send(fields{"phase": "finished"})
+			if _, ok := lookup(nil); ok {
+				t.Fatal("finished run still authorized")
+			}
+			missing("native-run")
+			post(nil, "test-token")
+			if _, ok := lookup(nil); ok {
+				t.Fatal("duplicate start reopened finished native run")
+			}
+			if got := post(fields{"phase": "touch"}, "test-token"); got < 400 {
+				t.Fatal("touch renewed a finished run")
+			}
+			reg = turncap.NewRegistry(cfg)
+			proxy.cfg.TurnRegistry = reg
+			proxy = NewChatProxy(proxy.cfg)
+			post(nil, "test-token")
+			missing("native-run")
+			if _, ok := lookup(nil); ok {
+				t.Fatal("native replay after restart")
+			}
+			send(fields{"runId": "late", "phase": "finished"})
+			post(fields{"runId": "late"}, "test-token")
+			if _, ok := lookup(fields{"runId": "late"}); ok {
+				t.Fatal("start reopened an earlier finish")
+			}
+			send(fields{"runId": "long"})
+			send(fields{"runId": "idle"})
+			now = now.Add(10 * time.Minute)
+			send(fields{"runId": "long", "phase": "touch"})
+			if _, ok := lookup(fields{"runId": "idle"}); !ok {
+				t.Fatal("expected idle grant at 10 minutes")
+			}
+			if got := post(fields{"runId": "idle", "phase": "touch", "inputPostId": answerID}, "test-token"); got < 400 {
+				t.Fatal("mismatched touch accepted")
+			}
+			now = now.Add(6 * time.Minute)
+			if _, ok := lookup(fields{"runId": "long"}); !ok {
+				t.Fatal("verified activity failed to keep long run alive")
+			}
+			if _, ok := lookup(fields{"runId": "idle"}); ok {
+				t.Fatal("token lookup or mismatched touch renewed idle grant")
+			}
+			if got := post(fields{"runId": "idle", "phase": "touch"}, "test-token"); got < 400 {
+				t.Fatal("touch revived expired grant")
+			}
+			if createdJournalPosts(f) != journalPosts {
+				t.Fatal("native turn published a journal post")
+			}
+		})
 	}
 }

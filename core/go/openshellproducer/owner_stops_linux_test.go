@@ -7,6 +7,7 @@ import (
 )
 
 func TestLiveStageStopsAtomic(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, opening := dispatchFixture(t)
 	if err := o.Stage(opening); err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ import (
 // and rebuild each have a separate authority for opening their process gate.
 func (d *deploymentReconciler) resumeOwnedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	state := nestedMap(rt.Heartbeat, "openclawProcess")["state"]
-	if state != "held" && state != "hydrated" || !eligibleVM(root, rt, vm) || root.Allocation.Kind != "disposable-builder" || root.EphemeralWriter != nil || !guestID.MatchString(vm.ID) || !net.ParseIP(vm.InternalIP).IsPrivate() {
+	if state != "held" && state != "hydrated" || !eligibleVM(root, rt, vm) || root.EphemeralWriter != nil || !guestID.MatchString(vm.ID) || !net.ParseIP(vm.InternalIP).IsPrivate() {
 		return nil
 	}
 	id := root.GatewayID

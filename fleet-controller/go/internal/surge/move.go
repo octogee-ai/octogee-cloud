@@ -86,10 +86,12 @@ func (c *SurgeRuntimeClient) Flush(ctx context.Context, at MoveEndpoint) error {
 	}
 	return nil
 }
-func (c *SurgeRuntimeClient) Resume(ctx context.Context, at MoveEndpoint, target bool) error {
+func (c *SurgeRuntimeClient) Resume(ctx context.Context, at MoveEndpoint, target bool, release string) error {
 	body := map[string]any{}
 	if target {
 		body["role"] = "target"
+	} else if release != "" {
+		body["releaseScheduleFence"] = release
 	}
 	ack, err := c.move(ctx, at, "resume", body)
 	if err == nil && !ack.Resumed {
@@ -100,8 +102,8 @@ func (c *SurgeRuntimeClient) Resume(ctx context.Context, at MoveEndpoint, target
 
 // SnapshotJobs returns both parts of a scoped acknowledgement. The caller
 // needs captured records even when a later skip prevents the move.
-func (c *SurgeRuntimeClient) SnapshotJobs(ctx context.Context, at MoveEndpoint) (records, skipped []any, err error) {
-	ack, err := c.move(ctx, at, "schedules", map[string]any{"op": "snapshot"})
+func (c *SurgeRuntimeClient) SnapshotJobs(ctx context.Context, at MoveEndpoint, scheduler string) (records, skipped []any, err error) {
+	ack, err := c.move(ctx, at, "schedules", map[string]any{"op": "snapshot", "schedulerMigrationId": scheduler})
 	if err != nil {
 		return nil, nil, err
 	}

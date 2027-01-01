@@ -14,7 +14,7 @@ import (
 
 func validPrelaunch(r platformstate.GatewayRoot, pod surge.SurgePod, health *surge.SurgePodHealth, migration string) bool {
 	a := r.Allocation
-	if health == nil || r.GatewayClass != "isolated" || r.DesiredStatus != "running" || r.RuntimeRestartFence != nil || r.RetirementClaim != nil || a == nil || a.Kind != "disposable-builder" || a.ClaimedByUID == "" || a.ClaimedByUID != value(r.OwnerUID) || a.Generation < 1 || health.HeldGeneration != a.Generation || health.Status != "booting" || !health.AttemptFencing || health.TerminalTarget != nil || health.HeldMigrationID != "" && health.HeldMigrationID != migration {
+	if health == nil || r.GatewayClass != "isolated" || r.DesiredStatus != "running" || r.RuntimeRestartFence != nil || r.RetirementClaim != nil || a == nil || health.HeldGeneration != a.Generation || health.Status != "booting" || !health.AttemptFencing || health.TerminalTarget != nil || health.HeldMigrationID != "" && health.HeldMigrationID != migration {
 		return false
 	}
 	if !reportedVersionMatchesImage(health.Version, pod.Image) {
@@ -63,7 +63,7 @@ func (d *deploymentReconciler) admitHeldPod(ctx context.Context, r platformstate
 		return err
 	}
 	if !validPrelaunch(r, pod, h, "") {
-		return errors.New("waiting for claimed isolated prelaunch")
+		return convergenceWait("waiting for claimed isolated prelaunch")
 	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.claim-prelaunch"}, func(tx *platformstate.Store) error {
 		root, err := tx.Gateways.GetRoot(ctx, r.GatewayID)

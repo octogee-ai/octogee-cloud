@@ -47,6 +47,7 @@ type fakeReaperStore struct {
 	claimPrepCalls         int
 	claimPrepFenceMismatch bool
 	claimPrepNowMs         []int64
+	lastClaimOwner         string
 	claimWakingCalls       int
 	claimWakingFn          func(gatewayID string, expectedEpoch int64) (int64, error)
 	claimOwnedCleanupCalls int
@@ -57,6 +58,9 @@ type fakeReaperStore struct {
 	claimCleanupFn         func(gatewayID string, expectedSleepingEpoch int64, owner string) (int64, string, error)
 	bindCleanupCalls       int
 	bindCleanupFn          func(gatewayID string, expectedEpoch int64, reason, deploymentUID string) (int64, error)
+	commitAwakeAttempts    int
+	warmCommitNames        []string
+	warmCommitUIDs         []string
 	commitAwakeCalls       int
 	commitAwakeErr         error
 	lastCommitAwakeEpoch   int64
@@ -89,7 +93,7 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
-func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	state, err := s.GetSleepState(ctx, gatewayID)
 	if err != nil {
 		return err
@@ -187,6 +191,25 @@ func (s *fakeReaperStore) liveMatch(id, wantState string, wantEp int64) (*platfo
 	return st, nil
 }
 
+func (s *fakeReaperStore) GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error {
+	if _, err := s.liveMatch(id, stWaking, epoch); err != nil {
+		return err
+	}
+	return remove(ctx)
+}
+
+func (s *fakeReaperStore) GuardWarmFreeze(context.Context, string, int64, string, string, string, func(context.Context) error) error {
+	return errors.New("unexpected paused warm freeze")
+}
+
+func (s *fakeReaperStore) CommitRecoveredWarmHome(context.Context, platformstate.GatewaySleepState, string) error {
+	return errors.New("unexpected warm home commit")
+}
+
+func (s *fakeReaperStore) RecoverWarmPreparation(context.Context, platformstate.GatewaySleepState, int64, int64, string, string) error {
+	return errors.New("unexpected warm preparation recovery")
+}
+
 func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, id string, ep int64, owner string, nowMs, dl int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -213,6 +236,7 @@ func (s *fakeReaperStore) ClaimExpiredWaking(ctx context.Context, id string, ep 
 	}
 	s.mu.Lock()
 	s.claimWakingCalls++
+	s.lastClaimOwner = owner
 	if fn := s.claimWakingFn; fn != nil {
 		s.mu.Unlock()
 		return fn(id, ep)
@@ -353,12 +377,21 @@ func (s *fakeReaperStore) BindCleanupOwner(ctx context.Context, id string, ep in
 	return ep + 1, nil
 }
 
+func (s *fakeReaperStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	s.mu.Lock()
+	s.warmCommitNames = append(s.warmCommitNames, name)
+	s.warmCommitUIDs = append(s.warmCommitUIDs, uid)
+	s.mu.Unlock()
+	return s.CommitAwake(ctx, id, epoch, origin, time.Now().UnixMilli())
+}
+
 func (s *fakeReaperStore) CommitAwake(ctx context.Context, id string, ep int64, origin string, _ int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.commitAwakeAttempts++
 	if s.commitAwakeErr != nil {
 		return s.commitAwakeErr
 	}
@@ -424,6 +457,15 @@ type mockDriver struct {
 	restoreFn     func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error)
 	deleteCalls   int
 	snapRefToSend sleepdriver.SnapshotRef
+}
+
+type retainedHomeDriver struct {
+	*mockDriver
+	exists bool
+}
+
+func (d *retainedHomeDriver) HasWarmHome(context.Context, string, string) (bool, error) {
+	return d.exists, nil
 }
 
 func (d *mockDriver) Name() string { return d.name }
@@ -2401,5 +2443,226 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 				t.Fatalf("tick=%+v err=%v resumes=%d aborts=%d", res, err, sup.postWakeCalls, store.abortPrepCalls)
 			}
 		})
+	}
+}
+
+func TestWarmReaperRejectsTerminatingBarePod(t *testing.T) {
+	pod := &sleepdriver.GatewayPodInfo{UID: "uid-2", Terminating: true}
+	if readyForWake(sleepdriver.GatewayWorkloadStatus{ActivePods: 1, ActivePod: pod, ReadyPod: pod}) {
+		t.Fatal("terminating writer passed wake confirmation")
+	}
+}
+
+func TestWarmReaperConfirmsBarePod(t *testing.T) {
+	item := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+	item["metadata"].(map[string]any)["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": "gw-a", "gateway-instance": "gw-a", "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/namespaces/test/pods" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}})
+			return
+		}
+		http.NotFound(w, r)
+	}), "test")
+	store, row := liveRow("gw-a", stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	store.roots["gw-a"].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
+	store.roots["gw-a"].DesiredRelease = 8
+	row.SnapshotRelease = new(int64(7))
+	store.expired[0] = *row
+	now := time.UnixMilli(1000)
+	fail := true
+	sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if req.WakeMode != platformstate.WakeModeColdUpgrade {
+			t.Errorf("recovered PostWake mode=%q across releases", req.WakeMode)
+		}
+		if fail {
+			return sleepdriver.PostWakeResponse{}, errors.New("transient PostWake failure")
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: "uid-2"}, nil
+	}}
+	reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: row.SleepDriver}, Supervisor: sup, KubeClient: client, Namespace: "test", EdgePort: 3001, PrepLeaseMs: 100, Now: func() time.Time { return now }})
+	st, err := sleepdriver.InspectGatewayWorkload(t.Context(), client, "test", "gw-a", 3001)
+	if err != nil || st.ReadyPod == nil || st.AmbiguousRollout || st.DeploymentExists {
+		t.Fatalf("unexpected workload %+v, err=%v", st, err)
+	}
+	if _, ok := reaper.confirmPodBeforeCommit(t.Context(), "gw-a", "uid-1", ""); ok {
+		t.Error("accepted previous UID")
+	}
+	if origin, ok := reaper.confirmPodBeforeCommit(t.Context(), "gw-a", "uid-2", ""); !ok || origin != "http://10.0.0.55:3001" {
+		t.Errorf("reaper rejected verified bare pod, origin=%q", origin)
+	}
+	res, err := reaper.RunExpiredTransitionReaperTick(t.Context())
+	if err != nil || res.ReapedWake != 0 || row.SleepState != stWaking || row.SleepEpoch != 5 || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt <= now.UnixMilli() || store.abortWakeCalls != 0 || store.commitAwakeCalls != 0 || sup.postWakeCalls != 1 || row.SnapshotRef == nil {
+		t.Fatalf("failed PostWake did not retain the lease: %+v err=%v", row, err)
+	}
+	fail = false
+	now = now.Add(101 * time.Millisecond)
+	store.expired[0] = *row
+	res, err = reaper.RunExpiredTransitionReaperTick(t.Context())
+	if len(store.warmCommitNames) != 1 || store.warmCommitNames[0] != "octogee-warm-slot2" || store.warmCommitUIDs[0] != "uid-2" || store.commitAwakeAttempts != 1 {
+		t.Fatalf("wrong wake commit: %v %v attempts=%d", store.warmCommitNames, store.warmCommitUIDs, store.commitAwakeAttempts)
+	}
+	if err != nil || res.ReapedWake != 1 || row.SleepState != stAwake || sup.postWakeCalls != 2 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 1 || store.lastCommitAwakeOrigin != "http://10.0.0.55:3001" {
+		t.Fatalf("reap=%+v post=%d row=%+v err=%v", res, sup.postWakeCalls, row, err)
+	}
+}
+
+func TestWarmReaperLostFreezeFencePreservesHome(t *testing.T) {
+	now := int64(1798216900000)
+	store, _ := staleStore("gw-a", stWaking, 4, platformstate.WakeModeSnapshot, stWaking, now)
+	store.candidates[0].SleepState.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	driver := &mockDriver{name: platformstate.SleepDriverWarmPoolGCS}
+	r := mkReaper(t, store, driver, nil, &mockSupervisor{}, &now)
+	_, err := r.RunIdleSleepTick(t.Context())
+	if err != nil || driver.freezeCalls != 1 || driver.deleteCalls != 0 || driver.restoreCalls != 0 {
+		t.Fatalf("freeze=%d deletes=%d restores=%d err=%v", driver.freezeCalls, driver.deleteCalls, driver.restoreCalls, err)
+	}
+}
+
+func TestWarmReaperPromotionDuringTakeover(t *testing.T) {
+	const id = "gw-a"
+	store, row := liveRow(id, stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	row.TransitionOwner = new("warm:restoring")
+	store.expired[0] = *row
+	var promoted, deleted atomic.Bool
+	store.claimWakingFn = func(_ string, ep int64) (int64, error) {
+		promoted.Store(true)
+		row.TransitionOwner = &store.lastClaimOwner
+		store.roots[id].EphemeralWriter = map[string]any{"podName": "octogee-warm-slot2", "podUid": "uid-2"}
+		row.SleepEpoch = ep + 1
+		return row.SleepEpoch, nil
+	}
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "DELETE" && req.URL.Path == "/api/v1/namespaces/prod/pods/octogee-warm-slot2" {
+			deleted.Store(true)
+			w.WriteHeader(200)
+			return
+		}
+		if req.URL.Path != "/api/v1/namespaces/prod/pods" {
+			http.NotFound(w, req)
+			return
+		}
+		items := []any{}
+		if promoted.Load() {
+			pod := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+			pod["metadata"].(map[string]any)["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+			pod["metadata"].(map[string]any)["resourceVersion"] = "17"
+			pod["status"].(map[string]any)["conditions"] = []any{}
+			items = append(items, pod)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	}), "prod")
+	now := int64(100000)
+	r := mkReaper(t, store, &retainedHomeDriver{mockDriver: &mockDriver{name: row.SleepDriver}, exists: true}, client, &mockSupervisor{}, &now)
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !promoted.Load() || row.TransitionOwner == nil || *row.TransitionOwner != "warm:restoring" || row.SleepState != stWaking || store.abortWakeCalls != 0 {
+		t.Fatalf("promotion lost during takeover: state=%s owner=%s aborts=%d err=%v", row.SleepState, store.lastClaimOwner, store.abortWakeCalls, err)
+	}
+	store.claimWakingFn = nil
+	row.TransitionDeadlineAt = new(now + 90000)
+	store.expired[0] = *row
+	now += 200000
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !deleted.Load() {
+		t.Fatalf("stalled slot retained: %v", err)
+	}
+}
+
+func TestWarmReaperInterruptedClaim(t *testing.T) {
+	for _, scenario := range []string{"claiming", "unready", "unready without archive", "lost commit", "lost response"} {
+		t.Run(scenario, func(t *testing.T) { testWarmInterruptedClaim(t, scenario) })
+	}
+}
+
+func testWarmInterruptedClaim(t *testing.T, scenario string) {
+	const id = "gw-a"
+	store, row := liveRow(id, stWaking, 4, platformstate.WakeModeSnapshot, "running")
+	row.SleepDriver = platformstate.SleepDriverWarmPoolGCS
+	row.SnapshotRef = new("gs://homes/homes/gw-a/sleep-e3.tar.zst")
+	store.expired[0] = *row
+	now := int64(100000)
+	pod := readyPodItem("octogee-warm-slot2", "uid-2", "10.0.0.55")
+	meta := pod["metadata"].(map[string]any)
+	meta["resourceVersion"] = "20"
+	meta["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "octogee.ai/claiming-instance": id, "octogee.ai/pool-state": "claiming", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+	if scenario != "claiming" {
+		meta["labels"] = map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": "slot2"}
+		pod["status"].(map[string]any)["conditions"] = []any{}
+		store.roots[id].EphemeralWriter = map[string]any{"podUid": "uid-2", "podName": "octogee-warm-slot2"}
+		row.TransitionOwner = new("warm:restoring")
+		row.TransitionDeadlineAt = new(now - 1)
+		if scenario == "unready without archive" {
+			row.SnapshotRef = nil
+		}
+		store.expired[0] = *row
+	}
+	deleted := false
+	client := newFakeReaperKubeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/namespaces/prod/pods":
+			items := []any{}
+			if !deleted {
+				items = append(items, pod)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case "/api/v1/namespaces/prod/pods/octogee-warm-slot2":
+			var opts struct{ Preconditions map[string]string }
+			if r.Method != "DELETE" || json.NewDecoder(r.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "uid-2" || opts.Preconditions["resourceVersion"] != "20" {
+				t.Errorf("unfenced claim cleanup: %v", opts)
+			}
+			deleted = true
+			_, _ = w.Write([]byte("{}"))
+		default:
+			http.NotFound(w, r)
+		}
+	}), "prod")
+	sup := &mockSupervisor{}
+	driver := &retainedHomeDriver{mockDriver: &mockDriver{name: row.SleepDriver}}
+	r := mkReaper(t, store, driver, client, sup, &now, 100)
+	if scenario == "lost commit" || scenario == "lost response" {
+		pod["status"].(map[string]any)["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
+		driver.exists = true
+		if scenario == "lost commit" {
+			store.commitAwakeErr = errors.New("commit failed")
+		}
+		sup.postWakeFn = func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+			if scenario == "lost response" {
+				return sleepdriver.PostWakeResponse{}, errors.New("response lost")
+			}
+			return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: "uid-2"}, nil
+		}
+		_, _ = r.RunExpiredTransitionReaperTick(t.Context())
+		if row.SleepState != stWaking || sup.postWakeCalls != 1 || scenario == "lost commit" && store.commitAwakeAttempts != 1 {
+			t.Fatalf("expected interrupted PostWake: %+v calls=%d commits=%d", row, sup.postWakeCalls, store.commitAwakeCalls)
+		}
+		pod["status"].(map[string]any)["conditions"] = []any{}
+		store.expired[0] = *row
+		now += 301
+		if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || deleted || row.SleepState != stWaking {
+			t.Fatalf("discarded resumed writer: deleted=%t err=%v", deleted, err)
+		}
+		return
+	}
+	if scenario != "claiming" {
+		if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || deleted || store.claimWakingCalls != 0 {
+			t.Fatalf("premature discard: err=%v deleted=%t", err, deleted)
+		}
+		now += 101
+		if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || deleted || store.claimWakingCalls != 0 {
+			t.Fatalf("discarded only home: err=%v deleted=%t", err, deleted)
+		}
+		if scenario == "unready without archive" {
+			return
+		}
+		driver.exists = true
+	}
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || !deleted || row.SleepState != stWaking || sup.postWakeCalls != 0 {
+		t.Fatalf("err=%v deleted=%t state=%v postWake=%d", err, deleted, row.SleepState, sup.postWakeCalls)
+	}
+	now += 101
+	store.expired[0] = *row
+	if _, err := r.RunExpiredTransitionReaperTick(t.Context()); err != nil || row.SleepState != stSleeping || row.WakeMode != platformstate.WakeModeSnapshot || row.SnapshotRef == nil {
+		t.Fatalf("err=%v row=%+v", err, row)
 	}
 }

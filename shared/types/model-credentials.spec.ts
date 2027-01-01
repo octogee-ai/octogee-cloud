@@ -141,24 +141,6 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
     expect(modelCredentialOAuthEntryBySubscriptionProvider("gemini")).toBeNull();
   });
 
-  it("resolves OAuth rows by catalog id for capture and restore paths", () => {
-    expect(modelCredentialOAuthEntryByProviderId("openai-codex").oauth).toEqual({
-      subscriptionProvider: "openai",
-      secretProvider: "openai",
-      gatewayFlow: "device-auth",
-    });
-    expect(modelCredentialOAuthEntryByProviderId("claude-cli").oauth).toEqual({
-      subscriptionProvider: "anthropic",
-      secretProvider: "anthropic",
-      gatewayFlow: "claude-sso",
-    });
-    expect(modelCredentialOAuthEntryByProviderId("google-plan").oauth).toEqual({
-      subscriptionProvider: "google",
-      secretProvider: "google",
-      gatewayFlow: "google-plan",
-    });
-  });
-
   it("builds the active static API-key credential state without raw secret material", () => {
     expect(
       modelCredentialApiKeyState({

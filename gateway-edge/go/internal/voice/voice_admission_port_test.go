@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
@@ -128,28 +129,30 @@ func TestVoiceMigrationHoldsAdmissionUntilItsOwnerOrAnExpiredLeaseResumes(t *tes
 }
 
 func TestVoiceMigrationEndsLiveCallsOnlyAfterGraceUnlessResumed(t *testing.T) {
-	reg := NewVoiceMigrationRegistry(60*time.Millisecond, nil)
-	h, _ := NewVoiceMigrationHandler("gw-secret", reg)
-	call := migrationCall{h, "127.0.0.1:1", "Bearer gw-secret"}
-	ended := make(chan string, 4)
-	reg.Begin("alice", func() { ended <- "resumed-call" })
-	_, _ = call.send(http.MethodPost, migrationBody("op-1", "hold"))
-	_, _ = call.send(http.MethodPost, migrationBody("op-1", "resume"))
-	reg.Begin("bob", func() { ended <- "moved-call" })
-	_, _ = (migrationCall{h, "127.0.0.1:1", "Bearer gw-secret"}).send(http.MethodPost, `{"slug":"bob","operationId":"op-2","phase":"hold"}`)
-	select {
-	case got := <-ended:
-		if got != "moved-call" {
-			t.Fatalf("ended %s", got)
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewVoiceMigrationRegistry(60*time.Millisecond, nil)
+		h, _ := NewVoiceMigrationHandler("gw-secret", reg)
+		call := migrationCall{h, "127.0.0.1:1", "Bearer gw-secret"}
+		ended := make(chan string, 4)
+		reg.Begin("alice", func() { ended <- "resumed-call" })
+		_, _ = call.send(http.MethodPost, migrationBody("op-1", "hold"))
+		_, _ = call.send(http.MethodPost, migrationBody("op-1", "resume"))
+		reg.Begin("bob", func() { ended <- "moved-call" })
+		_, _ = (migrationCall{h, "127.0.0.1:1", "Bearer gw-secret"}).send(http.MethodPost, `{"slug":"bob","operationId":"op-2","phase":"hold"}`)
+		select {
+		case got := <-ended:
+			if got != "moved-call" {
+				t.Fatalf("ended %s", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a held call outlived the grace period")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("a held call outlived the grace period")
-	}
-	select {
-	case got := <-ended:
-		t.Fatalf("ended %s", got)
-	case <-time.After(150 * time.Millisecond):
-	}
+		select {
+		case got := <-ended:
+			t.Fatalf("ended %s", got)
+		case <-time.After(150 * time.Millisecond):
+		}
+	})
 }
 
 type admissionBroker struct {
@@ -312,23 +315,25 @@ func TestVoiceConnectionDuringAMigrationHoldIsRefusedAndItsGrantRevoked(t *testi
 }
 
 func TestVoiceRefusesASecondSessionStartWhileAuthorizationIsPending(t *testing.T) {
-	broker := newFallbackBroker()
-	broker.binding = make(chan struct{}, 2)
-	broker.hold = make(chan struct{})
-	run := startFallbackRunWith(t, broker, false, true, func(*ws.Conn, string, string) {}, sessionStart(""))
-	select {
-	case <-broker.binding:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the grant was never bound")
-	}
-	go func() { _ = run.client.WriteText(sessionStart("")) }()
-	time.Sleep(50 * time.Millisecond)
-	close(broker.hold)
-	run.waitFor(t, isReadyWithEngine("platform-stt"))
-	run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "error" && ev["recoverable"] != false })
-	broker.mu.Lock()
-	defer broker.mu.Unlock()
-	if len(broker.bound) != 1 {
-		t.Fatalf("bound %v", broker.bound)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		broker := newFallbackBroker()
+		broker.binding = make(chan struct{}, 2)
+		broker.hold = make(chan struct{})
+		run := startFallbackRunWith(t, broker, false, true, func(*ws.Conn, string, string) {}, sessionStart(""))
+		select {
+		case <-broker.binding:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the grant was never bound")
+		}
+		go func() { _ = run.client.WriteText(sessionStart("")) }()
+		time.Sleep(50 * time.Millisecond)
+		close(broker.hold)
+		run.waitFor(t, isReadyWithEngine("platform-stt"))
+		run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "error" && ev["recoverable"] != false })
+		broker.mu.Lock()
+		defer broker.mu.Unlock()
+		if len(broker.bound) != 1 {
+			t.Fatalf("bound %v", broker.bound)
+		}
+	})
 }

@@ -42,6 +42,11 @@ random_hex() {
   openssl rand -hex 24
 }
 
+# Other programs can read a command line, so secrets reach commands through a file descriptor.
+apply_secret() {
+  k create secret generic "$@" --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+
 secret_value() {
   k get secret "${1}" -o "jsonpath={.data.${2}}" | base64 -d
 }
@@ -63,12 +68,12 @@ ensure_credentials() {
   k get secret platform-credentials >/dev/null 2>&1 && return 0
   k create secret generic platform-credentials \
     --from-literal=username="${ADMIN_USER}" \
-    --from-literal=password="$(random_hex)" \
-    --from-literal=postgres-password="$(random_hex)" \
-    --from-literal=mattermost-db-password="$(random_hex)" \
-    --from-literal=gitea-db-password="$(random_hex)" \
-    --from-literal=platform-db-password="$(random_hex)" \
-    --from-literal=gateway-token="$(random_hex)" >/dev/null
+    --from-file=password=<(random_hex | tr -d '\n') \
+    --from-file=postgres-password=<(random_hex | tr -d '\n') \
+    --from-file=mattermost-db-password=<(random_hex | tr -d '\n') \
+    --from-file=gitea-db-password=<(random_hex | tr -d '\n') \
+    --from-file=platform-db-password=<(random_hex | tr -d '\n') \
+    --from-file=gateway-token=<(random_hex | tr -d '\n') >/dev/null
 }
 
 apply_settings() {
@@ -90,35 +95,34 @@ model_for_key() {
 }
 
 apply_model_keys() {
-  local name value model="${AGENT_MODEL:-}" names="" args=()
+  local name value model="${AGENT_MODEL:-}" names="" settings=""
   for name in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY; do
     value="$(printenv "${name}" || true)"
     if [ -n "${value}" ]; then
-      args+=("--from-literal=${name}=${value}")
+      settings="${settings}${name}=${value}"$'\n'
       names="${names} ${name}"
       [ -n "${model}" ] || model="$(model_for_key "${name}")"
     fi
   done
-  [ "${#args[@]}" -gt 0 ] || return 0
-  args+=("--from-literal=AGENT_MODEL=${model}")
+  [ -n "${settings}" ] || return 0
+  settings="${settings}AGENT_MODEL=${model}"$'\n'
   if [ -n "${AGENT_THINKING:-}" ]; then
-    args+=("--from-literal=AGENT_THINKING=${AGENT_THINKING}")
+    settings="${settings}AGENT_THINKING=${AGENT_THINKING}"$'\n'
   fi
   step "Copying model keys into the cluster:${names}"
-  k create secret generic platform-model-keys "${args[@]}" --dry-run=client -o yaml | k apply -f - >/dev/null
+  apply_secret platform-model-keys --from-env-file=<(printf '%s' "${settings}")
   if k get deploy/gateway >/dev/null 2>&1; then
     k rollout restart deploy/gateway >/dev/null
   fi
 }
 
 write_object_store() {
-  k create secret generic object-store \
+  apply_secret object-store \
     --from-literal=endpoint-url="${1}" \
     --from-literal=bucket="${2}" \
     --from-literal=region="${3}" \
-    --from-literal=access-key="${4}" \
-    --from-literal=secret-key="${5}" \
-    --dry-run=client -o yaml | k apply -f - >/dev/null
+    --from-file=access-key=<(printf '%s' "${4}") \
+    --from-file=secret-key=<(printf '%s' "${5}")
 }
 
 object_store_env() {
@@ -149,9 +153,8 @@ prepare_databases() {
   step "Databases"
   local password
   password="$(secret_value platform-credentials mattermost-db-password)"
-  k create secret generic mattermost-database \
-    --from-literal=dsn="postgres://mattermost:${password}@${DB_HOST}:5432/mattermost?sslmode=${DB_SSLMODE}&connect_timeout=10" \
-    --dry-run=client -o yaml | k apply -f - >/dev/null
+  apply_secret mattermost-database --from-file=dsn=<(printf '%s' \
+    "postgres://mattermost:${password}@${DB_HOST}:5432/mattermost?sslmode=${DB_SSLMODE}&connect_timeout=10")
   k delete job database-setup --ignore-not-found >/dev/null
   k apply -f "${DEPLOY_DIR}/manifests/database-setup.yaml" >/dev/null
   k wait --for=condition=complete job/database-setup --timeout=300s >/dev/null \
@@ -188,6 +191,12 @@ chat_api() {
   curl -fsS --max-time 30 -H "Content-Type: application/json" "$@"
 }
 
+chat_api_as() {
+  local session="${1}"
+  shift
+  chat_api -K <(printf 'header = "Authorization: Bearer %s"\n' "${session}") "$@"
+}
+
 open_chat_forward() {
   k port-forward svc/mattermost "${CHAT_FORWARD_PORT}:8065" >/dev/null 2>&1 &
   CHAT_FORWARD_PID="${!}"
@@ -205,22 +214,32 @@ close_chat_forward() {
   trap - EXIT
 }
 
+# mmctl takes a new account's password only on its command line, so the server's API creates the account.
+ensure_chat_admin() {
+  if mmctl_local user search "${ADMIN_USER}" 2>/dev/null | grep -w "${ADMIN_USER}" >/dev/null; then
+    return 0
+  fi
+  printf '{"email":"%s","username":"%s","password":"%s"}' "${ADMIN_EMAIL}" "${ADMIN_USER}" "${1}" \
+    | chat_api --data @- -o /dev/null "${CHAT_API}/users" \
+    || die "Mattermost did not create ${ADMIN_USER}; a new server accepts only its first account"
+}
+
 ensure_bot_token() {
   k get secret gateway-bot >/dev/null 2>&1 && return 0
   local session bot_id bot_token
-  session="$(chat_api -i -d "{\"login_id\":\"${ADMIN_USER}\",\"password\":\"${1}\"}" \
-    "${CHAT_API}/users/login" | tr -d '\r' | sed -n 's/^[Tt]oken: //p')"
+  session="$(printf '{"login_id":"%s","password":"%s"}' "${ADMIN_USER}" "${1}" \
+    | chat_api -i --data @- "${CHAT_API}/users/login" | tr -d '\r' | sed -n 's/^[Tt]oken: //p')"
   [ -n "${session}" ] || die "could not sign in to Mattermost as ${ADMIN_USER}"
-  bot_id="$(chat_api -H "Authorization: Bearer ${session}" "${CHAT_API}/users/username/${BOT_NAME}" 2>/dev/null | json_field id || true)"
+  bot_id="$(chat_api_as "${session}" "${CHAT_API}/users/username/${BOT_NAME}" 2>/dev/null | json_field id || true)"
   if [ -z "${bot_id}" ]; then
-    bot_id="$(chat_api -H "Authorization: Bearer ${session}" \
+    bot_id="$(chat_api_as "${session}" \
       -d "{\"username\":\"${BOT_NAME}\",\"display_name\":\"Agent\"}" "${CHAT_API}/bots" | json_field user_id)"
   fi
   [ -n "${bot_id}" ] || die "Mattermost did not return a bot id"
-  bot_token="$(chat_api -H "Authorization: Bearer ${session}" \
+  bot_token="$(chat_api_as "${session}" \
     -d '{"description":"gateway"}' "${CHAT_API}/users/${bot_id}/tokens" | json_field token)"
   [ -n "${bot_token}" ] || die "Mattermost did not return a bot token"
-  k create secret generic gateway-bot --from-literal=token="${bot_token}" >/dev/null
+  k create secret generic gateway-bot --from-file=token=<(printf '%s' "${bot_token}") >/dev/null
 }
 
 install_chat() {
@@ -228,17 +247,14 @@ install_chat() {
   k apply -f "${DEPLOY_DIR}/manifests/mattermost.yaml" >/dev/null
   k rollout restart deploy/mattermost >/dev/null
   wait_ready deploy/mattermost 900s
-  create_route mattermost "${CHAT_HOST}" mattermost:8065
   local admin_password
   admin_password="$(secret_value platform-credentials password)"
-  if ! mmctl_local user search "${ADMIN_USER}" 2>/dev/null | grep -qw "${ADMIN_USER}"; then
-    mmctl_local user create --email "${ADMIN_EMAIL}" --username "${ADMIN_USER}" \
-      --password "${admin_password}" --system-admin >/dev/null
-  fi
-  if ! mmctl_local team search "${TEAM_NAME}" 2>/dev/null | grep -qw "${TEAM_NAME}"; then
+  open_chat_forward
+  ensure_chat_admin "${admin_password}"
+  create_route mattermost "${CHAT_HOST}" mattermost:8065
+  if ! mmctl_local team search "${TEAM_NAME}" 2>/dev/null | grep -w "${TEAM_NAME}" >/dev/null; then
     mmctl_local team create --name "${TEAM_NAME}" --display-name "Platform" >/dev/null
   fi
-  open_chat_forward
   ensure_bot_token "${admin_password}"
   close_chat_forward
   mmctl_local team users add "${TEAM_NAME}" "${ADMIN_USER}" "${BOT_NAME}" >/dev/null
@@ -246,10 +262,9 @@ install_chat() {
 
 install_gateway() {
   step "OpenClaw gateway"
-  k create secret generic gateway-environment \
-    --from-literal=OPENCLAW_GATEWAY_TOKEN="$(secret_value platform-credentials gateway-token)" \
-    --from-literal=MATTERMOST_BOT_TOKEN="$(secret_value gateway-bot token)" \
-    --dry-run=client -o yaml | k apply -f - >/dev/null
+  apply_secret gateway-environment \
+    --from-file=OPENCLAW_GATEWAY_TOKEN=<(secret_value platform-credentials gateway-token) \
+    --from-file=MATTERMOST_BOT_TOKEN=<(secret_value gateway-bot token)
   k apply -f "${DEPLOY_DIR}/manifests/gateway.yaml" >/dev/null
   wait_ready deploy/gateway 600s
 }

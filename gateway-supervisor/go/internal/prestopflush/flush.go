@@ -5,20 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/homearchive"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-const ephemeralPreStopReportTimeout = 1 * time.Second
+const (
+	ephemeralPreStopReportTimeout = 1 * time.Second
+	defaultHomeCheckpointTimeout  = 8 * time.Second
+)
 
 type Config struct {
 	BuilderSlug  string
@@ -53,6 +59,7 @@ type GatewayPreStopFlushDeps struct {
 	SyncBlobs        func(context.Context) error
 	SyncSystemConfig func(context.Context) (string, error)
 	SyncRuntimeState func(context.Context) error
+	ArchiveHome      func(context.Context) error
 	Log              func(string)
 	Now              func() int64
 }
@@ -105,6 +112,7 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 		workspaceStep  fleetbroker.PreStopFlushStep
 		blobsStep      fleetbroker.PreStopFlushStep
 		sysCfgStep     fleetbroker.PreStopFlushStep
+		homeStep       *fleetbroker.PreStopFlushStep
 		acceptedCommit string
 		wg             sync.WaitGroup
 	)
@@ -122,10 +130,17 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 		defer wg.Done()
 		sysCfgStep, acceptedCommit = runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
 	}()
+	if deps.ArchiveHome != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, _ := runStep(ctx, nowFn, logFn, "home-archive", wrapSimpleStep(deps.ArchiveHome))
+			homeStep = &st
+		}()
+	}
 	wg.Wait()
 
 	steps := []fleetbroker.PreStopFlushStep{quiesceStep, workspaceStep, blobsStep, sysCfgStep, runtimeStep}
-	dur := nowFn() - started
 	ok := true
 	for _, st := range steps {
 		if st.Status == "failed" {
@@ -133,6 +148,12 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 			break
 		}
 	}
+	// home-archive is best-effort within the preStop budget and does not fail
+	// the overall prestop flush if it times out or hits a transient upload error.
+	if homeStep != nil {
+		steps = append(steps, *homeStep)
+	}
+	dur := nowFn() - started
 	logFn(fmt.Sprintf("[prestop-flush] complete ok=%v durationMs=%d", ok, dur))
 	return fleetbroker.PreStopFlushResult{
 		OK:                 ok,
@@ -152,8 +173,43 @@ type FullFlushOptions struct {
 	SyncPath         func(context.Context, string) error
 	BlobStoreForSlug func(string) BlobStore
 	SyncSystemConfig func(string, sysconfig.SyncOptions) (sysconfig.SyncResult, error)
+	ArchiveHome      func(context.Context) error
+	HTTPClient       *http.Client
 	Log              func(string)
 	MarkPreStop      func() error
+}
+
+func buildBestEffortHomeCheckpoint(lookup func(string) string, openclawDir string, client *http.Client, logFn func(string)) func(context.Context) error {
+	putURL := strings.TrimSpace(lookup("OCTOGEE_HOME_CHECKPOINT_PUT_URL"))
+	if putURL == "" {
+		return nil
+	}
+	homeDir := strings.TrimSpace(lookup("HOME"))
+	if homeDir == "" {
+		if strings.TrimSpace(openclawDir) != "" {
+			homeDir = filepath.Dir(openclawDir)
+		} else {
+			homeDir = "/home/node"
+		}
+	}
+	budget := defaultHomeCheckpointTimeout
+	if raw := strings.TrimSpace(lookup("OCTOGEE_HOME_CHECKPOINT_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			budget = time.Duration(ms) * time.Millisecond
+		}
+	}
+	return func(parent context.Context) error {
+		ctx, cancel := context.WithTimeout(parent, budget)
+		defer cancel()
+		res, err := homearchive.UploadHomeArchive(ctx, homeDir, putURL, client)
+		if err != nil {
+			return err
+		}
+		if logFn != nil {
+			logFn(fmt.Sprintf("[prestop-flush] home checkpoint uploaded sizeBytes=%d sha256=%s", res.SizeBytes, res.SHA256))
+		}
+		return nil
+	}
 }
 
 func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreStopFlushResult, error) {
@@ -353,6 +409,11 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		}
 	}
 
+	archiveHomeFn := opts.ArchiveHome
+	if archiveHomeFn == nil {
+		archiveHomeFn = buildBestEffortHomeCheckpoint(lookup, openclawDir, opts.HTTPClient, logFn)
+	}
+
 	result := RunGatewayPreStopFlush(ctx, GatewayPreStopFlushDeps{
 		GatewayID:        cfg.GatewayID,
 		GatewayClass:     cfg.GatewayClass,
@@ -361,6 +422,7 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		SyncBlobs:        syncBlobsFn,
 		SyncSystemConfig: syncSysCfgFn,
 		SyncRuntimeState: syncRuntimeFn,
+		ArchiveHome:      archiveHomeFn,
 		Log:              logFn,
 	})
 

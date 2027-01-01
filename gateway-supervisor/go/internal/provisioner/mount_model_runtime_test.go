@@ -11,33 +11,9 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 )
 
-type sharedMountPatchRPC struct {
-	GatewayRPCClient
-	current map[string]any
-	patch   any
-}
-
-func (r *sharedMountPatchRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
-	return ConfigGetResult{Config: r.current, Hash: "base"}, nil
-}
-
-func (r *sharedMountPatchRPC) AgentsCreate(_ context.Context, in map[string]any) (string, error) {
-	name, _ := in["name"].(string)
-	return name, nil
-}
-
-func (r *sharedMountPatchRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []string) (ConfigPatchResult, error) {
-	r.patch = patch
-	return ConfigPatchResult{OK: true, Hash: "next"}, nil
-}
-
-func (r *sharedMountPatchRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
-	return SecretsReloadResult{OK: true}, nil
-}
-
 func sharedMountPatch(t *testing.T, snap *BrokerUserSnapshot, current map[string]any) map[string]any {
 	t.Helper()
-	rpc := &sharedMountPatchRPC{current: current}
+	rpc := &mountPatchRPC{current: current}
 	if err := runSharedMountPatch(t, t.Context(), snap, current, rpc); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +140,7 @@ func TestSharedMountKeepsTheRuntimeOfAnActiveUserKey(t *testing.T) {
 }
 
 type remountReloadRPC struct {
-	*sharedMountPatchRPC
+	*mountPatchRPC
 	mode           string
 	cancel         context.CancelFunc
 	reads, reloads int
@@ -186,7 +162,7 @@ func (r *remountReloadRPC) SecretsReload(context.Context) (SecretsReloadResult, 
 
 func (r *remountReloadRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
 	if r.reloads == 0 {
-		return r.sharedMountPatchRPC.ConfigGet(ctx)
+		return r.mountPatchRPC.ConfigGet(ctx)
 	}
 	r.reads++
 	if r.mode == "cancel" {
@@ -218,7 +194,7 @@ func TestSharedRemountSecretsReload(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				cfg := userModelResidueConfig()
-				rpc := &remountReloadRPC{sharedMountPatchRPC: &sharedMountPatchRPC{current: cfg}, mode: tc.mode, cancel: cancel}
+				rpc := &remountReloadRPC{mountPatchRPC: &mountPatchRPC{current: cfg}, mode: tc.mode, cancel: cancel}
 				err := runSharedMountPatch(t, ctx, &BrokerUserSnapshot{}, cfg, rpc)
 				if (err == nil) != tc.ok || rpc.reloads != tc.reloads || tc.reloads == 2 && rpc.reads != 3 || (tc.mode == "nack" || tc.mode == "invalid") && rpc.reads != 0 {
 					t.Fatalf("reloads=%d reads=%d err=%v", rpc.reloads, rpc.reads, err)
@@ -229,7 +205,7 @@ func TestSharedRemountSecretsReload(t *testing.T) {
 }
 
 type retryProjectRPC struct {
-	*sharedMountPatchRPC
+	*mountPatchRPC
 	reloads int
 }
 
@@ -242,7 +218,7 @@ func TestSharedProjectRetryReloadsPersistedProfilesBeforeReadiness(t *testing.T)
 	token, pending, id := "project-token", "provisioning", "activation"
 	snap := &BrokerUserSnapshot{ProjectAgents: []BrokerProjectAgent{{Enabled: true, ProjectID: "old", Token: &token, Status: &pending, ActivationID: &id}}}
 	cfg := userModelResidueConfig()
-	rpc := &retryProjectRPC{sharedMountPatchRPC: &sharedMountPatchRPC{current: cfg}}
+	rpc := &retryProjectRPC{mountPatchRPC: &mountPatchRPC{current: cfg}}
 	l := sharedMountLifecycle(t, snap, cfg, rpc)
 	writes := 0
 	profiles := map[string]map[string]any{}

@@ -56,16 +56,13 @@ func compareProbesInNamespaces(ctx context.Context, run kube.CommandRunner, srcN
 		}()
 	}
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) || !runtimeProof.MatchString(b.value) {
+	if a.err != nil || b.err != nil {
 		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if a.value != b.value {
-		return migration.ErrRuntimeDifferent
-	}
-	return nil
+	return migration.CompareRuntimeProof(a.value, b.value)
 }
 func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst surge.SurgePod) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)

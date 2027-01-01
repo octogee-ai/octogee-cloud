@@ -127,9 +127,13 @@ type GatewayVmRuntimeResponse struct {
 	HomeCheckpoint HomeCheckpointSignal   `json:"homeCheckpoint"`
 }
 
+// GatewayVmDiskSample is the state disk, which holds the home. The boot
+// fields are the root filesystem, where images are pulled.
 type GatewayVmDiskSample struct {
-	SizeBytes int64 `json:"sizeBytes"`
-	FreeBytes int64 `json:"freeBytes"`
+	SizeBytes     int64 `json:"sizeBytes"`
+	FreeBytes     int64 `json:"freeBytes"`
+	BootSizeBytes int64 `json:"bootSizeBytes,omitempty"`
+	BootFreeBytes int64 `json:"bootFreeBytes,omitempty"`
 }
 
 type GatewayVmContainerImage struct {
@@ -148,10 +152,20 @@ type GatewayVmOpenShellSample struct {
 	Ready         bool   `json:"ready"`
 }
 
+// Failures counts consecutive init exits with this same error.
+type GatewayVmInitFailure struct {
+	BundleVersion string `json:"bundleVersion"`
+	RenderedAt    int64  `json:"renderedAt"`
+	Failures      int    `json:"failures"`
+	Error         string `json:"error"`
+	cause         string
+}
+
 type GatewayVmImageSample struct {
-	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
-	Agent      *GatewayVmContainerImage  `json:"agent,omitempty"`
-	Containers []GatewayVmContainerImage `json:"containers"`
+	OpenShell   *GatewayVmOpenShellSample `json:"openShell,omitempty"`
+	InitFailure *GatewayVmInitFailure     `json:"initFailure,omitempty"`
+	Agent       *GatewayVmContainerImage  `json:"agent,omitempty"`
+	Containers  []GatewayVmContainerImage `json:"containers"`
 }
 
 type GatewayVmBootRecoverySample struct {

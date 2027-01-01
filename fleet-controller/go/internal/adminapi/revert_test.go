@@ -1,9 +1,6 @@
 package adminapi
 
 import (
-	"encoding/json"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +8,10 @@ import (
 )
 
 func TestPostgresRevertToShared(t *testing.T) {
+	eachServerLifetime(t, checkRevertToShared)
+}
+
+func checkRevertToShared(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
 	type rec = map[string]any
@@ -21,19 +22,13 @@ func TestPostgresRevertToShared(t *testing.T) {
 		}
 	}
 	const at = int64(900000)
-	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil), Now: func() time.Time { return time.UnixMilli(at) }}).Handler()
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(at) }})
 	apply := func(want int) rec {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/api/admin/users/u1/revert-to-shared", strings.NewReader(`{"reason":"fixture recovery"}`))
-		r.Header.Set("Authorization", "Bearer fixture")
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("revert status %d want %d: %s", w.Code, want, w.Body.String())
+		code, response := request("POST", "/users/u1/revert-to-shared", `{"reason":"fixture recovery"}`)
+		if code != want {
+			t.Fatalf("revert status %d want %d: %v", code, want, response)
 		}
-		var response rec
-		check(json.Unmarshal(w.Body.Bytes(), &response))
 		return response
 	}
 	for _, id := range []string{"gw-owned", "gw-other", "shared-b"} {

@@ -40,8 +40,10 @@ func (h *delayedCleanup) Placement(ctx context.Context, id string, epoch uint64,
 }
 
 func TestPersistBeforeSlowCleanup(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"monitor", "confirmation"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			h := &delayedCleanup{completionAuthority: completionAuthority{p}, release: make(chan struct{}), settled: make(chan struct{})}
 			barrier := make(chan struct{})
@@ -51,7 +53,7 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 				h.start = barrier
 			}
 			q := Request{PlacementID: p.PlacementID, Epoch: p.Epoch, TenantID: p.TenantID, BuilderID: p.BuilderID, WorkspaceID: p.WorkspaceID, WorkloadID: "work", SessionID: "session"}
-			ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
+			ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
 			defer stop()
 			err := Run(ctx, cfg, h, func(ctx context.Context, r *Runtime) error {
 				job, cancel := context.WithCancel(ctx)
@@ -84,7 +86,7 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 				persisted := false
 				if h.start != nil {
 					cancel()
-					for until := time.Now().Add(time.Second); time.Now().Before(until); {
+					for ctx.Err() == nil {
 						pending, err := r.state.owner.Staged()
 						if err == nil && len(pending) == 2 && pending[1].Kind == usage.WorkloadStop {
 							persisted = true
@@ -96,7 +98,7 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 					// The fourth lookup only signals that confirmation
 					// started. Hold the monitor until both stops have
 					// committed and the owner reports no open work.
-					for until := time.Now().Add(time.Second); time.Now().Before(until); {
+					for ctx.Err() == nil {
 						status, err := r.state.owner.Status()
 						if err == nil && status.Confirmed == 4 && status.OpenSessions == 0 && status.RunningWorkloads == 0 {
 							persisted = true
@@ -105,6 +107,8 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 						time.Sleep(time.Millisecond)
 					}
 				}
+				// Leave a slot that is released too early time to go.
+				time.Sleep(100 * time.Millisecond)
 				r.state.mu.Lock()
 				_, busy := r.state.active[q.PlacementID]
 				r.state.mu.Unlock()

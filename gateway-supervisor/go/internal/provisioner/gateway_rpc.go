@@ -59,7 +59,6 @@ const (
 
 var (
 	agentNotFoundRe             = regexp.MustCompile(`^agent "[^"]*" not found$`)
-	agentAlreadyExistsRe        = regexp.MustCompile(`^agent "[^"]*" already exists$`)
 	agentDeletionPendingRe      = regexp.MustCompile(`^agent "([^"]*)" deletion cleanup is still pending$`)
 	gatewayRestartRequiredRe    = regexp.MustCompile(`recovery restart is required|\(applied-restart-required\)`)
 	agentDeletionDrainingRe     = regexp.MustCompile(`(?i)timed out waiting for agent "[^"]+" (?:to drain|deletion preparation)`)
@@ -75,6 +74,7 @@ var (
 )
 
 type OpenclawWireError struct {
+	replyLost  bool // frame sent but no gateway response observed
 	Code       string
 	Message    string
 	ServerCode string
@@ -85,9 +85,9 @@ func (e *OpenclawWireError) Error() string {
 	return e.Message
 }
 
-func IsAgentAlreadyExistsRPCError(err error) bool {
+func IsAgentAlreadyExistsRPCError(err error, agentID string) bool {
 	var wire *OpenclawWireError
-	return errors.As(err, &wire) && wire.Code == "rpc-error" && agentAlreadyExistsRe.MatchString(wire.Message)
+	return errors.As(err, &wire) && wire.Code == "rpc-error" && wire.Message == fmt.Sprintf(`agent %q already exists`, agentID)
 }
 
 func IsAgentDeletionPendingRPCError(err error, agentID string) bool {
@@ -631,7 +631,7 @@ func (c *wsClientConn) request(ctx context.Context, method string, params any, m
 	select {
 	case frame, ok := <-ch:
 		if !ok {
-			return nil, &OpenclawWireError{Code: "connect-failed", Message: fmt.Sprintf("socket closed before %s response", method)}
+			return nil, &OpenclawWireError{replyLost: true, Code: "connect-failed", Message: fmt.Sprintf("socket closed before %s response", method)}
 		}
 		if frame.OK != nil && *frame.OK {
 			return frame.Payload, nil
@@ -662,7 +662,7 @@ func (c *wsClientConn) request(ctx context.Context, method string, params any, m
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return nil, &OpenclawWireError{Code: "timeout", Message: fmt.Sprintf("%s response timed out", method)}
+		return nil, &OpenclawWireError{replyLost: true, Code: "timeout", Message: fmt.Sprintf("%s response timed out", method)}
 	}
 }
 
@@ -882,10 +882,12 @@ type wsGatewayRPCClient struct {
 	statusClosed bool
 	statusWaitMu sync.Mutex
 
-	rpcMu     sync.Mutex
-	rpcConn   *wsClientConn
-	rpcClosed bool
-	rpcDialMu sync.Mutex
+	rpcMu            sync.Mutex
+	rpcConn          *wsClientConn
+	rpcClosed        bool
+	rpcDialMu        sync.Mutex
+	secretsReloadSem chan struct{}
+	reloadUnsettled  bool // protected by secretsReloadSem across connections
 }
 
 func inPodProxyClientAddress() (string, error) {
@@ -1029,18 +1031,19 @@ func newGatewayRPCClient(opts GatewayRPCOptions, address func() (string, error))
 		}
 	}
 	return &wsGatewayRPCClient{
-		url:            urlVal,
-		token:          token,
-		deviceToken:    deviceToken,
-		proxyIdentity:  proxyIdentity,
-		proxyErr:       proxyErr,
-		connectTimeout: connectTimeout,
-		callTimeout:    callTimeout,
-		scopes:         scopes,
-		dialFn:         opts.DialContext,
-		logFn:          logFn,
-		identity:       opts.Identity,
-		lookupEnv:      lookup,
+		url:              urlVal,
+		token:            token,
+		deviceToken:      deviceToken,
+		proxyIdentity:    proxyIdentity,
+		proxyErr:         proxyErr,
+		connectTimeout:   connectTimeout,
+		callTimeout:      callTimeout,
+		scopes:           scopes,
+		dialFn:           opts.DialContext,
+		logFn:            logFn,
+		identity:         opts.Identity,
+		lookupEnv:        lookup,
+		secretsReloadSem: make(chan struct{}, 1),
 	}
 }
 
@@ -1217,7 +1220,8 @@ func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any
 	if timeout <= 0 {
 		timeout = w.callTimeout
 	}
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline := time.Now().Add(timeout)
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	var res any
@@ -1227,7 +1231,11 @@ func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any
 		if connErr != nil {
 			return nil, connErr
 		}
-		res, err = conn.request(callCtx, method, params, false)
+		if method == "secrets.reload" {
+			res, err = w.requestReload(callCtx, conn, deadline)
+		} else {
+			res, err = conn.request(callCtx, method, params, false)
+		}
 		if err == nil {
 			return res, nil
 		}
@@ -1557,6 +1565,62 @@ func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agen
 }
 
 func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadResult, error) {
+	// OpenClaw joins overlapping reloads onto the first snapshot. A caller
+	// that just wrote profiles needs a fresh snapshot even if the previous
+	// caller stopped waiting before the gateway replied.
+	select {
+	case w.secretsReloadSem <- struct{}{}:
+	case <-ctx.Done():
+		return SecretsReloadResult{}, ctx.Err()
+	}
+	type result struct {
+		value SecretsReloadResult
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-w.secretsReloadSem }()
+		if ctx.Err() != nil {
+			return
+		}
+		// Keep the slot until the RPC settles under its own call timeout.
+		value, err := w.reloadSecrets(ctx)
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		return SecretsReloadResult{}, ctx.Err()
+	}
+}
+
+// requestReload runs under secretsReloadSem. A lost response can leave the
+// server reloading. The next success may have joined that older snapshot.
+func (w *wsGatewayRPCClient) requestReload(ctx context.Context, conn *wsClientConn, deadline time.Time) (any, error) {
+	// A dispatched reload outlives its caller, but not the RPC budget.
+	wireCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		payload, err := conn.request(wireCtx, "secrets.reload", map[string]any{}, false)
+		if err != nil {
+			var wire *OpenclawWireError
+			if errors.As(err, &wire) && wire.replyLost {
+				w.reloadUnsettled = true
+			}
+			return nil, err
+		}
+		if !w.reloadUnsettled {
+			return payload, nil
+		}
+		w.reloadUnsettled = false
+	}
+}
+
+func (w *wsGatewayRPCClient) reloadSecrets(ctx context.Context) (SecretsReloadResult, error) {
 	payload, err := w.call(ctx, "secrets.reload", map[string]any{}, 0)
 	if err != nil {
 		return SecretsReloadResult{}, err

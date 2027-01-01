@@ -34,8 +34,15 @@ type OwnerBinding struct {
 	Gateway, Login, Owner string
 	RetiredLogins         []string
 }
+
+// ReplacedLogin identifies the stopped predecessor of a rebuilt Builder.
+// Its completed operation is pinned across the handoff's claim checks.
+type ReplacedLogin struct {
+	Gateway, Login, Operation, Revision string
+}
 type StoreHandoff struct {
 	Source, Target      OwnerBinding
+	Replaced            *ReplacedLogin
 	UID, Slug, Database string
 	Epoch               int
 	Anchors             []SourceAnchor
@@ -90,8 +97,12 @@ func assertStoreIdentity(ctx context.Context, tx pgx.Tx, a SourceAnchor) error {
 // Older retirement operations disabled the login but left its direct grant.
 // Only detach a proven historical Builder in the handoff transaction. A dry
 // run, a lost claim or any failed store validation rolls this back as well.
-func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
-	if len(b.RetiredLogins) == 0 {
+func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding, replaced string) error {
+	eligible := b.RetiredLogins
+	if replaced != "" {
+		eligible = append(slices.Clone(eligible), replaced)
+	}
+	if len(eligible) == 0 {
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT l.rolname::text FROM pg_auth_members m
@@ -99,11 +110,11 @@ func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
  WHERE r.rolname=$1 AND r.rolname ~ '^octogee_builder_[0-9a-f]{24}$'
  AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole
  AND l.rolname=ANY($2::text[]) AND l.rolname ~ '^octogee_gateway_[0-9a-f]{24}$'
- AND l.rolname<>$3 AND l.rolname<>current_user AND NOT l.rolcanlogin
+ AND l.rolname<>$3 AND l.rolname<>current_user AND (NOT l.rolcanlogin OR l.rolname=$4)
  AND NOT l.rolsuper AND NOT l.rolcreaterole AND NOT l.rolcreatedb AND NOT l.rolreplication AND NOT l.rolbypassrls
  AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.roleid=l.oid AND g.member<>(SELECT oid FROM pg_roles WHERE rolname=current_user))
  AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.member=l.oid AND g.roleid<>r.oid)
- AND NOT EXISTS(SELECT FROM pg_stat_activity a WHERE a.usesysid=l.oid)`, b.Owner, b.RetiredLogins, b.Login)
+ AND NOT EXISTS(SELECT FROM pg_stat_activity a WHERE a.usesysid=l.oid)`, b.Owner, eligible, b.Login, replaced)
 	if err != nil {
 		return err
 	}
@@ -112,6 +123,13 @@ func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 		return err
 	}
 	for _, login := range logins {
+		// Never terminate a session. The stopped predecessor alone may
+		// still have LOGIN. Rehearsal and claim loss roll back both changes.
+		if login == replaced {
+			if _, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{login}.Sanitize()+" NOLOGIN"); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, "REVOKE "+pgx.Identifier{b.Owner}.Sanitize()+" FROM "+pgx.Identifier{login}.Sanitize()); err != nil {
 			return err
 		}
@@ -161,6 +179,15 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, wait time.Duration, a
 		return errors.New("agent store database changed")
 	}
 	keys := []string{"gateway:" + h.Source.Gateway, "gateway:" + h.Target.Gateway, "user:" + h.UID}
+	replaced := ""
+	if old := h.Replaced; old != nil {
+		if old.Gateway == "" || old.Gateway == h.Source.Gateway || old.Gateway == h.Target.Gateway ||
+			old.Login == "" || old.Login == h.Source.Login || old.Login == h.Target.Login || old.Operation == "" || old.Revision == "" {
+			return errors.New("invalid replaced Builder identity")
+		}
+		keys = append(keys, "gateway:"+old.Gateway)
+		replaced = old.Login
+	}
 	slices.Sort(keys)
 	for _, key := range keys {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+key); err != nil {
@@ -177,10 +204,11 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, wait time.Duration, a
 	if err := assertCurrent(); err != nil {
 		return err
 	}
-	for _, b := range []OwnerBinding{h.Source, h.Target} {
-		if err := detachRetiredLogins(ctx, tx, b); err != nil {
-			return err
-		}
+	if err := detachRetiredLogins(ctx, tx, h.Source, replaced); err != nil {
+		return err
+	}
+	if err := detachRetiredLogins(ctx, tx, h.Target, ""); err != nil {
+		return err
 	}
 	if err := verifyStoreOwner(ctx, tx, h.Source); err != nil {
 		return err
@@ -228,7 +256,24 @@ func (h StoreHandoff) transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog,
 			return err
 		}
 	}
-	return assertCurrent()
+	if err := assertCurrent(); err != nil {
+		return err
+	}
+	if h.Replaced != nil {
+		// A login change becomes visible only at commit. Reject a reconnect
+		// during transfer without disconnecting the session or changing grants.
+		if _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
+			return err
+		}
+		var active bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename=$1)", h.Replaced.Login).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return errors.New("replaced Builder login still active")
+		}
+	}
+	return nil
 }
 
 func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, from, to string) error {
@@ -256,7 +301,7 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 		}
 	}
 	if len(views) > 0 {
-		if err := c.verifyExpressions(ctx, tx, viewsSQL, schema, views); err != nil {
+		if err := c.verifyViews(ctx, tx, schema, views); err != nil {
 			return err
 		}
 	}
@@ -346,7 +391,7 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 		changes = append(changes, "REVOKE ALL ON FUNCTION "+r.signature+" FROM PUBLIC", "ALTER FUNCTION "+r.signature+" OWNER TO "+owner)
 	}
 	if len(views) > 0 {
-		if err := c.verifyExpressions(ctx, tx, viewsSQL, schema, views); err != nil {
+		if err := c.verifyViews(ctx, tx, schema, views); err != nil {
 			return err
 		}
 	}

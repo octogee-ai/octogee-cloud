@@ -153,6 +153,7 @@ func readAdoptionSecretsFile(t *testing.T, path string) map[string]string {
 }
 
 func TestConfigAdoptionPreviewDisclosesOnlyPathsAndChangesNothing(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t)
 	before, _ := os.ReadFile(f.targetPath)
 	validationSecrets := ""
@@ -196,6 +197,10 @@ func TestConfigAdoptionPreviewDisclosesOnlyPathsAndChangesNothing(t *testing.T) 
 	if raw, _ := json.Marshal(plan); strings.Contains(string(raw), "walter-live-pat") {
 		t.Fatal("preview discloses the secret value")
 	}
+	unvalidated, err := AdoptSystemConfig(f.opts(func(o *AdoptionOptions) { o.ValidateConfig = nil }))
+	if err != nil || unvalidated.ApprovalHash != plan.ApprovalHash {
+		t.Fatalf("plan without a validator=%+v err=%v", unvalidated, err)
+	}
 	if after, _ := os.ReadFile(f.targetPath); string(after) != string(before) {
 		t.Fatal("preview changed the tracked config")
 	}
@@ -221,6 +226,7 @@ func jsonPath(value any, path string) any {
 }
 
 func TestConfigAdoptionKeepsAuthoredAccountsAndReferencedSecretsButProjectsPlatformWiring(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t)
 	writeAdoptionJSON(t, f.sourcePath, map[string]any{
 		"agents": map[string]any{
@@ -281,6 +287,7 @@ func TestConfigAdoptionKeepsAuthoredAccountsAndReferencedSecretsButProjectsPlatf
 }
 
 func TestConfigAdoptionAppliesOnlyTheApprovedCandidateUnderTheWriterLock(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t)
 	preview := f.preview(t)
 	var written []mmsecrets.SecretChange
@@ -328,6 +335,7 @@ func TestConfigAdoptionAppliesOnlyTheApprovedCandidateUnderTheWriterLock(t *test
 }
 
 func TestConfigAdoptionApprovalIsBoundToTheCandidateSecretsAndAcceptedHead(t *testing.T) {
+	t.Parallel()
 	refused := func(t *testing.T, f *adoptionFixture, hash string) {
 		t.Helper()
 		before, _ := os.ReadFile(f.targetPath)
@@ -347,10 +355,12 @@ func TestConfigAdoptionApprovalIsBoundToTheCandidateSecretsAndAcceptedHead(t *te
 		}
 	}
 	t.Run("wrong hash", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		refused(t, f, "sha256:"+strings.Repeat("0", 64))
 	})
 	t.Run("secret value rotated after preview", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		preview := f.preview(t)
 		if strings.Contains(preview.ApprovalHash, "walter-live-pat") {
@@ -363,12 +373,14 @@ func TestConfigAdoptionApprovalIsBoundToTheCandidateSecretsAndAcceptedHead(t *te
 		refused(t, f, preview.ApprovalHash)
 	})
 	t.Run("intervening accepted commit", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		preview := f.preview(t)
 		runRealGit(t, f.repoDir, "commit", "-q", "--allow-empty", "-m", "intervening")
 		refused(t, f, preview.ApprovalHash)
 	})
 	t.Run("unavailable head: intervening worktree change or commit", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		f.markRejectedHeadUnavailable(t, `{"rejected":true}`)
 		preview := f.preview(t)
@@ -386,6 +398,7 @@ func TestConfigAdoptionApprovalIsBoundToTheCandidateSecretsAndAcceptedHead(t *te
 }
 
 func TestConfigAdoptionRefusesToRaceAnActiveConfigWriter(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t)
 	preview := f.preview(t)
 	lease, err := sysconfiglease.AcquireSyncLease(sysconfiglease.SyncLeaseOptions{OpenClawDir: f.openclawDir})
@@ -407,7 +420,9 @@ func TestConfigAdoptionRefusesToRaceAnActiveConfigWriter(t *testing.T) {
 }
 
 func TestConfigAdoptionReplacesOrphanedSecretsOnlyWhenTheCheckpointLands(t *testing.T) {
+	t.Parallel()
 	t.Run("applied", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		f.writeSecrets(t, map[string]string{"old-coach": "old-pat", "fixture-coach": "previous-pat"})
 		preview := f.preview(t)
@@ -425,6 +440,7 @@ func TestConfigAdoptionReplacesOrphanedSecretsOnlyWhenTheCheckpointLands(t *test
 		}
 	})
 	t.Run("precommit checkpoint failure", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		f.writeSecrets(t, map[string]string{"old-coach": "old-pat"})
 		before, _ := os.ReadFile(f.targetPath)
@@ -448,8 +464,37 @@ func TestConfigAdoptionReplacesOrphanedSecretsOnlyWhenTheCheckpointLands(t *test
 	})
 }
 
+// A refused checkpoint leaves nothing behind, so the same approval still holds.
+func TestConfigAdoptionCanBeRetriedWithTheSameApproval(t *testing.T) {
+	t.Parallel()
+	f := newAdoptionFixture(t)
+	hash := f.preview(t).ApprovalHash
+	apply := func(result SyncResult, err error) (AdoptionResult, error) {
+		return AdoptSystemConfig(f.opts(func(o *AdoptionOptions) {
+			approved(hash)(o)
+			o.ValidateConfig = nil
+			o.Checkpoint = func(string, SyncOptions) (SyncResult, error) { return result, err }
+		}))
+	}
+	var cpErr *AdoptionCheckpointError
+	if _, err := apply(SyncResult{}, &SystemConfigCheckpointError{Result: SyncResult{Rejected: true, ErrorCode: "validation-failed"}}); !errors.As(err, &cpErr) || cpErr.LocalState != "restored" {
+		t.Fatalf("err=%v", err)
+	}
+	if got, err := mmsecrets.ReadSecrets(f.openclawDir); err != nil || len(got) != 0 {
+		t.Fatalf("secrets after the refusal = %v, %v", got, err)
+	}
+	if result, err := apply(SyncResult{Committed: true, Pushed: true, AcceptedCommit: strings.Repeat("b", 40)}, nil); err != nil || !result.Applied {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if got := readAdoptionSecretsFile(t, f.secretsPath()); !reflect.DeepEqual(got, map[string]string{"fixture-coach": "walter-live-pat"}) {
+		t.Fatalf("secrets=%v", got)
+	}
+}
+
 func TestConfigAdoptionRollsBackOrReportsPendingByWhereTheCheckpointFailed(t *testing.T) {
+	t.Parallel()
 	t.Run("non-fast-forward before commit restores config and staged secrets", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		before, _ := os.ReadFile(f.targetPath)
 		preview := f.preview(t)
@@ -477,6 +522,7 @@ func TestConfigAdoptionRollsBackOrReportsPendingByWhereTheCheckpointFailed(t *te
 		}
 	})
 	t.Run("committed but unpushed stays committed-pending", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		preview := f.preview(t)
 		_, err := AdoptSystemConfig(f.opts(func(o *AdoptionOptions) {
@@ -498,6 +544,7 @@ func TestConfigAdoptionRollsBackOrReportsPendingByWhereTheCheckpointFailed(t *te
 		}
 	})
 	t.Run("rejected unavailable head bytes restored", func(t *testing.T) {
+		t.Parallel()
 		f := newAdoptionFixture(t)
 		f.markRejectedHeadUnavailable(t, "not-json\n")
 		before, _ := os.ReadFile(f.targetPath)
@@ -519,6 +566,7 @@ func TestConfigAdoptionRollsBackOrReportsPendingByWhereTheCheckpointFailed(t *te
 }
 
 func TestConfigAdoptionLeavesTheTrackedFileWhenValidationFails(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t)
 	before, _ := os.ReadFile(f.targetPath)
 	_, err := AdoptSystemConfig(f.opts(func(o *AdoptionOptions) {

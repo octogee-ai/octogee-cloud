@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -11,12 +12,17 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 )
 
+var rebuildTerminal = regexp.MustCompile(`^mig-rebuild-[0-9a-f]{64}$`)
+
 // Activation completes a target, or rolls back pre-cutover without starting
 // completion. The legacy warm return instead reserves the target for unmount
 // cleanup, then unreserves it without starting completion. An absent
 // completion flag proves none of those transitions.
 func (t TerminalTarget) retainedPrefix() string {
 	if t.CompletionStarted != nil {
+		if *t.CompletionStarted && rebuildTerminal.MatchString(t.MigrationID) {
+			return "mig-rebuild-"
+		}
 		if strings.HasPrefix(t.MigrationID, "mig-builder-activate-") {
 			return "mig-builder-activate-"
 		}
@@ -41,10 +47,17 @@ func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.Buil
 	}
 	return func(ctx context.Context, receipt TerminalTarget) (bool, error) {
 		prefix := receipt.retainedPrefix()
-		suffix, ok := strings.CutPrefix(receipt.MigrationID, prefix+owner.GatewayID+"-g")
-		prior, err := strconv.ParseInt(suffix, 10, 64)
-		if prefix == "" || !ok || err != nil || suffix != strconv.FormatInt(prior, 10) || prior < 1 || prior >= *owner.Generation || receipt.Slug != owner.BuilderSlug {
+		if prefix == "" || receipt.Slug != owner.BuilderSlug {
 			return false, nil
+		}
+		// Rebuild IDs are opaque. The broker binds their generation using
+		// the committed restore attempt, not a guest-supplied number.
+		if prefix != "mig-rebuild-" {
+			suffix, ok := strings.CutPrefix(receipt.MigrationID, prefix+owner.GatewayID+"-g")
+			prior, err := strconv.ParseInt(suffix, 10, 64)
+			if !ok || err != nil || suffix != strconv.FormatInt(prior, 10) || prior < 1 || prior >= *owner.Generation {
+				return false, nil
+			}
 		}
 		opts := fleetbroker.BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true}
 		if receipt.rolledBackActivation() {

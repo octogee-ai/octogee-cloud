@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -89,8 +90,8 @@ func TestPostgresUsageLedgerEndToEnd(t *testing.T) {
 		t.Fatalf("expected FundedBudgetConflictError")
 	} else {
 		var conflict *FundedBudgetConflictError
-		if !errors.As(err, &conflict) {
-			t.Fatalf("expected FundedBudgetConflictError, got %T", err)
+		if !errors.As(err, &conflict) || conflict.LedgerKey != "grant-1" {
+			t.Fatalf("expected FundedBudgetConflictError for grant-1, got %T: %v", err, err)
 		}
 	}
 
@@ -221,5 +222,76 @@ func TestPostgresConcurrentChargesAreEachCountedOnce(t *testing.T) {
 	}
 	if spend.RequestCount != calls || spend.ChargeUsd != calls*0.5 || funded.RequestCount != calls || funded.ChargeUsd != calls*0.5 || balance != -calls*0.5 {
 		t.Fatalf("spend %+v, funded %+v, balance %v", spend, funded, balance)
+	}
+}
+
+func TestPostgresRecordsBoundaryAmounts(t *testing.T) {
+	ledger := postgresLedger(t, "usage_ledger_boundary_test")
+	ctx := t.Context()
+	budget := fundedEntry().FundedBudget
+	if _, err := ledger.UpsertFundedBudgetLedger(ctx, UpsertFundedBudgetInput{LedgerKey: budget.LedgerKey, OwnerUID: budget.OwnerUID, Binding: budget.Binding, ExpiresAtMs: budget.ExpiresAtMs}); err != nil {
+		t.Fatal(err)
+	}
+	record := func(event string, tokens int64, amount float64) error {
+		t.Helper()
+		entry := fundedEntry()
+		entry.EventID, entry.TotalTokens, entry.CostUsd, entry.ChargeUsd = event, tokens, amount, amount
+		recorded, err := ledger.Record(ctx, entry)
+		if recorded != (err == nil) {
+			t.Fatalf("%s recorded %t with error %v", event, recorded, err)
+		}
+		return err
+	}
+	check := func(requests, tokens int64, amount float64) {
+		t.Helper()
+		want := SpendTotals{RequestCount: requests, TotalTokens: tokens, CostUsd: amount, ChargeUsd: amount}
+		for _, period := range []SpendPeriod{SpendPeriodWindow, SpendPeriodWeek} {
+			if got, err := ledger.ReadSpend(ctx, "u-1", period, 0); err != nil || got != want {
+				t.Fatalf("%s spend %+v, want %+v: %v", period, got, want, err)
+			}
+		}
+		funded, err := ledger.ReadFundedBudgetLedger(ctx, budget.LedgerKey)
+		if err != nil || funded.RequestCount != requests || funded.TotalTokens != tokens || funded.ChargeUsd != amount {
+			t.Fatalf("funded %+v, want %+v: %v", funded, want, err)
+		}
+		if balance, err := ledger.ReadBalance(ctx, "u-1"); err != nil || balance != -amount {
+			t.Fatalf("balance %v, want %v: %v", balance, -amount, err)
+		}
+	}
+	for _, zero := range []float64{0, math.Copysign(0, -1)} {
+		if err := record(fmt.Sprint("zero ", zero), 0, zero); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(2, 0, 0)
+	if err := record("largest", math.MaxInt64, math.MaxFloat64); err != nil {
+		t.Fatal(err)
+	}
+	check(3, math.MaxInt64, math.MaxFloat64)
+	// A total that no longer fits refuses the whole entry rather than wrapping.
+	if record("token overflow", 1, 0) == nil || record("amount overflow", 0, math.MaxFloat64) == nil {
+		t.Fatal("recorded an entry beyond the largest total")
+	}
+	check(3, math.MaxInt64, math.MaxFloat64)
+	events, err := ledger.ListUsageEvents(ctx, ListUsageEventsInput{Limit: 10})
+	if err != nil || len(events.Events) != 3 {
+		t.Fatalf("events %+v: %v", events, err)
+	}
+}
+
+func TestPostgresUpgradeResetFloor(t *testing.T) {
+	ctx := t.Context()
+	l := postgresLedger(t, "usage_ledger_upgrade")
+	if _, e := l.pool.Exec(ctx, "ALTER TABLE "+l.tables.fundedBudgets+" DROP COLUMN reset_floor_usd; INSERT INTO "+l.tables.fundedBudgets+" (ledger_key,owner_uid,binding,charge_usd,updated_at,expires_at) VALUES ('offer','u1','{}',1.25,1,2)"); e != nil {
+		t.Fatal(e)
+	}
+	for range 2 {
+		if e := l.EnsureSchema(ctx); e != nil {
+			t.Fatal(e)
+		}
+		row, e := l.ReadFundedBudgetLedger(ctx, "offer")
+		if e != nil || row == nil || row.ResetFloorUsd != 0 || row.ChargeUsd != 1.25 {
+			t.Fatal(row, e)
+		}
 	}
 }

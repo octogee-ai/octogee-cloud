@@ -95,10 +95,9 @@ type vmLock struct {
 }
 
 type ScratchPermissionCache struct {
-	mu         sync.Mutex
-	ready      map[string]string
-	locks      map[string]*vmLock
-	onLockWait func(vmID string)
+	mu    sync.Mutex
+	ready map[string]string
+	locks map[string]*vmLock
 }
 
 func (c *ScratchPermissionCache) unlockVM(vmID string) {
@@ -411,12 +410,8 @@ func (c *ScratchPermissionCache) lockVM(ctx context.Context, vmID string) (func(
 	}
 	waitCh := make(chan struct{})
 	lk.waiters = append(lk.waiters, waitCh)
-	onWait := c.onLockWait
 	c.mu.Unlock()
 
-	if onWait != nil {
-		onWait(vmID)
-	}
 	select {
 	case <-waitCh:
 		var once sync.Once
@@ -548,6 +543,7 @@ type PrepareScratchInput struct {
 	BeforeCreate            func() error
 	BeforeMigrate           func(ctx context.Context) error
 	ReadyCache              *ScratchPermissionCache
+	Log                     LogFn
 }
 
 // resolveScratchMigrateHostBinary returns the Docker host path to bind-mount as
@@ -754,28 +750,25 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			"RestartPolicy":  map[string]string{"Name": "no"},
 		},
 	}
-	var opErr error
+	// A helper that stays behind does not make the volumes unusable. The next
+	// preparation removes it before it creates another one.
 	defer func() {
-		if rmErr := RemoveContainer(ctx, input.Engine, helper); rmErr != nil && opErr == nil {
-			opErr = rmErr
+		if err := RemoveContainer(ctx, input.Engine, helper); err != nil && input.Log != nil {
+			input.Log(fmt.Sprintf("[vm-agent] scratch permission helper %s was not removed: %s", helper, err.Error()))
 		}
 	}()
 	if _, err := CreateContainer(ctx, input.Engine, helper, config); err != nil {
-		opErr = err
-		return opErr
+		return err
 	}
 	if err := StartContainer(ctx, input.Engine, helper); err != nil {
-		opErr = err
-		return opErr
+		return err
 	}
 	code, err := WaitContainer(ctx, input.Engine, helper)
 	if err != nil {
-		opErr = err
-		return opErr
+		return err
 	}
 	if code != 0 {
-		opErr = errors.New("Docker scratch permissions did not converge")
-		return opErr
+		return errors.New("Docker scratch permissions did not converge")
 	}
 	postVerified := make(map[string]string, len(names))
 	for i, name := range names {
@@ -786,7 +779,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		postVerified[input.VMID+":"+name] = buildCacheVal(i, mountpoints[i], globalScratchCoord.generation(mountpoints[i]))
 	}
 	input.ReadyCache.Record(postVerified)
-	return opErr
+	return nil
 }
 
 type scratchMigrationSpec struct {
@@ -1357,13 +1350,6 @@ func verifyInTreeHardLinks(
 		}
 	}
 	return nil
-}
-
-func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMode, afterLstat func(relPath string)) error {
-	return migrateScratchDirWithHooks(rootPath, uid, gid, rootMode, scratchMigrateHooks{
-		afterLstat:   afterLstat,
-		verifySetgid: runtime.GOOS == "linux",
-	})
 }
 
 func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileMode, hooks scratchMigrateHooks) (retErr error) {

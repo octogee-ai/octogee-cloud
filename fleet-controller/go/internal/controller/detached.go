@@ -69,10 +69,14 @@ func recordedComputer(vm compute.VmDescription, u *platformstate.PlatformUserRec
 // operation has converged, never promise a shape this VM cannot supply.
 func compatibleDetached(vm compute.VmDescription, spec, home map[string]any) bool {
 	zones, _ := spec["zones"].([]any)
+	return slices.Contains(zones, any(vm.Zone)) && vm.HasIdentity(textField(spec, "serviceAccountEmail")) && detachedFitsPlan(vm, spec, home)
+}
+
+// The properties a plan chooses: home size, machine, provisioning and desktop.
+func detachedFitsPlan(vm compute.VmDescription, spec, home map[string]any) bool {
 	size := number(spec["homeDiskSizeGb"])
 	desktop := vm.Metadata["octogee-computer-desktop"]
-	return size >= 10 && number(home["sizeGb"]) == size && slices.Contains(zones, any(vm.Zone)) &&
-		vm.HasIdentity(textField(spec, "serviceAccountEmail")) && vm.MachineType == spec["machineType"] &&
+	return size >= 10 && number(home["sizeGb"]) == size && vm.MachineType == spec["machineType"] &&
 		string(vm.ProvisioningModel) == spec["provisioningModel"] && (desktop == "" || desktop == spec["desktop"])
 }
 

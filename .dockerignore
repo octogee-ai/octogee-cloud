@@ -14,7 +14,6 @@
 # Documentation and tests; no image copies them.
 docs/
 tests/
-scripts/__tests__/
 **/*_test.go
 *.md
 !README.md

@@ -29,8 +29,7 @@ func TestPostgresMoveWaitsForAnotherMoveOnTheSameGateways(t *testing.T) {
 		schema string
 	}
 	setup := func(t *testing.T, n int) *fixture {
-		db, closeStore := openWakeTestStore(t)
-		t.Cleanup(closeStore)
+		db := testStore(t)
 		ctx := t.Context()
 		check := func(err error) {
 			t.Helper()
@@ -83,7 +82,7 @@ func TestPostgresMoveWaitsForAnotherMoveOnTheSameGateways(t *testing.T) {
 			return err
 		}))
 		f.other = connect()
-		f.d = &deploymentReconciler{store: db, now: f.now, routinesDir: "../../../../core/src", rehearsalLockWait: lockWait,
+		f.d = &deploymentReconciler{store: db, now: f.now, routinesDir: "../../catalogs", rehearsalLockWait: lockWait,
 			env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn}}
 		f.sm = f.move("fleet", target)
 		f.sm.Worker.PrepareStores = f.d.prepareStores

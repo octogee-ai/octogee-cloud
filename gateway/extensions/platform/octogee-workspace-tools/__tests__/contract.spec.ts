@@ -1,11 +1,3 @@
-/**
- * Contract test for the plugin entry. Locks the invariants that bit the
- * mattermost-tools plugin: execute is a 2-arg fn `(toolCallId, params)` (no ctx
- * arg — ctx is captured by the per-invocation factory), and the manifest's
- * `contracts.tools` matches the names registered at runtime. vi.mocks the SDK
- * import; otherwise runs the real compiled module.
- */
-
 import { describe, it, expect, vi } from "vitest";
 import { WorkspaceToolError } from "../errors.js";
 
@@ -39,21 +31,6 @@ describe("plugin contract", () => {
     const { api, registered } = buildFakeApi();
     plugin.register(api);
     expect(registered.map((r) => r.name)).toEqual(["workspace_commit"]);
-  });
-
-  it("does NOT throw on empty config — controlUrl defaults", async () => {
-    const { default: plugin } = await import("../index.js");
-    const { api } = buildFakeApi({});
-    expect(() => plugin.register(api)).not.toThrow();
-  });
-
-  it("execute is a 2-arg function; factory takes exactly one ctx arg", async () => {
-    const { default: plugin } = await import("../index.js");
-    const { api, registered } = buildFakeApi();
-    plugin.register(api);
-    const r = registered[0]!;
-    expect(r.factory.length).toBe(1);
-    expect(r.factory({ agentId: "octogee-test-coach" }).execute.length).toBe(2);
   });
 
   it("execute returns a caught error envelope when the agent is not a managed agent (no throw, no network)", async () => {

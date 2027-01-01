@@ -14,50 +14,33 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
-func TestWorkspaceCommitLimitsEachCallerSocketSeparately(t *testing.T) {
-	h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{Getenv: func(string) string { return "" }})
-	commit := func(remoteAddr string) int {
-		req := httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(`{}`))
-		req.RemoteAddr = remoteAddr
-		req.Header.Set("X-Forwarded-For", "203.0.113.9")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Code
-	}
-
-	for i := range 1200 {
-		if code := commit("10.0.0.1:40000"); code != http.StatusBadRequest {
-			t.Fatalf("request %d from the first caller = %d, want 400", i+1, code)
-		}
-	}
-	if code := commit("10.0.0.1:40001"); code != http.StatusTooManyRequests {
-		t.Fatalf("request 1201 from the first caller = %d, want 429", code)
-	}
-	if code := commit("10.0.0.2:40000"); code != http.StatusBadRequest {
-		t.Fatalf("first request from a second caller = %d, want 400", code)
-	}
-}
-
-func TestWorkspaceCommitGroupsIPv6CallersByFiftySixBitPrefix(t *testing.T) {
-	h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{Getenv: func(string) string { return "" }})
-	commit := func(remoteAddr string) int {
-		req := httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(`{}`))
-		req.RemoteAddr = remoteAddr
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Code
-	}
-
-	for i := range 1200 {
-		if code := commit("[2001:db8:1:200::1]:40000"); code != http.StatusBadRequest {
-			t.Fatalf("request %d = %d, want 400", i+1, code)
-		}
-	}
-	if code := commit("[2001:db8:1:2ff:ffff::9]:40000"); code != http.StatusTooManyRequests {
-		t.Fatalf("request from the same /56 = %d, want 429", code)
-	}
-	if code := commit("[2001:db8:1:300::1]:40000"); code != http.StatusBadRequest {
-		t.Fatalf("request from another /56 = %d, want 400", code)
+func TestWorkspaceCommitLimitsEachCallerSeparately(t *testing.T) {
+	for name, caller := range map[string]struct{ first, same, other, forwarded string }{
+		"IPv4 address on any port":            {"10.0.0.1:40000", "10.0.0.1:40001", "10.0.0.2:40000", "203.0.113.9"},
+		"IPv6 /56 behind a forwarded address": {"[2001:db8:1:200::1]:40000", "[2001:db8:1:2ff:ffff::9]:40000", "[2001:db8:1:300::1]:40000", "203.0.113.9"},
+		"IPv6 /56":                            {"[2001:db8:1:200::1]:40000", "[2001:db8:1:2ff:ffff::9]:40000", "[2001:db8:1:300::1]:40000", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{Getenv: func(string) string { return "" }})
+			commit := func(remoteAddr string, want int) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(`{}`))
+				req.RemoteAddr = remoteAddr
+				if caller.forwarded != "" {
+					req.Header.Set("X-Forwarded-For", caller.forwarded)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != want {
+					t.Fatalf("%s = %d, want %d", remoteAddr, rec.Code, want)
+				}
+			}
+			for range 1200 {
+				commit(caller.first, http.StatusBadRequest)
+			}
+			commit(caller.same, http.StatusTooManyRequests)
+			commit(caller.other, http.StatusBadRequest)
+		})
 	}
 }
 

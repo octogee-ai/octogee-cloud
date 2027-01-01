@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
@@ -170,13 +171,46 @@ func TestBuilderOwnerProductReview(t *testing.T) {
 	}
 }
 
-func TestAdminCORSDeniesLocalhostByDefault(t *testing.T) {
+func TestAdminCORSAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
+	for _, tc := range []struct {
+		local   bool
+		origin  string
+		allowed bool
+	}{
+		{true, "http://localhost:4322", true},
+		{false, "http://localhost:4322", false},
+		{true, "https://localhost:4322", false},
+		{true, "http://127.0.0.1:4322", false},
+		{true, "http://localhost.example.com:80", false},
+	} {
+		h := CORSMiddleware([]string{"https://app.example.com"}, tc.local, http.NotFoundHandler())
+		req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		want := ""
+		if tc.allowed {
+			want = tc.origin
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
+			t.Errorf("local origins %t, origin %s: allows %q", tc.local, tc.origin, got)
+		}
+	}
+}
+
+func TestAdminCORSAllowsFirebaseAppCheckHeader(t *testing.T) {
 	h := CORSMiddleware([]string{"https://app.example.com"}, false, http.NotFoundHandler())
 	req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
-	req.Header.Set("Origin", "http://localhost:4322")
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type,x-firebase-appcheck")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("localhost origin admitted without explicit local development: %q", got)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", rec.Code)
+	}
+	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHeaders, "X-Firebase-AppCheck") {
+		t.Fatalf("Access-Control-Allow-Headers missing X-Firebase-AppCheck: %q", allowHeaders)
 	}
 }

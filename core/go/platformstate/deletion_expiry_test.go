@@ -3,6 +3,7 @@ package platformstate
 import "testing"
 
 func TestPostgresDeletionProofExpiry(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, "deletion_proof_expiry_fixture")
 	defer cleanup()
 	ctx := t.Context()
@@ -73,6 +74,7 @@ func TestPostgresDeletionProofExpiry(t *testing.T) {
 }
 
 func TestPostgresPendingRetirementExpiry(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, "pending_retirement_expiry_fixture")
 	defer cleanup()
 	ctx := t.Context()

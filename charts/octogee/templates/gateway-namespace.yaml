@@ -241,6 +241,46 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: warm-standby-gateway-network-policy
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway-warm
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: {{ $gatewayEdgePort }}
+        - protocol: TCP
+          port: {{ $fleetPort }}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - {{ $serviceCidr | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: gateway-namespace-dns-egress
   namespace: {{ $gatewayNamespace }}
   annotations:
@@ -765,8 +805,12 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
           podSelector:
-            matchLabels:
-              app: octogee-gateway
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - octogee-gateway
+                  - octogee-gateway-warm
       ports:
         - protocol: TCP
           port: {{ $gatewayEdgePort }}

@@ -43,7 +43,7 @@ func retirementFixture() (platformstate.PlatformUserRecord, history, fixtureReco
 }
 
 func TestRetirementCustody(t *testing.T) {
-	for _, kind := range []string{"archive", "source", "generation", "restored-instance", "legacy", "multiple", "inherited", "foreign-receipt", "historical", "missing", "ambiguous", "foreign", "wrong-generation", "time", "image", "unfinished", "empty", "unverified", "interrupted", "duplicate-gap", "intermediate", "duplicate-middle", "unconfirmed", "wrong-return", "wrong-owner"} {
+	for _, kind := range []string{"archive", "source", "generation", "restored-instance", "legacy", "later-gateway", "later-receipt", "later-unproven", "later-unnamed", "multiple", "inherited", "foreign-receipt", "historical", "missing", "ambiguous", "foreign", "wrong-generation", "time", "image", "unfinished", "empty", "unverified", "interrupted", "duplicate-gap", "intermediate", "duplicate-middle", "unconfirmed", "wrong-return", "wrong-owner"} {
 		t.Run(kind, func(t *testing.T) {
 			u, prior, image := retirementFixture()
 			r := u.Fences.PendingNativeSchedulerRetirement
@@ -70,6 +70,21 @@ func TestRetirementCustody(t *testing.T) {
 			case "legacy":
 				accepted = true
 				image["sourceComputer"].(fixtureRecord)["instanceId"] = "100"
+			case "later-gateway", "later-receipt", "later-unproven", "later-unnamed":
+				source := image["sourceComputer"].(fixtureRecord)
+				source["gatewayId"] = "failed-start"
+				image["operationId"] = "forced-replacement"
+				accepted = kind == "later-gateway" || kind == "later-receipt"
+				if kind != "later-unproven" {
+					source["instanceId"] = "100"
+				}
+				if kind == "later-receipt" {
+					source["instanceId"] = "200"
+					image["nativeSchedulerRetirement"] = maps.Clone(r)
+				}
+				if kind == "later-unnamed" {
+					delete(source, "gatewayId")
+				}
 			case "multiple":
 				accepted = true
 				image["nativeSchedulerRetirement"] = maps.Clone(r)

@@ -28,7 +28,7 @@ func TestMattermostWakeClockDelay(t *testing.T) {
 	}
 }
 
-func TestMattermostWakeFailedScheduleNeedsDurableReceipt(t *testing.T) {
+func TestPostgresMattermostWakeFailedScheduleNeedsDurableReceipt(t *testing.T) {
 	store := newTransferStore(t)
 	adapter := &mmProxyStoreAdapter{store: store}
 	ctx := t.Context()
@@ -46,7 +46,7 @@ func TestMattermostWakeFailedScheduleNeedsDurableReceipt(t *testing.T) {
 	}
 }
 
-func TestMattermostWakeBeforeLookup(t *testing.T) {
+func TestPostgresMattermostWakeBeforeLookup(t *testing.T) {
 	store := newTransferStore(t)
 	ctx := t.Context()
 	writer := &mmProxyStoreAdapter{store: store}

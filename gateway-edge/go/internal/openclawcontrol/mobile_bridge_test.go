@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -327,16 +328,18 @@ func TestMobileBridgeMapsThePhonesSessionKeysBothWays(t *testing.T) {
 }
 
 func TestMobileBridgeInstallsOnlyTheHelloTheTransportAccepted(t *testing.T) {
-	transport := &fakeMobileTransport{role: "operator", replaceHello: true}
-	f := newMobileBridgeFixture(t, transport)
-	reply := f.connect(t)
-	if reply["ok"] != false {
-		t.Fatalf("phone received %v", reply)
-	}
-	_ = f.browser.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if _, data, err := f.browser.ReadMessage(); err == nil {
-		t.Fatalf("phone received %s after a replaced hello", data)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		transport := &fakeMobileTransport{role: "operator", replaceHello: true}
+		f := newMobileBridgeFixture(t, transport)
+		reply := f.connect(t)
+		if reply["ok"] != false {
+			t.Fatalf("phone received %v", reply)
+		}
+		_ = f.browser.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, data, err := f.browser.ReadMessage(); err == nil {
+			t.Fatalf("phone received %s after a replaced hello", data)
+		}
+	})
 }
 
 func TestMobileBridgeClosesAPhoneThatStopsReading(t *testing.T) {

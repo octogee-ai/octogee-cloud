@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"golang.org/x/sys/unix"
@@ -21,12 +24,99 @@ import (
 
 var errUnsealedProject = errors.New("interrupted project store requires independent recovery")
 
+func extractPostgresDSNLoginUser(rawDSN string) (string, error) {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
+		return "", errors.New("unable to determine gateway login role for project schema authorization")
+	}
+	if parsed, err := url.Parse(trimmed); err == nil && (parsed.Scheme == "postgres" || parsed.Scheme == "postgresql") {
+		if parsed.User != nil && parsed.User.Username() != "" {
+			return parsed.User.Username(), nil
+		}
+		if u := strings.TrimSpace(parsed.Query().Get("user")); u != "" {
+			return u, nil
+		}
+		return "", errors.New("unable to determine gateway login role for project schema authorization")
+	}
+	normalized, err := runtimerestore.NormalizePostgresDSN(trimmed)
+	if err != nil || !strings.Contains(normalized, "user=") {
+		return "", errors.New("unable to determine gateway login role for project schema authorization")
+	}
+	cfg, err := pgx.ParseConfig(normalized)
+	if err != nil || strings.TrimSpace(cfg.User) == "" {
+		return "", errors.New("unable to determine gateway login role for project schema authorization")
+	}
+	return strings.TrimSpace(cfg.User), nil
+}
+
+func (l *LifecycleService) precreateAuthorizedProjectSchema(ctx context.Context, dir, clientDSN, adminDSN string) error {
+	loginUser, err := extractPostgresDSNLoginUser(clientDSN)
+	if err != nil {
+		return err
+	}
+
+	openAdmin := l.openSchemaAdmin
+	if openAdmin == nil {
+		openAdmin = func(ctx context.Context, dsn string) (runtimerestore.SchemaAdminDB, func(context.Context) error, error) {
+			conn, err := runtimerestore.OpenSchemaAdminConn(ctx, dsn)
+			if err != nil {
+				return nil, nil, err
+			}
+			return conn, conn.Close, nil
+		}
+	}
+	adminCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	adminDB, closeFn, err := openAdmin(adminCtx, adminDSN)
+	if err != nil {
+		return err
+	}
+	if closeFn != nil {
+		defer func() { _ = closeFn(context.Background()) }()
+	}
+
+	ownerRole, err := runtimerestore.ResolveLoginOwnerRole(adminCtx, adminDB, loginUser)
+	if err != nil {
+		return err
+	}
+	if overrideOwner := strings.TrimSpace(l.LookupEnv("OPENCLAW_AGENT_STORE_OWNER_ROLE")); overrideOwner != "" && overrideOwner != ownerRole {
+		return fmt.Errorf("OPENCLAW_AGENT_STORE_OWNER_ROLE %q does not match client login owner role %q", overrideOwner, ownerRole)
+	}
+
+	ops := l.mountAnchorOps
+	if ops == nil {
+		ops = runtimerestore.NodeAnchorOps{LookupEnv: l.LookupEnv}
+	}
+	anchorFile := filepath.Join(dir, "openclaw-agent.sqlite")
+	anchor, err := ops.ReadPostgresAgentAnchor(ctx, anchorFile)
+	if err != nil {
+		return err
+	}
+	if anchor == nil {
+		minted := runtimerestore.NewAgentPostgresAnchor()
+		if _, err := runtimerestore.PublishAnchor(ctx, ops, anchorFile, minted, ""); err != nil {
+			return err
+		}
+		anchor, err = ops.ReadPostgresAgentAnchor(ctx, anchorFile)
+		if err != nil || anchor == nil {
+			return errRefuseStage
+		}
+	}
+
+	return runtimerestore.EnsureAuthorizedSchema(adminCtx, adminDB, anchor.Schema, ownerRole)
+}
+
 // Only the agent database may use the deployment's PostgreSQL connection.
 // Private state also prevents agents add from dispatching to the serving daemon.
 func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id string, lock *os.File) error {
 	dsn := l.LookupEnv("OPENCLAW_AGENT_STORE_DSN")
 	if dsn == "" {
 		return errRefuseStage
+	}
+	if adminDSN := strings.TrimSpace(l.LookupEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN")); adminDSN != "" {
+		if err := l.precreateAuthorizedProjectSchema(ctx, dir, dsn, adminDSN); err != nil {
+			return err
+		}
 	}
 	private, err := os.MkdirTemp("", "octogee-agent-bootstrap-")
 	if err != nil {

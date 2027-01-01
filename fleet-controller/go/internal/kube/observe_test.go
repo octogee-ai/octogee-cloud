@@ -19,6 +19,7 @@ func TestObserveGatewayPods(t *testing.T) {
 		count                 int
 	}{
 		{"current", "1", "", []K8sObject{chart, neighbor}, 1},
+		{"ignores warm standby pod", "8", "", []K8sObject{chart, pod(map[string]string{"app": "octogee-gateway", "octogee.ai/pool-state": "standby"})}, 1},
 		{"legacy", "2", "", []K8sObject{legacy}, 1},
 		{"empty", "3", "", []K8sObject{}, 0},
 		{"ambiguous", "4", "", []K8sObject{pod(map[string]string{"gateway-id": "peer", "octogee.io/gateway-id": "gw"})}, -1},

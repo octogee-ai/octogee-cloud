@@ -75,7 +75,7 @@ func TestPostgresSharedMoveProceedsPastARequestedActivationLease(t *testing.T) {
 	t.Run("while the user is quiesced, through the commit", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
 		lease := readsWithLease(t, m)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.sharedCutoverAssertCommitted(t, m)
 		expected := maps.Clone(lease)
 		expected["sourceGatewayId"] = m.in.To
@@ -87,7 +87,7 @@ func TestPostgresSharedMoveProceedsPastARequestedActivationLease(t *testing.T) {
 
 	t.Run("after the commit", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
-		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		sharedCutoverCheck(t, CommitSharedCutover(ctx, db, m.in, sharedCutoverNow, m.op.Revision))
 		f.reloadMoveOperation(t, &m)
 		readsWithLease(t, m)
 	})

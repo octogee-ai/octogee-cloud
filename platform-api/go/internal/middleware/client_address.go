@@ -28,7 +28,34 @@ var (
 	trustedProxyMu       sync.RWMutex
 	trustedProxyEnvRaw   string
 	trustedProxyOverride []netip.Prefix
+
+	untrustedProxyMu       sync.RWMutex
+	untrustedProxyEnvRaw   string
+	untrustedProxyOverride []netip.Prefix
 )
+
+func parseProxyPrefixes(raw string) []netip.Prefix {
+	var parsed []netip.Prefix
+	for _, entry := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(trimmed); err == nil {
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			parsed = append(parsed, p.Masked())
+		} else if ip, err := netip.ParseAddr(trimmed); err == nil {
+			ip = ip.WithZone("").Unmap()
+			parsed = append(parsed, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+	}
+	if parsed == nil {
+		parsed = []netip.Prefix{}
+	}
+	return parsed
+}
 
 func trustedProxyPrefixes() []netip.Prefix {
 	raw := strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS"))
@@ -43,28 +70,55 @@ func trustedProxyPrefixes() []netip.Prefix {
 	}
 	trustedProxyMu.RUnlock()
 
-	var parsed []netip.Prefix
-	for _, entry := range strings.Split(raw, ",") {
-		trimmed := strings.TrimSpace(entry)
-		if trimmed == "" {
-			continue
-		}
-		if p, err := netip.ParsePrefix(trimmed); err == nil {
-			parsed = append(parsed, p.Masked())
-		} else if ip, err := netip.ParseAddr(trimmed); err == nil {
-			ip = ip.WithZone("").Unmap()
-			parsed = append(parsed, netip.PrefixFrom(ip, ip.BitLen()))
-		}
-	}
-	if parsed == nil {
-		parsed = []netip.Prefix{}
-	}
+	parsed := parseProxyPrefixes(raw)
 
 	trustedProxyMu.Lock()
 	trustedProxyEnvRaw = raw
 	trustedProxyOverride = parsed
 	trustedProxyMu.Unlock()
 	return parsed
+}
+
+func untrustedProxyPrefixes() []netip.Prefix {
+	untrustedRaw := strings.TrimSpace(os.Getenv("UNTRUSTED_PROXY_CIDRS"))
+	vmRaw := strings.TrimSpace(os.Getenv("OCTOGEE_COMPUTER_VM_CIDR"))
+	if untrustedRaw == "" && vmRaw == "" {
+		return nil
+	}
+	combinedKey := untrustedRaw + "\n" + vmRaw
+	untrustedProxyMu.RLock()
+	if combinedKey == untrustedProxyEnvRaw && untrustedProxyOverride != nil {
+		out := untrustedProxyOverride
+		untrustedProxyMu.RUnlock()
+		return out
+	}
+	untrustedProxyMu.RUnlock()
+
+	combinedCSV := untrustedRaw
+	if vmRaw != "" {
+		if combinedCSV != "" {
+			combinedCSV += "," + vmRaw
+		} else {
+			combinedCSV = vmRaw
+		}
+	}
+	parsed := parseProxyPrefixes(combinedCSV)
+
+	untrustedProxyMu.Lock()
+	untrustedProxyEnvRaw = combinedKey
+	untrustedProxyOverride = parsed
+	untrustedProxyMu.Unlock()
+	return parsed
+}
+
+func isUntrustedProxyAddr(ip netip.Addr) bool {
+	ip = ip.WithZone("").Unmap()
+	for _, prefix := range untrustedProxyPrefixes() {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func remoteAddrTrustedProxy(remote string) bool {
@@ -81,6 +135,9 @@ func remoteAddrTrustedProxy(remote string) bool {
 		return false
 	}
 	ip = ip.WithZone("").Unmap()
+	if isUntrustedProxyAddr(ip) {
+		return false
+	}
 	for _, prefix := range trustedProxyPrefixes() {
 		if prefix.Contains(ip) {
 			return true
@@ -107,6 +164,9 @@ func clientAddress(r *http.Request) string {
 	}
 	for hop := 0; hop < trustedProxyHops && len(forwarded) > 0; hop++ {
 		addr, forwarded = forwarded[len(forwarded)-1], forwarded[:len(forwarded)-1]
+		if ip, err := netip.ParseAddr(addr); err == nil && isUntrustedProxyAddr(ip) {
+			break
+		}
 	}
 	return addr
 }

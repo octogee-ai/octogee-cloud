@@ -12,6 +12,7 @@ import (
 // The oldest realm is unavailable. Its outstanding creates and removals
 // must not disappear, release capacity, or consume every later claim.
 func TestMultiWorkerOutageAndRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	base := fixture(t)
 	cfg := base.db.Config()

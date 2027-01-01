@@ -3,8 +3,10 @@ package sourcetransferstage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -80,11 +82,20 @@ func TestWorkspaceIdentityCustody(t *testing.T) {
 			if _, err := os.Lstat(file(2)); !os.IsNotExist(err) {
 				t.Fatal("new identity survived rollback", err)
 			}
-			check(os.Symlink(file(0), file(2)))
-			if _, err := p.Capture(ctx); err == nil {
-				t.Fatal("accepted linked identity")
+			for kind, create := range map[string]func() error{
+				"symbolic link": func() error { return os.Symlink(file(0), file(2)) },
+				"hard link":     func() error { return os.Link(file(0), file(2)) },
+				"named pipe":    func() error { return syscall.Mkfifo(file(2), 0600) },
+				"oversized file": func() error {
+					return errors.Join(os.WriteFile(file(2), nil, 0600), os.Truncate(file(2), identityByteLimit+1))
+				},
+			} {
+				check(create())
+				if _, err := p.Capture(ctx); err == nil {
+					t.Fatalf("captured a %s as an identity", kind)
+				}
+				check(os.Remove(file(2)))
 			}
-			check(os.Remove(file(2)))
 			write(1, "modified")
 			n := 0
 			p.Current = func(context.Context) error {

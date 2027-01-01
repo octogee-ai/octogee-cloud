@@ -301,7 +301,7 @@ func HomeIsDirty(deps *HomeCheckpointDeps, scope HomeScope) (bool, error) {
 
 func sidecarPost[T any](ctx context.Context, deps *HomeCheckpointDeps, path string, body map[string]any, label string) (T, error) {
 	var out T
-	resp, err := BrokerPost(ctx, deps.BrokerClientDeps, "computer-home/"+path, body, BrokerPostOptions{Capability: BrokerCapabilitySidecar})
+	resp, err := BrokerPost(ctx, deps.BrokerClientDeps, "computer-home/"+path, body, BrokerPostOptions{Capability: BrokerCapabilityVMHome})
 	if err != nil {
 		return out, err
 	}
@@ -618,7 +618,7 @@ func validateHomeDownload(current FleetBrokerVmHomeDownload) error {
 
 func fetchHomeRestoreDownload(ctx context.Context, deps *HomeCheckpointDeps, scope HomeScope, pending bool) (*FleetBrokerVmHomeDownload, error) {
 	expected := scope.RestoreCheckpoint
-	resp, err := BrokerPost(ctx, deps.BrokerClientDeps, "computer-home/download-url", map[string]any{"slug": scope.Slug}, BrokerPostOptions{Capability: BrokerCapabilitySidecar})
+	resp, err := BrokerPost(ctx, deps.BrokerClientDeps, "computer-home/download-url", map[string]any{"slug": scope.Slug}, BrokerPostOptions{Capability: BrokerCapabilityVMHome})
 	if err != nil {
 		return nil, err
 	}

@@ -30,14 +30,20 @@ toolchain lockfile. Both need network access and the GitHub CLI signed in (or
 | kubectl | The fleet controller image, with checksums; it stays on its current minor release |
 
 The script reports these and leaves them to a person, with the reason printed
-next to each: Node, the patched npm, OpenShell, fd, gitleaks, noVNC,
+next to each. Check Bun, Gitea, Mattermost, Node, the patched npm, OpenShell, fd, gitleaks, noVNC,
 websockify and the Omarchy release under the Builder VM image.
 
 ## Rules it applies
 
-- **Seven days of cooldown.** A release is eligible once it has been public
-  for seven days, the same wait Dependabot and the pnpm workspace use. Pass
-  `--cooldown-days=0` to take a security fix sooner.
+- Allow **seven full days** for image tools, build scripts, CI actions and
+  server migrations. Check digests and publish dates manually where a mutable
+  tag has no release timestamp. Routine workspace patches and minors use
+  72 hours. Review exact install-script approvals before merging bot updates.
+  For an urgent verified fix, scope `--cooldown-days=0` with `--only` to the
+  affected pin and record the exception.
+- Review major updates explicitly. Check the Bun Linux archive revision,
+  checksum and carry patches. Check the Gitea chart separately, qualify
+  stock and hosted Mattermost and review database recovery before rollout.
 - **No major versions.** A pin stays on its current major release (its minor
   release for Go and kubectl). A newer line is printed as a note and is a
   separate, deliberate change.
@@ -56,7 +62,8 @@ Read the diff, then run what covers it:
 
 ```bash
 node --test scripts/ci/weekly-image-refresh.test.mjs
-pnpm --filter @octogee/scripts exec vitest run __tests__/gateway-base-image.spec.ts __tests__/octogee-node-base-dockerfiles.spec.ts __tests__/ci-image-build.spec.ts
+go -C scripts/go test -count=1 -run BuilderToolchain ./gateway
+(cd scripts/go && go test -count=1 ./images ./internal/repocheck)
 (cd gateway-supervisor/go && go test ./internal/toolchainhydrator/)
 ```
 

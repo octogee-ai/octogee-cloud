@@ -127,3 +127,29 @@ func TestPausedAssessmentAllowsPrewarmForRequestedDemand(t *testing.T) {
 		t.Fatalf("expected provisioning lease to defer prewarm, got %+v", got)
 	}
 }
+
+func TestParkedOperatorAllocationAfterHoldRelease(t *testing.T) {
+	const id, uid, slug, shared = "vm-a", "u", "alice", "shared-a"
+	owner := platformstate.PlatformUserRecord{UID: uid, Slug: new(slug), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: shared},
+		ActivationLease: platformstate.UserActivationLease{"status": "parked", "leaseId": "customer", "generation": float64(2), "targetGatewayId": id}}
+	owner.OpenClaw.ManagedBy = "cowboy"
+	owner.Home.HomeDisk = map[string]any{"id": "123"}
+	root := platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "paused", OwnerUID: new(uid), BuilderSlug: new(slug), LiveRelease: new(1), DesiredRelease: 1, LatestRelease: 1,
+		Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: uid, LeaseID: "operator-prior", Generation: 2}}
+	tag := "v1@sha256:" + strings.Repeat("a", 64)
+	payload := map[string]any{"imageRepository": "repo/gateway", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "repo/edge", "imageTag": tag}, "openclawSourceSha": strings.Repeat("b", 40)}
+	s := fleetSnapshot{
+		fleetRequest: fleetRequest{target: &ResolvedGatewayRelease{Payload: payload}},
+		users:        map[string]platformstate.PlatformUserRecord{uid: owner},
+		runtimes:     map[string]*platformstate.FleetRegistryRecord{id: {Release: 1, Runtime: new("gce-vm"), VM: map[string]any{"instanceId": "321", "status": "SUSPENDED"}}},
+		releases:     map[string]map[int]platformstate.GatewayRelease{id: {1: {GatewayID: id, Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}}},
+	}
+	work := releaseWork{shared: map[string]bool{shared: true}, serving: map[string][]platformstate.GatewayAssignment{uid: {{GatewayID: shared, UID: uid, Slug: slug, State: "serving"}}}}
+	if d := s.assessment(root, work); d.State != "deferred" || d.Action != "none" {
+		t.Fatalf("operator prewarm after hold release: %+v", d)
+	}
+	root.Allocation.LeaseID = "customer"
+	if d := s.assessment(root, work); d.State != "pending" || d.Action != "prewarm" {
+		t.Fatalf("customer prewarm suppressed: %+v", d)
+	}
+}

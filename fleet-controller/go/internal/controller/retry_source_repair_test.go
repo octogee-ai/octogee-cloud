@@ -81,7 +81,7 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	check(e)
 	old := textField(original.Payload, "imageTag")
 	check(db.FleetRegistry.Patch(ctx, gw, recoveryMap{"openclawHealthyBuild": target.Payload["openclawSourceSha"], "helm": recoveryMap{"imageTag": old}}, nil))
-	check(db.FleetRegistry.RecordHeartbeat(ctx, gw, recoveryMap{"status": "ready", "version": old, "lastHeartbeatAt": at, "mountedCustomers": []string{"back", "repaired"}}))
+	recordHeartbeatAt(t, db, gw, at, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
 	retry("?dryRun=true", 409)
 	src.GatewayContainerID, src.EdgeContainerID = "g", "edge"
 	health := &surge.SurgePodHealth{StartedAt: at - 120000, Version: old, Status: "ready", HandoffReleased: true, MountedCustomers: []string{"back", "repaired"}}
@@ -96,6 +96,14 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	if r.commitDraining(ctx, wrongPod, health) == nil || read(rollID).Status != "pending" {
 		t.Fatal("old digest accepted")
 	}
+	// A heartbeat carries the database's time, which can be ahead of the controller's.
+	recordHeartbeatAt(t, db, gw, at+10_000, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
+	otherRoster := *health
+	otherRoster.MountedCustomers = []string{"back"}
+	if e := r.commitDraining(ctx, src, &otherRoster); e == nil || !strings.Contains(e.Error(), "mounted roster") {
+		t.Fatalf("heartbeat ahead of the controller: %v", e)
+	}
+	recordHeartbeatAt(t, db, gw, at, recoveryMap{"status": "ready", "version": old, "mountedCustomers": []string{"back", "repaired"}})
 	check(r.commitDraining(ctx, src, health))
 	live, e := db.Gateways.GetRoot(ctx, gw)
 	check(e)

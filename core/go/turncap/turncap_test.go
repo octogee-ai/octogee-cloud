@@ -213,11 +213,33 @@ func TestVerifyRejectsTamperingExpiryGatewayMismatchAndOversizedTTL(t *testing.T
 	}
 }
 
-func TestParsePublicKeysPEMRejectsTrailingCorruptedInput(t *testing.T) {
+func TestParsePublicKeysPEMAcceptsKeysSeparatedByWhitespace(t *testing.T) {
+	pub1, _ := generatePEMPair(t)
+	pub2, _ := generatePEMPair(t)
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	for name, bundle := range map[string]string{
+		"nothing between":        pub1 + pub2,
+		"blank line":             pub1 + "\n" + pub2,
+		"several blank lines":    strings.TrimSpace(pub1) + "\n\n\n" + pub2,
+		"spaces and tabs":        pub1 + " \t\n  " + pub2,
+		"CRLF with a blank line": crlf(pub1) + "\r\n" + crlf(pub2),
+		"whitespace around":      "\n \t" + pub1 + "\n" + pub2 + "\n\n ",
+	} {
+		keys, err := ParsePublicKeysPEM(bundle)
+		if err != nil || len(keys) != 2 {
+			t.Errorf("%s: got %d keys and error %v, want 2 keys", name, len(keys), err)
+		}
+	}
+}
+
+func TestParsePublicKeysPEMRejectsCorruptedInput(t *testing.T) {
 	pub1, _ := generatePEMPair(t)
 	for name, bundle := range map[string]string{
 		"trailing garbage":     pub1 + "\ngarbage-not-a-pem-block",
 		"truncated second key": pub1 + "\n-----BEGIN PUBLIC KEY-----\ntruncated",
+		"leading garbage":      "garbage-not-a-pem-block\n" + pub1,
+		"truncated first key":  "-----BEGIN PUBLIC KEY-----\ntruncated\n" + pub1,
+		"unreadable first key": "-----BEGIN PUBLIC KEY-----\n!!!!\n-----END PUBLIC KEY-----\n" + pub1,
 	} {
 		if _, err := ParsePublicKeysPEM(bundle); !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("%s: expected ErrInvalidKey, got %v", name, err)
@@ -228,7 +250,7 @@ func TestParsePublicKeysPEMRejectsTrailingCorruptedInput(t *testing.T) {
 	}
 }
 
-func TestClaimsValidationAndTaintEscalation(t *testing.T) {
+func TestClaimsValidation(t *testing.T) {
 	_, privPEM := generatePEMPair(t)
 	signer, err := NewSignerFromPEM(privPEM)
 	if err != nil {
@@ -265,18 +287,21 @@ func TestClaimsValidationAndTaintEscalation(t *testing.T) {
 			t.Fatalf("missing/invalid %s: expected ErrInvalidClaims, got %v", name, err)
 		}
 	}
+}
 
-	// Monotonic taint escalation
-	got, err := EscalateTaint(TaintTrustedOwner, TaintUntrustedExternal)
-	if err != nil || got != TaintUntrustedExternal {
-		t.Fatalf("expected trusted_owner -> untrusted_external, got %q err=%v", got, err)
-	}
-	// Never downgrade untrusted_external back to trusted_owner
-	got, err = EscalateTaint(TaintUntrustedExternal, TaintTrustedOwner)
-	if err != nil || got != TaintUntrustedExternal {
-		t.Fatalf("expected untrusted_external to stay untrusted_external, got %q err=%v", got, err)
-	}
-	if _, err := EscalateTaint(TaintTrustedOwner, TaintClass("bogus")); !errors.Is(err, ErrInvalidClaims) {
-		t.Fatalf("expected ErrInvalidClaims for invalid taint class, got %v", err)
+func TestEscalateTaintKeepsTheLeastTrustedClass(t *testing.T) {
+	leastTrustedLast := []TaintClass{TaintTrustedOwner, TaintScheduled, TaintCollaborator, TaintUntrustedExternal}
+	for i, current := range leastTrustedLast {
+		for j, next := range leastTrustedLast {
+			want := leastTrustedLast[max(i, j)]
+			if got, err := EscalateTaint(current, next); err != nil || got != want {
+				t.Errorf("%s then %s: got %q err=%v, want %q", current, next, got, err, want)
+			}
+		}
+		for _, pair := range [][2]TaintClass{{current, "bogus"}, {"bogus", current}} {
+			if _, err := EscalateTaint(pair[0], pair[1]); !errors.Is(err, ErrInvalidClaims) {
+				t.Errorf("%q then %q: expected ErrInvalidClaims, got %v", pair[0], pair[1], err)
+			}
+		}
 	}
 }

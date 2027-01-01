@@ -446,6 +446,19 @@ func (r *JournalRepo) HasGatewayMigration(ctx context.Context, gatewayID string)
 	return len(rows) != 0, err
 }
 
+// ListReleaseRollouts locates the rollout journal evidence for an immutable
+// release independently of later gateway activity.
+func (r *JournalRepo) ListReleaseRollouts(ctx context.Context, release GatewayRelease) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.releaseRollouts", `
+ SELECT * FROM $schema.operations
+ WHERE gateway_id = $1::text AND created_at = $2::bigint AND kind = 'rollout'
+ AND input->>'targetRelease' = ($3::integer)::text`, release.GatewayID, release.CreatedAt, release.Release)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
 func (r *JournalRepo) ListOperationsByGateway(ctx context.Context, gatewayID string, limit int) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	gwSQL := params.Add(gatewayID, "text")
@@ -480,6 +493,16 @@ func (r *JournalRepo) ListLegacyBuilderRetirements(ctx context.Context, uid stri
 	rows, err := SelectRecords(ctx, r.session, "journal.operations.legacyBuilderRetirements", `SELECT * FROM $schema.operations
  WHERE input_uid_raw = $1::text AND (input_uid IS NULL OR input_uid = $1::text)
  AND kind = 'retire-gateway' AND status = 'succeeded' ORDER BY id`, uid)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
+// ListActiveOperationsForUID includes legacy operations that only recorded input.uid.
+func (r *JournalRepo) ListActiveOperationsForUID(ctx context.Context, uid string) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.activeForUID", `SELECT * FROM $schema.operations
+ WHERE (input_uid = $1 OR input_uid_raw = $1) AND status IN ('pending','running') ORDER BY id`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -624,6 +647,10 @@ func (r *JournalRepo) PatchAudit(ctx context.Context, auditID string, patch map[
 		}
 	}
 	return UpdateRecord(ctx, r.session, "journal.audits.patch", RecordTarget{Table: operationAuditsTable, Key: []any{auditID}}, patch, checks)
+}
+
+func (r *JournalRepo) ListUnfinishedAudits(ctx context.Context, kind string) ([]map[string]any, error) {
+	return SelectRecords(ctx, r.session, "journal.audits.listUnfinished", "SELECT * FROM $schema.operation_audits WHERE status = 'in-progress' AND mutation ->> 'kind' = $1::text ORDER BY created_at, id", kind)
 }
 
 func (r *JournalRepo) GetRecoveryReceipt(ctx context.Context, receiptID string) (map[string]any, error) {

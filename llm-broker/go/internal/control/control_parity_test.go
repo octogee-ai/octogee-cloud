@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ type controlFlow struct {
 	handler                 http.Handler
 	now                     int64
 	requests, interruptions int
+	expectExhausted         bool
 }
 
 // Exercise real HTTP routing with an in-memory ledger. Only model calls
@@ -46,7 +48,11 @@ func (f *controlFlow) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.requests++
 		reply = fmt.Sprintf(`{"id":"msg-%d","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0}}`, f.requests)
 	case "https://fixture.invalid/interrupted":
-		if r.Method != "POST" || r.Header.Get(K8sSATokenHeader) != "fixture" || len(data) != 2 || data["uid"] != "u1" || data["reason"] != "awaiting_increase" {
+		reason := "awaiting_increase"
+		if f.expectExhausted {
+			reason = "exhausted"
+		}
+		if r.Method != "POST" || r.Header.Get(K8sSATokenHeader) != "fixture" || len(data) != 2 || data["uid"] != "u1" || data["reason"] != reason {
 			f.t.Error("unexpected interruption notification")
 		}
 		f.interruptions++
@@ -246,5 +252,115 @@ func TestFundedUnlockAndPrepaidFallback(t *testing.T) {
 				t.Fatal("non-consecutive event sequence")
 			}
 		}
+	}
+}
+
+func TestAllowanceResetReopensOnlyIncludedUsage(t *testing.T) {
+	for _, funded := range []bool{false, true} {
+		f := newControlFlow(t, true)
+		grant := `{"rail":"spend_window","limits":{"spendWindowUsd":3,"spendWeekUsd":3},"policy":{"houseFallback":false}}`
+		terms := `"rail":"spend_window","windowUsd":3,"weekUsd":3`
+		if funded {
+			f.request("PUT", ownerPath+"/funded-budgets/offer", `{"binding":{"rev":1},"expiresAtMs":1700000600000}`, 200)
+			grant = `{"rail":"funded_budget","fundedBudget":{"ledgerKey":"offer","ledgerBinding":{"rev":1},"expiresAtMs":1700000600000,"capUsd":3,"hardCapUsd":6,"unlockSchedule":[{"atMs":1700000000000,"capUsd":3},{"atMs":1700000200000,"capUsd":6}]}}`
+			terms = `"rail":"funded_budget","ledgerKey":"offer"`
+		}
+		f.request("PUT", grantPath, grant, 200)
+		f.call(200)
+		f.call(402)
+		reset := ownerPath + "/usage/reset"
+		body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin",` + terms + `}`
+		lookup := ownerPath + "/usage/reset-receipt"
+		f.request("POST", lookup, body, 409)
+		resolve := ownerPath + "/usage/resolve-reset"
+		abandoned := strings.Replace(body, "c712", "a712", 1)
+		for range 2 {
+			if out := f.request("POST", resolve, abandoned, 200); !strings.Contains(out.Body.String(), `"canceled":true`) {
+				t.Fatal("missing durable cancellation")
+			}
+			f.request("POST", reset, abandoned, 409)
+			f.request("POST", lookup, abandoned, 409)
+		}
+		f.call(402)
+		committed := f.request("POST", reset, body, 200)
+		if got := f.request("POST", resolve, body, 200); got.Body.String() != committed.Body.String() {
+			t.Fatal("committed reset canceled")
+		}
+		f.request("POST", resolve, strings.Replace(body, "admin", "other", 1), 409)
+		f.call(200)
+		f.request("POST", lookup, strings.Replace(body, "admin", "other", 1), 409)
+		f.request("POST", strings.Replace(lookup, "u1", "u2", 1), body, 409)
+		if got := f.request("POST", lookup, body, 200); got.Body.String() != committed.Body.String() {
+			t.Fatal("receipt changed")
+		}
+		f.request("POST", reset, body, 200)
+		f.request("POST", reset, strings.Replace(body, "admin", "other", 1), 409)
+		f.request("POST", reset, `{"requestId":"17128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin","rail":"prepaid_balance","windowUsd":1,"weekUsd":1}`, 409)
+		if funded {
+			f.now += 200000
+			f.expectExhausted = true
+		}
+		f.call(402)
+		var s struct {
+			Lifetime            model.ModelBrokerSpendTotals
+			BalanceUsd          float64
+			ActiveFundedBudgets []model.StoredFundedBudgetLedger
+		}
+		f.get(ownerPath+"/usage/summary", &s)
+		if s.Lifetime.RequestCount != 2 || s.BalanceUsd != 0 || funded && (len(s.ActiveFundedBudgets) != 1 || s.ActiveFundedBudgets[0].ChargeUsd != 6) {
+			t.Fatalf("reset altered charge history or balance %+v", s)
+		}
+	}
+}
+
+type delayedReset struct {
+	pgstore.UsageLedger
+	beforeLock func()
+}
+
+func (d delayedReset) ResetAllowance(ctx context.Context, uid string, terms pgstore.ResetTerms, now func() int64) (pgstore.Receipt, error) {
+	d.beforeLock()
+	return d.UsageLedger.ResetAllowance(ctx, uid, terms, now)
+}
+
+func TestDelayedAllowanceReset(t *testing.T) {
+	t.Run("same plan", func(t *testing.T) { delayedAllowanceReset(t, false) })
+	t.Run("replacement plan", func(t *testing.T) { delayedAllowanceReset(t, true) })
+}
+
+func delayedAllowanceReset(t *testing.T, replacement bool) {
+	f := newControlFlow(t, true)
+	f.now = model.WeekWindowStartMs(baseMs) + model.ModelBrokerUsageWindowMs
+	boundary := model.UsageWindowStartMs(f.now)
+	f.now = boundary - 1
+	f.request("PUT", grantPath, `{"rail":"spend_window","limits":{"spendWindowUsd":3,"spendWeekUsd":3},"policy":{"houseFallback":false}}`, 200)
+	f.call(200)
+	reset := ownerPath + "/usage/reset"
+	body := `{"requestId":"c7128eaf-e419-41df-842a-eb092fe7b52b","actor":"admin","rail":"spend_window","windowUsd":3,"weekUsd":3}`
+	// Another reset and charge complete while the original request waits.
+	delayed := delayedReset{f.ledger, func() {
+		f.now = boundary
+		if replacement {
+			f.request("PUT", grantPath, `{"rail":"spend_window","limits":{"spendWindowUsd":6,"spendWeekUsd":9},"policy":{"houseFallback":false}}`, 200)
+		} else {
+			f.request("POST", reset, strings.Replace(body, "c712", "d712", 1), 200)
+		}
+		f.call(200)
+	}}
+	first := &controlFlow{t: t, handler: NewHandler(RouterDeps{Ledger: delayed, Now: func() int64 { return f.now },
+		Getenv: func(k string) string {
+			if k == "LLM_BROKER_CONTROL_BEARER_TOKEN" {
+				return "fixture"
+			}
+			return ""
+		}})}
+	want, window, week := 200, 0.0, 0.0
+	if replacement {
+		want, window, week = 409, 3, 6
+	}
+	first.request("POST", reset, body, want)
+	s, err := f.ledger.ReadOwnerUsageSummary(t.Context(), "u1", f.now)
+	if err != nil || s.Window.ChargeUsd != window || s.Week.ChargeUsd != week || s.BalanceUsd != 0 {
+		t.Fatalf("delayed reset split current spend: window=%v week=%v err=%v", s.Window.ChargeUsd, s.Week.ChargeUsd, err)
 	}
 }

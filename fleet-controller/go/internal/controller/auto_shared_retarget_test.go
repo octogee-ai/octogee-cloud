@@ -14,6 +14,53 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+// addSpareSharedGateway registers a ready, empty Shared gateway on the release
+// of like. Its pod runs the images of that gateway's pod.
+func addSpareSharedGateway(t *testing.T, db *platformstate.Store, like, id string, pod surge.SurgePod, now time.Time) surge.SurgePod {
+	t.Helper()
+	ctx := t.Context()
+	pod.Name, pod.UID, pod.PodIP = id+"-name", id+"-pod", "10.1.1.3"
+	release, err := db.Gateways.GetRelease(ctx, like, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release.GatewayID = id
+	if err := errors.Join(
+		db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}),
+		db.Gateways.CreateInitialRelease(ctx, *release),
+		db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "cluster", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{}}, "kubernetes": map[string]any{"status": "ready", "totalPods": 1, "readyPods": 1, "pods": []any{map[string]any{"uid": pod.UID, "name": pod.Name}}, "observedAt": now.UnixMilli()}, "openclawHealthyBuild": release.Payload["openclawSourceSha"]}),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
+func recordSharedHeartbeat(t *testing.T, db *platformstate.Store, id, member string, now time.Time) {
+	t.Helper()
+	recordHeartbeatAt(t, db, id, now.UnixMilli(), map[string]any{"status": "ready", "mountedCustomers": []string{member}})
+}
+
+// recordHeartbeatAt is for a test with a fixed time. RecordHeartbeat stamps the database's clock, which
+// is too far ahead of that time once the test has run for 15 seconds.
+func recordHeartbeatAt(t *testing.T, db *platformstate.Store, id string, at int64, heartbeat map[string]any) {
+	t.Helper()
+	if err := db.FleetRegistry.RecordHeartbeat(t.Context(), id, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := db.FleetRegistry.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Heartbeat["lastHeartbeatAt"] = at
+	if err := db.FleetRegistry.Patch(t.Context(), id, map[string]any{"heartbeat": rt.Heartbeat}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func postSharedRetarget(srv *adminapi.Server, id, to, query string) *httptest.ResponseRecorder {
+	return postOperatorAction(srv, id, "retarget-shared-rebuild"+query, "fixture-retarget", `{"toGatewayId":"`+to+`","reason":"previous destination no longer available"}`)
+}
+
 func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pod surge.SurgePod) (platformstate.OperationRecord, surge.SurgePod) {
 	ctx, db := t.Context(), d.store
 	check := func(err error) {
@@ -67,31 +114,17 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 	if op.Status != "pending" || op.StallPark == nil || len(selectOperations([]platformstate.OperationRecord{op}, now.UnixMilli())) != 0 {
 		t.Fatal("parked operation scheduled")
 	}
-	release, e := db.Gateways.GetRelease(ctx, old, 1)
-	check(e)
-	release.GatewayID = to
-	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-	check(db.Gateways.CreateInitialRelease(ctx, *release))
-	pod.Name, pod.UID, pod.PodIP = to+"-name", to+"-pod", "10.1.1.3"
-	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": to, "runtime": "cluster", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{}}, "kubernetes": map[string]any{"status": "ready", "totalPods": 1, "readyPods": 1, "pods": []any{map[string]any{"uid": pod.UID, "name": pod.Name}}, "observedAt": now.UnixMilli()}, "openclawHealthyBuild": release.Payload["openclawSourceSha"]}))
+	pod = addSpareSharedGateway(t, db, old, to, pod, now)
 	d.now = func() time.Time { return now.Add(15 * time.Second) }
 	server := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
 	defer server.Shutdown(ctx)
 	post := func(dest, query string, status int) {
 		t.Helper()
-		req := httptest.NewRequest("POST", "/api/admin/operations/"+op.ID+"/retarget-shared-rebuild"+query, strings.NewReader(`{"toGatewayId":"`+dest+`","reason":"previous destination no longer available"}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
-		req.Header.Set("Idempotency-Key", "fixture-retarget")
-		rec := httptest.NewRecorder()
-		server.Handler().ServeHTTP(rec, req)
-		if rec.Code != status {
+		if rec := postSharedRetarget(server, op.ID, dest, query); rec.Code != status {
 			t.Fatalf("retarget got %d want %d %s", rec.Code, status, rec.Body.String())
 		}
 	}
-	heartbeat := func(id, member string) {
-		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{member}}))
-	}
+	heartbeat := func(id, member string) { recordSharedHeartbeat(t, db, id, member, now) }
 	post(old, "", 409)
 	heartbeat(old, slug)
 	post(to, "", 409)

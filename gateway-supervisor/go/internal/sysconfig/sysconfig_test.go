@@ -8,6 +8,7 @@ import (
 )
 
 func TestReadStatusAndRenderMetrics(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if got := ReadStatus(dir); got.State != StateUnavailable {
 		t.Fatalf("expected unavailable, got %+v", got)

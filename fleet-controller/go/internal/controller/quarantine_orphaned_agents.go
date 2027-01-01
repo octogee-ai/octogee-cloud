@@ -20,8 +20,7 @@ func quarantineEndpointEligible(root platformstate.GatewayRoot, rt *platformstat
 	ip, instance := textField(rt.VM, "internalIp"), textField(rt.VM, "instanceId")
 	if !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() ||
 		rt.Release != root.DesiredRelease || rt.VMStopOnPark != nil ||
-		rt.VMInstance["ownerUid"] != value(root.OwnerUID) ||
-		rt.VMInstance["builderSlug"] != value(root.BuilderSlug) ||
+		!rt.VMOwnedBy(value(root.OwnerUID), value(root.BuilderSlug)) ||
 		number(rt.VMInstance["replicas"]) != 1 {
 		return false
 	}

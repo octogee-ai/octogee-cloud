@@ -1,13 +1,10 @@
 package prestopflush
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -17,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -34,24 +32,6 @@ type AgentSession struct {
 type SessionReader interface {
 	ReadAgentSessions(ctx context.Context, stateDir, agentID string) ([]AgentSession, error)
 }
-
-const nodeSessionReaderScript = `
-import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-
-const storePath = process.argv[1];
-if (!existsSync(storePath)) {
-  process.stdout.write('[]');
-  process.exit(0);
-}
-const db = new DatabaseSync(storePath, { readOnly: true });
-try {
-  const rows = db.prepare('SELECT session_key AS key, current_session_id AS sessionId, status FROM session_nodes').all();
-  process.stdout.write(JSON.stringify(rows));
-} finally {
-  db.close();
-}
-`
 
 type NodeSessionReader struct {
 	LookupEnv func(string) string
@@ -99,43 +79,15 @@ func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agen
 		}
 		return sessions, nil
 	}
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", nodeSessionReaderScript, storePath)
-	overrides := map[string]string{
-		"PATH":                     lookup("PATH"),
-		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),
-	}
-	var envList []string
-	for _, entry := range os.Environ() {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && overrides[k] == "" {
-			envList = append(envList, entry)
-		}
-	}
-	for k, v := range overrides {
-		if v != "" {
-			envList = append(envList, k+"="+v)
-		}
-	}
-	cmd.Env = envList
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		return nil, errors.New(detail)
-	}
-	var sessions []AgentSession
-	if err := json.Unmarshal(stdout.Bytes(), &sessions); err != nil {
-		return nil, err
-	}
-	return sessions, nil
+	return sqlitecli.QueryJSON[AgentSession](
+		ctx,
+		storePath,
+		"SELECT session_key AS key, current_session_id AS sessionId, status FROM session_nodes",
+		sqlitecli.Options{
+			ReadOnly:  true,
+			LookupEnv: lookup,
+		},
+	)
 }
 
 func userAgentIDs(stateDir, slug string) []string {

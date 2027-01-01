@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -88,7 +89,7 @@ func TestMobileSocketReleasesTheSlotOfAnUpgradeThatFails(t *testing.T) {
 }
 
 func TestMobileSocketAdmitsEstablishedSocketsFromOneAddressAcrossEnrollments(t *testing.T) {
-	f := newPairingFixture(t)
+	f := newPairingFixtureChecking(t, time.Minute)
 	f.broker.mu.Lock()
 	f.broker.anyEnrollment = true
 	f.broker.mu.Unlock()

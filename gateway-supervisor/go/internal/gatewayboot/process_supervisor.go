@@ -14,7 +14,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
 const (
@@ -218,7 +217,7 @@ func (s *ProcessSupervisor) StartMetricsExporter() {
 	}
 	handler := exporter.NewHandler(exporter.Options{
 		Dir:         s.heartbeatDir(),
-		OpenClawDir: sysconfig.OpenClawDir(func(key string) string { return s.deps.Env[key] }),
+		OpenClawDir: s.deps.Paths.OpenClawDir,
 	})
 
 	s.wg.Add(1)
@@ -465,7 +464,7 @@ func StartAuxiliaryRunners(deps *BootDeps, supervisor *ProcessSupervisor, gatewa
 	supervisor.StartMetricsExporter()
 
 	if gatewayClass == GatewayClassIsolated {
-		status, err := claudefirstrun.Stamp(supervisor.ShutdownContext(), deps.Paths.HomeDir, deps.Env["CLAUDE_CONFIG_DIR"], deps.Env["CLAUDE_BIN"])
+		status, err := claudefirstrun.Stamp(supervisor.ShutdownContext(), deps.Paths.HomeDir, deps.Paths.ClaudeConfigDir, deps.Paths.ClaudeBinary)
 		if err != nil {
 			deps.Log("stamp-claude-first-run: non-fatal failure")
 		} else {

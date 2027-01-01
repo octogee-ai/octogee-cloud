@@ -120,8 +120,8 @@ describe("credential-scoped catalog", () => {
   });
 });
 describe("metadata transport bounds", () => {
-  it.each([401, 403, 410, 503])("keeps %s metadata unavailable without exposing the response", async status => {
-    await expect(readBrokerJson(new URL("https://broker.example/v1/catalog"), {}, async () => new Response("private-secret", { status }))).rejects.not.toThrow("private-secret");
+  it.each([[401, "unauthorized"], [403, "unauthorized"], [410, "unavailable"], [503, "unavailable"]])("reports %s metadata as %s without exposing the response", async (status, reason) => {
+    await expect(readBrokerJson(new URL("https://broker.example/v1/catalog"), {}, async () => new Response("private-secret", { status }))).rejects.toMatchObject({ message: `Octogee broker metadata ${reason}` });
   });
   it("rejects oversized responses", async () => {
     await expect(readBrokerJson(new URL("https://broker.example/v1/catalog"), {}, async () => new Response("x".repeat(2 * 1024 * 1024 + 1)))).rejects.toThrow("metadata");

@@ -12,8 +12,10 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -21,13 +23,14 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
 	t.Run("paused-candidate", func(t *testing.T) { testPausedRebuildCandidate(t, d) })
-	for _, name := range []string{"native", "wake", "rollback", "recreate"} {
+	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate", "flush-refused", "closed-project"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
@@ -143,6 +146,16 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
+	if mode == "closed-project" {
+		uid, slug, id, srcID, vmID, home = "u-closed", "closed", "gw-closed", "767659", "71811", "71812"
+	}
+	if mode == "flush-refused" {
+		uid, slug, id, srcID, vmID, home = "u-flush", "flush", "gw-flush", "767658", "71711", "71712"
+	}
+	if mode == "late-report" {
+		suffix := fixtureSuffix()
+		uid, slug, id, srcID, vmID, home = "u-late"+suffix, "zlate"+suffix, "gw-late"+suffix, "767657", "71611", "71612"
+	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
 	}
@@ -172,6 +185,13 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	}
 	if recreate {
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": map[string]any{"durableRebuildCandidate": map[string]any{"phase": "promoted", "uid": uid, "sourceGatewayId": "gw-earlier", "home": map[string]any{"id": "456"}, "instanceId": srcID}}}, nil))
+	}
+	deletedAgent := projectCoachID(slug, "removed")
+	hasDeletedProject := mode == "closed-project" || mode == "rollback"
+	if hasDeletedProject {
+		check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.remove-project"}, func(tx *platformstate.Store) error {
+			return tx.AgentStores.RetireProject(ctx, uid, deletedAgent)
+		}))
 	}
 	mutate, review := false, true
 	calls := 0
@@ -388,6 +408,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	defer func() { d.surge = prev }()
 	unmounted, stillMounted := false, shared
 	stale := true
+	flushCalls, unreserves, resumed := 0, 0, false
 	activated, reserved, wrongTarget := false, false, true
 	d.surge = &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 		if strings.HasPrefix(req.URL.Path, "/fleet-state/") && shared {
@@ -410,6 +431,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if req.Header.Get("X-Fleet-Controller-Signature") == "" || b["slug"] != slug || b["migrationId"] != mig && b["migrationId"] != mig+"-declarations" {
 			t.Fatal("bad request", b)
 		}
+		status := http.StatusOK
 		response := map[string]any{"slug": slug, "migrationId": mig}
 		switch action {
 		case "resume-fresh-target":
@@ -421,6 +443,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			}
 			if b["phase"] == "activate" {
 				activated = true
+				if mode == "native" {
+					// An ordinary allocated report can race the activation acknowledgment.
+					reportAllocatedStores(t, db, uid)
+				}
 			}
 		case "unmount":
 			a := nestedMap(b, "agentStoreErasure")
@@ -446,6 +472,18 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			if b["phase"] == "export" {
 				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
 			}
+			if hasDeletedProject && b["phase"] == "export" {
+				// Export includes old on-disk directories, but the regular
+				// schedule checkpoint only names configured agents.
+				response["agentIds"] = []any{agent, deletedAgent}
+				snapshot := nestedMap(response, "snapshot")
+				snapshot["agentIds"], snapshot["retainedJobIds"] = response["agentIds"], []any{}
+			}
+			if mode == "closed-project" && b["phase"] == "stage" {
+				if !sameAgentSet([]any{agent}, b["agentIds"]) || !sameAgentSet([]any{agent}, nestedMap(b, "snapshot")["agentIds"]) {
+					t.Fatal("staged an agent outside the approved checkpoint")
+				}
+			}
 			if shared && b["phase"] == "export" {
 				nestedMap(response, "snapshot")["jobs"] = []any{}
 			}
@@ -453,6 +491,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("held job was staged")
 			}
 		case "flush":
+			if mode == "flush-refused" {
+				flushCalls++
+				status, response["ok"] = http.StatusInternalServerError, false
+				if flushCalls == 1 {
+					response["migrationId"] = "other-claim"
+				}
+				break
+			}
 			cp := workspace(rev)
 			cp["observedAt"] = at.UnixMilli()
 			check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": cp}, nil))
@@ -463,6 +509,17 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				}
 				delete(response, "workspaceCheckpoint")
 			}
+		case "unreserve-surge-openclaw":
+			if b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID || b["receivingPodUid"] != b["targetPodUid"] || machine.schedulerResumes != unreserves {
+				t.Fatal("target release must precede source resume")
+			}
+			unreserves++
+			if reserved {
+				reserved = false
+				report["openclawProcess"] = map[string]any{"state": "held"}
+				check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+			}
+			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"] = b["targetPodUid"], "unreserve", "normal", "held", "held"
 		case "hold-surge-openclaw":
 			if b["reserveTarget"] != true || b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-"+vmID {
 				t.Fatal(b)
@@ -503,6 +560,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			gen, epoch := 2, 4
 			fresh := map[string]any{"agentId": agent, "storeId": "12345678-1234-1234-1234-000000009900", "schema": "agent_test_rebuild"}
 			state := map[string]any{"storeId": "12345678-1234-1234-1234-000000009901", "schema": "gateway_test_rebuild"}
+			if mode == "late-report" {
+				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009920", "12345678-1234-1234-1234-000000009921"
+				fresh["schema"], state["schema"] = "agent_test_"+slug, "gateway_test_late"
+			}
 			if shared {
 				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009910", "12345678-1234-1234-1234-000000009911"
 				fresh["schema"], state["schema"] = "agent_test_wake", "gateway_test_wake"
@@ -515,6 +576,15 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			report["openclawProcess"], report["configStatus"] = map[string]any{"state": "serving", "migrationId": mig}, map[string]any{"runtimeReady": true}
 			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report, "openclawHealthyBuild": build}, nil))
 		case "resume":
+			if mode == "flush-refused" {
+				if reserved || machine.schedulerResumes != unreserves || !strings.HasSuffix(req.URL.Path, "/"+id) {
+					t.Fatal("source ingress resumed before target release and scheduler")
+				}
+				if !resumed {
+					resumed = true
+					return nil, io.ErrUnexpectedEOF // Ingress resumed, but its reply was lost.
+				}
+			}
 			response["resumed"] = true
 		case "verify":
 			response["ready"] = true
@@ -529,7 +599,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		data, e := json.Marshal(response)
 		check(e)
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
 	for _, phase := range []string{"reserving", "reserving", "quiescing", "saved", "holding", "holding"} {
 		if selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli()); len(selected) != 1 {
@@ -550,7 +620,34 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("dispatched without source exclusion")
 			}
 		}
+		var sawSource, sawTarget bool
+		if mode == "native" && phase == "quiescing" {
+			// Both independent observations must start before either can return.
+			target, source := make(chan struct{}, 1), make(chan struct{}, 1)
+			machine.observeDisk = func(name string) error {
+				entered, other := target, source
+				if name == "original" {
+					entered, other = source, target
+					sawSource = true
+				} else if name == machine.state.Name {
+					sawTarget = true
+				} else {
+					return errors.New("unexpected rebuild guest")
+				}
+				entered <- struct{}{}
+				select {
+				case <-other:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("disk proof waited for its peer")
+				}
+			}
+		}
 		err := d.durableRebuildStep(ctx, *journal)
+		if machine.observeDisk != nil && (!sawSource || !sawTarget) {
+			t.Fatalf("missing pre-checkpoint disk observations: source=%t target=%t", sawSource, sawTarget)
+		}
+		machine.observeDisk = nil
 		if phase == "reserving" && !wrongTarget {
 			if !errors.Is(err, errRebuildAck) {
 				t.Fatal("missing target identity proof accepted", err)
@@ -564,7 +661,154 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
+		if mode == "closed-project" && phase == "quiescing" {
+			testRejectedIsolatedDepartures(t, d.rebuildRun(*journal), deletedAgent)
+		}
+		if mode == "closed-project" && phase == "saved" {
+			transfer, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+opID)
+			check(err)
+			if !sameAgentSet(journal.SourceRuntimeRecovery["departedAgentIds"], []any{deletedAgent}) ||
+				transfer == nil || !sameAgentSet(transfer.NativeExport["agentIds"], []any{agent}) {
+				t.Fatal("did not separate the deleted agent from the transfer")
+			}
+			hash := transfer.NativeExport["departedAgentIdsHash"]
+			transfer.NativeExport["departedAgentIdsHash"] = helm.CanonicalFingerprint([]string{projectCoachID(slug, "other")})
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildOwner) || machine.source.Status != "RUNNING" {
+				t.Fatalf("mismatched departure fingerprint did not block source exclusion: %v", err)
+			}
+			transfer.NativeExport["departedAgentIdsHash"] = hash
+			check(db.ScheduleTransfers.Put(ctx, *transfer))
+			check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) || machine.source.Status != "RUNNING" {
+				t.Fatalf("re-registered project did not block source exclusion: %v", err)
+			}
+			check(db.Users.RemoveAgents(ctx, uid, []string{deletedAgent}))
+		}
+		if mode == "flush-refused" && phase == "quiescing" {
+			// A wake lease is valid only on a Shared source. A native VM
+			// with that contradictory input cannot even attempt a flush.
+			nativeInput := journal.Input
+			wakeInput := maps.Clone(nativeInput)
+			wakeInput["wakeLease"] = map[string]any{"leaseId": "wake", "generation": 1}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"input": wakeInput}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildOwner) || flushCalls != 0 {
+				t.Fatal("native source accepted a wake lease", err)
+			}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"input": nativeInput}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			for range 3 {
+				at = at.Add(time.Second)
+				if err := d.runOperation(ctx, *journal); err == nil {
+					t.Fatal("missing retry for an ambiguous response or transient refusal")
+				}
+				journal, err = db.Journal.GetOperation(ctx, opID)
+				check(err)
+				if !reserved || resumed || journal.Status != "running" {
+					t.Fatal("released the source before three confirmed refusals")
+				}
+			}
+			// Stop after the third confirmed refusal. A previous worker must
+			// not mistake the persisted claim for a generic approval decline.
+			at = at.Add(time.Second)
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != "resume-after-flush-refusal" || number(journal.Output["sourceFlushRefusals"]) != 3 || !reserved || resumed {
+				t.Fatalf("unsafe restart point after flush refusals: %+v", journal.Output)
+			}
+			proof := journal.Output
+			incomplete := maps.Clone(proof)
+			delete(incomplete, "sourceFlushRefusals")
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"output": incomplete}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if err := d.runOperation(ctx, *journal); err == nil || !reserved || resumed || machine.schedulerResumes != 0 {
+				t.Fatal("allowed recovery without the source refusal evidence")
+			}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"output": proof}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			at = at.Add(time.Second)
+			if err := d.runOperation(ctx, *journal); !errors.Is(err, io.ErrUnexpectedEOF) || !resumed || reserved {
+				t.Fatalf("expected a lost acknowledgement after source ingress resumed: %v", err)
+			}
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			owner, err := db.Users.Get(ctx, uid)
+			check(err)
+			source, err := db.Gateways.GetAssignment(ctx, id, uid)
+			check(err)
+			if journal.Status != "running" || journal.CompletedAt != nil || journal.RolledBack != nil || journal.Output["durableRebuildFlushDeclineCompleted"] != nil ||
+				owner.Fences.Migration["operationId"] != opID || source.State != "quiescing" {
+				t.Fatal("lost acknowledgement prematurely released the migration or published a receipt")
+			}
+			// Even after the candidate's TTL it must remain protected until
+			// source resumption is confirmed by a worker with a fresh journal.
+			rt, err = db.FleetRegistry.Get(ctx, candidate)
+			check(err)
+			expiry := &deploymentReconciler{store: db, namespace: "fixture", releaseEnvironment: "test", now: func() time.Time { return at.Add(time.Hour) }}
+			claimed, err := expiry.maybeRetireRebuildCandidate(ctx, *root, rt)
+			check(err)
+			if claimed {
+				t.Fatal("retired the candidate before receiving the source acknowledgement")
+			}
+			at = at.Add(time.Second)
+			selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli())
+			if len(selected) != 1 {
+				t.Fatal("restarted worker did not select the pending source resume")
+			}
+			restarted := &deploymentReconciler{store: db, now: d.now, vm: machine, surge: d.surge, releaseEnvironment: "test"}
+			check(restarted.runOperation(ctx, selected[0]))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Status != "failed" || !strings.Contains(value(journal.Error), "source flush failed") || journal.CutoverCommittedAt != nil || journal.RestoreAttempt != nil || activated || unreserves != 2 || machine.schedulerResumes != 2 || flushCalls != 4 {
+				t.Fatalf("failed to resume original Builder after flush refusal: %+v", journal)
+			}
+			owner, err = db.Users.Get(ctx, uid)
+			check(err)
+			source, err = db.Gateways.GetAssignment(ctx, id, uid)
+			check(err)
+			if owner.Fences.Migration != nil || owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID || source.State != "serving" || source.Epoch != 3 || machine.source.Status != "RUNNING" {
+				t.Fatal("source was not restored with its original home and assignment")
+			}
+			rt, err = db.FleetRegistry.Get(ctx, candidate)
+			check(err)
+			claimed, err = expiry.maybeRetireRebuildCandidate(ctx, *root, rt)
+			check(err)
+			if !claimed {
+				t.Fatal("unused destination cannot be retired")
+			}
+			retire, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(candidate))
+			check(err)
+			if retire == nil || retire.Status != "pending" || value(retire.GatewayID) != candidate {
+				t.Fatal("expected a retirement claim for the unreserved candidate")
+			}
+			guest := &candidateCleanupVM{testVM: testVM{state: machine.state}, disks: compute.GuestDisks{Home: machine.home}}
+			k := &noopRetireKube{}
+			expiry.vm, expiry.runner, expiry.k8s = guest, k, kube.NewClient("fixture", k)
+			dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+			expiry.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}
+			check(expiry.advanceOperation(ctx, *retire))
+			retire, err = db.Journal.GetOperation(ctx, retire.ID)
+			check(err)
+			if retire.Status != "succeeded" || len(guest.deletedVMs) != 1 || guest.deletedVMs[0] != machine.state.Zone+"/"+machine.state.Name || len(guest.erasedDisks) != 1 || guest.erasedDisks[0] != machine.home["source"] {
+				t.Fatalf("candidate cleanup after lost acknowledgement: %s %s", retire.Status, value(retire.Error))
+			}
+			return
+		}
 		if rollback && phase == "holding" {
+			if hasDeletedProject {
+				// Re-registration must not prevent recovery while the original
+				// stores are intact and the target has no fresh-store receipt.
+				if !sameAgentSet(journal.SourceRuntimeRecovery["departedAgentIds"], []any{deletedAgent}) {
+					t.Fatal("rollback did not start with a saved departure")
+				}
+				check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+			}
 			testRebuildRollback(t, d, handler, machine, journal, checks, &at, recreate)
 			return
 		}
@@ -576,6 +820,22 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		owner, e := db.Users.Get(ctx, uid)
 		check(e)
+		// Session state reads the user marker, not the gateway assignment.
+		// The composer must queue as soon as the source stops serving.
+		marker := owner.Fences.Migration
+		if phase == "reserving" {
+			if marker["state"] != "preparing" {
+				t.Fatalf("queued before reservation: %v", marker)
+			}
+		} else if marker["state"] != "moving" || marker["phase"] != "transferring" || marker["operationId"] != opID || number(marker["startedAt"]) != *journal.StartedAt {
+			t.Fatalf("composer not queued in %s: %v", phase, marker)
+		}
+		// Simulate resuming an older controller's move on either side of
+		// the source checkpoint. The next step must repair the marker.
+		if (mode == "native" && phase == "quiescing") || (mode == "late-report" && phase == "saved") {
+			legacy := map[string]any{"operationId": opID, "startedAt": marker["startedAt"], "state": "preparing"}
+			check(db.Users.SetFence(ctx, uid, "migration", legacy, marker))
+		}
 		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != homeID) {
 			t.Fatal("source custody lost early")
 		}
@@ -586,12 +846,113 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
+	if shared || mode == "late-report" {
+		// A destination is assigned for restore before ownership cuts over.
+		at = at.Add(time.Second)
+	}
+	if mode == "native" {
+		recovery := d.rebuildRun(*journal)
+		check(recovery.tx(ctx, nil))
+		checkRecoveryObservationOrder(t, recovery, machine)
+	}
+	if mode == "closed-project" {
+		for _, want := range []string{"restored", "staged"} {
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != want {
+				t.Fatalf("wanted %s before cutover, got %v", want, journal.Output)
+			}
+		}
+		check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+		if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) {
+			t.Fatalf("re-registered project did not block staged cutover: %v", err)
+		}
+		journal, err = db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if journal.CutoverCommittedAt != nil || journal.Output["phase"] != "staged" {
+			t.Fatal("a blocked cutover advanced the operation")
+		}
+		check(db.Users.RemoveAgents(ctx, uid, []string{deletedAgent}))
+	}
+	if mode == "late-report" {
+		gen, epoch := 2, 4
+		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
+		rejectExtra := func(t *testing.T, row platformstate.AgentStoreRecord) {
+			t.Helper()
+			check(db.AgentStores.Put(ctx, uid, row))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildStores) {
+				t.Fatalf("unexpected store accepted: %v", err)
+			}
+			check(db.AgentStores.Delete(ctx, uid, row.AgentID))
+		}
+		// Cover the second ordering: the ordinary report arrives after
+		// the serving milestone, before the scheduler is released.
+		for _, phase := range []string{"restored", "staged", "acknowledged", "activated", "serving"} {
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != phase {
+				t.Fatalf("expected %s, got %v", phase, journal.Output)
+			}
+			if phase == "restored" {
+				extra := fallback
+				extra.AssignmentEpoch = &epoch
+				rejectExtra(t, extra)
+				rejectStoreChange(t, d, uid, *journal, func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = nil })
+			}
+		}
+		reportAllocatedStores(t, db, uid)
+		wrong := 9
+		for name, change := range map[string]func(*platformstate.AgentStoreRecord){
+			"epoch":      func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = &wrong },
+			"generation": func(row *platformstate.AgentStoreRecord) { row.Generation = &wrong },
+			"schema":     func(row *platformstate.AgentStoreRecord) { row.Schema += "_other" },
+			"store":      func(row *platformstate.AgentStoreRecord) { row.StoreID = "12345678-1234-1234-1234-000000009999" },
+			"stale":      func(row *platformstate.AgentStoreRecord) { row.RecordedAt-- },
+		} {
+			t.Run(name, func(t *testing.T) { rejectStoreChange(t, d, uid, *journal, change) })
+		}
+		// The gateway starts its own fallback agent after activation. It
+		// is absent from the user's restored roster and from the receipt.
+		for name, change := range map[string]func(*platformstate.AgentStoreRecord){
+			"unexpected-project": func(row *platformstate.AgentStoreRecord) { row.AgentID = "octogee-" + slug + "-proj-new-coach" },
+			"other-gateway":      func(row *platformstate.AgentStoreRecord) { row.GatewayID = &id },
+			"other-generation":   func(row *platformstate.AgentStoreRecord) { row.Generation = &wrong },
+			"assignment-bound":   func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = &epoch },
+			"stale-fallback":     func(row *platformstate.AgentStoreRecord) { row.RecordedAt-- },
+			"reserved-schema":    func(row *platformstate.AgentStoreRecord) { row.Schema = "public" },
+		} {
+			t.Run(name, func(t *testing.T) { other := fallback; change(&other); rejectExtra(t, other) })
+		}
+		// AgentStores.List orders by store key. The fallback sorts after
+		// _gateway-state and before octogee-zlate-coach, exercising both
+		// collision orders without manufacturing an unsorted result.
+		restored, err := db.AgentStores.List(ctx, uid)
+		check(err)
+		if len(restored) != 2 || restored[0].Kind != "gateway-state" || restored[1].AgentID <= fallback.AgentID {
+			t.Fatal("expected restored stores on both sides of the fallback")
+		}
+		for _, row := range restored {
+			t.Run(row.Kind+"-id-collision", func(t *testing.T) {
+				other := fallback
+				other.StoreID = row.StoreID
+				rejectExtra(t, other)
+			})
+			t.Run(row.Kind+"-schema-collision", func(t *testing.T) {
+				other := fallback
+				other.Schema = row.Schema
+				rejectExtra(t, other)
+			})
+		}
+		check(db.AgentStores.Put(ctx, uid, fallback))
+	}
 	if err := d.advanceOperation(ctx, *journal); err != nil {
 		t.Fatalf("complete rebuild in single tick: %v", err)
 	}
 	journal, err = db.Journal.GetOperation(ctx, opID)
 	check(err)
-	if journal.Output["phase"] != "complete" {
+	if journal.Output["phase"] != "complete" || journal.SchedulerHandoffReleased == nil || !*journal.SchedulerHandoffReleased {
 		t.Fatalf("got %v wanted complete", journal.Output)
 	}
 	owner, err := db.Users.Get(ctx, uid)
@@ -603,7 +964,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			t.Fatal("wake proof or lease missing")
 		}
 	}
-	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
+	if journal.Status != "succeeded" || owner.Fences.Migration != nil || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != home || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != held {
 		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
 	}
 	if mode == "native" {
@@ -624,15 +985,60 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"activate-target", "done"},
 		{"restore-durable-schedule-declarations", "done"},
 	})
-	if shared {
-		return
+	if !shared {
+		at = at.Add(31 * time.Minute)
+		api(http.MethodGet, "source", nil, 409)
+		api("POST", "prepare", body, 409)
 	}
-	at = at.Add(31 * time.Minute)
-	api(http.MethodGet, "source", nil, 409)
-	api("POST", "prepare", body, 409)
+	if mode == "late-report" || shared {
+		t.Run("return", func(t *testing.T) { testReturnFromRebuiltBuilder(t, db, owner, journal, machine) })
+	}
+}
+
+// Once the original writer has been stopped, its exclusion must be
+// observed after target disk verification, even if that verification stalls.
+func checkRecoveryObservationOrder(t *testing.T, recovery *rebuildRun, machine *candidateMachine) {
+	t.Helper()
+	if recovery.op.SourceRuntimeRecovery == nil || machine.source.Status != "TERMINATED" {
+		t.Fatal("expected checkpointed, stopped source")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var targetStarted, sourceObserved bool
+		machine.onSourceGet = func() { sourceObserved = true }
+		machine.observeDisk = func(name string) error {
+			if name == machine.state.Name {
+				targetStarted = true
+				<-release
+			}
+			return nil
+		}
+		defer func() { machine.onSourceGet, machine.observeDisk = nil, nil }()
+		done := make(chan error, 1)
+		go func() {
+			_, err := recovery.proof(t.Context(), false)
+			done <- err
+		}()
+		synctest.Wait()
+		if !targetStarted {
+			t.Error("target verification never started")
+		}
+		if sourceObserved {
+			t.Error("source observed before target verification completed")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if !sourceObserved {
+			t.Error("source writer exclusion was never observed")
+		}
+	})
 }
 
 type candidateMachine struct {
+	onSourceGet  func()
+	observeDisk  func(string) error
 	vmID, homeID string
 	boot         time.Time
 	firstVMFixture
@@ -649,6 +1055,9 @@ type candidateMachine struct {
 }
 
 func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" && m.onSourceGet != nil {
+		m.onSourceGet()
+	}
 	if name == "original" && m.getErr != nil {
 		return nil, m.getErr
 	}
@@ -707,6 +1116,11 @@ func (m *candidateMachine) Start(_ context.Context, zone, name string) error {
 	return nil
 }
 func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if m.observeDisk != nil {
+		if err := m.observeDisk(vm.Name); err != nil {
+			return compute.GuestDisks{}, err
+		}
+	}
 	if vm.Name == "original" {
 		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
 	}
@@ -745,4 +1159,145 @@ func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, o
 	m.state = compute.VmDescription{ID: m.vmID, Name: opts.Name, Zone: zones[0], InternalIP: "10.1.2.7", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 	m.home = map[string]any{"projectId": "project", "zone": zones[0], "name": opts.Name + "-home", "id": m.homeID, "source": "projects/project/zones/zone/disks/" + opts.Name + "-home", "diskType": "pd-balanced", "sizeGb": 30}
 	return &m.state, nil
+}
+
+func reportAllocatedStores(t *testing.T, db *platformstate.Store, uid string) {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := db.AgentStores.List(ctx, uid)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("restored stores: %d, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		row.AssignmentEpoch = nil
+		if err := db.AgentStores.Put(ctx, uid, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func rejectStoreChange(t *testing.T, d *deploymentReconciler, uid string, op platformstate.OperationRecord, change func(*platformstate.AgentStoreRecord)) {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := d.store.AgentStores.List(ctx, uid)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("restored stores: %d, %v", len(rows), err)
+	}
+	row := rows[0]
+	change(&row)
+	if err := d.store.AgentStores.Put(ctx, uid, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.durableRebuildStep(ctx, op); !errors.Is(err, errRebuildStores) {
+		t.Fatalf("changed store not fenced: %v", err)
+	}
+	if err := d.store.AgentStores.Put(ctx, uid, rows[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *platformstate.PlatformUserRecord, rebuild *platformstate.OperationRecord, machine *candidateMachine) {
+	instance := machine.vmID
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	from, uid, slug := owner.Gateway.GatewayID, owner.UID, *owner.Slug
+	to := "shared-return" + slug
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "configSchemaVersion": 1, "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "gatewayClass": "shared", "imageProfile": "standard"}))
+	op := platformstate.OperationRecord{ID: "builder-return-" + from + "-g2", Kind: "migrate-user", Status: "pending", InputUID: &uid, GatewayID: &to, Input: map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to, "source": "builder-activation-lease"}}
+	lease := maps.Clone(owner.ActivationLease)
+	lease["status"], lease["returnOperationId"] = "returning", op.ID
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+	// A later attempted rebuild can quiesce and then resume the same assignment.
+	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": "rebuild-" + strings.Repeat("c", 64), "updatedAt": *rebuild.CompletedAt + 100}, nil))
+	s, err := migration.ReadMoveState(ctx, db, &op, false)
+	check(err)
+	pod, terminal := compute.GatewayVMPodName(from, instance), "mig-"+rebuild.ID
+	verify := func(move migration.MoveState, guest string) error {
+		return migration.VerifyPreviousBuilderDelivery(ctx, db, move, guest, terminal)
+	}
+	// An in-place release may have advanced on the same VM since promotion.
+	s.Source.DesiredRelease++
+	s.Source.LatestRelease, s.Source.LiveRelease = s.Source.DesiredRelease, &s.Source.DesiredRelease
+	s.Request.FromRelease = s.Source.DesiredRelease
+	check(verify(s, pod))
+	if verify(s, compute.GatewayVMPodName(from, "999")) == nil {
+		t.Fatal("accepted a different guest")
+	}
+	if rebuild.Input["sourceInstanceId"] != nil {
+		operator := s
+		allocation := *s.Source.Allocation
+		allocation.LeaseID = "operator-rebuilt"
+		operator.Source.Allocation = &allocation
+		operator.Request.ReturnLease = allocation.LeaseID
+		operator.User.ActivationLease = maps.Clone(s.User.ActivationLease)
+		operator.User.ActivationLease["leaseId"] = allocation.LeaseID
+		attempt := maps.Clone(rebuild.RestoreAttempt)
+		scope := maps.Clone(nestedMap(attempt, "rebuildActivationScope"))
+		scope["leaseId"] = allocation.LeaseID
+		attempt["rebuildActivationScope"] = scope
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": attempt}, nil))
+		operator.User.OpenClaw.ManagedBy = "operator"
+		check(verify(operator, pod))
+		operator.User.OpenClaw.ManagedBy = "cowboy"
+		if verify(operator, pod) == nil {
+			t.Fatal("accepted an operator lease for a non-operator assignment")
+		}
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": rebuild.RestoreAttempt}, nil))
+	}
+	other := s
+	other.Assignment.Epoch++
+	other.Request.Epoch++
+	if verify(other, pod) == nil {
+		t.Fatal("accepted a later assignment")
+	}
+	other = s
+	other.Assignment.CreatedAt++
+	if verify(other, pod) == nil {
+		t.Fatal("accepted another restore dispatch")
+	}
+	for _, mutation := range []struct {
+		field, key string
+		value      any
+	}{
+		{"freshRuntimeStoreReceipt", "podUid", "999"},
+		{"durableRebuildHomePromotion", "targetHome", nil},
+		{"rebuildActivationScope", "generation", 3},
+	} {
+		attempt := maps.Clone(rebuild.RestoreAttempt)
+		part := maps.Clone(nestedMap(attempt, mutation.field))
+		part[mutation.key] = mutation.value
+		attempt[mutation.field] = part
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": attempt}, nil))
+		if verify(s, pod) == nil {
+			t.Fatalf("accepted mismatched %s", mutation.field)
+		}
+	}
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": rebuild.RestoreAttempt}, nil))
+	handoff := maps.Clone(rebuild.SchedulerHandoff)
+	handoff["migrationId"] = terminal + "-other"
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"schedulerHandoff": handoff}, nil))
+	if verify(s, pod) == nil {
+		t.Fatal("accepted another scheduler handoff")
+	}
+	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"schedulerHandoff": rebuild.SchedulerHandoff}, nil))
+	check(verify(s, pod))
+	transfer, err := db.ScheduleTransfers.Get(ctx, uid, terminal)
+	check(err)
+	snapshot := nestedMap(transfer.NativeExport, "snapshot")
+	snapshot["operationId"] = terminal + "-other"
+	check(db.ScheduleTransfers.Put(ctx, *transfer))
+	if verify(s, pod) == nil {
+		t.Fatal("accepted a transfer from another rebuild despite a valid journal")
+	}
+	snapshot["operationId"] = terminal
+	check(db.ScheduleTransfers.Put(ctx, *transfer))
+	check(verify(s, pod))
+	if rebuild.Input["sourceInstanceId"] != nil {
+		testRebuiltStoreReturn(t, db, machine, rebuild, op)
+	}
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -27,10 +26,6 @@ import (
 )
 
 func TestPostgresOperationAndSharedCutover(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -38,16 +33,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	t.Run("retired Builder logins", func(t *testing.T) { testRetiredBuilderLogins(t, db) })
 	t.Run("expired rebuild login", func(t *testing.T) { testExpiredRebuildLogin(t, db) })
 	t.Run("telemetry", func(t *testing.T) { testFleetTelemetry(t, db) })
@@ -59,18 +45,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("expired-rebuild-candidate", func(t *testing.T) { testExpiredRebuildCandidate(t, db) })
 	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
 	t.Run("cold-vm", func(t *testing.T) {
-		cold := schema + "_cold"
-		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: cold, DeploymentTargetID: "fleet-fixture"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			_, err := pool.Exec(ctx, "DROP SCHEMA "+cold+" CASCADE")
-			if err != nil {
-				t.Fatal(err)
-			}
-		}()
-		verifyPostgresVMRelease(t, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: cold}), true)
+		verifyPostgresVMRelease(t, testStore(t), true)
 	})
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
@@ -238,9 +213,11 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	}))
 	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-fixture-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "12345678-1234-1234-1234-123456789012", Schema: "agent_fixture", RecordedAt: 100}
 	check(db.AgentStores.Put(ctx, uid, store))
-	auth, err := migration.ReadSourceAuthority(ctx, db, from)
+	sourceRoot, err := db.Gateways.GetRoot(ctx, from)
 	check(err)
-	session := sharedSession{db: db, root: auth.Root, rows: auth.Assignments, target: "replacement", now: d.now}
+	sourceRows, err := db.Gateways.ListAssignments(ctx, from, 0)
+	check(err)
+	session := sharedSession{db: db, root: *sourceRoot, rows: sourceRows, target: "replacement", now: d.now}
 	check(session.change(ctx, "reserve", ""))
 	if err := session.change(ctx, "activate", ""); err == nil {
 		t.Fatal("activated before forward proof")
@@ -255,10 +232,10 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if session.rows[0].State != "serving" || session.rows[0].SharedSurgeForwardRecovery != nil {
 		t.Fatal("scheduler handoff failed to return ownership")
 	}
-	anchors, err := auth.Anchors()
-	check(err)
+	anchors := []migration.SourceAnchor{{UID: uid, Slug: slug, Epoch: epoch, AgentID: store.AgentID, StoreID: store.StoreID, Schema: store.Schema}}
 	moveID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 	check(err)
+	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"schedulerHandoff": map[string]any{"migrationId": "mig-" + moveID, "scheduleTransfer": true}, "output": map[string]any{"sharedMoveVersion": "1"}}, nil))
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
 	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": moveID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	move := migration.HandoffRequest{UID: uid, Slug: slug, OperationID: moveID, MigrationID: "mig-" + moveID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
@@ -271,15 +248,15 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	calls, prepared := 0, 0
 	worker := migration.TransferWorker{DB: db, Pod: platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"}, Now: d.now, Check: func(context.Context, migration.HandoffRequest) error { return nil }, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) ([]migration.SourceAnchor, error) {
 		check(checkClaim(ctx))
-		d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn}
-		bound, _, err := d.resolveHandoff(ctx, in)
+		d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": testDSN(t), "OPENCLAW_AGENT_STORE_CLIENT_DSN": testDSN(t)}
+		bound, _, err := d.resolveHandoff(ctx, in, storeTransfer)
 		check(err)
 		if bound.Source.Gateway != from || bound.Target.Gateway != to || len(bound.Anchors) != 1 {
 			t.Fatal("store binding mismatch")
 		}
 		stale := in
 		stale.Epoch++
-		if _, _, err := d.resolveHandoff(ctx, stale); err == nil {
+		if _, _, err := d.resolveHandoff(ctx, stale, storeTransfer); err == nil {
 			t.Fatal("stale handoff allowed")
 		}
 		prepared++
@@ -304,6 +281,21 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		}
 		if err := worker.Run(ctx, move, source, target, mode); err == nil {
 			t.Fatal("duplicate transfer allowed")
+		}
+		if mode == "keys" {
+			before := calls
+			if err := worker.Run(ctx, move, source, target, "final"); err == nil || calls != before {
+				t.Fatal("final transfer skipped the pre-copy")
+			}
+			prior := *task
+			prior.Kind = "unrelated-task"
+			check(db.MigrationTasks.Claim(ctx, prior, task.Revision, false))
+			if err := worker.Run(ctx, move, source, target, "pre"); err == nil || calls != before {
+				t.Fatal("unrelated keys receipt authorized pre-copy")
+			}
+			live, err := db.MigrationTasks.Get(ctx, task.ID)
+			check(err)
+			check(db.MigrationTasks.Claim(ctx, *task, live.Revision, false))
 		}
 	}
 	if calls != 10 || prepared != 1 {
@@ -357,12 +349,14 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if len(pending) != 1 || len(pending[0].Records) != 1 {
 		t.Fatalf("snapshot was not durable: %+v", pending)
 	}
+	checkpoint, err := db.Journal.GetOperation(ctx, move.OperationID)
+	check(err)
 	stale := move
 	stale.Epoch++
-	if err := migration.CommitSharedCutover(ctx, db, stale, 103); err == nil {
+	if err := migration.CommitSharedCutover(ctx, db, stale, 103, checkpoint.Revision); err == nil {
 		t.Fatal("stale cutover committed")
 	}
-	check(migration.CommitSharedCutover(ctx, db, move, 104))
+	check(migration.CommitSharedCutover(ctx, db, move, 104, checkpoint.Revision))
 	user, err := db.Users.Get(ctx, uid)
 	check(err)
 	assignments, err := db.Gateways.ListAssignmentsForUID(ctx, uid)

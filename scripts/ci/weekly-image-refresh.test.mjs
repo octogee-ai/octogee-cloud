@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PINS, compareVersions, filesHolding, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
+import { PINS, compareVersions, githubReleases, parseOptions, filesHolding, installScriptChanges, pickCooled, pinnedValues, rewrite } from "./weekly-image-refresh.mjs";
 
 const cutoff = new Date("2026-12-14T23:59:59Z");
 const releases = [
@@ -87,4 +87,44 @@ test("follows digests only in the files a selected pin lives in", () => {
   assert.ok(dockerfiles.length > 0);
   for (const file of dockerfiles) assert.match(readFileSync(`${root}${file}`, "utf8"), /golang:/, file);
   assert.ok(!files.includes("gateway/Dockerfile.base"));
+});
+
+test("checks the stable Bun compiler release against the archive builder", () => {
+  const bun = PINS.find(pin => pin.name === "bun");
+  const [current] = pinnedValues(bun);
+  const next = `${current.split(".")[0]}.999.1`;
+  const release = { published_at: "2026-12-01T00:00:00Z", tag_name: `bun-v${next}` };
+  const candidates = githubReleases([
+    release,
+    { ...release, tag_name: "bun-v2.0.0", prerelease: true },
+    { ...release, tag_name: "bun-v3.0.0", draft: true },
+    { ...release, tag_name: "v9.0.0" },
+  ], bun.tagPrefix);
+  assert.deepEqual(pickCooled(candidates, { current, cutoff }), { target: next, newest: next });
+  assert.ok(bun.manual);
+});
+
+test("requires the full seven days for Builder tools even on the cutoff date", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  const { cutoff } = parseOptions(["check"], now);
+  assert.equal(cutoff.toISOString(), "2026-12-24T14:00:00.000Z");
+  assert.deepEqual(parseOptions(["check", "--date=2026-12-31"], now).cutoff, cutoff);
+  assert.deepEqual(parseOptions(["check", "--date=2027-01-01"], now).cutoff, cutoff);
+});
+
+test("uses the entire UTC day for historical runs and rejects invalid dates", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  const { cutoff } = parseOptions(["check", "--date=2026-12-30"], now);
+  assert.equal(cutoff.toISOString(), "2026-12-23T23:59:59.999Z");
+  for (const date of ["", "2026-02-29", "2026-12-31T15:00:00Z"]) {
+    assert.throws(() => parseOptions(["check", `--date=${date}`], now), /Invalid refresh date/);
+  }
+});
+
+test("only an explicit zero disables the cooldown", () => {
+  const now = new Date("2026-12-31T14:00:00Z");
+  for (const days of ["", " ", "-1", "1.5", "0=7"]) {
+    assert.throws(() => parseOptions(["apply", `--cooldown-days=${days}`], now), /Invalid cooldown days/);
+  }
+  assert.deepEqual(parseOptions(["apply", "--cooldown-days=0"], now).cutoff, now);
 });

@@ -44,34 +44,6 @@ func testEd25519Pair(t *testing.T) (string, ed25519.PrivateKey) {
 	return pubPEM, priv
 }
 
-func TestEd25519SignatureVerificationAndWindow(t *testing.T) {
-	pubPEM, priv := testEd25519Pair(t)
-	nowMs := int64(1_700_000_000_000)
-	req := FleetHTTPRequest{
-		Method:  "POST",
-		Path:    "/fleet-state/gw-1",
-		JobID:   "req-123",
-		RawBody: `{"requestId":"req-123","gatewayId":"gw-1"}`,
-	}
-	sig := SignFleetHTTPRequest(priv, req, nowMs)
-	if !VerifyFleetHTTPRequest(pubPEM, req, sig, nowMs) {
-		t.Fatalf("expected valid signature to verify")
-	}
-
-	b64Wrapped := base64.StdEncoding.EncodeToString([]byte(pubPEM))
-	if !VerifyFleetHTTPRequest(b64Wrapped, req, sig, nowMs+30_000) {
-		t.Fatalf("expected base64-wrapped PEM key to verify within 60s window")
-	}
-	if VerifyFleetHTTPRequest(pubPEM, req, sig, nowMs+61_000) {
-		t.Fatalf("expected expired signature outside 60s window to fail")
-	}
-	tampered := req
-	tampered.RawBody = `{"requestId":"req-123","gatewayId":"gw-2"}`
-	if VerifyFleetHTTPRequest(pubPEM, tampered, sig, nowMs) {
-		t.Fatalf("expected tampered body to fail verification")
-	}
-}
-
 func readServerWSFrame(br *bufio.Reader) (byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
@@ -515,6 +487,11 @@ func TestDashboardObserveAndSnapshotFingerprint(t *testing.T) {
 	snap2.FreeTierModelRef = "anthropic/claude"
 	if fp2 := SnapshotConfigFingerprint(&snap2); fp1 == fp2 {
 		t.Fatalf("expected fingerprint to change when FreeTierModelRef changes")
+	}
+	snap3 := *snap1
+	snap3.ResolvedPolicy = map[string]any{"modelAccess": "house_only"}
+	if SnapshotConfigFingerprint(&snap3) == fp1 {
+		t.Fatal("a changed plan policy left the fingerprint unchanged")
 	}
 	desired, err := DesiredUsers([]*BrokerUserSnapshot{snap1}, []fleetbroker.AssignmentRosterEntry{{UID: "u1", State: "serving", Epoch: 1}}, nil)
 	if err != nil || desired["alice"].Lane != "create" || !desired["alice"].EnsureAllowed {

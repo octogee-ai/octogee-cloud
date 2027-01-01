@@ -357,7 +357,8 @@ func TestPostgresErasureDiscoveryRoundTripsAndBehaviorAtScale(t *testing.T) {
 	ctx := context.Background()
 	pool, _ := openScaleTestDB(t)
 
-	prefix := fmt.Sprintf("scale_er_%d", time.Now().UnixNano())
+	run := time.Now().UnixNano()
+	prefix, alice, clean := fmt.Sprintf("scale_er_%d", run), fmt.Sprintf("alice-%d", run), fmt.Sprintf("clean-%d", run)
 	aliceOwner := syntheticRole("builder", prefix+":alice")
 	cleanOwner := syntheticRole("builder", prefix+":clean")
 	const sharedAgentCount = 400
@@ -389,9 +390,9 @@ func TestPostgresErasureDiscoveryRoundTripsAndBehaviorAtScale(t *testing.T) {
 	aliceShared1 := fmt.Sprintf("%s_alice_s1", prefix)
 	aliceShared2 := fmt.Sprintf("%s_alice_s2", prefix)
 	aliceBuilder1 := fmt.Sprintf("%s_alice_b1", prefix)
-	aliceCoach := "octogee-alice-coach"
-	aliceProj := "octogee-alice-proj-p1-coach"
-	aliceProj2 := "octogee-alice-proj-p2-coach"
+	aliceCoach := "octogee-" + alice + "-coach"
+	aliceProj := "octogee-" + alice + "-proj-p1-coach"
+	aliceProj2 := "octogee-" + alice + "-proj-p2-coach"
 	storeID1 := "11111111-1111-4111-8111-111111111111"
 	storeID2 := "22222222-2222-4222-8222-222222222222"
 	storeID3 := "33333333-3333-4333-8333-333333333333"
@@ -456,8 +457,8 @@ func TestPostgresErasureDiscoveryRoundTripsAndBehaviorAtScale(t *testing.T) {
 		}
 	}
 
-	aliceCustody := ErasureCustody{UID: "alice-uid", Slug: "alice", Owner: aliceOwner}
-	cleanCustody := ErasureCustody{UID: "clean-uid", Slug: "clean", Owner: cleanOwner}
+	aliceCustody := ErasureCustody{UID: "alice-uid", Slug: alice, Owner: aliceOwner}
+	cleanCustody := ErasureCustody{UID: "clean-uid", Slug: clean, Owner: cleanOwner}
 
 	// Measure discover for alice.
 	rawTx, err := pool.Begin(ctx)

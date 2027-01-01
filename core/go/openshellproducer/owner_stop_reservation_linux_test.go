@@ -7,6 +7,7 @@ import (
 )
 
 func TestLiveStopPairPreservesIndependentWorkload(t *testing.T) {
+	t.Parallel()
 	o, log, witness := stopScopeFixture(t)
 	other := log[0]
 	other.PlacementID, other.WorkspaceID, other.AttemptID = "other", "other-space", "other-attempt"
@@ -50,8 +51,10 @@ func TestLiveStopPairPreservesIndependentWorkload(t *testing.T) {
 }
 
 func TestLiveStopPairStaleCorrection(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"direct", "staged"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			o, log, witness := stopScopeFixture(t)
 			if err := o.Confirm(t.Context(), log[0]); err != nil {
 				t.Fatal(err)

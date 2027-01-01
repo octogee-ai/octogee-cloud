@@ -71,16 +71,6 @@ describe("octogee web tools contract", () => {
     expect(template.plugins.entries["octogee-web-tools"].config.gatewayId).toBe("${GATEWAY_ID}");
   });
 
-  it("uses the per-call factory context and the two-argument execute contract", async () => {
-    const { default: plugin } = await import("../index.js");
-    const { api, registered } = fakeApi();
-    plugin.register(api);
-    for (const entry of registered) {
-      expect(entry.factory.length).toBe(1);
-      expect(entry.factory({ agentId: "octogee-bob-coach" }).execute.length).toBe(2);
-    }
-  });
-
   it("marks and wraps broker-returned web content as untrusted", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(

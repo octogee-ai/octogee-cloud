@@ -2,14 +2,12 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -91,10 +89,11 @@ func newAutoSharedFixture(t *testing.T, phase string) *autoSharedFixture {
 
 func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture {
 	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
+	return newAutoSharedPlacement(t, phase, slug, "shared-old", 3)
+}
+
+func newAutoSharedPlacement(t *testing.T, phase, slug, from string, epoch int) *autoSharedFixture {
+	t.Helper()
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -102,18 +101,7 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 			t.Fatal(err)
 		}
 	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-resilience-test")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := "go_auto_resilience_" + strings.ToLower(rand.Text())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-	})
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 
 	f := &autoSharedFixture{
 		db:        db,
@@ -122,9 +110,9 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 		now:       time.UnixMilli(1_700_000_000_000),
 		uid:       "u-resilience",
 		slug:      slug,
-		from:      "shared-old",
+		from:      from,
 		to:        "shared-new",
-		epoch:     3,
+		epoch:     epoch,
 		agent:     "octogee-" + slug + "-coach",
 	}
 	var releases [2]map[string]any
@@ -365,7 +353,7 @@ func (f *autoSharedFixture) updateRegistryPod(t *testing.T, id string, pod surge
 	}
 }
 
-func TestAutoSharedPreflightTransientRetry(t *testing.T) {
+func TestPostgresAutoSharedPreflightTransientRetry(t *testing.T) {
 	f := newAutoSharedFixture(t, "saved")
 	attempts := 0
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -459,7 +447,7 @@ func TestAutoSharedPreflightTransientRetry(t *testing.T) {
 	}
 }
 
-func TestAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
+func TestPostgresAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
 	f := newAutoSharedFixture(t, "saved")
 	preflightCalls := 0
 	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -486,7 +474,7 @@ func TestAutoSharedPreflightPermanentRefusalRollsBack(t *testing.T) {
 	}
 }
 
-func TestAutoSharedTargetPodReplacementRebind(t *testing.T) {
+func TestPostgresAutoSharedTargetPodReplacementRebind(t *testing.T) {
 	t.Run("saved phase rebinds to healthy replacement pod", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		replacement := f.pods[1]
@@ -657,7 +645,7 @@ func TestAutoSharedTargetPodReplacementRebind(t *testing.T) {
 	}
 }
 
-func TestAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
+func TestPostgresAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
 	t.Run("pre-exclusion source pod replacement rebinds and compensates", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		replacement := f.pods[0]
@@ -695,7 +683,7 @@ func TestAutoSharedPreExclusionSourcePodRebindAndCompensation(t *testing.T) {
 	})
 }
 
-func TestAutoSharedUncompensableFailureFallsThroughToStall(t *testing.T) {
+func TestPostgresAutoSharedUncompensableFailureFallsThroughToStall(t *testing.T) {
 	t.Run("saved phase falls through when compensateAutomatic errors", func(t *testing.T) {
 		f := newAutoSharedFixture(t, "saved")
 		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {

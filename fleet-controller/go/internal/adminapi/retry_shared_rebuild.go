@@ -172,15 +172,11 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 	if !ok {
 		return conflict
 	}
-	rows, e := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+	row, e := tx.Gateways.StableAssignment(ctx, from, uid, slug)
 	if e != nil {
 		return e
 	}
-	if len(rows) != 1 {
-		return conflict
-	}
-	a := rows[0]
-	if a.GatewayID != from || a.Slug != slug || a.State != "serving" || int64(a.Epoch) != rollbackNumber(i["expectedSourceEpoch"]) || ptrStringValue(a.UpdatedByOperationID) != op.ID || a.SharedSurgeForwardRecovery != nil {
+	if row == nil || int64(row.Epoch) != rollbackNumber(i["expectedSourceEpoch"]) || ptrStringValue(row.UpdatedByOperationID) != op.ID {
 		return conflict
 	}
 	if u.ActivationLease["status"] == "failed" {
@@ -198,14 +194,14 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 		if src == nil || dst == nil {
 			return conflict
 		}
-		ok, err := migration.ConfirmedFailedDrain(ctx, tx, *src, *dst, *u, a, child)
+		ok, err := migration.ConfirmedFailedDrain(ctx, tx, *src, *dst, *u, *row, child)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return conflict
 		}
-	} else if !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, from, a.Epoch) {
+	} else if !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, from, row.Epoch) {
 		// Match the automatic drain and recheck the request at execution.
 		// A claimed Builder or demand for a different assignment blocks retry.
 		return conflict
@@ -231,7 +227,7 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 		if t != nil {
 			return conflict
 		}
-		sourcePin, e = repairedSharedPin(ctx, tx, op, a, repairID, now)
+		sourcePin, e = repairedSharedPin(ctx, tx, op, *row, repairID, now)
 		if e != nil {
 			return e
 		}

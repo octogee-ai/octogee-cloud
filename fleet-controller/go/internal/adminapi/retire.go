@@ -13,6 +13,10 @@ type retirementRefusal string
 func (e retirementRefusal) Error() string { return string(e) }
 
 func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID string) error {
+	return retirementUnoccupied(ctx, tx, id, opID, "")
+}
+
+func retirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID, releasing string) error {
 	if !isValidGatewayID(id) {
 		return retirementRefusal("invalid gateway ID")
 	}
@@ -28,20 +32,15 @@ func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 		return err
 	}
 	for _, op := range active {
-		if op.ID != opID && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
+		if op.ID != opID && op.ID != releasing && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
 			return retirementRefusal("gateway operation in flight")
 		}
 	}
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
-	if err != nil {
-		return err
+	busy, err := tx.MigrationTasks.InFlight(ctx, &id, nil)
+	if busy {
+		return retirementRefusal("gateway transfer in flight")
 	}
-	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id {
-			return retirementRefusal("gateway transfer in flight")
-		}
-	}
-	return nil
+	return err
 }
 
 func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now int64) (map[string]any, error) {
@@ -86,6 +85,20 @@ func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platfor
 	}
 	l, h := owner.AccountLifecycle, owner.Home
 	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
+}
+
+// ClosingIsolatedClusterGateway reports an isolated cluster gateway whose owner
+// is closing their account. Unconverged or dead pods on a closing account must
+// not deadlock suspend-user / erase-user retirement.
+func ClosingIsolatedClusterGateway(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, actor, source string) bool {
+	if actor != "account-lifecycle" || source != "account-lifecycle" || root == nil || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" || owner == nil || owner.UID != *root.OwnerUID {
+		return false
+	}
+	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" {
+		return false
+	}
+	l := owner.AccountLifecycle
+	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing")
 }
 
 // NeverMovedIn reports that the current allocation has not served its owner.
@@ -151,14 +164,24 @@ func RecoveredWithoutComputer(ctx context.Context, tx *platformstate.Store, root
 }
 
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
-	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
+	return claimRetirement(ctx, tx, root, opID, actor, at, options, false, "")
 }
-func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool) error {
+
+// ClaimRebuiltRetirement claims a stopped gateway whose computer the running
+// replacement releases later in this same transaction. The caller has verified
+// that computer and must make no read after this call.
+func ClaimRebuiltRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, replacement string) error {
+	if root == nil || replacement == "" || root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" {
+		return retirementRefusal("gateway unavailable for retirement")
+	}
+	return claimRetirement(ctx, tx, root, opID, actor, at, map[string]any{"reason": "computer-rebuilt", "rebuildOperationId": replacement}, false, replacement)
+}
+func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool, releasing string) error {
 	if root == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (root.DesiredStatus != "paused" && root.DesiredStatus != "running" && root.DesiredStatus != "draining") {
 		return retirementRefusal("gateway unavailable for retirement")
 	}
 	id := root.GatewayID
-	if err := RetirementUnoccupied(ctx, tx, id, opID); err != nil {
+	if err := retirementUnoccupied(ctx, tx, id, opID, releasing); err != nil {
 		return err
 	}
 	rt, err := tx.FleetRegistry.Get(ctx, id)
@@ -168,8 +191,16 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	expiredRebuildCandidate := options["expiredDurableRebuildPreparation"] == true &&
 		actor == ExpiredRebuildPreparationActor &&
 		preparingRebuildCandidate(root, rt)
+	closingCluster := false
+	if actor == "account-lifecycle" && asString(options["source"]) == "account-lifecycle" && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) != "" && (rt == nil || ptrStringValue(rt.Runtime) != "gce-vm") {
+		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+		if e != nil {
+			return e
+		}
+		closingCluster = ClosingIsolatedClusterGateway(root, rt, owner, actor, asString(options["source"]))
+	}
 	var identity map[string]any
-	if !expiredRebuildCandidate && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
+	if !expiredRebuildCandidate && !closingCluster && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 			return retirementRefusal("gateway release not converged")
 		}
@@ -178,7 +209,7 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 			return err
 		}
 	}
-	if !expiredRebuildCandidate && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
+	if !expiredRebuildCandidate && releasing == "" && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
 		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
 			return retirementRefusal("park the isolated computer before retiring it")
 		}

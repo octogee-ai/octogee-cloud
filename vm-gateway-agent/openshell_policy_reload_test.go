@@ -120,52 +120,56 @@ func (f *fakeReloadDockerEngine) Request(_ context.Context, method, path string,
 }
 
 func TestOpenShellPolicyChangeDoesNotChangeContainerSpecVersion(t *testing.T) {
-	ctx := PlanContext{StateRoot: "/srv/octogee", InstanceID: "12345"}
-	base := openshellBundleFixture()
-	plan1, err := PlanBundle(base, ctx)
-	if err != nil {
-		t.Fatalf("plan1 failed: %v", err)
-	}
-	gw1 := plan1.Services[0]
+	for _, desktopAuth := range []bool{false, true} {
+		ctx := PlanContext{StateRoot: "/srv/octogee", InstanceID: "12345", DesktopAuth: desktopAuth}
+		base := openshellBundleFixture()
+		plan1, err := PlanBundle(base, ctx)
+		if err != nil {
+			t.Fatalf("plan1 failed: %v", err)
+		}
+		gw1 := plan1.Services[0]
 
-	withRule := openshellBundleFixture()
-	withRule.OpenShell.Policy = &OpenShellPolicyConfig{
-		LandlockMode: OpenShellHardRequirementLandlock,
-		NetworkPolicies: []OpenShellNetworkPolicy{
-			{
-				Key:      "approved_aprv_1",
-				Name:     "Approved api.github.com",
-				Host:     "api.github.com",
-				Port:     443,
-				Protocol: "rest",
-				Rules:    []OpenShellHTTPRule{{Method: "GET", Path: "/**"}},
-				Binaries: []string{"/usr/local/bin/node"},
+		withRule := openshellBundleFixture()
+		withRule.OpenShell.Policy = &OpenShellPolicyConfig{
+			LandlockMode: OpenShellHardRequirementLandlock,
+			NetworkPolicies: []OpenShellNetworkPolicy{
+				{
+					Key:      "approved_aprv_1",
+					Name:     "Approved api.github.com",
+					Host:     "api.github.com",
+					Port:     443,
+					Protocol: "rest",
+					Rules:    []OpenShellHTTPRule{{Method: "GET", Path: "/**"}},
+					Binaries: []string{"/usr/local/bin/node"},
+				},
 			},
-		},
-	}
-	plan2, err := PlanBundle(withRule, ctx)
-	if err != nil {
-		t.Fatalf("plan2 failed: %v", err)
-	}
-	gw2 := plan2.Services[0]
+		}
+		plan2, err := PlanBundle(withRule, ctx)
+		if err != nil {
+			t.Fatalf("plan2 failed: %v", err)
+		}
+		gw2 := plan2.Services[0]
 
-	if gw1.Config.Labels[OpenShellPolicyLabel] != gw2.Config.Labels[OpenShellPolicyLabel] {
-		t.Fatalf("mount label changed on policy-only rule addition: %q != %q", gw1.Config.Labels[OpenShellPolicyLabel], gw2.Config.Labels[OpenShellPolicyLabel])
-	}
-	if SpecVersion(gw1) != SpecVersion(gw2) {
-		t.Fatalf("ContainerSpecVersion changed on policy-only rule addition: %q != %q", SpecVersion(gw1), SpecVersion(gw2))
-	}
+		if gw1.Config.Labels[OpenShellPolicyLabel] != gw2.Config.Labels[OpenShellPolicyLabel] {
+			t.Fatalf("mount label changed on policy-only rule addition: %q != %q", gw1.Config.Labels[OpenShellPolicyLabel], gw2.Config.Labels[OpenShellPolicyLabel])
+		}
+		for i, service := range plan1.Services {
+			if before, after := SpecVersion(service), SpecVersion(plan2.Services[i]); before != after {
+				t.Fatalf("a policy-only rule restarts %s: %q != %q", service.Name, before, after)
+			}
+		}
 
-	fp1, err := OpenShellPolicyFingerprint(base.OpenShell)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fp2, err := OpenShellPolicyFingerprint(withRule.OpenShell)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fp1 == fp2 {
-		t.Fatal("OpenShellPolicyFingerprint must change when policy.yaml rules change")
+		fp1, err := OpenShellPolicyFingerprint(base.OpenShell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp2, err := OpenShellPolicyFingerprint(withRule.OpenShell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fp1 == fp2 {
+			t.Fatal("OpenShellPolicyFingerprint must change when policy.yaml rules change")
+		}
 	}
 }
 

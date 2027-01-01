@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -641,78 +642,81 @@ func (failingReader) Read([]byte) (int, error) {
 func (failingReader) Close() error { return nil }
 
 func TestBodyLimitsTimeoutsAndReadErrors(t *testing.T) {
-	pn := newPipeNetwork()
-	client := pn.client()
-	signingKey, _ := generateTestKeyPair(t)
+	// On a simulated clock the 30 ms run out only for the body that never ends.
+	synctest.Test(t, func(t *testing.T) {
+		pn := newPipeNetwork()
+		client := pn.client()
+		signingKey, _ := generateTestKeyPair(t)
 
-	upstream := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(strconv.Itoa(len(b))))
-	}))
+		upstream := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strconv.Itoa(len(b))))
+		}))
 
-	var logs []string
-	handler, err := newAgentControlCallbackRouter(routerConfig{
-		namespace:    "octogee-local",
-		signingKey:   signingKey,
-		targetOrigin: func(string) string { return upstream.URL },
-		bodyTimeout:  30 * time.Millisecond,
-		transport:    pn.transport(),
-		log:          func(msg string, _ map[string]any) { logs = append(logs, msg) },
+		var logs []string
+		handler, err := newAgentControlCallbackRouter(routerConfig{
+			namespace:    "octogee-local",
+			signingKey:   signingKey,
+			targetOrigin: func(string) string { return upstream.URL },
+			bodyTimeout:  30 * time.Millisecond,
+			transport:    pn.transport(),
+			log:          func(msg string, _ map[string]any) { logs = append(logs, msg) },
+		})
+		if err != nil {
+			t.Fatalf("newAgentControlCallbackRouter: %v", err)
+		}
+		srv := pn.serve(t, handler)
+
+		exactBody := bytes.Repeat([]byte("a"), 64*1024)
+		respExact, err := client.Post(srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", "text/plain", bytes.NewReader(exactBody))
+		if err != nil {
+			t.Fatalf("POST exact 64KiB: %v", err)
+		}
+		exactOut, _ := io.ReadAll(respExact.Body)
+		respExact.Body.Close()
+		if respExact.StatusCode != http.StatusOK || string(exactOut) != strconv.Itoa(64*1024) {
+			t.Fatalf("exact 64KiB = (%d, %q)", respExact.StatusCode, string(exactOut))
+		}
+
+		tooLargeBody := bytes.Repeat([]byte("a"), 64*1024+1)
+		respLarge, err := client.Post(srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", "text/plain", bytes.NewReader(tooLargeBody))
+		if err != nil {
+			t.Fatalf("POST 64KiB+1: %v", err)
+		}
+		var errPayload map[string]string
+		_ = json.NewDecoder(respLarge.Body).Decode(&errPayload)
+		respLarge.Body.Close()
+		if respLarge.StatusCode != http.StatusRequestEntityTooLarge || errPayload["error"] != "body_too_large" {
+			t.Fatalf("oversized body = (%d, %#v)", respLarge.StatusCode, errPayload)
+		}
+
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		slowReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", pr)
+		respSlow, err := client.Do(slowReq)
+		if err != nil {
+			t.Fatalf("POST slow body: %v", err)
+		}
+		errPayload = nil
+		_ = json.NewDecoder(respSlow.Body).Decode(&errPayload)
+		respSlow.Body.Close()
+		if respSlow.StatusCode != http.StatusBadRequest || errPayload["error"] != "body_read_timeout" {
+			t.Fatalf("slow body = (%d, %#v)", respSlow.StatusCode, errPayload)
+		}
+
+		rec := httptest.NewRecorder()
+		badReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/walter/mattermost/interactions/default", failingReader{})
+		handler.ServeHTTP(rec, badReq)
+		errPayload = nil
+		_ = json.NewDecoder(rec.Body).Decode(&errPayload)
+		if rec.Code != http.StatusBadRequest || errPayload["error"] != "invalid_body" {
+			t.Fatalf("failing body = (%d, %#v)", rec.Code, errPayload)
+		}
+		if len(logs) == 0 || logs[0] != "agent control callback body read failed" {
+			t.Fatalf("expected body read failure log, got %#v", logs)
+		}
 	})
-	if err != nil {
-		t.Fatalf("newAgentControlCallbackRouter: %v", err)
-	}
-	srv := pn.serve(t, handler)
-
-	exactBody := bytes.Repeat([]byte("a"), 64*1024)
-	respExact, err := client.Post(srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", "text/plain", bytes.NewReader(exactBody))
-	if err != nil {
-		t.Fatalf("POST exact 64KiB: %v", err)
-	}
-	exactOut, _ := io.ReadAll(respExact.Body)
-	respExact.Body.Close()
-	if respExact.StatusCode != http.StatusOK || string(exactOut) != strconv.Itoa(64*1024) {
-		t.Fatalf("exact 64KiB = (%d, %q)", respExact.StatusCode, string(exactOut))
-	}
-
-	tooLargeBody := bytes.Repeat([]byte("a"), 64*1024+1)
-	respLarge, err := client.Post(srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", "text/plain", bytes.NewReader(tooLargeBody))
-	if err != nil {
-		t.Fatalf("POST 64KiB+1: %v", err)
-	}
-	var errPayload map[string]string
-	_ = json.NewDecoder(respLarge.Body).Decode(&errPayload)
-	respLarge.Body.Close()
-	if respLarge.StatusCode != http.StatusRequestEntityTooLarge || errPayload["error"] != "body_too_large" {
-		t.Fatalf("oversized body = (%d, %#v)", respLarge.StatusCode, errPayload)
-	}
-
-	pr, pw := io.Pipe()
-	defer pw.Close()
-	slowReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/internal/openclaw/mattermost/walter/mattermost/interactions/default", pr)
-	respSlow, err := client.Do(slowReq)
-	if err != nil {
-		t.Fatalf("POST slow body: %v", err)
-	}
-	errPayload = nil
-	_ = json.NewDecoder(respSlow.Body).Decode(&errPayload)
-	respSlow.Body.Close()
-	if respSlow.StatusCode != http.StatusBadRequest || errPayload["error"] != "body_read_timeout" {
-		t.Fatalf("slow body = (%d, %#v)", respSlow.StatusCode, errPayload)
-	}
-
-	rec := httptest.NewRecorder()
-	badReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/mattermost/walter/mattermost/interactions/default", failingReader{})
-	handler.ServeHTTP(rec, badReq)
-	errPayload = nil
-	_ = json.NewDecoder(rec.Body).Decode(&errPayload)
-	if rec.Code != http.StatusBadRequest || errPayload["error"] != "invalid_body" {
-		t.Fatalf("failing body = (%d, %#v)", rec.Code, errPayload)
-	}
-	if len(logs) == 0 || logs[0] != "agent control callback body read failed" {
-		t.Fatalf("expected body read failure log, got %#v", logs)
-	}
 }
 
 func TestVmRoutesReloadErrorsMissingAndIPv6(t *testing.T) {

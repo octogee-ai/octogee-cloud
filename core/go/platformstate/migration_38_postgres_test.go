@@ -9,6 +9,7 @@ import (
 )
 
 func TestPostgresMigration38PruneErasedTransferOrphans(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}

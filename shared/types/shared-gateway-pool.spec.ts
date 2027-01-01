@@ -39,6 +39,15 @@ function candidate(
   };
 }
 
+function select(
+  candidates: ReturnType<typeof candidate>[],
+  overrides: Partial<Parameters<typeof selectSharedGateway>[0]> = {},
+) {
+  return selectSharedGateway({
+    buildersPerGateway: 4, uid: "uid-alice", purpose: "initial-placement", config, candidates, ...overrides,
+  });
+}
+
 function root(
   gatewayId: string,
   overrides: Partial<{ gatewayClass: unknown; desiredStatus: unknown }> = {},
@@ -165,132 +174,66 @@ describe("shared gateway selection", () => {
       assignmentCount: 2,
       incomingMigrationCount: 1,
     }))).toBe(3);
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      candidates: [candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { assignmentCount: 2 })],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-1", load: 2 });
+    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { assignmentCount: 2 })]))
+      .toMatchObject({ kind: "selected", gatewayId: "shared-1", load: 2 });
   });
 
   it("uses a stable uid hash to distribute equal loads", () => {
     const candidates = [candidate("shared-0"), candidate("shared-1")];
     const picks = new Set(
-      Array.from({ length: 32 }, (_, index) => selectSharedGateway({
-        buildersPerGateway: 4,
-        uid: `uid-${index}`,
-        purpose: "initial-placement",
-        config,
-        candidates,
-      })).map((selection) => selection.kind === "selected" ? selection.gatewayId : null),
+      Array.from({ length: 32 }, (_, index) => select(candidates, { uid: `uid-${index}` }))
+        .map((selection) => selection.kind === "selected" ? selection.gatewayId : null),
     );
     expect(picks).toEqual(new Set(["shared-0", "shared-1"]));
-    expect(selectSharedGateway({ uid: "uid-7", config, candidates, purpose: "initial-placement", buildersPerGateway: 4 })).toEqual(
-      selectSharedGateway({ uid: "uid-7", config, candidates, purpose: "initial-placement", buildersPerGateway: 4 }),
-    );
+    expect(select(candidates, { uid: "uid-7" })).toEqual(select(candidates, { uid: "uid-7" }));
   });
 
   it("keeps a healthy current member until its load is more than one above the minimum", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      currentGatewayId: "shared-0",
-      candidates: [candidate("shared-0", { assignmentCount: 3 }), candidate("shared-1", { assignmentCount: 2 })],
-    })).toMatchObject({ gatewayId: "shared-0", retainedCurrent: true });
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      currentGatewayId: "shared-0",
-      candidates: [candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { assignmentCount: 2 })],
-    })).toMatchObject({ gatewayId: "shared-1", retainedCurrent: false });
+    expect(select([candidate("shared-0", { assignmentCount: 3 }), candidate("shared-1", { assignmentCount: 2 })], { currentGatewayId: "shared-0" }))
+      .toMatchObject({ gatewayId: "shared-0", retainedCurrent: true });
+    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { assignmentCount: 2 })], { currentGatewayId: "shared-0" }))
+      .toMatchObject({ gatewayId: "shared-1", retainedCurrent: false });
   });
 
-  it("excludes invalid destinations and blocks visibly when none accept", () => {
-    for (const overrides of [
-      { ready: false },
-      { heartbeatFresh: false },
-      { gatewayClass: "isolated" },
-      { gatewayId: "isolated" },
-    ]) {
-      expect(isAcceptingSharedGateway(config, candidate("shared-0", overrides))).toBe(false);
-    }
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      candidates: [candidate("shared-0", { ready: false })],
-    })).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
+  it.each([
+    { gatewayId: "shared-9" }, { gatewayId: "isolated" }, { gatewayClass: "isolated" }, { desiredStatus: "draining" }, { ready: false },
+    { serving: false }, { heartbeatFresh: false }, { liveReleaseReady: false }, { assignmentCount: -1 }, { incomingMigrationCount: 0.5 },
+  ])("does not accept a gateway with %j", (overrides) => {
+    expect(isAcceptingSharedGateway(config, candidate("shared-0"))).toBe(true);
+    expect(isAcceptingSharedGateway(config, candidate("shared-0", overrides))).toBe(false);
+  });
+
+  it("blocks visibly when no gateway accepts", () => {
+    expect(select([candidate("shared-0", { ready: false })])).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
 
   it("accepts a gateway still mounting an earlier user for a new signup, but not as a migration target", () => {
     const mounting = candidate("shared-0", { rosterComplete: false, assignmentCount: 1 });
     expect(isAcceptingSharedGateway(config, mounting)).toBe(true);
     expect(isSettledSharedGateway(config, mounting)).toBe(false);
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      candidates: [mounting],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-0", load: 1 });
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "migration",
-      config,
-      candidates: [mounting],
-    })).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
+    expect(select([mounting])).toMatchObject({ kind: "selected", gatewayId: "shared-0", load: 1 });
+    expect(select([mounting], { purpose: "migration" })).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
 
   it("keeps a user on its current gateway while that roster is still mounting, even beside a settled peer", () => {
     const mounting = candidate("shared-0", { rosterComplete: false, assignmentCount: 2 });
     const settledPeer = candidate("shared-1", { assignmentCount: 1 });
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "migration",
-      config,
-      currentGatewayId: "shared-0",
-      candidates: [mounting, settledPeer],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "migration",
-      config,
-      currentGatewayId: "shared-0",
-      candidates: [mounting],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
+    expect(select([mounting, settledPeer], { purpose: "migration", currentGatewayId: "shared-0" }))
+      .toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
+    expect(select([mounting], { purpose: "migration", currentGatewayId: "shared-0" }))
+      .toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
   });
 
   it("still leaves a current gateway that is no longer accepting", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "migration",
-      config,
-      currentGatewayId: "shared-0",
-      candidates: [candidate("shared-0", { serving: false }), candidate("shared-1")],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-1", retainedCurrent: false });
+    expect(select([candidate("shared-0", { serving: false }), candidate("shared-1")], { purpose: "migration", currentGatewayId: "shared-0" }))
+      .toMatchObject({ kind: "selected", gatewayId: "shared-1", retainedCurrent: false });
   });
 
   it("uses queued migrations as projected load without rejecting their target", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "uid-alice",
-      purpose: "initial-placement",
-      config,
-      candidates: [
-        candidate("shared-0", { assignmentCount: 1, incomingMigrationCount: 2 }),
-        candidate("shared-1", { assignmentCount: 2 }),
-      ],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-1", load: 2 });
+    expect(select([
+      candidate("shared-0", { assignmentCount: 1, incomingMigrationCount: 2 }),
+      candidate("shared-1", { assignmentCount: 2 }),
+    ])).toMatchObject({ kind: "selected", gatewayId: "shared-1", load: 2 });
   });
 
   it("plans one recovery rebalance only when the healthy pool differs by two", () => {
@@ -314,25 +257,16 @@ describe("shared gateway selection", () => {
 
 describe("initial placement capacity", () => {
   it("queues a signup while the only warm member is full and its peer is starting", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "new", config, purpose: "initial-placement",
-      candidates: [candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })],
-    })).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
+    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })]))
+      .toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
   it("counts incoming migrations against the new-placement budget", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "new", config, purpose: "initial-placement",
-      candidates: [candidate("shared-0", { assignmentCount: 3, incomingMigrationCount: 1 })],
-    })).toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
+    expect(select([candidate("shared-0", { assignmentCount: 3, incomingMigrationCount: 1 })]))
+      .toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
   it("retains an existing assignment even when its member is over budget", () => {
-    expect(selectSharedGateway({
-      buildersPerGateway: 4,
-      uid: "existing", config, purpose: "initial-placement",
-      currentGatewayId: "shared-0", candidates: [candidate("shared-0", { assignmentCount: 20 })],
-    })).toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
+    expect(select([candidate("shared-0", { assignmentCount: 20 })], { currentGatewayId: "shared-0" }))
+      .toMatchObject({ kind: "selected", gatewayId: "shared-0", retainedCurrent: true });
   });
 });
 

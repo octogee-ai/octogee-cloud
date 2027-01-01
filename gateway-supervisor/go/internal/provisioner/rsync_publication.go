@@ -204,13 +204,17 @@ func writeReceipt(file string, value any) error {
 }
 
 func readReceipt(file string, value any) error {
+	return readBoundedReceipt(file, value, 65536)
+}
+
+func readBoundedReceipt(file string, value any, limit int64) error {
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
 		return errRefuseStage
 	}
 	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))

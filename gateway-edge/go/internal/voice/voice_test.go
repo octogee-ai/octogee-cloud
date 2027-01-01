@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -263,145 +264,147 @@ func (b *mockVoiceBroker) ArchiveCall(context.Context, string, string, []VoiceAr
 }
 
 func TestVoiceWSRouteEndToEndOverPipeListener(t *testing.T) {
-	chID := "abcdefghijklmnopqrstuvwxyz"
-	threadID := "zyxwvutsrqponmlkjihgfedcba"
-	relay, _ := NewVoiceEventRelay("gw-secret", 30*time.Second, nil, nil)
-	broker := &mockVoiceBroker{chID: chID, threadID: threadID, ended: make(chan struct{}, 2)}
+	synctest.Test(t, func(t *testing.T) {
+		chID := "abcdefghijklmnopqrstuvwxyz"
+		threadID := "zyxwvutsrqponmlkjihgfedcba"
+		relay, _ := NewVoiceEventRelay("gw-secret", 30*time.Second, nil, nil)
+		broker := &mockVoiceBroker{chID: chID, threadID: threadID, ended: make(chan struct{}, 2)}
 
-	var sessEventsMu sync.Mutex
-	var events []string
-	var audioBytes int
-	sess := NewTalkSession(TalkSessionDeps{
-		Send: func(ev map[string]any) {
+		var sessEventsMu sync.Mutex
+		var events []string
+		var audioBytes int
+		sess := NewTalkSession(TalkSessionDeps{
+			Send: func(ev map[string]any) {
+				sessEventsMu.Lock()
+				if typ, ok := ev["type"].(string); ok {
+					events = append(events, typ)
+				}
+				sessEventsMu.Unlock()
+			},
+			SendAudio: func(pcm []byte) {
+				sessEventsMu.Lock()
+				audioBytes += len(pcm)
+				sessEventsMu.Unlock()
+			},
+			Relay: &mockRelay{},
+			CreateBrain: func() *MattermostBrain {
+				return NewMattermostBrain(MattermostBrainOptions{
+					Posts:              &mockPostClient{relay: relay},
+					Events:             relay.Source("octogee-alice-coach"),
+					ExpectedSessionKey: "sk-1",
+				})
+			},
+			Engines:      VoiceEngines{STT: "mock", TTS: "mock"},
+			Capabilities: defaultTalkCapabilities(),
+		})
+		defer sess.Close()
+
+		_ = sess.HandleText(`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + chID + `","threadRootPostId":"` + threadID + `"}`)
+		_ = sess.HandleText(`{"type":"listen.start"}`)
+		sess.HandleAudio(synthPCM16Sine(600, 0.35, VADFrameSamples*25))
+		time.Sleep(100 * time.Millisecond)
+		_ = sess.HandleText(`{"type":"turn.commit"}`)
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
 			sessEventsMu.Lock()
-			if typ, ok := ev["type"].(string); ok {
-				events = append(events, typ)
+			gotEnd := false
+			for _, e := range events {
+				if e == "audio.end" {
+					gotEnd = true
+				}
 			}
+			ab := audioBytes
 			sessEventsMu.Unlock()
-		},
-		SendAudio: func(pcm []byte) {
-			sessEventsMu.Lock()
-			audioBytes += len(pcm)
-			sessEventsMu.Unlock()
-		},
-		Relay: &mockRelay{},
-		CreateBrain: func() *MattermostBrain {
-			return NewMattermostBrain(MattermostBrainOptions{
-				Posts:              &mockPostClient{relay: relay},
-				Events:             relay.Source("octogee-alice-coach"),
-				ExpectedSessionKey: "sk-1",
-			})
-		},
-		Engines:      VoiceEngines{STT: "mock", TTS: "mock"},
-		Capabilities: defaultTalkCapabilities(),
-	})
-	defer sess.Close()
-
-	_ = sess.HandleText(`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + chID + `","threadRootPostId":"` + threadID + `"}`)
-	_ = sess.HandleText(`{"type":"listen.start"}`)
-	sess.HandleAudio(synthPCM16Sine(600, 0.35, VADFrameSamples*25))
-	time.Sleep(100 * time.Millisecond)
-	_ = sess.HandleText(`{"type":"turn.commit"}`)
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+			if gotEnd && ab == 4 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		sessEventsMu.Lock()
-		gotEnd := false
-		for _, e := range events {
-			if e == "audio.end" {
-				gotEnd = true
-			}
+		if audioBytes != 4 {
+			t.Fatalf("expected 4 TTS bytes, got %d (events=%v)", audioBytes, events)
 		}
-		ab := audioBytes
 		sessEventsMu.Unlock()
-		if gotEnd && ab == 4 {
-			break
+
+		wsRouter := ws.NewUpgradeRouter()
+		ticketUUID := "11111111-2222-3333-4444-555555555555"
+		RegisterVoiceWSRoute(wsRouter, VoiceRouteConfig{
+			AllowOrigin: func(string, bool) bool { return true },
+			RedeemTicket: func(ctx context.Context, ticket string) (*RedeemedVoiceTicket, int, error) {
+				if ticket != ticketUUID {
+					return nil, http.StatusUnauthorized, nil
+				}
+				return &RedeemedVoiceTicket{
+					UID:                 "uid-1",
+					GatewayID:           "gw-alice",
+					ExpectedAgentID:     "octogee-alice-coach",
+					OwnerUID:            "uid-1",
+					WorkspaceSlug:       "alice",
+					ChannelID:           chID,
+					ThreadRootPostID:    threadID,
+					SessionKey:          "sk-1",
+					VoiceGrant:          strings.Repeat("a", 43),
+					VoiceGrantExpiresAt: time.Now().Add(time.Minute).UnixMilli(),
+				}, http.StatusOK, nil
+			},
+			EventSourceFor: func(agentID string) AgentEventSource { return relay.Source(agentID) },
+			IsAgentReady:   func(string) bool { return true },
+			ReadRelayStatus: func(context.Context, string) (*RelayStatus, error) {
+				return &RelayStatus{Configured: true, Engines: &VoiceEngines{STT: "m", TTS: "m"}}, nil
+			},
+			CreateRelayClient: func(string) VoiceRelayClient { return &mockRelay{} },
+			BrokerClient:      broker,
+		})
+
+		ln := ws.NewPipeListener()
+		defer ln.Close()
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !wsRouter.Dispatch(w, r) {
+					http.NotFound(w, r)
+				}
+			}),
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	sessEventsMu.Lock()
-	if audioBytes != 4 {
-		t.Fatalf("expected 4 TTS bytes, got %d (events=%v)", audioBytes, events)
-	}
-	sessEventsMu.Unlock()
+		go func() { _ = srv.Serve(ln) }()
+		defer srv.Close()
 
-	wsRouter := ws.NewUpgradeRouter()
-	ticketUUID := "11111111-2222-3333-4444-555555555555"
-	RegisterVoiceWSRoute(wsRouter, VoiceRouteConfig{
-		AllowOrigin: func(string, bool) bool { return true },
-		RedeemTicket: func(ctx context.Context, ticket string) (*RedeemedVoiceTicket, int, error) {
-			if ticket != ticketUUID {
-				return nil, http.StatusUnauthorized, nil
-			}
-			return &RedeemedVoiceTicket{
-				UID:                 "uid-1",
-				GatewayID:           "gw-alice",
-				ExpectedAgentID:     "octogee-alice-coach",
-				OwnerUID:            "uid-1",
-				WorkspaceSlug:       "alice",
-				ChannelID:           chID,
-				ThreadRootPostID:    threadID,
-				SessionKey:          "sk-1",
-				VoiceGrant:          strings.Repeat("a", 43),
-				VoiceGrantExpiresAt: time.Now().Add(time.Minute).UnixMilli(),
-			}, http.StatusOK, nil
-		},
-		EventSourceFor: func(agentID string) AgentEventSource { return relay.Source(agentID) },
-		IsAgentReady:   func(string) bool { return true },
-		ReadRelayStatus: func(context.Context, string) (*RelayStatus, error) {
-			return &RelayStatus{Configured: true, Engines: &VoiceEngines{STT: "m", TTS: "m"}}, nil
-		},
-		CreateRelayClient: func(string) VoiceRelayClient { return &mockRelay{} },
-		BrokerClient:      broker,
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := ws.Dial(ctx, "ws://edge/api/voice/ws/"+ticketUUID, ws.DialOptions{DialContext: ln.DialContext})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.WriteText(`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + chID + `","threadRootPostId":"` + threadID + `"}`); err != nil {
+			t.Fatal(err)
+		}
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ready map[string]any
+		_ = json.Unmarshal(msg, &ready)
+		if ready["type"] != "session.ready" {
+			t.Fatalf("expected session.ready, got %s", string(msg))
+		}
+		_, stMsg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stEv map[string]any
+		_ = json.Unmarshal(stMsg, &stEv)
+		if stEv["type"] != "state" || stEv["state"] != "idle" {
+			t.Fatalf("expected state idle, got %s", string(stMsg))
+		}
+		_ = conn.WriteText(`{"type":"session.end"}`)
+		_ = conn.Close()
+
+		select {
+		case <-broker.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected voice grant revoked on close")
+		}
 	})
-
-	ln := ws.NewPipeListener()
-	defer ln.Close()
-	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !wsRouter.Dispatch(w, r) {
-				http.NotFound(w, r)
-			}
-		}),
-	}
-	go func() { _ = srv.Serve(ln) }()
-	defer srv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, _, err := ws.Dial(ctx, "ws://edge/api/voice/ws/"+ticketUUID, ws.DialOptions{DialContext: ln.DialContext})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.WriteText(`{"type":"session.start","protocol":1,"mode":"converse","channelId":"` + chID + `","threadRootPostId":"` + threadID + `"}`); err != nil {
-		t.Fatal(err)
-	}
-	_, msg, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ready map[string]any
-	_ = json.Unmarshal(msg, &ready)
-	if ready["type"] != "session.ready" {
-		t.Fatalf("expected session.ready, got %s", string(msg))
-	}
-	_, stMsg, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stEv map[string]any
-	_ = json.Unmarshal(stMsg, &stEv)
-	if stEv["type"] != "state" || stEv["state"] != "idle" {
-		t.Fatalf("expected state idle, got %s", string(stMsg))
-	}
-	_ = conn.WriteText(`{"type":"session.end"}`)
-	_ = conn.Close()
-
-	select {
-	case <-broker.ended:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected voice grant revoked on close")
-	}
 }
 
 func TestSpectralVadEdgeCases(t *testing.T) {

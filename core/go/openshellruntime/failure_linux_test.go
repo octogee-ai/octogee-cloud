@@ -79,6 +79,7 @@ func (h slowRead) Placement(ctx context.Context, id string, epoch uint64, seq in
 }
 
 func TestHistoryBudgetAfterWriterWait(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	h := slowRead{blockedHistory{p: p}}
 	ctx, end := context.WithTimeout(t.Context(), 10*time.Second)
@@ -121,6 +122,7 @@ func TestHistoryBudgetAfterWriterWait(t *testing.T) {
 }
 
 func TestFailureFencesConcurrentDispatch(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	h := blockedHistory{p: p, lookup: make(chan struct{}), release: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)

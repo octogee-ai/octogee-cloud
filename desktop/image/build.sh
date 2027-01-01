@@ -9,7 +9,7 @@ source "$HERE/registry.sh"
 PROJECT=""
 ZONE="us-west1-b"
 FALLBACK_ZONES=""
-OMARCHY_VERSION="4.6.0"
+OMARCHY_VERSION="4.6.3"
 BUCKET=""
 BUILDER="octogee-computer-image-builder"
 KEEP_BUILDER=0
@@ -23,7 +23,7 @@ IMAGE_DEVICE_NAME="octogee-image"
 
 iso_sha256_for() {
   case "$1" in
-    4.6.0) echo "84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55" ;;
+    4.6.3) echo "c96912857727a267c074d984a5a6c86a3aa0665dd790a410ac64c2bc88472272" ;;
     *) echo "" ;;
   esac
 }
@@ -137,7 +137,7 @@ cleanup() {
   if [[ "$KEEP_BUILDER" == 1 ]]; then
     log "keeping builder $target"
   else
-    gcloud compute instances delete "$target" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+    gcloud compute instances delete "$target" --zone "$ZONE" --project "$PROJECT" --quiet --async >/dev/null 2>&1 || true
     log "builder deleted: $target"
   fi
 }
@@ -248,7 +248,7 @@ run_preload_from_base() {
   printf 'octo:%s\n' "$(cat "$SSH_KEY.pub")" > "$payload/preload-ssh-keys"
   log "preloading ${IMAGE_NAME} directly from cached base image ${base_image}"
   create_instance_in_first_available_zone "$BUILDER" --project "$PROJECT" \
-    --machine-type n2-standard-4 \
+    --machine-type n2-standard-8 \
     --image "$base_image" --image-project "$PROJECT" \
     --boot-disk-size "${IMAGE_DISK_GB}GB" --boot-disk-type pd-ssd \
     --scopes storage-rw,logging-write \
@@ -257,7 +257,12 @@ run_preload_from_base() {
     --metadata-from-file "ssh-keys=$payload/preload-ssh-keys" \
     ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
 
-  pssh() { gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" --command "$1" 2>/dev/null; }
+  local pssh_ctl="$payload/pssh.sock"
+  pssh() {
+    gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" \
+      --ssh-flag="-o ControlMaster=auto" --ssh-flag="-o ControlPath=$pssh_ctl" --ssh-flag="-o ControlPersist=60" \
+      --command "$1" 2>/dev/null
+  }
 
   local deadline=$(( $(date +%s) + 300 ))
   while (( $(date +%s) < deadline )); do
@@ -288,8 +293,8 @@ run_preload_from_base() {
     etc/pam.d/sudo \
     etc/pam.d/polkit-1 \
     etc/polkit-1/rules.d/49-octogee-builder.rules \
-    etc/systemd/system/octo-stepup-verify.socket \
-    etc/systemd/system/octo-stepup-verify.service \
+    etc/systemd/system/octo-stepup-grant.socket \
+    etc/systemd/system/octo-stepup-grant.service \
     usr/local/bin/octo-pam-stepup \
     | pssh 'sudo -n sh -c "install -d -m 0755 /usr/share/octogee-image-stage/stepup && tar -C /usr/share/octogee-image-stage/stepup -xf - --no-same-owner"'
 
@@ -306,8 +311,8 @@ for stepup_file in \
   etc/pam.d/sudo \
   etc/pam.d/polkit-1 \
   etc/polkit-1/rules.d/49-octogee-builder.rules \
-  etc/systemd/system/octo-stepup-verify.socket \
-  etc/systemd/system/octo-stepup-verify.service \
+  etc/systemd/system/octo-stepup-grant.socket \
+  etc/systemd/system/octo-stepup-grant.service \
   usr/local/bin/octo-pam-stepup; do
   if [ -f "/usr/share/octogee-image-stage/stepup/$stepup_file" ]; then
     install -d "/$(dirname "$stepup_file")"
@@ -323,8 +328,8 @@ for pam_file in \
   /etc/pam.d/sudo \
   /etc/pam.d/polkit-1 \
   /etc/polkit-1/rules.d/49-octogee-builder.rules \
-  /etc/systemd/system/octo-stepup-verify.socket \
-  /etc/systemd/system/octo-stepup-verify.service; do
+  /etc/systemd/system/octo-stepup-grant.socket \
+  /etc/systemd/system/octo-stepup-grant.service; do
   if [ -f "$pam_file" ]; then
     chown root:root "$pam_file"
     chmod 0644 "$pam_file"
@@ -336,7 +341,7 @@ if [ -f /usr/local/bin/octo-pam-stepup ]; then
 fi
 rm -rf /usr/share/octogee-image-stage
 systemctl daemon-reload
-systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service octo-stepup-verify.socket
+systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service octo-stepup-grant.socket
 openshell_version=""
 if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
   systemctl enable octo-openshell-gateway.service
@@ -362,6 +367,9 @@ rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/oct
 sync
 SEAL
 
+  if [[ -S "$pssh_ctl" ]]; then
+    ssh -S "$pssh_ctl" -O exit "octo@$BUILDER" >/dev/null 2>&1 || true
+  fi
   log "stopping preload VM to release boot disk ${BUILDER}"
   gcloud compute instances stop "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
   local family_args=()

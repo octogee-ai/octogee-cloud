@@ -94,7 +94,7 @@ elif name == 'ssh':
         print('registry.example/operator/gateway-edge@sha256:' + ('c' if case == 'edge-cache-wrong' else 'b') * 64)
     elif '/etc/octogee-computer.env' in command:
         if case == 'installed-version-mismatch': sys.exit(1)
-        print('ISO=4.6.0 installed=4.6.0-1')
+        print('ISO=4.6.3 installed=4.6.3-1')
     elif '/etc/octogee-gateway-image' in command:
         if case == 'gateway-cache-missing' or (case == 'gateway-cache-lost-after-reboot' and pathlib.Path(os.environ['ACCEPTANCE_MARKER']).exists()): sys.exit(1)
         print('registry.example/operator/octogee-gateway-builder@sha256:' + ('b' if case == 'gateway-cache-wrong' else 'a') * 64)

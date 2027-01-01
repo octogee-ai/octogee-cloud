@@ -108,7 +108,7 @@ func directorySummaries(ctx context.Context, d *ServerDeps, users []platformstat
  FROM $schema.model_broker_usage_events WHERE owner_key=ANY($1::text[]) GROUP BY owner_key
  )
  SELECT u.uid, coalesce(c.active,false), t.last_active, coalesce(t.requests,0), coalesce(t.tokens,0), coalesce(t.cost,0),
-        g.grant_json, coalesce(w.charge_usd,0), coalesce(week.charge_usd,0), coalesce(b.balance_usd,0), f.charge_usd
+        g.grant_json, coalesce(w.charge_usd,0), coalesce(week.charge_usd,0), coalesce(b.balance_usd,0), f.charge_usd, coalesce(f.reset_floor_usd,0)
  FROM unnest($1::text[]) WITH ORDINALITY AS u(uid,pos)
  LEFT JOIN totals t ON t.owner_key=u.uid
  LEFT JOIN $schema.user_model_credentials c ON c.uid=u.uid
@@ -135,7 +135,7 @@ func directorySummaries(ctx context.Context, d *ServerDeps, users []platformstat
 		var obs directoryObservation
 		var at *int64
 		if err = rows.Scan(&obs.uid, &obs.active, &at, &r.RequestCount, &r.BrokerTotalTokens, &r.CostUSD,
-			&obs.rawGrant, &obs.window, &obs.week, &obs.balance, &obs.funded); err != nil {
+			&obs.rawGrant, &obs.window, &obs.week, &obs.balance, &obs.funded, &obs.resetFloor); err != nil {
 			return nil, err
 		}
 		if obs.uid != u.UID {

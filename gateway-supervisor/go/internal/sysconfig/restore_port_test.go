@@ -8,6 +8,7 @@ import (
 )
 
 func TestSystemConfigRestoreSkipsAnInvalidSlugBeforeTheBroker(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	for _, slug := range []string{"../bad", "", "Alice", "a/b"} {
@@ -25,6 +26,7 @@ func TestSystemConfigRestoreSkipsAnInvalidSlugBeforeTheBroker(t *testing.T) {
 }
 
 func TestSystemConfigRestoreSeedsAnEmptyRemoteFromTheTemplateWithoutResolvingSecrets(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	root := t.TempDir()
 	openclawDir := filepath.Join(root, ".openclaw")
@@ -93,6 +95,7 @@ func isolatedEnv(gitea *fakeGitea, t *testing.T, openclawDir, slug string, extra
 }
 
 func TestSystemConfigDurableHeadIsReadOnlyFromTheRemote(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	if err := os.MkdirAll(openclawDir, 0o700); err != nil {
@@ -118,7 +121,9 @@ func TestSystemConfigDurableHeadIsReadOnlyFromTheRemote(t *testing.T) {
 }
 
 func TestBuilderHandoffPublishesNothingWithoutTheAcceptedRemoteHead(t *testing.T) {
+	t.Parallel()
 	t.Run("unreadable remote", func(t *testing.T) {
+		t.Parallel()
 		gitea := newFakeGitea(t)
 		openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 		gitea.publish("alice", trackedFiles(map[string]any{}, CurrentSystemConfigSchemaVersion), "accepted")
@@ -133,6 +138,7 @@ func TestBuilderHandoffPublishesNothingWithoutTheAcceptedRemoteHead(t *testing.T
 		}
 	})
 	t.Run("checkout differs from the accepted head", func(t *testing.T) {
+		t.Parallel()
 		gitea := newFakeGitea(t)
 		openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 		gitea.publish("alice", trackedFiles(map[string]any{}, CurrentSystemConfigSchemaVersion), "first")
@@ -155,6 +161,7 @@ func TestBuilderHandoffPublishesNothingWithoutTheAcceptedRemoteHead(t *testing.T
 }
 
 func TestSystemConfigSeedNeverWritesThroughALink(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	root := t.TempDir()
 	openclawDir := filepath.Join(root, ".openclaw")
@@ -199,6 +206,7 @@ func TestSystemConfigSeedNeverWritesThroughALink(t *testing.T) {
 }
 
 func TestSystemConfigSeedRefusesAnIsolatedGatewayWithoutItsApiOrigin(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	gitea.createRemote("robert", "main")
@@ -213,6 +221,7 @@ func TestSystemConfigSeedRefusesAnIsolatedGatewayWithoutItsApiOrigin(t *testing.
 }
 
 func TestSystemConfigInitialSeedIsReportedOnlyOncePushedAndItsRetainedCommitIsRetried(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	root := t.TempDir()
 	openclawDir := filepath.Join(root, ".openclaw")
@@ -243,6 +252,7 @@ func TestSystemConfigInitialSeedIsReportedOnlyOncePushedAndItsRetainedCommitIsRe
 }
 
 func TestSystemConfigRestoreNeverPushesARetainedHistoryThatIsNotTheInitialSeed(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	root := t.TempDir()
 	openclawDir := filepath.Join(root, ".openclaw")
@@ -272,6 +282,7 @@ func TestSystemConfigRestoreNeverPushesARetainedHistoryThatIsNotTheInitialSeed(t
 }
 
 func TestSystemConfigRestoreFastForwardsAReusedCheckoutBeforeReadingIt(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	gitea.publish("acme", trackedFiles(map[string]any{"revision": "first"}, CurrentSystemConfigSchemaVersion), "first")
@@ -290,6 +301,7 @@ func TestSystemConfigRestoreFastForwardsAReusedCheckoutBeforeReadingIt(t *testin
 }
 
 func TestSystemConfigRestoreDiscardsOnlyThisUsersFencedRuntimeProjection(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		fence     string
@@ -302,6 +314,7 @@ func TestSystemConfigRestoreDiscardsOnlyThisUsersFencedRuntimeProjection(t *test
 		{name: "checkout ahead of the remote", fence: "acme", localOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			gitea := newFakeGitea(t)
 			openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 			gitea.publish("acme", trackedFiles(map[string]any{"agents": map[string]any{"entries": map[string]any{}}}, CurrentSystemConfigSchemaVersion), "first")
@@ -329,6 +342,7 @@ func TestSystemConfigRestoreDiscardsOnlyThisUsersFencedRuntimeProjection(t *test
 }
 
 func TestSystemConfigRestoreUsesTheTrackedFileWithoutResolvingPlaceholdersOrSecrets(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	accounts := map[string]any{
@@ -378,6 +392,7 @@ func TestSystemConfigRestoreUsesTheTrackedFileWithoutResolvingPlaceholdersOrSecr
 }
 
 func TestSystemConfigRestoreLeavesAnInvalidCheckedOutHeadForAcceptedAncestorRecovery(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	files := trackedFiles(map[string]any{}, 1)

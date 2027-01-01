@@ -131,9 +131,13 @@ func (r *recoveryRepo) recover(validate func(string) error, acceptCurrent *bool)
 }
 
 func (r *recoveryRepo) converge(expected string) RemoteConvergenceResult {
+	return r.convergeWith(expected, acceptAll)
+}
+
+func (r *recoveryRepo) convergeWith(expected string, validate func(string) error) RemoteConvergenceResult {
 	return ConvergeSystemConfigToRemoteCommit(RemoteConvergenceOptions{
 		Slug: "fixture", OpenClawDir: r.openclawDir, RepoDir: r.repoDir, ConfigPath: r.configPath,
-		ExpectedCommit: expected, LookupEnv: r.lookup, GitExec: r.gitExec(), ValidateConfig: acceptAll,
+		ExpectedCommit: expected, LookupEnv: r.lookup, GitExec: r.gitExec(), ValidateConfig: validate,
 	})
 }
 
@@ -155,7 +159,9 @@ func acceptAll(string) error { return nil }
 func rejectAll(string) error { return os.ErrInvalid }
 
 func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *testing.T) {
+	t.Parallel()
 	t.Run("exact pinned commit, without touching external secrets or committing", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"staleTarget": true}))
 		source := r.publishFromOtherClone(t, map[string]string{OpenClawConfigFilename: `{"sourceFinal":true}`}, "source final")
 		secretsPath := filepath.Join(r.openclawDir, "secrets", "mattermost-accounts.json")
@@ -196,6 +202,7 @@ func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *t
 		{"this gateway's boot checkpoint child", "boot-migration", "walter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r, _ := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"staleTarget": true}))
 			source := r.publishFromOtherClone(t, nil, "source pin")
 			target := replay(t, r, source, false, trailers(tc.source, tc.gateway, source))
@@ -218,6 +225,7 @@ func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *t
 		{name: "another source pin", source: "migration-checkpoint", gateway: "walter", otherPin: true},
 	} {
 		t.Run("rejects a fetched tip attributed to "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			r, _ := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"staleTarget": true}))
 			before := runRealGit(t, r.repoDir, "rev-parse", "HEAD")
 			beforeConfig := r.read(t, OpenClawConfigFilename)
@@ -235,7 +243,17 @@ func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *t
 			}
 		})
 	}
+	t.Run("the pinned commit is already checked out", func(t *testing.T) {
+		t.Parallel()
+		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, nil))
+		for _, validate := range []func(string) error{acceptAll, nil} {
+			if got := r.convergeWith(accepted, validate); got != (RemoteConvergenceResult{Outcome: ConvergenceAdopted, AdoptedCommit: accepted}) {
+				t.Fatalf("result=%+v", got)
+			}
+		}
+	})
 	t.Run("invalid pinned commit is refused before any git command", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, validRecoveryConfig(t, nil))
 		if got := r.converge("--upload-pack=evil"); got != (RemoteConvergenceResult{Outcome: ConvergenceUnavailable, ErrorCode: "invalid-expected-commit"}) {
 			t.Fatalf("result=%+v", got)
@@ -247,6 +265,7 @@ func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *t
 }
 
 func TestSystemConfigCheckpointKeepsActivationEditsOnTopOfTheFencedCommit(t *testing.T) {
+	t.Parallel()
 	gitea := newFakeGitea(t)
 	openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 	lookup := gitea.env(openclawDir, map[string]string{"GATEWAY_CLASS": "shared", "GATEWAY_ID": "walter", "API_PUBLIC_URL": "https://api.example.test", "GATEWAY_REVISION_ID": "walter-r9", "OPENCLAW_VERSION": "2026.7.1"})
@@ -282,6 +301,7 @@ func TestSystemConfigCheckpointKeepsActivationEditsOnTopOfTheFencedCommit(t *tes
 }
 
 func TestSystemConfigHistoryReadsAreExactBytes(t *testing.T) {
+	t.Parallel()
 	config := validRecoveryConfig(t, map[string]any{"accepted": true})
 	r, accepted := newRecoveryRepo(t, config)
 	for name, want := range map[string]string{OpenClawConfigFilename: config, SystemConfigMetadataFilename: recoveryMetadata, SystemConfigGitignoreFilename: SystemConfigGitignore} {
@@ -293,7 +313,9 @@ func TestSystemConfigHistoryReadsAreExactBytes(t *testing.T) {
 }
 
 func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t *testing.T) {
+	t.Parallel()
 	t.Run("real accepted ancestor with exact support-file bytes", func(t *testing.T) {
+		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"ancestor": true}))
 		r.commit(t, map[string]string{OpenClawConfigFilename: "not-json\n"}, "invalid head")
 		runRealGit(t, r.repoDir, "-c", "protocol.file.allow=always", "push", "-q", "origin", "main")
@@ -306,6 +328,7 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 		}
 	})
 	t.Run("attributed, pushed, and reconciled", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"userSetting": false}))
 		newest := r.commit(t, map[string]string{OpenClawConfigFilename: "{\"userSetting\":true}\n"}, "newest valid")
 		bad := r.commit(t, map[string]string{OpenClawConfigFilename: "{\"gateway\":{\"port\":9999}}\n"}, "bad")
@@ -335,6 +358,7 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 		}
 	})
 	t.Run("latest commit reconciled before any older ancestor", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"userSetting": "ancestor"}))
 		latest := r.commit(t, map[string]string{OpenClawConfigFilename: "{\"gateway\":{\"port\":9000},\"userSetting\":\"latest\"}\n"}, "latest")
 		got := r.recover(acceptAll, nil)
@@ -351,6 +375,7 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 		}
 	})
 	t.Run("committed deletion recovers the newest complete ancestor", func(t *testing.T) {
+		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"recovered": true}))
 		deleted := r.commit(t, map[string]string{OpenClawConfigFilename: ""}, "delete config")
 		got := r.recover(acceptAll, nil)
@@ -362,6 +387,7 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 		}
 	})
 	t.Run("skips a candidate with an unknown pending state cleanup", func(t *testing.T) {
+		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"recovered": true}))
 		r.commit(t, map[string]string{
 			OpenClawConfigFilename:       validRecoveryConfig(t, map[string]any{"rejected": true}),
@@ -376,6 +402,7 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 		}
 	})
 	t.Run("malformed metadata restores the complete accepted ancestor", func(t *testing.T) {
+		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, nil))
 		r.commit(t, map[string]string{
 			OpenClawConfigFilename:       validRecoveryConfig(t, map[string]any{"current": true}),
@@ -389,7 +416,9 @@ func TestSystemConfigRecoveryAppendsARecoveryCommitFromTheNewestValidAncestor(t 
 }
 
 func TestSystemConfigRecoveryKeepsTheRejectedHeadWhenNothingIsValid(t *testing.T) {
+	t.Parallel()
 	t.Run("no valid ancestor", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, "{\"gateway\":{\"port\":1}}\n")
 		bad := r.commit(t, map[string]string{OpenClawConfigFilename: "not-json\n"}, "bad")
 		before := r.remoteHead(t)
@@ -401,6 +430,7 @@ func TestSystemConfigRecoveryKeepsTheRejectedHeadWhenNothingIsValid(t *testing.T
 		}
 	})
 	t.Run("non-SHA history entries are skipped", func(t *testing.T) {
+		t.Parallel()
 		r, _ := newRecoveryRepo(t, "not-json\n")
 		run := r.gitExec()
 		got := RecoverSystemConfigHead(RecoveryOptions{
@@ -423,13 +453,16 @@ func TestSystemConfigRecoveryKeepsTheRejectedHeadWhenNothingIsValid(t *testing.T
 }
 
 func TestSystemConfigRecoveryPrefersTheValidCommittedHead(t *testing.T) {
+	t.Parallel()
 	t.Run("current head already valid", func(t *testing.T) {
+		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, map[string]any{"harmless": "value"}))
 		if got := r.recover(acceptAll, nil); got != (RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: accepted}) {
 			t.Fatalf("result=%+v", got)
 		}
 	})
 	t.Run("Doctor worktree mutations are reverted without new commits", func(t *testing.T) {
+		t.Parallel()
 		acceptedConfig := validRecoveryConfig(t, map[string]any{"acceptedHead": true})
 		r, accepted := newRecoveryRepo(t, acceptedConfig)
 		acceptCurrent := false
@@ -449,15 +482,25 @@ func TestSystemConfigRecoveryPrefersTheValidCommittedHead(t *testing.T) {
 		}
 	})
 	t.Run("invalid working bytes restore the valid head before older history", func(t *testing.T) {
+		t.Parallel()
 		acceptedConfig := validRecoveryConfig(t, map[string]any{"acceptedHead": true})
 		r, accepted := newRecoveryRepo(t, acceptedConfig)
-		if err := os.WriteFile(r.configPath, []byte("not-json\n"), 0o600); err != nil {
-			t.Fatal(err)
+		acceptCurrent := false
+		for _, run := range []func() RecoveryResult{
+			func() RecoveryResult { return r.recover(acceptAll, nil) },
+			func() RecoveryResult { return r.recover(nil, &acceptCurrent) },
+		} {
+			if err := os.WriteFile(r.configPath, []byte("not-json\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := run(); got != (RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: accepted}) {
+				t.Fatalf("result=%+v", got)
+			}
+			if r.read(t, OpenClawConfigFilename) != acceptedConfig {
+				t.Fatal("the accepted config was not restored")
+			}
 		}
-		if got := r.recover(acceptAll, nil); got != (RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: accepted}) {
-			t.Fatalf("result=%+v", got)
-		}
-		if r.read(t, OpenClawConfigFilename) != acceptedConfig || r.ran("rev-list") != 0 || r.ran("commit") != 0 || r.ran("push") != 0 {
+		if r.ran("rev-list") != 0 || r.ran("commit") != 0 || r.ran("push") != 0 {
 			t.Fatalf("commands=%v", r.commands)
 		}
 	})

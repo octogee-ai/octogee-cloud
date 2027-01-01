@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,7 +98,7 @@ func TestBuildUpgradeArgsForAnIsolatedGateway(t *testing.T) {
 	}
 }
 
-func TestSubprocessRunnerRecoveryAndSSA(t *testing.T) {
+func TestSubprocessRunnerRecoversThenRecordsHelmRelease(t *testing.T) {
 	var commands [][]string
 	var appliedPaths []string
 
@@ -113,8 +114,7 @@ func TestSubprocessRunnerRecoveryAndSSA(t *testing.T) {
 	client := kube.NewClient("octogee", tr)
 
 	runner := NewSubprocessRunner(RunnerDeps{
-		K8sClient:          client,
-		ApplyViaServerSide: true,
+		K8sClient: client,
 		RunHelm: func(_ context.Context, args []string, _ int) (SubprocessResult, error) {
 			commands = append(commands, args)
 			if len(args) > 0 && args[0] == "status" {
@@ -132,12 +132,6 @@ func TestSubprocessRunnerRecoveryAndSSA(t *testing.T) {
 			if len(args) > 0 && args[0] == "rollback" {
 				return SubprocessResult{Code: 0}, nil
 			}
-			if len(args) > 0 && args[0] == "template" {
-				return SubprocessResult{
-					Code:   0,
-					Stdout: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: octogee-gateway-gw-1\n  namespace: octogee\nspec:\n  replicas: 1\n",
-				}, nil
-			}
 			return SubprocessResult{Code: 0}, nil
 		},
 	})
@@ -151,13 +145,13 @@ func TestSubprocessRunnerRecoveryAndSSA(t *testing.T) {
 		GatewayClass:    "isolated",
 	})
 	if err != nil {
-		t.Fatalf("UpsertInstance SSA failed: %v", err)
+		t.Fatalf("UpsertInstance failed: %v", err)
 	}
-	if len(commands) != 4 || commands[1][0] != "history" || commands[2][0] != "rollback" || commands[3][0] != "template" {
+	if len(commands) != 4 || commands[1][0] != "history" || commands[2][0] != "rollback" || commands[3][0] != "upgrade" || !slices.Contains(commands[3], "--install") {
 		t.Fatalf("unexpected helm command sequence: %+v", commands)
 	}
-	if len(appliedPaths) != 1 || !strings.Contains(appliedPaths[0], "/deployments/octogee-gateway-gw-1") {
-		t.Fatalf("unexpected SSA applied paths: %+v", appliedPaths)
+	if len(appliedPaths) != 0 {
+		t.Fatalf("gateway manifests bypassed the Helm release: %+v", appliedPaths)
 	}
 }
 
@@ -483,6 +477,24 @@ func TestUpsertInstanceUsesCustomTurnCapabilitySecretName(t *testing.T) {
 		}
 	}
 
+	t.Run("warm service reconciliation preserves slot key", func(t *testing.T) {
+		regCalls, gotPaths, helmArgs = 0, nil, nil
+		err := runner.UpsertInstance(t.Context(), UpsertInstanceOpts{
+			Namespace: ns, GatewayID: gatewayID, GatewayRootRevision: "43",
+			ImageRepository: "ghcr.io/octogee-ai/gateway", ImageTag: "sha-abc", ChartPath: "/charts/gw",
+			GatewayClass: "isolated", SizingTier: "s", WarmPoolManaged: true, ServiceAccountName: "octogee-slot-1234567890",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if regCalls != 0 || strings.Contains(strings.Join(gotPaths, " "), defaultSecret) {
+			t.Errorf("warm upsert touched gateway turn keys: registrations=%d paths=%v", regCalls, gotPaths)
+		}
+		if !strings.Contains(strings.Join(helmArgs, " "), "warmPoolManaged=true") {
+			t.Errorf("warm services were not reconciled: %v", helmArgs)
+		}
+	})
+
 	// Empty override still resolves and registers the default per-gateway secret.
 	regCalls, regRev, gotPaths, helmArgs = 0, "", nil, nil
 	err = runner.UpsertInstance(context.Background(), UpsertInstanceOpts{
@@ -502,5 +514,41 @@ func TestUpsertInstanceUsesCustomTurnCapabilitySecretName(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(helmArgs, " "), "--set-string turnCapability.secretName="+defaultSecret) {
 		t.Fatalf("helm upgrade did not receive default secretName: %v", helmArgs)
+	}
+}
+
+func TestBuildChartArgsWarmPoolManaged(t *testing.T) {
+	args, err := BuildTemplateArgs(UpsertInstanceOpts{
+		Namespace:       "octogee-gateways",
+		GatewayID:       "gw-warm-1",
+		ImageRepository: "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		ImageTag:        "sha-v1",
+		ChartPath:       "/charts/octogee-gateway",
+		GatewayClass:    "isolated",
+		SizingTier:      "s",
+		WarmPoolManaged: true,
+	}, "octogee-gw-gw-warm-1", "")
+	if err != nil {
+		t.Fatalf("BuildTemplateArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--set warmPoolManaged=true") {
+		t.Fatalf("expected --set warmPoolManaged=true in args: %v", args)
+	}
+
+	nonWarmArgs, err := BuildTemplateArgs(UpsertInstanceOpts{
+		Namespace:       "octogee-gateways",
+		GatewayID:       "gw-std-1",
+		ImageRepository: "us-docker.pkg.dev/proj/repo/octogee-gateway",
+		ImageTag:        "sha-v1",
+		ChartPath:       "/charts/octogee-gateway",
+		GatewayClass:    "isolated",
+		SizingTier:      "s",
+	}, "octogee-gw-gw-std-1", "")
+	if err != nil {
+		t.Fatalf("BuildTemplateArgs(non-warm): %v", err)
+	}
+	if strings.Contains(strings.Join(nonWarmArgs, " "), "warmPoolManaged") {
+		t.Fatalf("did not expect warmPoolManaged when false: %v", nonWarmArgs)
 	}
 }

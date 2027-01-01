@@ -29,6 +29,7 @@ import (
 )
 
 func TestLiveOverflowUID(t *testing.T) {
+	t.Parallel()
 	for _, uid := range []uint32{0, 59243, 65534, ^uint32(0)} {
 		if ValidPeerUID(uid) {
 			t.Fatalf("admitted reserved identity %d", uid)
@@ -60,6 +61,7 @@ func TestLiveOverflowUID(t *testing.T) {
 }
 
 func TestStagedRootRotation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Second)
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -99,6 +101,7 @@ func TestStagedRootRotation(t *testing.T) {
 }
 
 func TestLeafInTrustBundle(t *testing.T) {
+	t.Parallel()
 	_, server, cert, pin := testCredentials(t)
 	other, _, _, _ := testCredentials(t)
 	bundle := append(other, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Leaf.Raw})...)
@@ -164,6 +167,7 @@ func privateDir(t testing.TB) string {
 }
 
 func TestDeliveryAndAmbiguousReply(t *testing.T) {
+	t.Parallel()
 	ca, server, cert, pin := testCredentials(t)
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(ca)
@@ -252,6 +256,7 @@ func TestDeliveryAndAmbiguousReply(t *testing.T) {
 }
 
 func TestJournalIntegrity(t *testing.T) {
+	t.Parallel()
 	d := privateDir(t)
 	j, err := Open(d, "node", "boot")
 	if err != nil {
@@ -333,8 +338,10 @@ func BenchmarkAppend256(b *testing.B) {
 }
 
 func TestInterruptedInitialCheckpoint(t *testing.T) {
+	t.Parallel()
 	for _, size := range []int64{0, 17, -1} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			t.Parallel()
 			dir := privateDir(t)
 			j, err := Open(dir, "node", "boot")
 			if err != nil {
@@ -387,6 +394,7 @@ func TestInterruptedInitialCheckpoint(t *testing.T) {
 }
 
 func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
 	if err != nil {
@@ -430,6 +438,7 @@ func TestFirstAppendCrashBeforeTailCommit(t *testing.T) {
 }
 
 func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
+	t.Parallel()
 	d := privateDir(t)
 	j, err := Open(d, "node", "boot")
 	if err != nil {
@@ -490,6 +499,7 @@ func TestPressureDoesNotOverwriteEvidence(t *testing.T) {
 }
 
 func TestInvalidBootIDLeavesNoCheckpoint(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	if bad, err := Open(dir, "node", "boot\xff"); !errors.Is(err, errInvalid) {
 		if bad != nil {
@@ -512,6 +522,7 @@ func TestInvalidBootIDLeavesNoCheckpoint(t *testing.T) {
 }
 
 func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
 	if err != nil {
@@ -593,8 +604,10 @@ func TestReopenInterruptedStagingAndAcknowledgedDuplicate(t *testing.T) {
 }
 
 func TestRejectedOpenPreservesStaging(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"alone", "foreign", "identity", "unknown"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			dir := privateDir(t)
 			boot := "boot"
 			if scenario == "identity" || scenario == "unknown" {

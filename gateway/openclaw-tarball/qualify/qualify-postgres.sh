@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Qualify the routine catalog from the native DDL, then roll retained state from the oldest pin to the new build.
+# Roll retained state from the oldest pin to the new build.
 set -euo pipefail
 : "${SOURCE_SHA:?SOURCE_SHA is required}"
 : "${PREVIOUS_SHA:?PREVIOUS_SHA is required}"
 : "${DSN:?DSN is required}"
 
-echo "=== 1. Install oldest retained pin, new build, and test deps in parallel ==="
+echo "=== 1. Install the oldest retained pin and the new build in parallel ==="
 mkdir -p /tmp/previous-prefix /tmp/new-prefix
 PREV_LOG=$(mktemp)
 NEW_LOG=$(mktemp)
@@ -15,13 +15,6 @@ npm install -g --prefix /tmp/previous-prefix --no-audit --no-fund ./previous-ope
 PID_PREV=$!
 npm install -g --prefix /tmp/new-prefix --no-audit --no-fund ./new-openclaw.tgz >"$NEW_LOG" 2>&1 &
 PID_NEW=$!
-
-npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
-node "$(npm root -g)/pnpm/install.js"
-pnpm install --frozen-lockfile --filter @octogee/shared... --filter @octogee/core... --filter @octogee/platform-tests...
-pnpm --filter @octogee/shared build
-pnpm --filter @octogee/core build
-OCTOGEE_TEST_POSTGRES_DSN="$DSN" node core/qualify-agent-store-routines.mjs --ddl=native-ddl.json --source-sha="$SOURCE_SHA" --write
 
 PREV_STATUS=0
 NEW_STATUS=0
@@ -40,9 +33,10 @@ echo "previous=$INSTALLED_PREVIOUS new=$INSTALLED_NEW"
 test "$INSTALLED_PREVIOUS" = "$PREVIOUS_SHA"
 test "$INSTALLED_NEW" = "$SOURCE_SHA"
 
-echo "=== 2. Roll retained state from the oldest pin to the new build ==="
-OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN=/tmp/previous-prefix/bin/openclaw \
-OCTOGEE_TEST_OPENCLAW_PREVIOUS_SHA="$PREVIOUS_SHA" \
-OCTOGEE_TEST_OPENCLAW_BIN=/tmp/new-prefix/bin/openclaw \
-OCTOGEE_TEST_POSTGRES_DSN="$DSN" \
-pnpm --filter @octogee/platform-tests exec vitest run --root . specs/openclaw-state-pin-roll.spec.ts specs/builder-memory-native.spec.ts
+echo "=== 2. Roll retained state from the oldest pin to the new build and rebuild agent memory ==="
+export OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN=/tmp/previous-prefix/bin/openclaw
+export OCTOGEE_TEST_OPENCLAW_BIN=/tmp/new-prefix/bin/openclaw
+export OCTOGEE_TEST_POSTGRES_DSN="$DSN"
+cd gateway-supervisor/go/internal/runtimerestore
+chmod +x native.test
+./native.test -test.v -test.timeout 20m -test.run '^TestNative(StateRolls|Memory)'

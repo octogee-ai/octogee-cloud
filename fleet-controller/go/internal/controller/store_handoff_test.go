@@ -24,7 +24,7 @@ func TestPostgresStoreHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	catalog, err := migration.LoadCatalog("../../../../core/src/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog("../../catalogs/agent-store-routines.json")
 	check(err)
 	ctx := t.Context()
 	db, err := pgx.Connect(ctx, dsn)
@@ -43,8 +43,8 @@ func TestPostgresStoreHandoff(t *testing.T) {
 		check(s.issue(ctx, tx, "fixture", func() error { return nil }))
 	}
 	schema := "fixture_" + suffix
-	slug := "alice"
-	anchor := migration.SourceAnchor{UID: "fixture-" + suffix, Slug: slug, Epoch: 2, AgentID: "octogee-alice-coach", StoreID: "11111111-2222-3333-4444-555555555555", Schema: schema}
+	slug := "alice-" + suffix
+	anchor := migration.SourceAnchor{UID: "fixture-" + suffix, Slug: slug, Epoch: 2, AgentID: "octogee-" + slug + "-coach", StoreID: "11111111-2222-3333-4444-555555555555", Schema: schema}
 	binding := func(s gatewayStore) migration.OwnerBinding {
 		return migration.OwnerBinding{Gateway: s.id, Login: s.login(), Owner: storeRole("shared", scope+":"+s.id)}
 	}
@@ -52,7 +52,7 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	sql("SET LOCAL ROLE " + move.Source.Owner)
 	sql("CREATE SCHEMA " + schema)
 	sql("CREATE TABLE " + schema + ".schema_meta (meta_key text,role text,agent_id text)")
-	sql("INSERT INTO " + schema + ".schema_meta VALUES ('primary','agent','octogee-alice-coach')")
+	sql("INSERT INTO " + schema + ".schema_meta VALUES ('primary','agent','" + anchor.AgentID + "')")
 	sql("CREATE TABLE " + schema + ".openclaw_schema_meta (store text,store_id text)")
 	sql("INSERT INTO " + schema + ".openclaw_schema_meta VALUES ('agent','11111111-2222-3333-4444-555555555555')")
 	sql("RESET ROLE")
@@ -253,13 +253,18 @@ func TestPostgresStoreHandoff(t *testing.T) {
 				return nil
 			}
 		case "foreign-agent":
-			sql("UPDATE " + schema + ".schema_meta SET agent_id='octogee-alice-smith-coach'")
+			sql("UPDATE " + schema + ".schema_meta SET agent_id='octogee-" + slug + "-smith-coach'")
 		case "unsafe-function":
 			sql("CREATE FUNCTION " + schema + ".unreviewed() RETURNS int LANGUAGE SQL AS 'SELECT 1'")
 		}
 		err = catalog.EraseBoundSchemas(ctx, sub, claim)
-		if err == nil && tc != "foreign-agent" {
-			t.Fatalf("erasure crossed %s", tc)
+		if err == nil {
+			t.Errorf("erasure crossed %s", tc)
+		}
+		var kept bool
+		check(sub.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", schema).Scan(&kept))
+		if !kept && tc != "lost-claim" { // That claim is lost after the drop.
+			t.Errorf("%s: refused erasure dropped the store", tc)
 		}
 		check(sub.Rollback(ctx))
 		ownedBy(move.Target.Owner)
@@ -289,7 +294,7 @@ func testRetargetCleanup(t *testing.T, tx pgx.Tx, catalog migration.TrustedCatal
 	neighbor := original.Schema + "_peer"
 	id := "44444444-2222-3333-4444-555555555555"
 	sql("SET LOCAL ROLE " + target.Owner)
-	for name, agent := range map[string]string{fresh: original.AgentID, neighbor: "octogee-alice-smith-coach"} {
+	for name, agent := range map[string]string{fresh: original.AgentID, neighbor: "octogee-" + original.Slug + "-smith-coach"} {
 		sql("CREATE SCHEMA " + name)
 		sql("CREATE TABLE " + name + ".schema_meta(meta_key text,role text,agent_id text)")
 		sql("CREATE TABLE " + name + ".openclaw_schema_meta(store text,store_id text)")

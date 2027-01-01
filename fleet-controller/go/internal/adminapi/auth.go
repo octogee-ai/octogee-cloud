@@ -704,7 +704,7 @@ func CORSMiddleware(allowedOrigins []string, allowLocal bool, next http.Handler)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key, X-Firebase-AppCheck")
 			if r.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
 			}

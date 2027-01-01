@@ -13,12 +13,13 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+// SourceAuthority describes the single assignment whose stores are moving.
 type SourceAuthority struct {
-	Root        platformstate.GatewayRoot
-	Assignments []platformstate.GatewayAssignment
-	Users       map[string]platformstate.PlatformUserRecord
-	Projects    map[string][]platformstate.WorkspaceProject
-	Stores      map[string][]platformstate.AgentStoreRecord
+	Root       platformstate.GatewayRoot
+	Assignment platformstate.GatewayAssignment
+	User       platformstate.PlatformUserRecord
+	Projects   []platformstate.WorkspaceProject
+	Stores     []platformstate.AgentStoreRecord
 }
 type SourceAnchor struct {
 	UID     string `json:"uid"`
@@ -35,12 +36,41 @@ var namePattern = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
 var fingerprint = regexp.MustCompile("^[a-f0-9]{64}$")
 var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
+func sharedGateway(r platformstate.GatewayRoot) bool {
+	return r.GatewayClass == "shared" && r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
+}
+
+func liveRelease(r platformstate.GatewayRoot) bool {
+	return r.RetirementClaim == nil && r.LiveRelease != nil && *r.LiveRelease == r.DesiredRelease && r.DesiredRelease >= 1
+}
+
+func isolatedOwner(r platformstate.GatewayRoot, uid, slug string) bool {
+	// gateway_allocation_owner binds the claimant and nonempty lease to this owner.
+	return r.GatewayClass == "isolated" && r.Allocation != nil &&
+		r.OwnerUID != nil && *r.OwnerUID == uid && r.BuilderSlug != nil && *r.BuilderSlug == slug
+}
+
+func assignedUser(u *platformstate.PlatformUserRecord, slug string) bool {
+	return u != nil && u.Slug != nil && *u.Slug == slug && u.Gateway != nil && u.OpenClaw.Status == "complete" && u.Fences.RestoreFence == nil
+}
+
+// Anchors also accepts a synthetic repair snapshot. It has none of the
+// key, epoch or user guarantees of ReadMoveState's database reads.
 func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
-	r := a.Root
-	if r.GatewayID == "" || r.GatewayClass != "shared" || r.OwnerUID != nil || r.BuilderSlug != nil || r.Allocation != nil || r.RetirementClaim != nil || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || r.LiveRelease == nil || *r.LiveRelease < 1 || *r.LiveRelease != r.DesiredRelease || len(a.Assignments) == 0 {
+	r, row := a.Root, a.Assignment
+	if r.GatewayID == "" || !sharedGateway(r) || !liveRelease(r) || r.DesiredStatus != "running" && r.DesiredStatus != "draining" {
 		return nil, errors.New("shared source unavailable")
 	}
-	return a.assignmentAnchors(true)
+	if !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || a.User.UID != row.UID || !assignedUser(&a.User, row.Slug) || a.Projects == nil ||
+		row.State != "serving" || a.User.Fences.Migration != nil {
+		return nil, errors.New("source recovery assignment is unavailable")
+	}
+	a.Stores = slices.DeleteFunc(slices.Clone(a.Stores), gatewayLocalStore)
+	anchors, err := a.assignmentAnchors()
+	if len(slices.CompactFunc(anchors, func(x, y SourceAnchor) bool { return x.AgentID == y.AgentID })) != len(anchors) {
+		return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
+	}
+	return anchors, err
 }
 
 // The migration broker returns only user agents. Gateway state, auxiliary
@@ -49,129 +79,82 @@ func gatewayLocalStore(row platformstate.AgentStoreRecord) bool {
 	return row.Kind == "gateway-state" || row.Kind == "auxiliary" || row.Kind == "agent" && row.AgentID == "octogee-unmatched-route"
 }
 
-// The ordinary isolated reporter stamps the allocation generation. A
-// quiescing Shared receiver can additionally record the same source epoch
-// when acknowledging the exact store before cutover.
-func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, projects []platformstate.WorkspaceProject, row platformstate.AgentStoreRecord) bool {
-	if row.GatewayID == nil || row.Kind != "agent" || root.GatewayID != a.GatewayID || user.UID != a.UID {
+// ValidFallbackStore identifies the isolated gateway's built-in routing
+// agent. Callers must also verify the owning gateway and lease generation.
+func ValidFallbackStore(row platformstate.AgentStoreRecord) bool {
+	return row.Kind == "agent" && row.AgentID == "octogee-unmatched-route" && row.Family == "" &&
+		storeKey.MatchString(row.StoreID) && schemaName.MatchString(row.Schema) &&
+		row.Schema != "public" && !strings.HasPrefix(row.Schema, "pg_")
+}
+
+// Placement already bound the owner, assignment and allocation. A Shared
+// repair can only enter with a Shared root. Check the individual report here.
+func (a *SourceAuthority) currentStore(row platformstate.AgentStoreRecord, archived map[string]bool) bool {
+	if row.GatewayID == nil || row.Kind != "agent" {
 		return false
 	}
-	alloc := root.Allocation
-	if root.GatewayClass == "shared" && alloc == nil {
-		return *row.GatewayID == a.GatewayID && row.AssignmentEpoch != nil && *row.AssignmentEpoch == a.Epoch
+	assignment, alloc := a.Assignment, a.Root.Allocation
+	epoch := row.AssignmentEpoch
+	if alloc == nil {
+		return *row.GatewayID == assignment.GatewayID && epoch != nil && *epoch == assignment.Epoch
 	}
-	if root.GatewayClass != "isolated" || alloc == nil || alloc.Kind != "disposable-builder" ||
-		alloc.Generation < 1 || alloc.ClaimedByUID != a.UID || alloc.LeaseID == "" ||
-		root.OwnerUID == nil || *root.OwnerUID != a.UID || root.BuilderSlug == nil || *root.BuilderSlug != a.Slug {
-		return false
+	// The isolated reporter stamps generation. A quiescing Shared receiver
+	// can additionally acknowledge the same assignment epoch.
+	if *row.GatewayID == assignment.GatewayID {
+		return row.Generation != nil && *row.Generation == alloc.Generation && (epoch == nil || *epoch == assignment.Epoch)
 	}
-	if *row.GatewayID == a.GatewayID {
-		return row.Generation != nil && *row.Generation == alloc.Generation && (row.AssignmentEpoch == nil || *row.AssignmentEpoch == a.Epoch)
-	}
-	// An archived project may have slept through a prior Shared-to-Builder
-	// activation. Require the immediately preceding assignment pinned by that
-	// same lease, plus the broker's owner/configuration and archive checks.
-	lease := user.ActivationLease
-	if row.AssignmentEpoch == nil || *row.AssignmentEpoch < 0 || *row.AssignmentEpoch != a.Epoch-1 || !strings.HasPrefix(*row.GatewayID, "shared-") ||
-		lease["sourceGatewayId"] != *row.GatewayID || lease["sourceAssignmentEpoch"] != float64(*row.AssignmentEpoch) ||
-		lease["targetGatewayId"] != a.GatewayID || lease["generation"] != float64(alloc.Generation) || lease["leaseId"] != alloc.LeaseID || lease["status"] != "returning" {
-		return false
-	}
-	for _, project := range projects {
-		if project.OwnerUID == a.UID && project.WorkspaceSlug == a.Slug && project.Agent != nil &&
-			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && ArchivedProject(project) {
-			return true
-		}
-	}
-	return false
+	// A dormant archive may still be pinned to the previous Shared assignment.
+	// validMoveOwner bound the returning lease to this allocation.
+	lease := a.User.ActivationLease
+	return archived[row.AgentID] && lease["status"] == "returning" &&
+		epoch != nil && *epoch == assignment.Epoch-1 && strings.HasPrefix(*row.GatewayID, "shared-") &&
+		lease["sourceGatewayId"] == *row.GatewayID && lease["sourceAssignmentEpoch"] == float64(*epoch)
 }
 
 func ArchivedProject(p platformstate.WorkspaceProject) bool {
 	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
 }
 
-func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error) {
-	r := a.Root
-	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
+// The caller has bound one UID and slug. For persisted stores the primary
+// key (uid, store_key) already makes the decoded agent IDs unique.
+func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
+	r, row, u := a.Root, a.Assignment, a.User
+	if row.GatewayID != r.GatewayID || u.Gateway.GatewayID != r.GatewayID {
+		return nil, errors.New("source recovery assignment is unavailable")
+	}
+	seenSchema, seenStore := map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
-	for _, row := range a.Assignments {
-		u, ok := a.Users[row.UID]
-		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
-			return nil, errors.New("source recovery assignment is unavailable")
+	base := "octogee-" + row.Slug
+	required := map[string]bool{base + "-coach": true}
+	archived := map[string]bool{}
+	for _, p := range a.Projects {
+		if p.Agent == nil {
+			continue
 		}
-		base := "octogee-" + row.Slug
-		required := map[string]bool{base + "-coach": true}
-		projects, known := a.Projects[row.UID]
-		if !known {
-			return nil, errors.New("project roster unavailable")
+		agent := base + "-proj-" + p.ProjectSlug + "-coach"
+		if !ArchivedProject(p) {
+			required[agent] = true
+		} else if p.OwnerUID == row.UID && p.WorkspaceSlug == row.Slug {
+			archived[agent] = true
 		}
-		for _, p := range projects {
-			if complete && p.Agent != nil && !ArchivedProject(p) {
-				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
-			}
+	}
+	for _, s := range a.Stores {
+		owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
+		if !owned || !a.currentStore(s, archived) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
+			return nil, errors.New("source recovery PostgreSQL anchor custody changed")
 		}
-		for _, s := range a.Stores[row.UID] {
-			if gatewayLocalStore(s) {
-				continue
-			}
-			owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
-			if !owned || !sourceStoreCurrent(r, u, row, projects, s) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
-				return nil, errors.New("source recovery PostgreSQL anchor custody changed")
-			}
-			if seenAgent[s.AgentID] || seenSchema[s.Schema] || seenStore[s.StoreID] {
-				return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
-			}
-			seenAgent[s.AgentID], seenSchema[s.Schema], seenStore[s.StoreID] = true, true, true
-			delete(required, s.AgentID)
-			out = append(out, SourceAnchor{row.UID, row.Slug, row.Epoch, s.AgentID, s.StoreID, s.Schema})
+		if seenSchema[s.Schema] || seenStore[s.StoreID] {
+			return nil, errors.New("source recovery PostgreSQL anchor ownership is ambiguous")
 		}
-		if len(required) > 0 {
-			return nil, errors.New("source recovery PostgreSQL roster is incomplete")
-		}
+		seenSchema[s.Schema], seenStore[s.StoreID] = true, true
+		delete(required, s.AgentID)
+		out = append(out, SourceAnchor{row.UID, row.Slug, row.Epoch, s.AgentID, s.StoreID, s.Schema})
+	}
+	if len(required) > 0 {
+		return nil, errors.New("source recovery PostgreSQL roster is incomplete")
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AgentID < out[j].AgentID })
 	return out, nil
-}
-
-func ReadSourceAuthority(ctx context.Context, tx *platformstate.Store, gatewayID string) (SourceAuthority, error) {
-	var a SourceAuthority
-	root, err := tx.Gateways.GetRoot(ctx, gatewayID)
-	if err != nil {
-		return a, err
-	}
-	if root == nil {
-		return a, errors.New("source gateway missing")
-	}
-	a.Root = *root
-	a.Assignments, err = tx.Gateways.ListAssignments(ctx, gatewayID, 0)
-	if err != nil {
-		return a, err
-	}
-	uids := make([]string, len(a.Assignments))
-	for i, row := range a.Assignments {
-		uids[i] = row.UID
-	}
-	a.Users, err = tx.Users.GetMany(ctx, uids)
-	if err != nil {
-		return a, err
-	}
-	if len(a.Users) != len(a.Assignments) {
-		return a, errors.New("source user missing or ambiguous")
-	}
-	a.Stores = map[string][]platformstate.AgentStoreRecord{}
-	a.Projects = map[string][]platformstate.WorkspaceProject{}
-	for _, row := range a.Assignments {
-		a.Stores[row.UID], err = tx.AgentStores.List(ctx, row.UID)
-		if err != nil {
-			return a, err
-		}
-		a.Projects[row.UID], err = tx.Workspaces.ListProjects(ctx, row.Slug)
-		if err != nil {
-			return a, err
-		}
-	}
-	_, err = a.Anchors()
-	return a, err
 }
 
 type RepairProof struct {
@@ -302,13 +285,24 @@ func CheckComparisonLayers(sizes []int64) error {
 	return nil
 }
 
+// CompareRuntimeProof admits matching launch or runtime measurements.
+func CompareRuntimeProof(source, target string) error {
+	if !fingerprint.MatchString(source) || !fingerprint.MatchString(target) {
+		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
+	}
+	if source != target {
+		return ErrRuntimeDifferent
+	}
+	return nil
+}
+
 type SharedBuild struct {
 	GatewayID, PodUID, ContainerID, Image, ObservedImage, OpenClawSourceSHA, RuntimeFingerprint, LaunchFingerprint string
 }
 
 func (b SharedBuild) verified() bool {
 	ref := surge.ImmutableImage(b.Image)
-	return b.GatewayID != "" && b.PodUID != "" && b.ContainerID != "" && ref != "" && ref == surge.ImmutableImage(b.ObservedImage) && commitSHA.MatchString(b.OpenClawSourceSHA) && fingerprint.MatchString(b.RuntimeFingerprint) && fingerprint.MatchString(b.LaunchFingerprint)
+	return b.GatewayID != "" && b.PodUID != "" && b.ContainerID != "" && ref != "" && ref == surge.ImmutableImage(b.ObservedImage) && commitSHA.MatchString(b.OpenClawSourceSHA)
 }
 
 type HandoffRequest struct {
@@ -321,102 +315,4 @@ type HandoffRequest struct {
 	UID, Slug, OperationID, MigrationID, From, To string
 	Epoch                                         int
 	Anchors                                       []SourceAnchor
-}
-type HandoffActions interface {
-	VerifyPair(context.Context, HandoffRequest) (SharedBuild, SharedBuild, error)
-	CheckClaim(context.Context, HandoffRequest) error
-	Quiesce(context.Context, HandoffRequest) error
-	Snapshot(context.Context, HandoffRequest) (platformstate.ScheduleTransfer, error)
-	Persist(context.Context, platformstate.ScheduleTransfer) error
-	RemoveSchedules(context.Context, HandoffRequest, []string) error
-	TransferHistory(context.Context, HandoffRequest) ([]SourceAnchor, error)
-	CommitCutover(context.Context, HandoffRequest) error
-	RestoreSchedules(context.Context, platformstate.ScheduleTransfer) error
-	UnmountSource(context.Context, HandoffRequest) error
-}
-
-func RunSharedHandoff(ctx context.Context, in HandoffRequest, ops HandoffActions) error {
-	if in.UID == "" || in.Slug == "" || in.OperationID == "" || in.MigrationID == "" || in.From == in.To || in.Epoch < 0 || len(in.Anchors) == 0 {
-		return errors.New("invalid handoff identity")
-	}
-	owned := map[string]bool{}
-	for _, anchor := range in.Anchors {
-		if anchor.UID != in.UID || anchor.Slug != in.Slug || anchor.Epoch != in.Epoch || anchor.AgentID == "" || owned[anchor.AgentID] {
-			return errors.New("invalid handoff anchor")
-		}
-		owned[anchor.AgentID] = true
-	}
-	source, target, err := ops.VerifyPair(ctx, in)
-	if err != nil {
-		return err
-	}
-	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA || source.LaunchFingerprint != target.LaunchFingerprint || source.RuntimeFingerprint != target.RuntimeFingerprint {
-		return errors.New("Shared runtime comparison is unavailable")
-	}
-	check := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return ops.CheckClaim(ctx, in)
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.Quiesce(ctx, in); err != nil {
-		return err
-	}
-	snap, err := ops.Snapshot(ctx, in)
-	if err != nil {
-		return err
-	}
-	if snap.UID != in.UID || snap.MigrationID != in.MigrationID || snap.Slug != in.Slug || snap.SourceGatewayID != in.From || snap.TargetGatewayID != in.To || snap.SnapshotAt < 1 || snap.NativeExport != nil {
-		return errors.New("incomplete scheduler export")
-	}
-	ids, err := JobIDs(in, snap.Records)
-	if err != nil {
-		return err
-	}
-	if err := scheduleSkipError(ids, snap.Skipped); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.Persist(ctx, snap); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if len(ids) > 0 {
-		if err := ops.RemoveSchedules(ctx, in, ids); err != nil {
-			return err
-		}
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	installed, err := ops.TransferHistory(ctx, in)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(in.Anchors, installed) {
-		return errors.New("agent store changed during transfer")
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.CommitCutover(ctx, in); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.RestoreSchedules(ctx, snap); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	return ops.UnmountSource(ctx, in)
 }

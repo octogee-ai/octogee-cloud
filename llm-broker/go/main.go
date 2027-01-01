@@ -195,6 +195,7 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	if err != nil {
 		return err
 	}
+	deps.SpendLeaseStore = pgstore.NewPostgresSpendLeaseStore(pool, pgstore.DefaultPlatformStateSchema, nowFn)
 	handler, err := broker.NewBrokerHandler(deps)
 	if err != nil {
 		return err

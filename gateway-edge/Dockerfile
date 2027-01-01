@@ -13,6 +13,7 @@ COPY gateway-supervisor/go/configinvariants/ ./gateway-supervisor/go/configinvar
 COPY gateway-supervisor/go/workspacelease/ ./gateway-supervisor/go/workspacelease/
 COPY gateway-supervisor/go/builderidentity/ ./gateway-supervisor/go/builderidentity/
 COPY gateway-supervisor/go/workspaceidentity/ ./gateway-supervisor/go/workspaceidentity/
+COPY gateway-supervisor/go/fleethttpauth/ ./gateway-supervisor/go/fleethttpauth/
 COPY gateway-supervisor/go/internal/ ./gateway-supervisor/go/internal/
 COPY gateway-edge/go/ ./gateway-edge/go/
 RUN cd gateway-edge/go \
@@ -26,7 +27,7 @@ RUN GODEBUG=http2client=0 CGO_ENABLED=0 go install \
     && test "$(/go/bin/gitleaks version)" = "${GITLEAKS_VERSION}"
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-ARG OS_PACKAGE_REFRESH=2026-12-21
+ARG OS_PACKAGE_REFRESH=2026-12-31
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
@@ -38,7 +39,7 @@ RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
       tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 998 edge \
-    && useradd -u 998 -g 998 -m -s /usr/sbin/nologin edge \
+    && useradd -u 999 -g 998 -m -s /usr/sbin/nologin edge \
     && groupadd -g 1000 node \
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin node
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem

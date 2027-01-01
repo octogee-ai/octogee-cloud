@@ -106,6 +106,12 @@ type cacheEntry struct {
 	at        time.Time
 }
 
+type inFlightK8sReview struct {
+	done   chan struct{}
+	result ReviewResult
+	err    error
+}
+
 type KubernetesTokenReviewer struct {
 	transport         TokenReviewTransport
 	httpClient        *http.Client
@@ -122,6 +128,7 @@ type KubernetesTokenReviewer struct {
 	mu         sync.Mutex
 	cache      map[string]cacheEntry
 	cacheOrder []string
+	flights    map[string]*inFlightK8sReview
 
 	clientMu    sync.Mutex
 	clientCAPEM string
@@ -162,6 +169,7 @@ func NewKubernetesTokenReviewer(opts KubernetesTokenReviewerOptions) *Kubernetes
 		audience:          audience,
 		getenv:            getenv,
 		cache:             make(map[string]cacheEntry),
+		flights:           make(map[string]*inFlightK8sReview),
 	}
 	if r.transport == nil {
 		r.transport = r.defaultTransport
@@ -176,13 +184,65 @@ func (r *KubernetesTokenReviewer) Review(ctx context.Context, jwt string, opts .
 	}
 
 	tokenHash := sha256Hex(jwt)
+	flightKey := "cached:" + tokenHash
+	if fresh {
+		flightKey = "fresh:" + tokenHash
+	}
+
+	r.mu.Lock()
 	if !fresh {
-		if cached, ok := r.getCached(tokenHash, r.now()); ok {
-			return cached, nil
+		if entry, ok := r.cache[tokenHash]; ok && r.now().Sub(entry.at) < r.cacheTTL {
+			res := cloneReviewResult(entry.result)
+			r.mu.Unlock()
+			return res, nil
 		}
 	}
-	r.deleteCached(tokenHash)
+	r.deleteCachedLocked(tokenHash)
+	if flight, ok := r.flights[flightKey]; ok {
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ReviewResult{}, ctx.Err()
+		case <-flight.done:
+			return cloneReviewResult(flight.result), flight.err
+		}
+	}
+	flight := &inFlightK8sReview{done: make(chan struct{})}
+	r.flights[flightKey] = flight
+	r.mu.Unlock()
 
+	go func() {
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultReviewTimeout)
+		defer cancel()
+
+		result, err := r.reviewUncached(reqCtx, jwt)
+
+		r.mu.Lock()
+		if err == nil {
+			if result.Authenticated {
+				r.putCachedLocked(tokenHash, result, r.now())
+			} else {
+				r.deleteCachedLocked(tokenHash)
+			}
+		}
+		if r.flights[flightKey] == flight {
+			delete(r.flights, flightKey)
+		}
+		flight.result = result
+		flight.err = err
+		close(flight.done)
+		r.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return ReviewResult{}, ctx.Err()
+	case <-flight.done:
+		return cloneReviewResult(flight.result), flight.err
+	}
+}
+
+func (r *KubernetesTokenReviewer) reviewUncached(ctx context.Context, jwt string) (ReviewResult, error) {
 	apiHost := r.apiHost
 	if apiHost == "" {
 		apiHost = r.getenv("KUBERNETES_SERVICE_HOST")
@@ -240,13 +300,7 @@ func (r *KubernetesTokenReviewer) Review(ctx context.Context, jwt string, opts .
 		return ReviewResult{}, fmt.Errorf("TokenReview HTTP %d", resp.Status)
 	}
 
-	result := parseTokenReview(resp.Body, r.audience)
-	if result.Authenticated {
-		r.putCached(tokenHash, result, r.now())
-	} else {
-		r.deleteCached(tokenHash)
-	}
-	return result, nil
+	return parseTokenReview(resp.Body, r.audience), nil
 }
 
 func (r *KubernetesTokenReviewer) getCached(tokenHash string, at time.Time) (ReviewResult, bool) {
@@ -265,6 +319,10 @@ func (r *KubernetesTokenReviewer) getCached(tokenHash string, at time.Time) (Rev
 func (r *KubernetesTokenReviewer) putCached(tokenHash string, result ReviewResult, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.putCachedLocked(tokenHash, result, at)
+}
+
+func (r *KubernetesTokenReviewer) putCachedLocked(tokenHash string, result ReviewResult, at time.Time) {
 	if _, exists := r.cache[tokenHash]; !exists {
 		if len(r.cache) >= r.cacheMaxEntries && len(r.cacheOrder) > 0 {
 			oldest := r.cacheOrder[0]
@@ -283,6 +341,10 @@ func (r *KubernetesTokenReviewer) putCached(tokenHash string, result ReviewResul
 func (r *KubernetesTokenReviewer) deleteCached(tokenHash string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.deleteCachedLocked(tokenHash)
+}
+
+func (r *KubernetesTokenReviewer) deleteCachedLocked(tokenHash string) {
 	if _, exists := r.cache[tokenHash]; !exists {
 		return
 	}

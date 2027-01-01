@@ -45,8 +45,8 @@ jobs:
           case "$(id -u)" in
             0|59243|65534|"$overflow") exit 1 ;;
           esac
-          go test -race -run '^TestLive' ./openshellproducer
-          go test -race ./openshellruntime
+          go test -race -count=1 -run '^TestLive' ./openshellproducer
+          go test -race -count=1 ./openshellruntime
       - name: Verify trusted workload metering with a disposable offline collector
         env:
           PG_FIXTURE: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93

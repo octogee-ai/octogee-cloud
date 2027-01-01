@@ -61,12 +61,12 @@ func sha256Hex(b []byte) string {
 
 func fixtureNPMPackages() map[string]string {
 	return map[string]string{
-		"@anthropic-ai/claude-code": "2.1.347",
+		"@anthropic-ai/claude-code": "2.1.358",
 		"@openai/codex":             "0.160.0",
 		"@sparticuz/chromium":       "149.0.0",
 		"firebase-tools":            "15.28.2",
 		"npm-check-updates":         "23.1.0",
-		"pnpm":                      "12.29.0",
+		"pnpm":                      "12.30.1",
 		"tsx":                       "4.23.15",
 		"typescript":                "5.9.3",
 	}
@@ -82,7 +82,7 @@ func fixtureGroupsBytes(t *testing.T) []byte {
 				"enabled":  true,
 				"delivery": "npm",
 				"npmPackages": map[string]any{
-					"@anthropic-ai/claude-code": "2.1.347",
+					"@anthropic-ai/claude-code": "2.1.358",
 					"@openai/codex":             "0.160.0",
 				},
 				"commands": []string{"claude", "codex"},
@@ -101,7 +101,7 @@ func fixtureGroupsBytes(t *testing.T) []byte {
 				"npmPackages": map[string]any{
 					"firebase-tools":    "15.28.2",
 					"npm-check-updates": "23.1.0",
-					"pnpm":              "12.29.0",
+					"pnpm":              "12.30.1",
 					"tsx":               "4.23.15",
 					"typescript":        "5.9.3",
 				},
@@ -127,7 +127,7 @@ func fixtureLockMap() map[string]any {
 			"dependencies": pkgs,
 		},
 		"node_modules/@anthropic-ai/claude-code": map[string]any{
-			"version":          "2.1.347",
+			"version":          "2.1.358",
 			"integrity":        "sha512-Y2xhdWRl",
 			"hasInstallScript": true,
 			"bin":              map[string]any{"claude": "bin/claude.exe"},
@@ -201,9 +201,9 @@ func writePinnedInputs(t *testing.T, dir string) (pkgPath, lockPath, lockSha, gr
 		"private":      true,
 		"dependencies": fixtureNPMPackages(),
 		"allowScripts": map[string]bool{
-			"@anthropic-ai/claude-code@2.1.347": true,
+			"@anthropic-ai/claude-code@2.1.358": true,
 			"esbuild@0.28.2":                    true,
-			"pnpm@12.29.0":                      true,
+			"pnpm@12.30.1":                      true,
 			"protobufjs@7.6.6":                  true,
 			"re2@1.27.0":                        true,
 		},
@@ -237,7 +237,7 @@ func fakeInstall(t *testing.T, destination string) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '2.1.347 (Claude Code)'\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '2.1.358 (Claude Code)'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\necho 'codex-cli 0.160.0'\n"), 0o755); err != nil {
@@ -260,17 +260,10 @@ func fakeInstall(t *testing.T, destination string) {
 	}
 }
 
-func TestHydrateSuccessAndFallback(t *testing.T) {
-	home := t.TempDir()
-	root := filepath.Join(home, ".octogee", "toolchains")
-	pkgPath, lockPath, lockSha, groupsPath, groupsSha, bundleSha := writePinnedInputs(t, home)
-
-	var seenRegistries []string
-	var seenTokens []string
-	var logs []string
-	var published []string
-
-	status, err := Hydrate(context.Background(), HydrateOptions{
+// hydrateOptions has the pinned inputs of a hydration that would succeed, apart
+// from the install itself.
+func hydrateOptions(root, pkgPath, lockPath, lockSha, groupsPath, groupsSha string) HydrateOptions {
+	return HydrateOptions{
 		Root:              root,
 		PackageJsonPath:   pkgPath,
 		PackageLockPath:   lockPath,
@@ -284,24 +277,42 @@ func TestHydrateSuccessAndFallback(t *testing.T) {
 				ExpiresAt:   "2099-01-01T00:00:00.000Z",
 			}, nil
 		},
-		InstallDependencies: func(_ context.Context, destination string, opts InstallDependenciesOptions) error {
-			seenRegistries = append(seenRegistries, opts.RegistryURL)
-			seenTokens = append(seenTokens, opts.AuthToken)
-			if len(seenRegistries) == 1 {
-				return errors.New("proxy unavailable")
-			}
-			fakeInstall(t, destination)
-			return nil
-		},
 		ResolveChromium: func(_ context.Context, modulePath string) (string, error) {
 			return filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(modulePath))))), "chromium"), nil
 		},
-		PublishStatus: func(_ context.Context, st StatusArtifact) error {
-			published = append(published, st.Status)
-			return nil
+		InstallDependencies: func(context.Context, string, InstallDependenciesOptions) error {
+			return errors.New("this hydration must not get as far as installing")
 		},
-		Log: func(m string) { logs = append(logs, m) },
-	})
+		Log: func(string) {},
+	}
+}
+
+func TestHydrateSuccessAndFallback(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".octogee", "toolchains")
+	pkgPath, lockPath, lockSha, groupsPath, groupsSha, bundleSha := writePinnedInputs(t, home)
+
+	var seenRegistries []string
+	var seenTokens []string
+	var logs []string
+	var published []string
+
+	opts := hydrateOptions(root, pkgPath, lockPath, lockSha, groupsPath, groupsSha)
+	opts.InstallDependencies = func(_ context.Context, destination string, opts InstallDependenciesOptions) error {
+		seenRegistries = append(seenRegistries, opts.RegistryURL)
+		seenTokens = append(seenTokens, opts.AuthToken)
+		if len(seenRegistries) == 1 {
+			return errors.New("proxy unavailable")
+		}
+		fakeInstall(t, destination)
+		return nil
+	}
+	opts.PublishStatus = func(_ context.Context, st StatusArtifact) error {
+		published = append(published, st.Status)
+		return nil
+	}
+	opts.Log = func(m string) { logs = append(logs, m) }
+	status, err := Hydrate(context.Background(), opts)
 	if err != nil || status.Status != "ready" {
 		t.Fatalf("Hydrate = %+v, err=%v", status, err)
 	}
@@ -326,36 +337,27 @@ func TestHydrateFailuresAndDigestChecks(t *testing.T) {
 	root := filepath.Join(home, ".octogee", "toolchains")
 	pkgPath, lockPath, lockSha, groupsPath, groupsSha, _ := writePinnedInputs(t, home)
 
-	_, err := Hydrate(context.Background(), HydrateOptions{
-		Root:              root,
-		PackageJsonPath:   pkgPath,
-		PackageLockPath:   lockPath,
-		PackageLockSha256: strings.Repeat("0", 64),
-		GroupsPath:        groupsPath,
-		GroupsSha256:      groupsSha,
-		Log:               func(string) {},
-	})
+	opts := hydrateOptions(root, pkgPath, lockPath, strings.Repeat("0", 64), groupsPath, groupsSha)
+	_, err := Hydrate(context.Background(), opts)
 	var hErr *HydrationError
 	if !errors.As(err, &hErr) || hErr.ReasonCode != "toolchain-lock-digest-mismatch" {
 		t.Fatalf("expected digest mismatch, got %v", err)
 	}
+	opts.RegistryCredentialsProvider = nil
+	_, err = Hydrate(context.Background(), opts)
+	if !errors.As(err, &hErr) || hErr.ReasonCode != "toolchain-lock-digest-mismatch" {
+		t.Fatalf("expected digest mismatch without credentials, got %v", err)
+	}
 
-	_, err = Hydrate(context.Background(), HydrateOptions{
-		Root:              root,
-		PackageJsonPath:   pkgPath,
-		PackageLockPath:   lockPath,
-		PackageLockSha256: lockSha,
-		GroupsPath:        groupsPath,
-		GroupsSha256:      groupsSha,
-		RegistryCredentialsProvider: func(context.Context) (fleetbroker.NPMRegistryCredentials, error) {
-			return fleetbroker.NPMRegistryCredentials{
-				RegistryURL: "https://attacker.example/npm/",
-				Token:       strings.Repeat("t", 43),
-				ExpiresAt:   "2099-01-01T00:00:00.000Z",
-			}, nil
-		},
-		Log: func(string) {},
-	})
+	opts = hydrateOptions(root, pkgPath, lockPath, lockSha, groupsPath, groupsSha)
+	opts.RegistryCredentialsProvider = func(context.Context) (fleetbroker.NPMRegistryCredentials, error) {
+		return fleetbroker.NPMRegistryCredentials{
+			RegistryURL: "https://attacker.example/npm/",
+			Token:       strings.Repeat("t", 43),
+			ExpiresAt:   "2099-01-01T00:00:00.000Z",
+		}, nil
+	}
+	_, err = Hydrate(context.Background(), opts)
 	if !errors.As(err, &hErr) || hErr.ReasonCode != "npm-proxy-credentials-unavailable" {
 		t.Fatalf("expected proxy cred unavailable, got %v", err)
 	}
@@ -364,34 +366,17 @@ func TestHydrateFailuresAndDigestChecks(t *testing.T) {
 		t.Fatalf("expected pending status on credential wait, got %+v", st)
 	}
 
-	_, err = Hydrate(context.Background(), HydrateOptions{
-		Root:              root,
-		PackageJsonPath:   pkgPath,
-		PackageLockPath:   lockPath,
-		PackageLockSha256: lockSha,
-		GroupsPath:        groupsPath,
-		GroupsSha256:      groupsSha,
-		RegistryCredentialsProvider: func(context.Context) (fleetbroker.NPMRegistryCredentials, error) {
-			return fleetbroker.NPMRegistryCredentials{
-				RegistryURL: "http://octogee-npm-cache-proxy.shared-test.svc.cluster.local:3005/",
-				Token:       strings.Repeat("t", 43),
-				ExpiresAt:   "2099-01-01T00:00:00.000Z",
-			}, nil
-		},
-		InstallDependencies: func(_ context.Context, destination string, _ InstallDependenciesOptions) error {
-			fakeInstall(t, destination)
-			return os.WriteFile(filepath.Join(destination, "node_modules", ".bin", "claude"), []byte("#!/bin/sh\necho 'bad' >&2\nexit 1\n"), 0o755)
-		},
-		ResolveChromium: func(_ context.Context, modulePath string) (string, error) {
-			return filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(modulePath))))), "chromium"), nil
-		},
-		Log: func(string) {},
-	})
+	opts = hydrateOptions(root, pkgPath, lockPath, lockSha, groupsPath, groupsSha)
+	opts.InstallDependencies = func(_ context.Context, destination string, _ InstallDependenciesOptions) error {
+		fakeInstall(t, destination)
+		return os.WriteFile(filepath.Join(destination, "node_modules", ".bin", "claude"), []byte("#!/bin/sh\necho 'bad' >&2\nexit 1\n"), 0o755)
+	}
+	_, err = Hydrate(context.Background(), opts)
 	if !errors.As(err, &hErr) || hErr.ReasonCode != "invalid-command-version:claude" {
 		t.Fatalf("expected invalid-command-version:claude, got %v", err)
 	}
 	detail, _ := ReadToolchainDetail(root)
-	if detail == nil || detail.ReasonCode != "invalid-command-version:claude" || !strings.Contains(detail.Diagnostic, "claude --version expected 2.1.347") {
+	if detail == nil || detail.ReasonCode != "invalid-command-version:claude" || !strings.Contains(detail.Diagnostic, "claude --version expected 2.1.358") {
 		t.Fatalf("unexpected detail: %+v", detail)
 	}
 }
@@ -440,30 +425,13 @@ func TestHydratePicomatchStagingAndRealRepoManifest(t *testing.T) {
 	}
 
 	var stagedBytes []byte
-	_, err = Hydrate(context.Background(), HydrateOptions{
-		Root:              filepath.Join(home, "runtime"),
-		PackageJsonPath:   pkgPath,
-		PackageLockPath:   lockPath,
-		PackageLockSha256: sha256Hex(rawLock),
-		GroupsPath:        groupsPath,
-		GroupsSha256:      groupsSha,
-		RegistryCredentialsProvider: func(context.Context) (fleetbroker.NPMRegistryCredentials, error) {
-			return fleetbroker.NPMRegistryCredentials{
-				RegistryURL: "http://octogee-npm-cache-proxy.shared-test.svc.cluster.local:3005/",
-				Token:       strings.Repeat("t", 43),
-				ExpiresAt:   "2099-01-01T00:00:00.000Z",
-			}, nil
-		},
-		InstallDependencies: func(_ context.Context, destination string, _ InstallDependenciesOptions) error {
-			stagedBytes, _ = os.ReadFile(filepath.Join(destination, archive))
-			fakeInstall(t, destination)
-			return nil
-		},
-		ResolveChromium: func(_ context.Context, modulePath string) (string, error) {
-			return filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(modulePath))))), "chromium"), nil
-		},
-		Log: func(string) {},
-	})
+	opts := hydrateOptions(filepath.Join(home, "runtime"), pkgPath, lockPath, sha256Hex(rawLock), groupsPath, groupsSha)
+	opts.InstallDependencies = func(_ context.Context, destination string, _ InstallDependenciesOptions) error {
+		stagedBytes, _ = os.ReadFile(filepath.Join(destination, archive))
+		fakeInstall(t, destination)
+		return nil
+	}
+	_, err = Hydrate(context.Background(), opts)
 	if err != nil || string(stagedBytes) != string(archiveBytes) {
 		t.Fatalf("picomatch staging failed: err=%v staged=%q", err, string(stagedBytes))
 	}

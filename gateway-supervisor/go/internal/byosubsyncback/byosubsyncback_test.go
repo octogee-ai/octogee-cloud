@@ -1,9 +1,12 @@
 package byosubsyncback
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitecli"
 )
 
 type fakeStoreReader struct {
@@ -264,9 +268,6 @@ func TestGooglePlanAndAuthHealthAndRunLoop(t *testing.T) {
 }
 
 func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node required for sqlite roundtrip test")
-	}
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agents", "main", "agent")
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
@@ -277,12 +278,11 @@ func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
 		t.Fatal("expected error when openclaw-agent.sqlite does not exist yet")
 	}
 	dbPath := filepath.Join(agentDir, "openclaw-agent.sqlite")
-	initJS := `import { DatabaseSync } from "node:sqlite";
-const db = new DatabaseSync(process.argv[1]);
-db.exec("CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);");
-db.exec("CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);");
-db.close();`
-	cmd := exec.Command("node", "--input-type=module", "-e", initJS, dbPath)
+	cmd := exec.Command("sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath,
+		`CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);
+CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);
+INSERT INTO auth_profile_state VALUES ('primary', '{"lastUsed":"openai:octogee-chatgpt"}', 1);`,
+	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("init sqlite: %s %v", out, err)
 	}
@@ -293,14 +293,21 @@ db.close();`
 	if err := reader.WriteAuthProfileStore(context.Background(), agentDir, map[string]any{
 		"version": 1,
 		"profiles": map[string]any{
-			"openai:octogee-chatgpt": map[string]any{"type": "oauth", "access": "a1", "refresh": "r1"},
+			"openai:octogee-chatgpt": map[string]any{"type": "oauth", "access": "a'1\n.dot", "refresh": "r1"},
 		},
 	}); err != nil {
 		t.Fatalf("WriteAuthProfileStore: %v", err)
 	}
+	if dbInfo, err := os.Stat(dbPath); err != nil || dbInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 dbPath mode, got %v %v", dbInfo, err)
+	}
 	got, err := reader.ReadAuthProfileStore(context.Background(), agentDir)
-	if err != nil || got == nil || !strings.Contains(*got, `"access":"a1"`) {
+	if err != nil || got == nil || !strings.Contains(*got, `"access":"a'1\n.dot"`) {
 		t.Fatalf("ReadAuthProfileStore = %v, %v", got, err)
+	}
+	stateVal, err := reader.ReadAuthProfileState(context.Background(), agentDir)
+	if err != nil || stateVal == nil || !strings.Contains(*stateVal, `"lastUsed":"openai:octogee-chatgpt"`) {
+		t.Fatalf("ReadAuthProfileState = %v, %v", stateVal, err)
 	}
 	if err := reader.DeleteAuthProfileStore(context.Background(), agentDir); err != nil {
 		t.Fatalf("DeleteAuthProfileStore: %v", err)
@@ -309,4 +316,187 @@ db.close();`
 	if err != nil || after != nil {
 		t.Fatalf("expected nil after delete, got %v %v", after, err)
 	}
+}
+
+func TestSharedLoginsComeFromTheStateDatabaseThatOwnsThem(t *testing.T) {
+	for name, tc := range map[string]struct {
+		owner, saved, want string
+	}{
+		"state database owns them":     {owner: `{"location":"state-db"}`, saved: `{"in":"state"}`, want: `{"in":"state"}`},
+		"main agent still owns them":   {owner: `{"location":"legacy-main"}`, saved: `{"in":"state"}`, want: `{"in":"agent"}`},
+		"malformed text stays visible": {owner: `{"location":"state-db"}`, saved: `{"in":`, want: `{"in":`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			agentDir, stateDir := filepath.Join(root, "agents", "main", "agent"), filepath.Join(root, "state")
+			if err := errors.Join(os.MkdirAll(agentDir, 0o700), os.MkdirAll(stateDir, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			agentSQL := `CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);
+INSERT INTO auth_profile_store VALUES ('primary', '{"in":"agent"}', 1);`
+			if out, err := exec.CommandContext(t.Context(), "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(agentDir, "openclaw-agent.sqlite"), agentSQL).CombinedOutput(); err != nil {
+				t.Fatalf("create agent store: %v %s", err, out)
+			}
+			stateSQL := `CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER);
+INSERT INTO config_machine_state VALUES ('auth.sharedStore', ` + sqlitecli.TextLiteral(tc.owner) + `, 1);
+INSERT INTO config_machine_state VALUES ('authProfiles.store', ` + sqlitecli.TextLiteral(tc.saved) + `, 1);`
+			if out, err := exec.CommandContext(t.Context(), "sqlite3", "-bail", "-batch", "-init", "/dev/null", filepath.Join(stateDir, "openclaw.sqlite"), stateSQL).CombinedOutput(); err != nil {
+				t.Fatalf("create state store: %v %s", err, out)
+			}
+			got, err := NodeStoreReader{}.ReadAuthProfileStore(t.Context(), agentDir)
+			if err != nil || got == nil || *got != tc.want {
+				t.Fatalf("read %v, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadAuthProfilePropagatesExecutionAndCancellationErrors(t *testing.T) {
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agents", "main", "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(agentDir, "openclaw-agent.sqlite")
+	initSQL := `CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);
+CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT, updated_at INTEGER);
+INSERT INTO auth_profile_store VALUES ('primary', '{"version":1}', 1);
+INSERT INTO auth_profile_state VALUES ('primary', '{"version":1}', 1);`
+	if out, err := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", dbPath, initSQL).CombinedOutput(); err != nil {
+		t.Fatalf("seed db: %v %s", err, out)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reader := NodeStoreReader{}
+	if val, err := reader.ReadAuthProfileStore(canceledCtx, agentDir); err == nil || val != nil {
+		t.Fatalf("expected canceled ReadAuthProfileStore error, got val=%v err=%v", val, err)
+	}
+	if val, err := reader.ReadAuthProfileState(canceledCtx, agentDir); err == nil || val != nil {
+		t.Fatalf("expected canceled ReadAuthProfileState error, got val=%v err=%v", val, err)
+	}
+
+	badBin := t.TempDir()
+	failShim := filepath.Join(badBin, "sqlite3")
+	shim := "#!/bin/sh\nsql=$(cat)\ncase \"$sql\" in\n  *auth_profile_*)\n    echo 'sqlite execution boom' >&2\n    exit 1\n    ;;\nesac\nprintf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n"
+	if err := os.WriteFile(failShim, []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brokenReader := NodeStoreReader{
+		LookupEnv: func(k string) string {
+			if k == "PATH" {
+				return badBin
+			}
+			return ""
+		},
+	}
+	if val, err := brokenReader.ReadAuthProfileStore(context.Background(), agentDir); err == nil || val != nil {
+		t.Fatalf("expected subprocess failure from ReadAuthProfileStore, got val=%v err=%v", val, err)
+	}
+	if val, err := brokenReader.ReadAuthProfileState(context.Background(), agentDir); err == nil || val != nil {
+		t.Fatalf("expected subprocess failure from ReadAuthProfileState, got val=%v err=%v", val, err)
+	}
+}
+
+func TestWriteAuthProfileStoreAssignsTimestampInsideAcquiredTransaction(t *testing.T) {
+	for _, sharedOwner := range []bool{false, true} {
+		name := "agent-db"
+		if sharedOwner {
+			name = "shared-state-db"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			agentDir := filepath.Join(root, "agents", "main", "agent")
+			stateDir := filepath.Join(root, "state")
+			if err := errors.Join(os.MkdirAll(agentDir, 0o700), os.MkdirAll(stateDir, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			var targetDB, initSQL, holderUpdatePrefix, readTsSQL string
+			if sharedOwner {
+				targetDB = filepath.Join(stateDir, "openclaw.sqlite")
+				initSQL = `CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER);
+INSERT INTO config_machine_state VALUES ('auth.sharedStore', '{"location":"state-db"}', 1);`
+				holderUpdatePrefix = "INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES ('authProfiles.store', '{\"holder\":true}', "
+				readTsSQL = "SELECT updated_at_ms AS ts FROM config_machine_state WHERE state_key = 'authProfiles.store'"
+			} else {
+				targetDB = filepath.Join(agentDir, "openclaw-agent.sqlite")
+				initSQL = `CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER);`
+				holderUpdatePrefix = "INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES ('primary', '{\"holder\":true}', "
+				readTsSQL = "SELECT updated_at AS ts FROM auth_profile_store WHERE store_key = 'primary'"
+			}
+			if out, err := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", targetDB, initSQL).CombinedOutput(); err != nil {
+				t.Fatalf("init db: %v %s", err, out)
+			}
+
+			holder := exec.Command("/usr/bin/sqlite3", "-bail", "-batch", "-init", "/dev/null", targetDB)
+			stdin, err := holder.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := holder.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = stdin.Close()
+				_ = holder.Wait()
+			})
+			if _, err := io.WriteString(stdin, "BEGIN IMMEDIATE;\nSELECT 'LOCKED';\n"); err != nil {
+				t.Fatal(err)
+			}
+			scanner := bufio.NewScanner(stdout)
+			locked := make(chan bool, 1)
+			go func() {
+				for scanner.Scan() {
+					if strings.Contains(scanner.Text(), "LOCKED") {
+						locked <- true
+						return
+					}
+				}
+				locked <- false
+			}()
+			if !<-locked {
+				t.Fatal("failed to acquire initial write lock")
+			}
+
+			writeErrCh := make(chan error, 1)
+			go func() {
+				writeErrCh <- (NodeStoreReader{}).WriteAuthProfileStore(context.Background(), agentDir, map[string]any{"writer": "go"})
+			}()
+
+			time.Sleep(60 * time.Millisecond)
+			holderTimestamp := time.Now().UnixMilli()
+			commitSQL := holderUpdatePrefix + jsonNumber(holderTimestamp) + ");\nCOMMIT;\n.quit\n"
+			if _, err := io.WriteString(stdin, commitSQL); err != nil {
+				t.Fatal(err)
+			}
+			_ = stdin.Close()
+			if err := holder.Wait(); err != nil {
+				t.Fatalf("holder commit failed: %v", err)
+			}
+			if err := <-writeErrCh; err != nil {
+				t.Fatalf("WriteAuthProfileStore failed: %v", err)
+			}
+
+			type tsRow struct {
+				TS int64 `json:"ts"`
+			}
+			rows, err := sqlitecli.QueryJSON[tsRow](context.Background(), targetDB, readTsSQL, sqlitecli.Options{ReadOnly: true})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("query timestamp: rows=%+v err=%v", rows, err)
+			}
+			if rows[0].TS < holderTimestamp {
+				t.Fatalf("expected updated timestamp >= %d (assigned inside acquired write tx), got %d", holderTimestamp, rows[0].TS)
+			}
+		})
+	}
+}
+
+func jsonNumber(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

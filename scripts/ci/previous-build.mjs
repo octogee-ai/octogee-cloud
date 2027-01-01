@@ -1,10 +1,14 @@
 import { spawnSync } from "node:child_process";
+import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { kindSmokeRunTitle } from "./release-runs.mjs";
 
 const FULL_SHA = /^[a-f0-9]{40}$/;
 export const RUNS_SEARCHED = 30;
 export const KIND_SMOKE_RUNS_SEARCHED = 200;
+const ATTEMPTS = 5;
+
+class NoUsableBuild extends Error {}
 
 export function manifestName(sha) {
   return `image-manifest-${sha}`;
@@ -25,12 +29,12 @@ export function previousBuild(candidate, runs, { isAncestor, hasManifest, hasPas
     return { sha: run.headSha, runId: run.databaseId };
   }
   if (skippedWithoutPassingKindSmoke.length > 0) {
-    throw new Error(
+    throw new NoUsableBuild(
       `None of the last ${runs.length} successful Build main push runs published a commit before ${candidate} with a passing Kind smoke run ` +
       `(skipped ${skippedWithoutPassingKindSmoke.join(", ")}). Wait for Kind smoke to pass on a previous main commit or run Kind smoke with workflow_dispatch.`,
     );
   }
-  throw new Error(`None of the last ${runs.length} successful Build main push runs published a commit before ${candidate}`);
+  throw new NoUsableBuild(`None of the last ${runs.length} successful Build main push runs published a commit before ${candidate}`);
 }
 
 function gh(args) {
@@ -58,11 +62,23 @@ function githubDependencies(repository) {
   };
 }
 
+async function search(repository, candidate, pause) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const github = githubDependencies(repository);
+      return previousBuild(candidate, github.runs(), github);
+    } catch (error) {
+      if (!(error instanceof NoUsableBuild) || attempt === ATTEMPTS) throw error;
+      process.stderr.write(`${error.message}\nGitHub can answer with an outdated list of runs. Asking again in ${pause} seconds.\n`);
+      await setTimeout(pause * 1000);
+    }
+  }
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  const flags = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split("=")));
+  const { candidate, pause = "60", repository } = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split("=")));
   try {
-    const github = githubDependencies(flags.repository);
-    const { sha, runId } = previousBuild(flags.candidate, github.runs(), github);
+    const { sha, runId } = await search(repository, candidate, Number(pause));
     process.stdout.write(`sha=${sha}\nrun-id=${runId}\n`);
   } catch (error) {
     process.stderr.write(`::error::${error.message}\n`);

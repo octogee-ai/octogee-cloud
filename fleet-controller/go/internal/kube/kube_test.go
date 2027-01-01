@@ -107,11 +107,9 @@ func TestParseRenderedManifests(t *testing.T) {
 }
 
 func TestClientServerSideApply(t *testing.T) {
-	var seenPaths []string
-	var seenMethods []string
+	var requests []string
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		seenMethods = append(seenMethods, req.Method)
-		seenPaths = append(seenPaths, req.URL.Path+"?"+req.URL.RawQuery)
+		requests = append(requests, req.Method+" "+req.URL.Path+"?"+req.URL.RawQuery)
 		if req.Header.Get("Authorization") != "Bearer test-token" {
 			return makeJSONResponse(401, map[string]string{"reason": "Unauthorized"}), nil
 		}
@@ -127,23 +125,21 @@ func TestClientServerSideApply(t *testing.T) {
 	}
 	client := NewClient("octogee", tr)
 
-	rendered := `
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: octogee-gateway-gw-1
-spec:
-  replicas: 1
-`
-	applied, err := client.ApplyManifestsServerSide(context.Background(), rendered, DefaultHelmFieldManager)
+	path, err := ResourcePath("apps/v1", "Deployment", "octogee", "octogee-gateway-gw-1")
 	if err != nil {
-		t.Fatalf("ApplyManifestsServerSide failed: %v", err)
+		t.Fatal(err)
 	}
-	if applied != 1 {
-		t.Fatalf("expected 1 manifest applied, got %d", applied)
+	manifest := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "octogee-gateway-gw-1"},
+		"spec":       map[string]any{"replicas": 1},
 	}
-	if len(seenMethods) != 1 || seenMethods[0] != http.MethodPatch {
-		t.Fatalf("unexpected methods: %v paths=%v", seenMethods, seenPaths)
+	if err := client.ServerSideApply(context.Background(), path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
+		t.Fatalf("ServerSideApply failed: %v", err)
+	}
+	if want := []string{"PATCH /apis/apps/v1/namespaces/octogee/deployments/octogee-gateway-gw-1?fieldManager=" + DefaultHelmFieldManager + "&force=true"}; !slices.Equal(requests, want) {
+		t.Fatalf("requests = %v, want %v", requests, want)
 	}
 }
 

@@ -22,6 +22,7 @@ func (h staleReplica) Admit(context.Context, string, uint64) (pool.Placement, er
 func (h staleReplica) CheckWorkspace(context.Context, pool.Placement) error { return nil }
 
 func TestFencePredatesAdmission(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	p.ConfirmedAt = time.Now().Add(-time.Minute)
 	p.Phase, p.FencedAt = "fenced", time.Now().Add(-10*time.Second)
@@ -49,6 +50,7 @@ func TestFencePredatesAdmission(t *testing.T) {
 }
 
 func TestStopCheckpointBeforeFirstEnqueue(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)

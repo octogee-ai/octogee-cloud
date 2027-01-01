@@ -51,8 +51,7 @@ func (f *wakeConfigFixture) skipped() []map[string]any {
 
 func newWakeConfigFixture(t *testing.T, ids ...string) *wakeConfigFixture {
 	t.Helper()
-	db, cleanup := openWakeTestStore(t)
-	t.Cleanup(cleanup)
+	db := testStore(t)
 	f := &wakeConfigFixture{t: t, db: db, guests: map[string]*wakeConfigGuest{}, logs: &bytes.Buffer{}, now: time.Now()}
 	f.boot = f.now.UnixMilli() - 60_000
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -197,10 +196,19 @@ func TestPostgresHeartbeatSurvivesConfigReports(t *testing.T) {
 func TestPostgresHeartbeatSurvivesSilentGateway(t *testing.T) {
 	healthy := []string{"gw-first", "gw-second"}
 	f := newWakeConfigFixture(t, append([]string{"gw-silent"}, healthy...)...)
-	answered, reported := make(chan struct{}, len(healthy)), make(chan struct{})
+	answered := make(chan struct{}, len(healthy))
 	for _, id := range healthy {
 		f.assign(id)
 		f.guests[id].answer = func(context.Context) { answered <- struct{}{} }
+	}
+	recorded := func(id string) bool {
+		rec, err := f.db.FleetRegistry.Get(t.Context(), id)
+		if err != nil {
+			t.Error(err)
+			return false
+		}
+		mounted, _ := rec.Heartbeat["mountedCustomers"].([]any)
+		return len(mounted) == 1 && number(rec.Heartbeat["coachReadyForBoot"]) == f.boot
 	}
 	f.guests["gw-silent"].answer = func(ctx context.Context) {
 		for range healthy {
@@ -213,22 +221,39 @@ func TestPostgresHeartbeatSurvivesSilentGateway(t *testing.T) {
 		for _, id := range healthy {
 			f.report(id)
 		}
-		close(reported)
-		<-ctx.Done() // The poll gives up first.
+		for _, id := range healthy {
+			for !recorded(id) {
+				select {
+				case <-ctx.Done(): // The poll gave up first.
+					t.Errorf("%s was not recorded while another gateway was silent", id)
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+		panic(http.ErrAbortHandler) // Ends the silence without an answer.
 	}
 	f.check(f.poller.PollOnce(t.Context()))
-	select {
-	case <-reported:
-	case <-time.After(10 * time.Second):
-		t.Fatal("config reports were not saved during the silent request")
-	}
 	for _, id := range healthy {
-		rec := f.live(id)
-		mounted, _ := rec.Heartbeat["mountedCustomers"].([]any)
-		if len(mounted) != 1 || number(rec.Heartbeat["coachReadyForBoot"]) != f.boot {
-			t.Errorf("%s was not recorded while another gateway was silent: %v", id, rec.Heartbeat)
+		if !recorded(id) {
+			t.Errorf("%s lost its heartbeat: %v", id, f.live(id).Heartbeat)
 		}
 		f.wantConfig(id)
+	}
+}
+
+func TestPostgresHeartbeatPollEndsAnUnansweredRequest(t *testing.T) {
+	t.Parallel()
+	f := newWakeConfigFixture(t, "gw-silent", "gw-healthy")
+	f.assign("gw-healthy")
+	f.guests["gw-silent"].answer = func(ctx context.Context) { <-ctx.Done() }
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := f.poller.PollOnce(ctx); err != nil || ctx.Err() != nil {
+		t.Fatalf("the poll did not end the request itself: %v, %v", err, ctx.Err())
+	}
+	if mounted, _ := f.live("gw-healthy").Heartbeat["mountedCustomers"].([]any); len(mounted) != 1 {
+		t.Errorf("gw-healthy was not recorded: %v", f.live("gw-healthy").Heartbeat)
 	}
 }
 

@@ -31,5 +31,5 @@ esac
 export USE_GKE_GCLOUD_AUTH_PLUGIN=True
 kubectl config use-context "$K8S_CONTEXT"
 echo "Shelling into octogee-gateway ($ENV)..."
-kubectl exec -it deployment/octogee-gateway -n "$NAMESPACE" -c gateway -- \
+kubectl exec -it deployment/octogee-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -c gateway -- \
   bash -c 'cd /home/node/.openclaw && exec bash'

@@ -1,19 +1,23 @@
 package projects
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 )
@@ -24,6 +28,8 @@ type teamHost struct {
 	roles, teamChannels string
 	teamDelete          string
 	teamDeletes         int
+	writes              []string
+	during              func(request string)
 }
 
 type teamMembershipFixture struct {
@@ -31,10 +37,33 @@ type teamMembershipFixture struct {
 	schema string
 	host   *teamHost
 	mux    *http.ServeMux
+	log    *bytes.Buffer
 }
 
+const maxParallelFixtures = 8
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	parallel := flag.Lookup("test.parallel").Value
+	if n, err := strconv.Atoi(parallel.String()); err == nil && n > maxParallelFixtures {
+		if err := parallel.Set(strconv.Itoa(maxParallelFixtures)); err != nil {
+			panic(err)
+		}
+	}
+	// Parallel tests cannot set the environment themselves.
+	if err := os.Setenv("PROJECT_HOME_ENABLED", "true"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+// newTeamMembershipFixture gives the test a schema of its own and marks the test parallel.
 func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	t.Helper()
+	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	t.Parallel()
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
@@ -44,10 +73,12 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	}
 	settings, err := platformstate.SettingsFromOS()
 	must(err)
+	// The server allows 100 connections for every package that uses it.
+	settings.PoolMax = 5
 	pool, err := platformstate.NewPool(ctx, settings, "team-membership-test")
 	must(err)
 	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("team_membership_test_%d", time.Now().UnixNano())
+	schema := "team_membership_test_" + strings.ToLower(rand.Text())
 	t.Cleanup(func() {
 		if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 			t.Error(err)
@@ -70,9 +101,19 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}
 	}
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		request := r.Method + " " + r.URL.Path
+		h.mu.Lock()
+		during := h.during
+		h.mu.Unlock()
+		if during != nil {
+			during(request)
+		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		switch r.Method + " " + r.URL.Path {
+		if r.Method != "GET" {
+			h.writes = append(h.writes, request)
+		}
+		switch request {
 		case "GET /api/v4/users/mm-bob":
 			return response(200, `{"id":"mm-bob","delete_at":0}`), nil
 		case "GET /api/v4/channels/room":
@@ -131,10 +172,10 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	gitHost, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://git.test/api/v1", HTTPClient: client, Token: func() string { return "fixture" }})
 	must(err)
 	store := &PlatformStateProjectsStore{Store: db, GitHost: gitHost, ChatHost: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", AdminToken: "fixture", HTTPClient: client})}
-	mux := http.NewServeMux()
+	mux, log := http.NewServeMux(), &bytes.Buffer{}
 	verify := testVerifier(map[string]middleware.AuthUser{"owner": {UID: "owner"}, "guest": {UID: "guest"}})
-	publicroutes.MountClusterRoutes(mux, publicroutes.ClusterMountConfig{ProjectsHandler: NewProjectsHandler(ProjectsDeps{Store: store, VerifyToken: verify})})
-	return &teamMembershipFixture{db: db, schema: schema, host: h, mux: mux}
+	publicroutes.MountClusterRoutes(mux, publicroutes.ClusterMountConfig{ProjectsHandler: NewProjectsHandler(ProjectsDeps{Store: store, VerifyToken: verify, Logger: servicelogger.New("test", servicelogger.WithWriter(log))})})
+	return &teamMembershipFixture{db: db, schema: schema, host: h, mux: mux, log: log}
 }
 
 func (f *teamMembershipFixture) call(t *testing.T, user, method, path string) int {
@@ -144,12 +185,16 @@ func (f *teamMembershipFixture) call(t *testing.T, user, method, path string) in
 
 func (f *teamMembershipFixture) callWith(t *testing.T, user, method, path, body string) int {
 	t.Helper()
+	return f.send(user, method, path, body).Code
+}
+
+func (f *teamMembershipFixture) send(user, method, path, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, "/api/projects/alice/demo/"+path, strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+user)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	f.mux.ServeHTTP(w, r)
-	return w.Code
+	return w
 }
 
 func (f *teamMembershipFixture) rows(t *testing.T, table string) int {
@@ -162,10 +207,7 @@ func (f *teamMembershipFixture) rows(t *testing.T, table string) int {
 }
 
 func TestPostgresProjectTeamMembershipFollowsIndependentAccess(t *testing.T) {
-	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	t.Setenv("PROJECT_HOME_ENABLED", "true")
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		before   func(*testing.T, *teamMembershipFixture)

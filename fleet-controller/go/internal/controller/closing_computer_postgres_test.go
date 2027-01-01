@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 type closingRow = map[string]any
@@ -122,8 +125,7 @@ func newClosingFixture(t *testing.T) *closingFixture {
 }
 
 func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
-	db, cleanup := openWakeTestStore(t)
-	t.Cleanup(cleanup)
+	db := testStore(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("versions") {
 			_, _ = w.Write([]byte(`<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>`))
@@ -144,7 +146,7 @@ func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 	env := cleanupTestEnv(srv.URL)
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	maps.Copy(env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
-	f.d = deploymentReconciler{routinesDir: "../../../../core/src", store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
+	f.d = deploymentReconciler{routinesDir: "../../catalogs", store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
 
 	f.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: f.uid, CreatedAt: 1}))
 	f.check(db.Users.Admit(ctx, f.uid, platformstate.AdmitUserInput{Slug: f.slug, Persona: closingRow{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -188,6 +190,51 @@ func (f *closingFixture) neverLive() {
 	boot["ready"], boot["bundleVersion"] = false, "unavailable"
 	f.patchGuest(closingRow{"release": 0, "lifecycle": "provisioning", "vmBootRecovery": boot,
 		"heartbeat": initialRegistry(f.id, 1)["heartbeat"]})
+}
+
+// closingPodCluster lists the owner's pod until its release is uninstalled.
+type closingPodCluster struct {
+	*retiringGateway
+	pod *sharedCleanupPod
+}
+
+func (c *closingPodCluster) Request(ctx context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if strings.Contains(req.Path, "/pods") && c.attempts == 1 {
+		res, err := c.pod.Request(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		var list closingRow
+		if err := json.Unmarshal(res.Body, &list); err != nil {
+			return nil, err
+		}
+		list["metadata"] = closingRow{"resourceVersion": "11"}
+		res.Body, err = json.Marshal(list)
+		return res, err
+	}
+	return c.retiringGateway.Request(ctx, req)
+}
+
+// onPod serves the owner from a pod with an ephemeral home. Its supervisor
+// answers every call as it answers an unmount of a mounted owner, and asked
+// counts those calls. The registry lists nobody mounted once the owner has no
+// assignment, whatever the pod holds.
+func (f *closingFixture) onPod() (asked *int) {
+	asked = new(int)
+	pod := &sharedCleanupPod{gatewayID: f.id, uid: "pod-" + f.id}
+	f.d.k8s = kube.NewClient("fixture", &closingPodCluster{retiringGateway: f.runner, pod: pod})
+	f.d.surge = &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(f.t), Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		*asked++
+		return &http.Response{StatusCode: http.StatusConflict, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":"migration import busy or held"}`))}, nil
+	})}
+	f.patchRoot(closingRow{"allocation": closingRow{"leaseId": "lease", "generation": 1, "claimedByUid": f.uid, "ephemeralHomeGiB": 4},
+		"ephemeralWriter": closingRow{"podUid": pod.uid, "podName": "cleanup"}})
+	h := f.guest().Heartbeat
+	h["mountedCustomers"] = []string{}
+	f.patchGuest(closingRow{"runtime": "cluster", "heartbeat": h, "vm": platformstate.Clear, "vmSpec": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear})
+	f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"homeDisk": platformstate.Clear}}, nil))
+	f.vm.hidden = 1000
+	return asked
 }
 
 func (f *closingFixture) unpublished() {
@@ -516,6 +563,19 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 				t.Fatalf("suspension %s, %v: %v", status, f.vm.events, err)
 			}
 		})
+	}
+}
+
+func TestPostgresClosingAccountRetiresThePodThatServesItsOwner(t *testing.T) {
+	t.Parallel()
+	f := newClosingFixture(t)
+	asked := f.onPod()
+	f.close()
+	status, err := f.run(2 * time.Hour)
+	job, e := f.db.Jobs.GetDeletion(t.Context(), f.plan.DeletionID)
+	f.check(e)
+	if status != "succeeded" || *asked != 0 || f.guest() != nil || job.Status != "hibernating" || job.RetiredGatewayProofs[f.id]["runtime"] != "cluster" {
+		t.Fatalf("suspension %s, pod asked %d times, job %s %v: %v", status, *asked, job.Status, job.RetiredGatewayProofs, err)
 	}
 }
 

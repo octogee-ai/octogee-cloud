@@ -40,6 +40,7 @@ func deliverySender(t *testing.T, h http.HandlerFunc) *Sender {
 }
 
 func TestFlushWhileAppendingAndClosing(t *testing.T) {
+	t.Parallel()
 	hold := make(chan struct{})
 	entered := make(chan struct{})
 	seen := make(chan int64, 4)
@@ -126,7 +127,12 @@ func TestFlushWhileAppendingAndClosing(t *testing.T) {
 }
 
 func TestHandshakeStallDoesNotConsumeOnlyConnection(t *testing.T) {
+	t.Parallel()
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	if limit := sender.transport.TLSHandshakeTimeout; limit < 100*time.Millisecond || limit > 5*time.Second {
+		t.Fatal("a handshake may take", limit)
+	}
+	sender.transport.TLSHandshakeTimeout = 500 * time.Millisecond
 	healthy := sender.transport.DialContext
 	client, blackhole := net.Pipe()
 	defer blackhole.Close()
@@ -158,6 +164,7 @@ func TestHandshakeStallDoesNotConsumeOnlyConnection(t *testing.T) {
 }
 
 func TestForwardRecoversSpaceWithoutLosingNewBatch(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int64
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
 		var rows []usage.Event
@@ -225,6 +232,7 @@ func TestForwardRecoversSpaceWithoutLosingNewBatch(t *testing.T) {
 }
 
 func TestForwardStopsAtRequestedCheckpoint(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int64
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
 		var rows []usage.Event
@@ -300,6 +308,7 @@ func (c waitingContext) Done() <-chan struct{} {
 }
 
 func TestForwardFullJournalConcurrentRecovery(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int64
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
 		if requests.Add(1) > maxBatches+1 {
@@ -339,6 +348,7 @@ func TestForwardFullJournalConcurrentRecovery(t *testing.T) {
 }
 
 func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
+	t.Parallel()
 	hold := make(chan struct{})
 	started := make(chan struct{})
 	var requests atomic.Int64
@@ -404,6 +414,7 @@ func TestFlushSnapshotPrecedesDeliveryWait(t *testing.T) {
 }
 
 func TestForwardTimeoutRetryAfterLaterDrain(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int64
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -470,6 +481,7 @@ func TestRestrictiveJournalUmask(t *testing.T) {
 }
 
 func TestLegacyMigrationFailureStopsDelivery(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
 	if err != nil {
@@ -522,6 +534,7 @@ func TestLegacyMigrationFailureStopsDelivery(t *testing.T) {
 }
 
 func TestSingleAckCheckpointMigration(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
 	if err != nil {
@@ -625,8 +638,10 @@ func (r cancelResponse) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestResponseRacingCancellation(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{http.StatusOK, http.StatusNoContent} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			tr := &http.Transport{}
@@ -655,6 +670,7 @@ func TestResponseRacingCancellation(t *testing.T) {
 }
 
 func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var requests atomic.Int64
@@ -688,6 +704,7 @@ func TestCanceledRoundTripPreservesPendingEvidence(t *testing.T) {
 }
 
 func TestRecoveryRejectsMissingTail(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	j, err := Open(dir, "node", "boot")
 	if err != nil {
@@ -713,8 +730,10 @@ func TestRecoveryRejectsMissingTail(t *testing.T) {
 }
 
 func TestFailureWakesDeliveryWaiter(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []string{"close", "append"} {
 		t.Run(cause, func(t *testing.T) {
+			t.Parallel()
 			started, release := make(chan struct{}), make(chan struct{})
 			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { close(started); <-release; w.WriteHeader(204) })
 			defer close(release)
@@ -761,6 +780,7 @@ func TestFailureWakesDeliveryWaiter(t *testing.T) {
 }
 
 func TestForwardRejectsSenderBeforeAppendAndFailsClosedOnLostBatch(t *testing.T) {
+	t.Parallel()
 	j, err := Open(privateDir(t), "node", "boot")
 	if err != nil {
 		t.Fatal(err)
@@ -789,6 +809,7 @@ func TestForwardRejectsSenderBeforeAppendAndFailsClosedOnLostBatch(t *testing.T)
 }
 
 func TestRetryWakesOnOwnCheckpoint(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	j, err := Open(privateDir(t), "node", "boot")
@@ -848,6 +869,7 @@ func TestRetryWakesOnOwnCheckpoint(t *testing.T) {
 }
 
 func TestAcknowledgedRetryBypassesBlockedDelivery(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int64
 	blocked, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
@@ -904,6 +926,7 @@ func TestAcknowledgedRetryBypassesBlockedDelivery(t *testing.T) {
 }
 
 func TestEachDeliveryChecksServerExpiry(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	s := deliverySender(t, func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(204) })
 	var expired atomic.Bool
@@ -923,8 +946,10 @@ func TestEachDeliveryChecksServerExpiry(t *testing.T) {
 }
 
 func TestCheckpointOnExhaustedVolume(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
 		t.Run(cause.Error(), func(t *testing.T) {
+			t.Parallel()
 			var deliveries atomic.Int32
 			sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { deliveries.Add(1); w.WriteHeader(204) })
 			dir := privateDir(t)
@@ -972,6 +997,7 @@ func TestCheckpointOnExhaustedVolume(t *testing.T) {
 }
 
 func TestCancelFlushDuringAppendSync(t *testing.T) {
+	t.Parallel()
 	j, err := Open(privateDir(t), "node", "boot")
 	if err != nil {
 		t.Fatal(err)
@@ -1008,6 +1034,7 @@ func TestCancelFlushDuringAppendSync(t *testing.T) {
 }
 
 func TestForwardRetriesUnpublishedBatch(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
 		j, err := Open(privateDir(t), "node", "boot")
 		if err != nil {
@@ -1034,6 +1061,7 @@ func TestForwardRetriesUnpublishedBatch(t *testing.T) {
 }
 
 func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
+	t.Parallel()
 	j, err := Open(privateDir(t), "node", "boot")
 	if err != nil {
 		t.Fatal(err)
@@ -1080,8 +1108,10 @@ func TestFailedSendDoesNotWaitForAppend(t *testing.T) {
 }
 
 func TestCheckpointFitsWithoutFullReserve(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
 		t.Run(cause.Error(), func(t *testing.T) {
+			t.Parallel()
 			dir := privateDir(t)
 			open := func() *Journal {
 				j, err := Open(dir, "node", "boot")

@@ -5,7 +5,7 @@ useDefault = true
 description = "SHA-256 fingerprints of pinned PostgreSQL catalog expressions"
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''(^|/)core/(src|dist)/agent-store-routines\.json$''']
+paths = ['''(^|/)(core/(src|dist)|fleet-controller/go/catalogs)/agent-store-routines\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"(constraint|default|index):[a-z0-9_]+:[a-z0-9_]+": "[a-f0-9]{64}",?$''']
 
@@ -29,6 +29,15 @@ paths = ['''(^|/)[^/]+\.(spec|test)\.(ts|tsx)$''']
 regexes = [
   '''^(abcdef0123456789ABCDEFghij|abcdefghijklmnop|sk-12345abcde|from-env-abc123|sk-or-v1-anything|test-unsubscribe-secret-bytes-12345|abcdef123456|topsecret1234567890|abc123def456|internal-key-123|pat-fresh-1234|tok-chris-abc123|tok-sam-def456|ya29\.fixture|a1b2c3d4e5f6|test-secret-key-for-hmac-signing)$''',
   '''^(gh[op]_16C7e42F292c6912E7710c838347Ae178B4a|sk-ABCDEFGHIJKLMNOPQRSTUVWX0123456789|sk-abcdefgh1234567890|dGhlIHNhbXBsZSBub25jZQ==|eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9\.test\.signature)$''',
+]
+
+[[allowlists]]
+description = "Explicit synthetic keys in Go behavioral tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)[^/]+_test\.go$''']
+regexes = [
+  '''^(AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=|HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=|dGhlIHNhbXBsZSBub25jZQ==)$''',
 ]
 
 [[allowlists]]

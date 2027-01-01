@@ -11,10 +11,17 @@ spec:
   groups:
     - name: octogee.gateway
       rules:
+        # Gateways can run alongside the platform or in <environment>-gateways.
+        # Only the availability check joins them back to the environment's zero fallback.
         - alert: GatewayDown
           expr: |
             (
-              sum by (namespace) (up{job="octogee-gateway",namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1)
+              sum by (namespace) (
+                label_replace(
+                  up{job="octogee-gateway",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"} == 1,
+                  "namespace", "$1", "namespace", "(__ENVIRONMENT_NAMESPACES__)-gateways"
+                )
+              )
               or on(namespace)
               (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"})
             ) < 1
@@ -25,7 +32,7 @@ spec:
             summary: "Octogee gateway is unreachable"
             description: "No gateway metrics for 2m. Pod may be crashlooping or stuck."
         - alert: GatewayHighRestarts
-          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",container="gateway"}[1h]) > 3
+          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",container="gateway"}[1h]) > 3
           for: 5m
           labels:
             severity: warning
@@ -33,7 +40,7 @@ spec:
             summary: "Gateway pod has restarted {{ $value }} times in 1h"
             description: "Container {{ $labels.container }} in {{ $labels.namespace }} has restarted {{ $value }} times in the last hour."
         - alert: GatewayPodNotReady
-          expr: kube_pod_status_ready{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*", condition="true"} == 0
+          expr: kube_pod_status_ready{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",pod=~"octogee-gateway-.*", condition="true"} == 0
           for: 3m
           labels:
             severity: critical
@@ -44,11 +51,11 @@ spec:
           expr: |
             (
               sum by (namespace, pod) (
-                rate(container_cpu_usage_seconds_total{job="gmp-kubelet-cadvisor",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*",image=""}[5m])
+                rate(container_cpu_usage_seconds_total{job="gmp-kubelet-cadvisor",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",pod=~"octogee-gateway-.*",image=""}[5m])
               )
               /
               sum by (namespace, pod) (
-                kube_pod_container_resource_limits{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*",container="gateway",resource="cpu"}
+                kube_pod_container_resource_limits{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",pod=~"octogee-gateway-.*",container="gateway",resource="cpu"}
               )
             ) > 0.90
           for: 30m
@@ -84,9 +91,9 @@ spec:
         - alert: GatewayOnDemandFallback
           expr: |
             (
-              kube_pod_info{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",pod=~"octogee-gateway-.*"}
+              kube_pod_info{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",pod=~"octogee-gateway-.*"}
               * on(namespace,pod) group_left()
-              kube_pod_labels{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",label_gateway_class=~"builder|isolated"}
+              kube_pod_labels{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?",label_gateway_class=~"builder|isolated"}
             )
             * on(node) group_left()
             kube_node_labels{job="gmp-kube-state-metrics",label_cloud_google_com_gke_spot!="true"}
@@ -123,7 +130,7 @@ spec:
             severity: warning
           annotations:
             summary: "Gateway VM {{ $labels.gateway_id }} has {{ $value | humanizePercentage }} of its disk free"
-            description: "The vm-agent on gateway {{ $labels.gateway_id }} reports under 15% free on its boot disk. The home checkpoint stages a gzip archive of up to 4 GiB on that disk, so a full disk fails every checkpoint and hangs a return at checkpoint-native-vm. Grow the disk with `gcloud compute disks resize` and reboot the VM (octo-grow-root extends the partition and filesystem at boot), or clean up over SSH."
+            description: "The vm-agent on gateway {{ $labels.gateway_id }} reports under 15% free on its home disk. The home checkpoint stages a gzip archive of up to 4 GiB on that disk, so a full disk fails every checkpoint and hangs a return at checkpoint-native-vm. Grow the disk with `gcloud compute disks resize` and reboot the VM (octo-home-disk extends the filesystem at boot), or clean up over SSH."
         - alert: BuilderComputerDiskCritical
           expr: |
             (
@@ -135,7 +142,15 @@ spec:
             severity: critical
           annotations:
             summary: "Gateway VM {{ $labels.gateway_id }} is out of disk ({{ $value | humanizePercentage }} free)"
-            description: "Under 5% free on gateway {{ $labels.gateway_id }}'s boot disk. Home checkpoints are failing or about to; a Builder return will hang. Resize the disk and reboot the VM now."
+            description: "Under 5% free on gateway {{ $labels.gateway_id }}'s home disk. Home checkpoints are failing or about to; a Builder return will hang. Resize the disk and reboot the VM now."
+        - alert: BuilderComputerBootDiskLow
+          expr: glm_gateway_vm_boot_disk_free_bytes{namespace=~"__ENVIRONMENT_NAMESPACES__"} < 16 * 1024 * 1024 * 1024
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Gateway VM {{ $labels.gateway_id }} has {{ $value | humanize1024 }}B free on its boot disk"
+            description: "The vm-agent on gateway {{ $labels.gateway_id }} refuses to pull an image with under 16 GiB free on the boot disk, so the next update of this VM fails and is rolled back. Grow the boot disk with `gcloud compute disks resize` and cold-start the VM (octo-grow-root extends the partition and filesystem at boot), or replace the VM, which builds a new boot disk and keeps the home disk."
         - alert: BuilderComputerDiskReportStale
           expr: (time() - glm_gateway_vm_disk_observed_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"}) > 900
           for: 5m
@@ -155,8 +170,8 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "Fleet controller has no available backend pods in {{ $labels.namespace }}"
-            description: "The fleet controller has had no available backend pods in {{ $labels.namespace }} for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
+            summary: "Fleet controller in {{ $labels.namespace }} has no available pods"
+            description: "The fleet controller has had no available pods in {{ $labels.namespace }} for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
         - alert: FleetOperationStalled
           expr: max by (namespace, operation_id, kind) (glm_operation_stalled{namespace=~"__ENVIRONMENT_NAMESPACES__",state="parked"}) > 0
           for: 5m
@@ -309,7 +324,7 @@ spec:
     - name: octogee.pods
       rules:
         - alert: PodCrashLooping
-          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"}[15m]) > 2
+          expr: increase(kube_pod_container_status_restarts_total{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"}[15m]) > 2
           for: 5m
           labels:
             severity: warning
@@ -317,7 +332,7 @@ spec:
             summary: "Pod {{ $labels.pod }} is crash-looping"
             description: "Container {{ $labels.container }} in {{ $labels.namespace }} restarted {{ $value }} times in 15m."
         - alert: PodOOMKilled
-          expr: kube_pod_container_status_last_terminated_reason{job="gmp-kube-state-metrics",reason="OOMKilled", namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1
+          expr: kube_pod_container_status_last_terminated_reason{job="gmp-kube-state-metrics",reason="OOMKilled", namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"} == 1
           for: 0m
           labels:
             severity: warning
@@ -326,8 +341,8 @@ spec:
             description: "Container {{ $labels.container }} was OOM-killed. Check memory limits."
         - alert: PVCNearFull
           expr: |
-            (kubelet_volume_stats_used_bytes{namespace=~"__ENVIRONMENT_NAMESPACES__"}
-            / kubelet_volume_stats_capacity_bytes{namespace=~"__ENVIRONMENT_NAMESPACES__"}) > 0.85
+            (kubelet_volume_stats_used_bytes{namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"}
+            / kubelet_volume_stats_capacity_bytes{namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"}) > 0.85
           for: 10m
           labels:
             severity: warning
@@ -335,7 +350,7 @@ spec:
             summary: "PVC {{ $labels.persistentvolumeclaim }} is {{ $value | humanizePercentage }} full"
             description: "PVC in {{ $labels.namespace }} is above 85% capacity. Expand or clean up."
         - alert: PodStuckPending
-          expr: kube_pod_status_phase{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__", phase="Pending"} == 1
+          expr: kube_pod_status_phase{job="gmp-kube-state-metrics",namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?", phase="Pending"} == 1
           for: 15m
           labels:
             severity: critical
@@ -345,7 +360,7 @@ spec:
     - name: octogee.runners
       rules:
         - alert: RunnerDown
-          expr: octogee_runner_up{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 0
+          expr: octogee_runner_up{namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"} == 0
           for: 5m
           labels:
             severity: warning
@@ -353,7 +368,7 @@ spec:
             summary: "In-pod runner {{ $labels.runner }} is down"
             description: "Runner {{ $labels.runner }} on {{ $labels.pod }} has reported down (or its supervisor's heartbeat went stale) for 5m."
         - alert: RunnerCrashLooping
-          expr: increase(octogee_runner_restart_total{namespace=~"__ENVIRONMENT_NAMESPACES__"}[10m]) > 3
+          expr: increase(octogee_runner_restart_total{namespace=~"(__ENVIRONMENT_NAMESPACES__)(-gateways)?"}[10m]) > 3
           for: 5m
           labels:
             severity: warning

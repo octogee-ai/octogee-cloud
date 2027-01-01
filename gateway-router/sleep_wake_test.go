@@ -1376,34 +1376,38 @@ func TestSleepWakeActiveWSByteTransferActivityAndBatchCap(t *testing.T) {
 		return coord.ActiveConnections("gw-ws") == 0
 	})
 
-	// Verify max 500 entries per POST /internal/sleep/activity batch.
-	batchMu.Lock()
-	batches = nil
-	batchMu.Unlock()
-
-	for i := range 1050 {
-		coord.RecordActivity(fmt.Sprintf("gw-batch-%04d", i))
-	}
-	if err := coord.FlushActivity(context.Background()); err != nil {
-		t.Fatalf("FlushActivity failed: %v", err)
-	}
-
-	batchMu.Lock()
-	defer batchMu.Unlock()
-	seen := make(map[string]bool, 1050)
-	for idx, b := range batches {
-		if len(b) > MaxActivityBatchSize {
-			t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
+	// Verify max 500 entries per POST /internal/sleep/activity batch, first while
+	// the timed flush may take some of them, then once it cannot.
+	reported := func(prefix string) int {
+		batchMu.Lock()
+		defer batchMu.Unlock()
+		seen := make(map[string]bool, 1050)
+		for idx, b := range batches {
+			if len(b) > MaxActivityBatchSize {
+				t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
+			}
+			for id := range b {
+				if strings.HasPrefix(id, prefix) {
+					seen[id] = true
+				}
+			}
 		}
-		for k := range b {
-			seen[k] = true
+		return len(seen)
+	}
+	flush := func(prefix string) {
+		for i := range 1050 {
+			coord.RecordActivity(fmt.Sprintf("%s%04d", prefix, i))
+		}
+		if err := coord.FlushActivity(context.Background()); err != nil {
+			t.Fatalf("FlushActivity failed: %v", err)
 		}
 	}
-	for i := range 1050 {
-		id := fmt.Sprintf("gw-batch-%04d", i)
-		if !seen[id] {
-			t.Fatalf("missing gateway %s from flushed batches", id)
-		}
+	flush("gw-batch-")
+	waitUntil(t, 10*time.Second, "all 1,050 gateways reported", func() bool { return reported("gw-batch-") == 1050 })
+	coord.Close()
+	flush("gw-closed-")
+	if got := reported("gw-closed-"); got != 1050 {
+		t.Fatalf("%d gateways were reported when the flush returned, want 1050", got)
 	}
 }
 

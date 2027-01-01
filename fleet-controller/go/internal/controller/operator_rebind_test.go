@@ -46,8 +46,8 @@ func TestOperatorRebindRequiresOnlyOriginalPendingMove(t *testing.T) {
 		{"target busy", source, []op{{GatewayID: &target}, move}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := soleOperatorRebindMove(root, tc.source, tc.ops); got != tc.want {
-				t.Fatalf("move = %q, want %q", got, tc.want)
+			if got, err := firstBootOperation(root, tc.source, tc.ops, true); got.ID != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("move = %q (%v), want %q", got.ID, err, tc.want)
 			}
 		})
 	}

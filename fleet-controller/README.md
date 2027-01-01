@@ -82,6 +82,75 @@ The image carries pinned `helm` and `kubectl` binaries, and bakes the
 `charts/octogee` and `charts/octogee-gateway` charts in at `/charts`, so a
 controller always renders gateways from the chart of its own build.
 
+## Live move transitions
+
+A live move starts with the source serving the user at assignment epoch *e*.
+[Cutover](go/internal/migration/cutover.go) changes ownership at most once.
+It records the destination assignment at *e + 1* and the commit timestamp in
+one transaction. A return trip needs a new operation.
+
+For one user and gateway pair, the following table projects the journal onto
+assignment, migration fence and schedule transfer. It includes both pending
+shapes. Retries that leave these facts unchanged stay in the same row.
+
+| State | Serving rights | Migration fence | Schedules | Next active states |
+| --- | --- | --- | --- | --- |
+| Pending | Source | None | No transfer | Preparing |
+| Released retry | Source | Preparing | No transfer | Preparing |
+| Preparing | Source | Preparing | No transfer | Quiescing |
+| Quiescing | Source paused | Moving | No transfer | Preparing if busy, otherwise captured |
+| Captured | Source paused | Moving | Snapshot or native export | Committed or source restored |
+| Source restored | Source | Preparing | Restored to source | Await rollback cleanup |
+| Committed | Target | None | Captured | Target restored |
+| Target restored | Target | None | Restored to target | Await completion |
+
+Contract the busy loop between preparing and quiescing to obtain an acyclic
+graph. A [sleeping destination](go/internal/migration/sleep_recovery.go)
+can require the source to resume before the worker finishes target cleanup.
+The restored source still owns its original epoch.
+
+Before commit, cancellation or rollback can end with the source retained.
+A replaced source may still need its schedules restored. After commit, the
+worker must finish forward. A [proven diskless writer exclusion](go/internal/controller/diskless_exclusion.go)
+can fail the operation while the target remains assigned. Check the commit
+receipt before interpreting a failed journal entry.
+
+[The move graph](go/internal/migration/move_path.go) binds each allowed
+checkpoint to its action and successor. The [worker](go/internal/migration/move.go)
+runs that edge directly. Cutover changes ownership at the same checkpoint.
+Diskless returns verify **before** commit and diskless activations verify
+**after** commit. VM returns export schedules in place of the pre-copy.
+Only the VM cleanup policy allows a forced stop. Current receipts and the
+exact journal revision still gate each effect. [Durable rebuild and recovery](go/internal/controller/worker.go)
+use separate flows.
+
+### Ownership contract
+
+[One placement read](go/internal/migration/move_state.go) serves execution,
+recovery, store transfer and cutover. A live move needs exactly one assignment
+for the UID. The source owns it through quiescence. Rollback reverses store
+grants and leaves the epoch unchanged. Commit moves the assignment, selected
+gateway, store bindings and journal receipt together. Workers recheck the
+claim, revision and ordered store roster before acting on an earlier read.
+
+An allocation identifies the owner of reserved capacity. The selected
+assignment identifies the current placement. An owner can use Shared while an
+isolated gateway is parked or retired. Gateway-local stores stay behind
+during a move.
+Transferable agents on Shared use the assignment epoch. Isolated agents use
+the allocation generation. A returning archive can reference the previous
+Shared epoch when the returning lease records that source.
+
+Apply [migrations 45 and 46](../core/go/platformstate/migrations.go) in order
+before starting this controller. Migration 45 requires completed gateway
+transfers to have released their leases. A failed transfer must retain its
+error. An allocated gateway's claimant must equal its nonempty
+owner and its lease ID must be nonempty. A user's selected gateway must
+reference an assignment for that UID at commit. A durable rebuild can stage
+a second assignment, so the controller counts every assignment before
+matching the gateway and slug. Conflicting historical rows block the upgrade.
+Resolve them from the original operation records before retrying.
+
 ## What it serves
 
 All routes are served by [`go/internal/adminapi/server.go`](go/internal/adminapi/server.go).
@@ -153,7 +222,7 @@ Build and test the Go binary directly from `fleet-controller/go/` or via the wor
 ```bash
 cd fleet-controller/go
 go vet ./...
-go test -race -timeout 120s ./...
+go test -race -count=1 -timeout 120s ./...
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-fleet-controller .
 ```
 
@@ -172,13 +241,13 @@ docker build -f fleet-controller/Dockerfile .
 ```
 
 Go tests sit beside their packages under `go/internal/`. The chart is tested by
-the Helm specs under `tests/specs/`.
+`scripts/go/charts/`.
 
 ## Where to start reading
 
 | File | What it holds |
 | --- | --- |
-| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`) |
+| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`, `verify-gitea`) |
 | `go/internal/controller/controller.go` | `Start`, runtime wiring, reconciliation, operation worker and background loops |
 | `go/internal/leader/leader.go`, `go/internal/kube/` | Kubernetes `Lease` leader election (`glm-controller-leader`) and in-process Go REST/Watch/SSA client |
 | `go/internal/adminapi/server.go`, `go/internal/adminapi/auth.go` | HTTP server (`/healthz`, `/metrics`, `/api/admin/*`), operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) and rate limits |

@@ -47,6 +47,7 @@ type GatewayPodInfo struct {
 	NodeName          string
 	Phase             string
 	Origin            string
+	ResourceVersion   string
 	CreationTimestamp string
 	Terminating       bool
 }
@@ -63,6 +64,9 @@ type GatewayWorkloadStatus struct {
 	ActivePod                 *GatewayPodInfo
 	ReadyPod                  *GatewayPodInfo
 	AmbiguousRollout          bool
+	// A sole reserved slot may be discarded by its fenced wake owner, but
+	// must never pass ordinary workload ownership or readiness checks.
+	InterruptedWarmClaim *kube.ObjectMeta
 }
 
 // IsFullyStopped reports whether no Deployment replicas are desired and no
@@ -252,6 +256,15 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 				}
 			}
 		}
+		if !status.DeploymentExists && len(activePodObjs) == 1 {
+			pod := activePodObjs[0]
+			labels := pod.Metadata.Labels
+			if isBareWarmSlot(pod, gatewayID) && labels[WarmPoolStateLabelKey] == "claiming" &&
+				labels["octogee.ai/claiming-instance"] == gatewayID && labels["gateway-instance"] == "" &&
+				pod.Metadata.ResourceVersion != "" && pod.Metadata.DeletionTimestamp == "" {
+				status.InterruptedWarmClaim = &pod.Metadata
+			}
+		}
 		if !status.AmbiguousRollout && readyPod != nil {
 			owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, readyPodObj, status)
 			if ownErr != nil {
@@ -362,7 +375,26 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
+func isBareWarmSlot(pod kube.K8sObject, gatewayID string) bool {
+	gwID := strings.TrimSpace(gatewayID)
+	return gwID != "" &&
+		len(pod.Metadata.OwnerReferences) == 0 &&
+		pod.Metadata.Labels["octogee.ai/warm-pool"] == "s" &&
+		strings.TrimSpace(pod.Metadata.Labels[WarmSlotLabelKey]) != "" &&
+		pod.Metadata.Name == WarmSlotPodPrefix+pod.Metadata.Labels[WarmSlotLabelKey] &&
+		pod.Metadata.UID != "" &&
+		pod.Metadata.Labels["app"] == "octogee-gateway" &&
+		pod.Metadata.Labels["gateway-id"] == gwID
+}
+
+func isClaimedBareWarmPod(pod kube.K8sObject, gatewayID string) bool {
+	return isBareWarmSlot(pod, gatewayID) && pod.Metadata.Labels[WarmPoolStateLabelKey] == "claimed" && pod.Metadata.Labels["gateway-instance"] == gatewayID
+}
+
 func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {
+	if isClaimedBareWarmPod(pod, gatewayID) {
+		return true, nil
+	}
 	if !status.DeploymentExists || status.DeploymentUID == "" {
 		return false, nil
 	}
@@ -424,6 +456,7 @@ func extractPodInfo(obj kube.K8sObject) GatewayPodInfo {
 		PodIP:             strings.TrimSpace(podIP),
 		NodeName:          strings.TrimSpace(nodeName),
 		Phase:             strings.TrimSpace(phase),
+		ResourceVersion:   obj.Metadata.ResourceVersion,
 		CreationTimestamp: strings.TrimSpace(obj.Metadata.CreationTimestamp),
 		Terminating:       strings.TrimSpace(obj.Metadata.DeletionTimestamp) != "",
 	}
@@ -527,7 +560,7 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		if preferredMatch != nil {
 			return *preferredMatch, nil
 		}
-		return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+		return GatewayPodInfo{}, fmt.Errorf("%w: target pod %s/%s not found", errNoActiveGatewayPod, ns, preferredPodName)
 	}
 	if readyMatch != nil {
 		return *readyMatch, nil
@@ -536,10 +569,12 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		return *fallback, nil
 	}
 	if expectedPodUID != "" {
-		return GatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
+		return GatewayPodInfo{}, fmt.Errorf("%w: no active pod with UID %q found for gateway %s in namespace %s", errNoActiveGatewayPod, expectedPodUID, gatewayID, ns)
 	}
-	return GatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
+	return GatewayPodInfo{}, fmt.Errorf("%w: no active pod found for gateway %s in namespace %s", errNoActiveGatewayPod, gatewayID, ns)
 }
+
+var errNoActiveGatewayPod = errors.New("no active gateway pod")
 
 func waitForZeroRunningPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
 	ns := defaultNamespace(namespace)

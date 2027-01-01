@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
@@ -424,28 +425,8 @@ func TestApplyContextFilePolicyConcurrentLeaseContentionRace(t *testing.T) {
 }
 
 type contextMountRPC struct {
-	GatewayRPCClient
-	mu    sync.Mutex
-	cfg   map[string]any
-	slug  string
-	patch any
-}
-
-func (r *contextMountRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return ConfigGetResult{Config: r.cfg, Hash: "base"}, nil
-}
-
-func (r *contextMountRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []string) (ConfigPatchResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.patch = patch
-	return ConfigPatchResult{OK: true, Hash: "next"}, nil
-}
-
-func (r *contextMountRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
-	return SecretsReloadResult{OK: true}, nil
+	mountPatchRPC
+	slug string
 }
 
 func (r *contextMountRPC) ChannelsStatus(context.Context) (any, error) {
@@ -563,7 +544,7 @@ func TestMountOrConvergeUserRemovesFreeTierBootstrapAndRespectsLease(t *testing.
 		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": tokenFile,
 	}
 	lookup := func(k string) string { return env[k] }
-	rpc := &contextMountRPC{cfg: map[string]any{"agents": map[string]any{"entries": map[string]any{}}}, slug: "alice"}
+	rpc := &contextMountRPC{mountPatchRPC{current: emptyRoster()}, "alice"}
 	broker := NewProvisionerBroker("gw-1", "rev-1", lookup, brokerSrv.Client())
 	l := NewLifecycleService("gw-1", "isolated", stateDir, true, "alice", broker, rpc, NewRuntimeTracker(), lookup, func(string) {})
 	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{
@@ -683,6 +664,9 @@ func TestMountOrConvergeUserRemovesFreeTierBootstrapAndRespectsLease(t *testing.
 				t.Fatalf("expected non-fatal refusal log, got: %q", joined)
 			}
 		})
+	}
+	if len(rpc.created) != 0 {
+		t.Fatalf("an isolated mount created agents outside its patch: %v", rpc.created)
 	}
 }
 
@@ -918,6 +902,10 @@ func TestContextConvergenceShrinksMigratedToolsPreservesBoundedNotesAndConverges
 }
 
 func TestPeriodicContextMaintenanceReconvergesOnTemplateReleaseOrIntervalAndSkipsFenced(t *testing.T) {
+	synctest.Test(t, periodicContextMaintenance)
+}
+
+func periodicContextMaintenance(t *testing.T) {
 	templatesDir := seedContextTemplates(t, map[string]string{
 		"octogee": "# AGENTS.md — Coach Operating Manual\n\nVersion 1.\n",
 	}, "# Project Agent Operating Manual\n\nProject v1.\n")
@@ -979,6 +967,21 @@ func TestPeriodicContextMaintenanceReconvergesOnTemplateReleaseOrIntervalAndSkip
 	l.maintainMountedContextFiles(t.Context(), []string{"alice"}, map[string]bool{"alice": true}, map[string]bool{})
 	if got, _ := os.ReadFile(filepath.Join(customerDir, "AGENTS.md")); !strings.Contains(string(got), "Version 2 shrunk.") {
 		t.Fatalf("expected template digest change to trigger immediate convergence, got: %q", string(got))
+	}
+
+	// The same template: an edit survives until the interval is over, and no longer.
+	if err := os.WriteFile(filepath.Join(customerDir, "AGENTS.md"), []byte("# AGENTS.md - Your Workspace\n\nLate self-edit.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		wait time.Duration
+		want string
+	}{{30*time.Minute - time.Millisecond, "Late self-edit."}, {time.Millisecond, "Version 2 shrunk."}} {
+		time.Sleep(step.wait)
+		l.maintainMountedContextFiles(t.Context(), []string{"alice"}, map[string]bool{"alice": true}, map[string]bool{})
+		if got, _ := os.ReadFile(filepath.Join(customerDir, "AGENTS.md")); !strings.Contains(string(got), step.want) {
+			t.Fatalf("%v later: got %q, want %q", step.wait, string(got), step.want)
+		}
 	}
 }
 

@@ -124,13 +124,20 @@ var defaultHTTPClient = func() *http.Client {
 	return &http.Client{Transport: transport}
 }()
 
-func Run(_ []string) int {
+func RunWithEnv(ctx context.Context, lookup func(string) string) int {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
 	logger := servicelogger.New("claim-ephemeral-writer")
-	if err := Claim(context.Background(), os.Getenv, defaultHTTPClient); err != nil {
+	if err := Claim(ctx, lookup, defaultHTTPClient); err != nil {
 		logger.ErrorWithFields("Ephemeral writer claim failed", map[string]any{
 			"error": map[string]any{"message": err.Error()},
 		})
 		return 1
 	}
 	return 0
+}
+
+func Run(_ []string) int {
+	return RunWithEnv(context.Background(), os.Getenv)
 }

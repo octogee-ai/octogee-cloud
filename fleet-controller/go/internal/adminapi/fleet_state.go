@@ -298,9 +298,10 @@ func projectFleetUser(u platformstate.PlatformUserRecord, placement bool) map[st
 type gatewayView struct {
 	Sleep map[string]any `json:"sleep,omitempty"`
 	platformstate.GatewayRoot
-	Kubernetes map[string]any `json:"kubernetes"`
-	Observed   *int64         `json:"kubernetesObservedAt"`
-	Prewarm    bool           `json:"parkedPrewarmActive"`
+	Kubernetes            map[string]any `json:"kubernetes"`
+	Observed              *int64         `json:"kubernetesObservedAt"`
+	RetainedRebuildSource bool           `json:"retainedRebuildSource,omitempty"`
+	Prewarm               bool           `json:"parkedPrewarmActive"`
 }
 
 func (s *fleetSnapshot) gatewayViews() []gatewayView {
@@ -311,10 +312,28 @@ func (s *fleetSnapshot) gatewayViews() []gatewayView {
 			warm[asString(op.Input["gatewayId"])] = true
 		}
 	}
+	retained := map[string]bool{}
+	if s.want("assignments") && s.want("users") {
+		roots := make(map[string]*platformstate.GatewayRoot, len(s.roots))
+		for i := range s.roots {
+			roots[s.roots[i].GatewayID] = &s.roots[i]
+		}
+		for _, root := range roots {
+			if owner, ok := s.users[ptrStringValue(root.OwnerUID)]; ok {
+				if id := retainedSourceFor(root, &owner, roots, s.runtimes); id != "" {
+					retained[id] = true
+				}
+			}
+		}
+		for _, a := range s.assignments {
+			delete(retained, a.GatewayID)
+		}
+	}
 	views := make([]gatewayView, 0, len(s.roots))
 	for _, root := range s.roots {
 		k := map[string]any{"status": "unknown", "totalPods": nil, "readyPods": nil, "ageMs": nil}
 		v := gatewayView{GatewayRoot: root, Kubernetes: k, Prewarm: warm[root.GatewayID]}
+		v.RetainedRebuildSource = retained[root.GatewayID]
 		v.Sleep = sleepSummaryView(gatewaySleepView(root, s.runtimes[root.GatewayID], s.sleepStates[root.GatewayID]))
 		if rt := s.runtimes[root.GatewayID]; rt != nil {
 			if at, ok := parseJSONNumberInt64(rt.Kubernetes["observedAt"]); ok && at > 0 && at <= s.now {

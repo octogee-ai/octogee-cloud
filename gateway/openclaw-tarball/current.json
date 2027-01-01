@@ -1,23 +1,22 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "8b43a65cd9d1b2d3ceddcea07841363b6750af5a",
-  "openclawObject": "openclaw-fork-0572bf53.tgz",
-  "mattermostObject": "openclaw-mattermost-038c2fcb.tgz",
-  "openclawSha256": "0572bf53228c8aa42dec50ca35b31e15fcd9836250859fdf50ca3063e6a0a33c",
-  "mattermostSha256": "038c2fcb02f48d3dc44b0ce24299d1fb1862dda230b66ab22534afb4d99a9e60",
-  "aotObject": "openclaw-aot-30a0c599.tgz",
-  "aotSha256": "30a0c5991b14016e603762f4a9ffc9529c3b53f289134538249588751f8f8c43",
+  "sourceSha": "212e899d749573ab0ba250226bf3e8a77aad7b74",
+  "openclawObject": "openclaw-fork-fe527a52.tgz",
+  "mattermostObject": "openclaw-mattermost-164494bf.tgz",
+  "openclawSha256": "fe527a525dd93be6f6515d27614d3d2673fcb021792879abd72ca20f020d6742",
+  "mattermostSha256": "164494bfe086e6b13edb0e4957645da620b29175eac880e9dccd7e7219ad9274",
+  "aotObject": "openclaw-aot-3689c6b1.tgz",
+  "aotSha256": "3689c6b12ac1924a22dce6dd7f9025ca8cc4ffb6a44d027496f2d28885eea2e1",
   "aotCarryPatches": {
     "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
     "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
-    "0005-retry-cold-storage-discovery.patch": "7a92894e1061e1b73748f665005aeb001adf43fe0eb3142e6a2272f6428147e6",
-    "0006-bun-worker-checkpoint-clock.patch": "d020cbd8090e42352eb9dc25a59861c21d7bd673a9868671be2aa251e6207b2e",
+    "0006-bun-worker-checkpoint-clock.patch": "88b34798a7bb1abeddfd209c12b42462a17d456a14a87ceeedbba5a111541fcb",
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
-    "0008-log-schema-admission-invalidation.patch": "20991915d80255caba5b33f0194dfc7f2458f48fff8e3aed5fe16eab16a63549",
     "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
-    "0010-confirm-mattermost-socket-after-wake.patch": "fdfcbb2993792a9f823d039be1fe15e487ff5ac1bb1d4cd5a14a98e4b08d962f"
+    "0010-confirm-mattermost-socket-after-wake.patch": "fdfcbb2993792a9f823d039be1fe15e487ff5ac1bb1d4cd5a14a98e4b08d962f",
+    "0011-mattermost-run-post-context.patch": "25b6064d30cf28f8203b8d40e878811b3980db81de5a81aa62c2ee1aa3067411"
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-8b43a65cd9d1-20261227"
+  "releaseTag": "gateway-212e899d7495-20261231"
 }

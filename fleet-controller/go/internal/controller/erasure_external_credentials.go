@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -57,6 +58,19 @@ func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCle
 const kmsAADGrantEnvelope = "kmsaad:v1:"
 
 func (g cleanupGoogle) decryptKMSGrant(ctx context.Context, key, encrypted, secretContext string) (string, error) {
+	if strings.HasPrefix(encrypted, "kmsdek:") {
+		enc, err := secretstore.NewCloudKMSEncryptorWithOptions(key, secretstore.CloudKMSOptions{
+			HTTPClient:    g.client,
+			TokenProvider: g.tokens.AccessToken,
+		})
+		if err != nil {
+			return "", err
+		}
+		if closer, ok := enc.(io.Closer); ok {
+			defer closer.Close()
+		}
+		return enc.Decrypt(ctx, encrypted, secretContext)
+	}
 	encoded, contextual := strings.CutPrefix(encrypted, kmsAADGrantEnvelope)
 	if !contextual && strings.HasPrefix(encrypted, "kmsaad:") {
 		return "", errors.New("unsupported grant encryption format")

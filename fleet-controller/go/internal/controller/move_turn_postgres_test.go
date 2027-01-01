@@ -22,8 +22,7 @@ func TestPostgresSharedMovesPauseUsersOnlyWhenTheyLeaveNext(t *testing.T) {
 		done     chan error
 	}
 	setup := func(t *testing.T, sources ...string) ([]*mover, *deploymentReconciler, func(time.Duration)) {
-		db, closeStore := openWakeTestStore(t)
-		t.Cleanup(closeStore)
+		db := testStore(t)
 		suffix := fixtureSuffix()
 		seeded := map[string]bool{}
 		clock := time.Now()

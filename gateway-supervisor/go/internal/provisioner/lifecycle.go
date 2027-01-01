@@ -1001,29 +1001,30 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
-	wakeCoach      wakeCoachProbes
-	SyncProfiles   profileSyncFunc
-	mountAnchorOps runtimerestore.AnchorOps
-	birthInit      func(context.Context, string, string) error
-	readBirthAttr  func(int, string, []byte) (int, error)
-	mountProfiles  prebootconfig.BrokerProfileSweepOptions
-	GatewayID      string
-	GatewayClass   string
-	OpenClawDir    string
-	OpenClawConfig string
-	CustomersDir   string
-	AgentsDir      string
-	Isolated       bool
-	BuilderSlug    string
-	LookupEnv      func(string) string
-	Broker         *ProvisionerBroker
-	Gitea          *giteabroker.Client
-	RPC            GatewayRPCClient
-	ConfigCache    *ConfigCache
-	Runtime        *RuntimeTracker
-	ReadinessGate  *surgeopenclaw.ReadinessGate
-	ProcessGate    *surgeopenclaw.Gate
-	Log            func(string)
+	wakeCoach       wakeCoachProbes
+	SyncProfiles    profileSyncFunc
+	mountAnchorOps  runtimerestore.AnchorOps
+	birthInit       func(context.Context, string, string) error
+	readBirthAttr   func(int, string, []byte) (int, error)
+	openSchemaAdmin func(context.Context, string) (runtimerestore.SchemaAdminDB, func(context.Context) error, error)
+	mountProfiles   prebootconfig.BrokerProfileSweepOptions
+	GatewayID       string
+	GatewayClass    string
+	OpenClawDir     string
+	OpenClawConfig  string
+	CustomersDir    string
+	AgentsDir       string
+	Isolated        bool
+	BuilderSlug     string
+	LookupEnv       func(string) string
+	Broker          *ProvisionerBroker
+	Gitea           *giteabroker.Client
+	RPC             GatewayRPCClient
+	ConfigCache     *ConfigCache
+	Runtime         *RuntimeTracker
+	ReadinessGate   *surgeopenclaw.ReadinessGate
+	ProcessGate     *surgeopenclaw.Gate
+	Log             func(string)
 
 	dialOpenClawIdentity openClawIdentityDial
 	configLock           configRWLock
@@ -1888,7 +1889,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		for _, v := range mmAccounts {
 			asMap(v)["enabled"] = false
 		}
-		if err := l.registerMountAgents(ctx, snap.Slug, ownerEntries, heldCurrent); err != nil {
+		if err := l.registerMountAgents(ctx, snap.Slug, ownerEntries, heldCurrent, mmAccounts); err != nil {
 			return err
 		}
 	} else if !l.Isolated {

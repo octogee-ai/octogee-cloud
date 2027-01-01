@@ -99,7 +99,6 @@ type SyncOptions struct {
 	Log                  func(string)
 	Broker               *giteabroker.Client
 	GitExec              GitExecFn
-	SetRepoSshCommand    func(repoDir, slug string) error
 	UserSshKeyPath       func(slug string) string
 	ValidateConfig       func(configPath string) error
 	DurablePolicy        bool
@@ -2419,11 +2418,7 @@ func syncSystemConfigUnlocked(slug string, opts SyncOptions, pushWhenClean bool)
 		return SyncResult{Skipped: "checkout-unavailable"}, nil
 	}
 	repoConfigPath := SystemConfigPath(openclawDir)
-	if opts.SetRepoSshCommand != nil {
-		_ = opts.SetRepoSshCommand(repoDir, slug)
-	} else {
-		_ = setSystemConfigRepoSshCommand(repoDir, slug, lookup)
-	}
+	_ = setSystemConfigRepoSshCommand(repoDir, slug, lookup)
 	broker := opts.Broker
 	if broker == nil {
 		broker = giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup})

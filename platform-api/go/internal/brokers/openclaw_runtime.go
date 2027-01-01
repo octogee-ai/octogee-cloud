@@ -129,7 +129,11 @@ func NewOpenClawRuntimeHandler(deps OpenClawRuntimeDeps) http.Handler {
 			return
 		}
 		u, err := deps.Store.FindUserByMattermostUserID(r.Context(), mmID)
-		if err != nil || u == nil || u.Gateway == nil {
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		if u == nil || u.Gateway == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}

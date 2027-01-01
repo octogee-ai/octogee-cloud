@@ -22,7 +22,8 @@ func (c membershipChange) revoke(ctx context.Context, g platformstate.ProjectGra
 func (c membershipChange) remove(ctx context.Context) (bool, error) {
 	var absent bool
 	var untrackedLogin string
-	err := c.s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.revoke", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+	err := c.s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.revoke"}, func(tx *platformstate.Store) error {
+		absent, untrackedLogin = false, ""
 		p, err := c.project(ctx, tx)
 		if err != nil {
 			return err

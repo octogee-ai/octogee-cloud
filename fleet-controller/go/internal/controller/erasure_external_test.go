@@ -208,10 +208,6 @@ func TestExternalCleanupConnector(t *testing.T) {
 
 func TestPostgresExternalCleanup(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -219,16 +215,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "external-erasure-fixture")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("cleanup_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db, pool, schema := testDatabase(t)
 	var mu sync.Mutex
 	var calls []string
 	var provisionConflict, userStillPresent bool

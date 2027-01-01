@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -67,18 +66,7 @@ func distinctServiceAccountJWT(i int) string {
 
 func TestKubernetesTokenReviewerReusesOneConnectionAcrossCacheMisses(t *testing.T) {
 	srv := startTokenReviewServer(t)
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	caPath := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(tokenPath, []byte("reviewer"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, srv.caPEM(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
-		APIHost: "127.0.0.1", APIPort: srv.port(t), ReviewerTokenPath: tokenPath, CAPath: caPath,
-	})
+	reviewer, _ := newLocalTokenReviewer(t, srv)
 	for i := range 20 {
 		res, err := reviewer.Review(context.Background(), distinctServiceAccountJWT(i))
 		if err != nil || !res.Authenticated {
@@ -114,18 +102,7 @@ func unrelatedCAPEM(t *testing.T) []byte {
 
 func TestKubernetesTokenReviewerTrustsRotatedCAOnNextReview(t *testing.T) {
 	first := startTokenReviewServer(t)
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	caPath := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(tokenPath, []byte("reviewer"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, first.caPEM(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
-		APIHost: "127.0.0.1", APIPort: first.port(t), ReviewerTokenPath: tokenPath, CAPath: caPath,
-	})
+	reviewer, caPath := newLocalTokenReviewer(t, first)
 	if _, err := reviewer.Review(context.Background(), distinctServiceAccountJWT(0)); err != nil {
 		t.Fatalf("review under first CA: %v", err)
 	}
@@ -137,20 +114,12 @@ func TestKubernetesTokenReviewerTrustsRotatedCAOnNextReview(t *testing.T) {
 	}
 }
 
-func newLocalTokenReviewer(t *testing.T, srv *tokenReviewServer) *KubernetesTokenReviewer {
+func newLocalTokenReviewer(t *testing.T, srv *tokenReviewServer) (*KubernetesTokenReviewer, string) {
 	t.Helper()
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	caPath := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(tokenPath, []byte("reviewer"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, srv.caPEM(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	tokenPath, caPath := reviewerFiles(t, srv.caPEM())
 	return NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
 		APIHost: "127.0.0.1", APIPort: srv.port(t), ReviewerTokenPath: tokenPath, CAPath: caPath,
-	})
+	}), caPath
 }
 
 func TestKubernetesTokenReviewerRetriesAReviewDroppedOnAReusedConnection(t *testing.T) {
@@ -169,7 +138,7 @@ func TestKubernetesTokenReviewerRetriesAReviewDroppedOnAReusedConnection(t *test
 		}
 		answer.ServeHTTP(w, r)
 	})
-	reviewer := newLocalTokenReviewer(t, srv)
+	reviewer, _ := newLocalTokenReviewer(t, srv)
 	if _, err := reviewer.Review(context.Background(), distinctServiceAccountJWT(0)); err != nil {
 		t.Fatalf("first review: %v", err)
 	}
@@ -181,7 +150,7 @@ func TestKubernetesTokenReviewerRetriesAReviewDroppedOnAReusedConnection(t *test
 
 func TestKubernetesTokenReviewerDropsIdleConnectionsLikeTheDefaultTransport(t *testing.T) {
 	srv := startTokenReviewServer(t)
-	reviewer := newLocalTokenReviewer(t, srv)
+	reviewer, _ := newLocalTokenReviewer(t, srv)
 	tr, ok := reviewer.clientForCA(string(srv.caPEM())).Transport.(*http.Transport)
 	if !ok {
 		t.Fatal("token review client does not use *http.Transport")

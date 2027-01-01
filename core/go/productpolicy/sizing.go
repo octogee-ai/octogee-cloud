@@ -32,7 +32,16 @@ func callback(env map[string]string, variable string, timeout time.Duration, lim
 	if !ok {
 		path = "/var/run/secrets/product-model-access/token"
 	}
-	client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var transport http.RoundTripper = http.DefaultTransport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.IdleConnTimeout = 15 * time.Second
+		transport = cloned
+	}
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	return func(ctx context.Context, body any) ([]byte, error) {
 		token, err := os.ReadFile(path)
 		if err != nil || len(bytes.TrimSpace(token)) == 0 {
@@ -42,15 +51,25 @@ func callback(env map[string]string, variable string, timeout time.Duration, lim
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, errors.New("product policy service unavailable")
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		authHeader := "Bearer " + strings.TrimSpace(string(token))
+		var resp *http.Response
+		for attempt := range 2 {
+			req, reqErr := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", authHeader)
+			resp, err = client.Do(req)
+			if err == nil {
+				break
+			}
+			if attempt == 0 && callCtx.Err() == nil {
+				continue
+			}
+			return nil, fmt.Errorf("product policy service unavailable: %w", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {

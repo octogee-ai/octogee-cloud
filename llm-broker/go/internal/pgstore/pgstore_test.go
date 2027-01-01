@@ -29,6 +29,44 @@ import (
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 )
 
+func TestEncryptorReadsStoredCredentials(t *testing.T) {
+	const (
+		key         = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+		laterKey    = "HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI="
+		context     = "user_secrets:u1:mattermost"
+		legacy      = "aes256gcm:v1:oKGio6SlpqeoqaqriRFJ3h4rDnTIEZH20J8rh506EkworiCFQAHl/ncbs61SgHtm98UxBfNgBLxOh1d3sxoymo0YcU5s/3b7fVf1yGVm"
+		contextual  = "aes256gcm:v2:oKGio6SlpqeoqaqrAqkEaS9QhJm3YH07tJBs/5Z9Dl4qpWPTTxHouGIU7aYJ1g=="
+		legacyPlain = `{"name":"db-pass","version":1,"value":"s3cr3t-v1"}`
+	)
+	current, err := NewRootKeyEncryptor(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := NewRootKeyEncryptor(laterKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		enc     *Encryptor
+		stored  string
+		context []string
+		want    DecryptedSecret
+	}{
+		{"legacy", current, legacy, nil, DecryptedSecret{Plaintext: legacyPlain}},
+		{"legacy where a context is known", current, legacy, []string{context}, DecryptedSecret{Plaintext: legacyPlain, Stale: true}},
+		{"contextual", current, contextual, []string{context}, DecryptedSecret{Plaintext: "personal-token-xyz"}},
+		{"contextual after key rotation", rotated, contextual, []string{context}, DecryptedSecret{Plaintext: "personal-token-xyz", Stale: true}},
+	} {
+		if got, err := tc.enc.Open(tc.stored, tc.context...); err != nil || got != tc.want {
+			t.Errorf("%s: %+v, %v; want %+v", tc.name, got, err, tc.want)
+		}
+	}
+	if got, err := current.Open(contextual, "user_secrets:u2:mattermost"); err == nil {
+		t.Errorf("another owner's context opened %+v", got)
+	}
+}
+
 func TestEncryptorNodeCompatibilityAndKeyRotation(t *testing.T) {
 	rawKey1 := make([]byte, 32)
 	rawKey2 := make([]byte, 32)
@@ -401,28 +439,115 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 	if summary.Window.RequestCount != 1 || summary.BalanceUsd != 4.5 {
 		t.Fatalf("unexpected owner summary: %+v", summary)
 	}
+	t.Run("reset preserves costs, purchased balance and funded ceiling", func(t *testing.T) {
+		g := model.OwnerModelBrokerGrant{Rail: "prepaid_balance", Policy: model.ModelBrokerTokenPolicy{HouseFallback: true}, Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: new(0.25), SpendWeekUsd: new(1.0)}}
+		if _, e := ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
+			t.Fatal(e)
+		}
+		terms := ResetTerms{Actor: "admin", RequestID: "once", Rail: g.Rail, Window: 0.25, Week: 1}
+		clock := func() int64 { return now }
+		if sql, ok := ledger.(*PostgresUsageLedger); ok {
+			// Fail the last write, after both spend periods have been updated.
+			table := sql.tables.resets
+			if _, err := sql.pool.Exec(ctx, "ALTER TABLE "+table+" ADD CONSTRAINT fail_receipt CHECK (request_id <> 'once')"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.ResetAllowance(ctx, uid, terms, clock); err == nil || !strings.Contains(err.Error(), "fail_receipt") {
+				t.Fatalf("expected receipt failure, got %v", err)
+			}
+			unchanged, err := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+			if err != nil || unchanged.Window.ChargeUsd != 0.5 || unchanged.Week.ChargeUsd != 0.5 {
+				t.Fatalf("failed reset changed spend: %+v %v", unchanged, err)
+			}
+			if _, err := sql.pool.Exec(ctx, "ALTER TABLE "+table+" DROP CONSTRAINT fail_receipt"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, e := ledger.ResetAllowance(ctx, uid, terms, clock)
+		if e != nil || r.WeekCharge != 0.5 || r.WindowCharge != 0.5 {
+			t.Fatal(r, e)
+		}
+		after, e := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+		if e != nil || after.Window.CostUsd != 0.5 || after.Week.ChargeUsd != 0 || after.Window.ChargeUsd != 0 || after.BalanceUsd != 4.5 {
+			t.Fatal(after, e)
+		}
+		original, committed := terms, r
+		replay, e := ledger.ResetAllowance(ctx, uid, terms, func() int64 { t.Fatal("replay sampled clock"); return 0 })
+		if e != nil || r != replay {
+			t.Fatal(replay, e)
+		}
+		g = model.OwnerModelBrokerGrant{Rail: "funded_budget", FundedBudget: &model.FundedBudget{OwnerUID: uid, LedgerKey: "starter", LedgerBinding: ev.FundedBudget.Binding, ExpiresAtMs: now + 10000, CapUsd: 4.8, HardCapUsd: 5}}
+		if _, e = ledger.PutOwnerGrant(ctx, uid, g, now); e != nil {
+			t.Fatal(e)
+		}
+		terms = ResetTerms{Actor: "admin", RequestID: "funded", Rail: g.Rail, LedgerKey: "starter"}
+		r, e = ledger.ResetAllowance(ctx, uid, terms, clock)
+		if e != nil || r.Cap != 5 || r.Spent != 0.5 {
+			t.Fatal(r, e)
+		}
+		row, e := ledger.ReadFundedBudgetLedger(ctx, "starter")
+		if e != nil || row.ResetFloorUsd != 5 || row.ChargeUsd != 0.5 {
+			t.Fatal(row, e)
+		}
+		terms.RequestID = "expired"
+		if _, e = ledger.ResetAllowance(ctx, uid, terms, func() int64 { return now + 10000 }); !errors.Is(e, ErrResetConflict) {
+			t.Fatal("reset expired budget", e)
+		}
 
-	ev2 := ev
-	ev2.EventID = "ev-2"
-	ev2.BalanceDebitOwner = nil
-	ev2.FundedBudget = nil
-	if ok, err := ledger.Record(ctx, ev2); err != nil || !ok {
-		t.Fatalf("second record: applied=%t err=%v", ok, err)
-	}
-	page1, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: 0, Limit: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(page1.Events) != 1 || page1.NextSeq != 1 {
-		t.Fatalf("unexpected page1: %+v", page1)
-	}
-	page2, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: page1.NextSeq, Limit: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(page2.Events) != 1 || page2.Events[0].EventID != "ev-2" {
-		t.Fatalf("unexpected page2: %+v", page2)
-	}
+		ev2 := ev
+		ev2.EventID = "ev-2"
+		ev2.BalanceDebitOwner = nil
+		ev2.FundedBudget = nil
+		if ok, err := ledger.Record(ctx, ev2); err != nil || !ok {
+			t.Fatalf("second record: applied=%t err=%v", ok, err)
+		}
+		saved, err := ledger.ReadAllowanceReset(ctx, uid, original)
+		if err != nil || saved != committed {
+			t.Fatal(saved, err)
+		}
+		for _, field := range []string{"owner", "actor", "terms", "request"} {
+			owner, other := uid, original
+			switch field {
+			case "owner":
+				owner = "other"
+			case "actor":
+				other.Actor = "someone"
+			case "terms":
+				other.Week++
+			case "request":
+				other.RequestID = "missing"
+			}
+			if _, e := ledger.ReadAllowanceReset(ctx, owner, other); !errors.Is(e, ErrResetConflict) {
+				t.Fatal(field, e)
+			}
+		}
+		replayed, err := ledger.ResetAllowance(ctx, uid, original, func() int64 { t.Fatal("replacement plan evaluated on replay"); return 0 })
+		if err != nil || replayed != committed {
+			t.Fatal(replayed, err)
+		}
+		current, err := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+		if err != nil || current.Window.ChargeUsd != 0.5 || current.Week.ChargeUsd != 0.5 || current.BalanceUsd != 4.5 {
+			t.Fatal(current, err)
+		}
+		budget, err := ledger.ReadFundedBudgetLedger(ctx, "starter")
+		if err != nil || budget.ResetFloorUsd != 5 || budget.ChargeUsd != 0.5 {
+			t.Fatal(budget, err)
+		}
+		page1, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: 0, Limit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page1.Events) != 1 || page1.NextSeq != 1 {
+			t.Fatalf("unexpected page1: %+v", page1)
+		}
+		page2, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: page1.NextSeq, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page2.Events) != 1 || page2.Events[0].EventID != "ev-2" {
+			t.Fatalf("unexpected page2: %+v", page2)
+		}
+	})
 	checkUsageLedgerSpendScope(t, ledger, now)
 }
 
@@ -482,6 +607,64 @@ func checkUsageLedgerSpendScope(t *testing.T, ledger UsageLedger, now int64) {
 		t.Fatalf("refused charge debited the balance: %v err=%v", got, err)
 	}
 	spent("neighbor-b", window, 1)
+
+	// Replaying an existing event_id with a mismatched funded-budget owner/binding must STILL fail closed with ErrFundedLedgerMismatch.
+	collidingMismatch := model.ModelBrokerUsageLedgerEntry{
+		EventID:     "ev-1",
+		OwnerKey:    "neighbor-b",
+		CreatedAt:   now,
+		ExpiresAt:   now + 1000,
+		TotalTokens: 10,
+		CostUsd:     1,
+		ChargeUsd:   1,
+		Event:       map[string]any{},
+		FundedBudget: &model.ModelBrokerUsageLedgerFundedBudgetCharge{
+			LedgerKey:   "starter",
+			OwnerUID:    "neighbor-b",
+			Binding:     map[string]any{"grantId": "g-wrong"},
+			ExpiresAtMs: now + 1000,
+		},
+	}
+	if ok, err := ledger.Record(ctx, collidingMismatch); ok || !errors.Is(err, ErrFundedLedgerMismatch) {
+		t.Fatalf("expected colliding event_id with mismatched funded budget to fail closed with ErrFundedLedgerMismatch, got ok=%v err=%v", ok, err)
+	}
+
+	// Reusing an AdjustBalance idempotency key with a different owner or different delta must fail closed with ErrBalanceAdjustmentConflict.
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID:       "neighbor-b",
+		DeltaUsd:       5.0,
+		IdempotencyKey: "topup-1",
+		NowMs:          now,
+	}); !errors.Is(err, ErrBalanceAdjustmentConflict) {
+		t.Fatalf("expected cross-owner idempotency key reuse to fail with ErrBalanceAdjustmentConflict, got %v", err)
+	}
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID:       owner,
+		DeltaUsd:       99.0,
+		IdempotencyKey: "topup-1",
+		NowMs:          now,
+	}); !errors.Is(err, ErrBalanceAdjustmentConflict) {
+		t.Fatalf("expected mismatched-delta idempotency key reuse to fail with ErrBalanceAdjustmentConflict, got %v", err)
+	}
+
+	// Duplicate SpendPeriods in a single Record entry must fail closed.
+	dupPeriods := model.ModelBrokerUsageLedgerEntry{
+		EventID:     "dup-periods",
+		OwnerKey:    "neighbor-a",
+		CreatedAt:   now,
+		ExpiresAt:   now + 1000,
+		TotalTokens: 10,
+		CostUsd:     0.1,
+		ChargeUsd:   0.1,
+		Event:       map[string]any{},
+		SpendPeriods: []model.SpendPeriodEntry{
+			{Period: model.PeriodWindow, StartMs: window},
+			{Period: model.PeriodWindow, StartMs: window},
+		},
+	}
+	if _, err := ledger.Record(ctx, dupPeriods); err == nil {
+		t.Fatal("expected duplicate SpendPeriods in a single entry to fail closed")
+	}
 }
 
 func newPipeHTTPClient(handler http.Handler) (*http.Client, func()) {

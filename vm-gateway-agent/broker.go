@@ -13,18 +13,18 @@ import (
 )
 
 const (
-	TenantTokenAudience        = "octogee-api"
-	CredentialTokenAudience    = "octogee-api-gateway-credentials"
-	SidecarBrokerTokenAudience = "octogee-api-sidecar-broker"
-	defaultBrokerTimeout       = 30 * time.Second
-	identityTokenCacheTTL      = 45 * time.Minute
+	TenantTokenAudience     = "octogee-api"
+	CredentialTokenAudience = "octogee-api-gateway-credentials"
+	VMHomeTokenAudience     = "octogee-api-vm-home"
+	defaultBrokerTimeout    = 30 * time.Second
+	identityTokenCacheTTL   = 45 * time.Minute
 )
 
 type BrokerCapability string
 
 const (
 	BrokerCapabilityCredential BrokerCapability = "credential"
-	BrokerCapabilitySidecar    BrokerCapability = "sidecar"
+	BrokerCapabilityVMHome     BrokerCapability = "vm-home"
 )
 
 type capabilitySpec struct {
@@ -34,7 +34,7 @@ type capabilitySpec struct {
 
 var brokerCapabilities = map[BrokerCapability]capabilitySpec{
 	BrokerCapabilityCredential: {audience: CredentialTokenAudience, header: "x-octogee-gateway-credential-token"},
-	BrokerCapabilitySidecar:    {audience: SidecarBrokerTokenAudience, header: "x-octogee-sidecar-broker-token"},
+	BrokerCapabilityVMHome:     {audience: VMHomeTokenAudience, header: "x-octogee-vm-home-token"},
 }
 
 type cachedIdentityToken struct {

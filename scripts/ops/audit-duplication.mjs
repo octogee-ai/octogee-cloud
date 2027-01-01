@@ -9,7 +9,7 @@ const SKIP_DIRS = new Set([
 const SRC_RE = /\.(ts|tsx|mjs)$/;
 const ASTRO_RE = /\.astro$/;
 const TEST_RE = /\.(spec|test)\.(ts|tsx)$/;
-const LIB_RE = /(^|\/)(core\/src|lib|shared)\//;
+const LIB_RE = /(^|\/)(lib|shared)\//;
 const ENTRYPOINT_RE = /(^|\/)(index|main)\.(ts|tsx|mjs)$|(^|\/)(ops|entrypoints|bin|pages|actions)\//;
 
 // Names below this many camelCase segments are conventional, not domain-specific:

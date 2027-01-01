@@ -22,8 +22,8 @@ permissions:
 
 env:
   KIND_AGENT_MODEL: ${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}
-  OCTOGEE_FLEET_VERSION: v0.8.1
-  OCTOGEE_FLEET_COMMIT: c977054843ad9bf5b5613f419e922d29c0df203f
+  OCTOGEE_FLEET_VERSION: v0.8.3
+  OCTOGEE_FLEET_COMMIT: 57fa49c23a69e14cf665406a945d0dd9b9cb2956
 
 jobs:
   build:
@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Cache octogee-fleet binary
         id: fleet-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -164,7 +164,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Cache octogee-fleet binary
         id: fleet-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -216,6 +216,7 @@ jobs:
               fi
             done
             kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/glm-controller --tail=300 || true
+            kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/octogee-gitea -c gitea --tail=300 || true
           fi
           df -h /
 
@@ -239,7 +240,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.24.0
+          node-version: 26.15.1
       - name: Select the previous build
         id: previous
         env:

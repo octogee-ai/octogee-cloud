@@ -507,33 +507,6 @@ func (c *Client) DeleteWithOptions(ctx context.Context, path string, query map[s
 	return true, nil
 }
 
-func (c *Client) ApplyManifestsServerSide(ctx context.Context, renderedYAML string, fieldManager string) (int, error) {
-	manifests := ParseRenderedManifests(renderedYAML)
-	if len(manifests) == 0 {
-		return 0, errors.New("no Kubernetes manifests rendered to apply")
-	}
-	applied := 0
-	for _, m := range manifests {
-		apiVersion, _ := m["apiVersion"].(string)
-		kind, _ := m["kind"].(string)
-		meta, _ := m["metadata"].(map[string]any)
-		name, _ := meta["name"].(string)
-		ns, _ := meta["namespace"].(string)
-		if ns == "" {
-			ns = c.Namespace
-		}
-		path, err := ResourcePath(apiVersion, kind, ns, name)
-		if err != nil {
-			return applied, err
-		}
-		if err := c.ServerSideApply(ctx, path, m, fieldManager, true, nil); err != nil {
-			return applied, err
-		}
-		applied++
-	}
-	return applied, nil
-}
-
 func DecodeHelmReleaseSecret(encodedRelease string) (*DecodedHelmRelease, error) {
 	if encodedRelease == "" {
 		return nil, errors.New("empty helm release payload")
@@ -989,6 +962,39 @@ func (c *Client) DeleteOwnedPodHome(ctx context.Context, ns, id string) error {
 		return errors.New("gateway identity missing")
 	}
 	return c.deleteObserved(ctx, "PersistentVolumeClaim", ns, "octogee-gateway-"+id+"-data", id)
+}
+
+// DeleteOwnedWarmPod deletes a claimed bare warm Pod only if its UID and
+// gateway-id label match the observed retiring gateway, preventing accidental
+// deletion of an unrelated Pod in another namespace.
+func (c *Client) DeleteOwnedWarmPod(ctx context.Context, ns, name, expectedUID, gatewayID string) error {
+	if ns == "" || name == "" || expectedUID == "" || gatewayID == "" {
+		return errors.New("warm pod namespace, name, uid, and gatewayId required")
+	}
+	obj, found, err := c.GetResource(ctx, "v1", "Pod", ns, name)
+	if err != nil || !found {
+		return err
+	}
+	meta, _ := obj["metadata"].(map[string]any)
+	uid, _ := meta["uid"].(string)
+	rev, _ := meta["resourceVersion"].(string)
+	labels, _ := meta["labels"].(map[string]any)
+	if uid != expectedUID || rev == "" || labels["gateway-id"] != gatewayID {
+		return nil
+	}
+	path, err := ResourcePath("v1", "Pod", ns, name)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": expectedUID, "resourceVersion": rev}})
+	if err != nil {
+		return err
+	}
+	err = c.doJSON(ctx, HTTPRequest{Method: http.MethodDelete, Path: path, Body: raw, Headers: map[string]string{"Content-Type": "application/json", "Accept": "application/json"}}, nil)
+	if IsNotFoundError(err) {
+		return nil
+	}
+	return err
 }
 
 const maxOwnedSecretDeleteAttempts = 4

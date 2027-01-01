@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -164,96 +165,6 @@ func TestTurnVerifierFromEnvAndRequestVerification(t *testing.T) {
 	}
 }
 
-func TestVerifyAgentOwnerAndVerifyOwnerAutomationRequireSignedTurnTokens(t *testing.T) {
-	pubPEM, privPEM := generateTestTurnKeyPair(t)
-	now := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-
-	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifier, err := NewTurnVerifierFromPEM(pubPEM, turncap.WithVerifierClock(clock))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	slug := "alice"
-	active := true
-	ownerMM := strings.Repeat("a", 26)
-	coachDM := strings.Repeat("d", 26)
-	otherCh := strings.Repeat("e", 26)
-	u := &platformstate.PlatformUserRecord{
-		UID:              "u-owner",
-		Slug:             &slug,
-		WorkspaceID:      &slug,
-		MattermostUserID: &ownerMM,
-		Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: "gw-1"},
-	}
-	store := &mockBrokerAllStore{
-		users:    map[string]*platformstate.PlatformUserRecord{"u-owner": u},
-		ws:       map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "u-owner", OwnerActive: &active}},
-		channels: map[string]*platformstate.WorkspaceChannel{"alice:coach-dm": {MattermostChannelID: &coachDM}},
-	}
-	deps := OpenClawRuntimeDeps{Store: store, TurnVerifier: verifier}
-
-	mint := func(c turncap.Claims) string {
-		tok, _, err := signer.Mint(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tok
-	}
-	validOwnerTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", ActorMattermostUserID: ownerMM, IsOwner: true,
-		ChannelID: coachDM, TurnID: "turn-1", TaintClass: turncap.TaintTrustedOwner,
-	})
-	taintedOwnerTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", ActorMattermostUserID: ownerMM, IsOwner: true,
-		ChannelID: coachDM, TurnID: "turn-2", TaintClass: turncap.TaintUntrustedExternal,
-	})
-	wrongChTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", ActorMattermostUserID: ownerMM, IsOwner: true,
-		ChannelID: otherCh, TurnID: "turn-3", TaintClass: turncap.TaintTrustedOwner,
-	})
-
-	// VerifyAgentOwner: missing token fails closed, tainted fails closed, valid succeeds.
-	reqNoTok := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
-	if deps.VerifyAgentOwner(t.Context(), reqNoTok, "gw-1", "octogee-alice-coach", "u-owner", u) {
-		t.Fatal("VerifyAgentOwner must reject missing token")
-	}
-	reqTainted := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
-	reqTainted.Header.Set(turncap.HeaderName, taintedOwnerTok)
-	if deps.VerifyAgentOwner(t.Context(), reqTainted, "gw-1", "octogee-alice-coach", "u-owner", u) {
-		t.Fatal("VerifyAgentOwner must reject untrusted_external tainted turn")
-	}
-	reqValid := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
-	reqValid.Header.Set(turncap.HeaderName, validOwnerTok)
-	if !deps.VerifyAgentOwner(t.Context(), reqValid, "gw-1", "octogee-alice-coach", "u-owner", u) {
-		t.Fatal("VerifyAgentOwner should accept valid owner turn token")
-	}
-
-	// VerifyOwnerAutomation: requires trusted_owner + coach-dm channel + valid signature.
-	if _, _, ok := deps.VerifyOwnerAutomation(t.Context(), reqNoTok, "gw-1", "octogee-alice-coach", "u-owner", u, nil); ok {
-		t.Fatal("VerifyOwnerAutomation must reject missing token")
-	}
-	if _, _, ok := deps.VerifyOwnerAutomation(t.Context(), reqTainted, "gw-1", "octogee-alice-coach", "u-owner", u, nil); ok {
-		t.Fatal("VerifyOwnerAutomation must reject untrusted_external tainted turn")
-	}
-	reqWrongCh := httptest.NewRequest(http.MethodPost, "/authorize", nil)
-	reqWrongCh.Header.Set(turncap.HeaderName, wrongChTok)
-	if _, _, ok := deps.VerifyOwnerAutomation(t.Context(), reqWrongCh, "gw-1", "octogee-alice-coach", "u-owner", u, nil); ok {
-		t.Fatal("VerifyOwnerAutomation must reject non-coach-dm channel")
-	}
-	mm, ch, ok := deps.VerifyOwnerAutomation(t.Context(), reqValid, "gw-1", "octogee-alice-coach", "u-owner", u, nil)
-	if !ok || mm != ownerMM || ch != coachDM {
-		t.Fatalf("VerifyOwnerAutomation valid token failed: ok=%v mm=%q ch=%q", ok, mm, ch)
-	}
-}
-
 func mintRawTestTurnToken(t *testing.T, privPEM string, claims turncap.Claims) string {
 	t.Helper()
 	priv, err := turncap.ParsePrivateKeyPEM(privPEM)
@@ -275,314 +186,276 @@ func mintRawTestTurnToken(t *testing.T, privPEM string, claims turncap.Claims) s
 	return turncap.TokenPrefix + payloadB64 + "." + sigB64
 }
 
-func TestVerifyAgentOwnerEnforcesTrustedOwnerTaintAllowlistAndNonEmptyAgentID(t *testing.T) {
-	pubPEM, privPEM := generateTestTurnKeyPair(t)
-	now := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+// ownerTurnFixture is one owner whose coach signs turns for gateway gw-1.
+type ownerTurnFixture struct {
+	owner             *platformstate.PlatformUserRecord
+	store             *mockBrokerAllStore
+	now               time.Time
+	pubPEM, privPEM   string
+	ownerMM, coachDM  string
+	workspaceIsActive bool
+}
 
-	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifier, err := NewTurnVerifierFromPEM(pubPEM, turncap.WithVerifierClock(clock))
-	if err != nil {
-		t.Fatal(err)
-	}
+const ownerTurnAgent = "octogee-alice-coach"
 
+func newOwnerTurnFixture(t *testing.T) *ownerTurnFixture {
+	t.Helper()
+	f := &ownerTurnFixture{now: time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC), ownerMM: strings.Repeat("a", 26), coachDM: strings.Repeat("d", 26), workspaceIsActive: true}
+	f.pubPEM, f.privPEM = generateTestTurnKeyPair(t)
 	slug := "alice"
-	active := true
-	ownerMM := strings.Repeat("a", 26)
-	coachDM := strings.Repeat("d", 26)
-	u := &platformstate.PlatformUserRecord{
-		UID:              "u-owner",
-		Slug:             &slug,
-		WorkspaceID:      &slug,
-		MattermostUserID: &ownerMM,
-		Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: "gw-1"},
-		OpenClaw:         platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"},
+	f.owner = &platformstate.PlatformUserRecord{
+		UID: "u-owner", Slug: &slug, WorkspaceID: &slug, MattermostUserID: &f.ownerMM,
+		Gateway:  &platformstate.IsolatedGatewayMirror{GatewayID: "gw-1"},
+		OpenClaw: platformstate.UserOpenClawState{Status: "complete", AgentID: ownerTurnAgent},
 	}
-	store := &mockBrokerAllStore{
-		users:    map[string]*platformstate.PlatformUserRecord{"u-owner": u},
-		slugs:    map[string]*platformstate.PlatformUserRecord{"alice": u},
+	f.store = &mockBrokerAllStore{
+		users:    map[string]*platformstate.PlatformUserRecord{"u-owner": f.owner},
+		slugs:    map[string]*platformstate.PlatformUserRecord{"alice": f.owner},
 		roots:    map[string]*platformstate.GatewayRoot{"gw-1": {GatewayID: "gw-1", GatewayClass: "isolated", OwnerUID: strPtr("u-owner")}},
-		ws:       map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "u-owner", OwnerActive: &active}},
-		channels: map[string]*platformstate.WorkspaceChannel{"alice:coach-dm": {MattermostChannelID: &coachDM}},
+		secrets:  map[string]*platformstate.UserSecret{"u-owner:coachMattermost": {SecretID: "coachMattermost", Kind: "coach-mattermost", PersonalToken: "coach-pat"}},
+		ws:       map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "u-owner", OwnerActive: &f.workspaceIsActive}},
+		channels: map[string]*platformstate.WorkspaceChannel{"alice:coach-dm": {MattermostChannelID: &f.coachDM}},
 	}
-	rtDeps := OpenClawRuntimeDeps{Store: store, TurnVerifier: verifier}
-	byokH := NewByokBrokerHandler(ByokBrokerDeps{
-		TurnVerifier: rtDeps.VerifyAgentOwner,
-		Store:        store,
-		Secrets:      &mockSecretStore{values: map[string]string{}},
-		TokenStore:   &mockTokenStore{},
-		Now:          clock,
-	})
-	gwCtx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u-owner"})
+	return f
+}
 
-	mint := func(c turncap.Claims) string {
-		t.Helper()
-		tok, _, err := signer.Mint(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tok
+func (f *ownerTurnFixture) clock() time.Time { return f.now }
+
+// verifier reads its keys and enforcement from the environment. An empty enforce means no verifier is configured.
+func (f *ownerTurnFixture) verifier(t *testing.T, enforce string) *TurnVerifier {
+	t.Helper()
+	env := map[string]string{}
+	if enforce != "" {
+		env = map[string]string{"TURN_CAPABILITY_PUBLIC_KEY": f.pubPEM, "TURN_CAPABILITY_ENFORCE": enforce}
 	}
-
-	scheduledOwnerTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", IsOwner: true, ChannelID: coachDM, TurnID: "turn-sched",
-		TaintClass: turncap.TaintScheduled,
-	})
-	collabTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-collab", IsOwner: false, ChannelID: coachDM, TurnID: "turn-collab",
-		TaintClass: turncap.TaintCollaborator,
-	})
-	collabOwnerRawTok := mintRawTestTurnToken(t, privPEM, turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", IsOwner: true, ChannelID: coachDM, TurnID: "turn-collab-owner",
-		TaintClass: turncap.TaintCollaborator, IssuedAt: now.Unix(), ExpiresAt: now.Add(5 * time.Minute).Unix(),
-	})
-	emptyTaintOwnerRawTok := mintRawTestTurnToken(t, privPEM, turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", IsOwner: true, ChannelID: coachDM, TurnID: "turn-empty-taint",
-		TaintClass: "", IssuedAt: now.Unix(), ExpiresAt: now.Add(5 * time.Minute).Unix(),
-	})
-	emptyAgentIDTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "",
-		ActorUID: "u-owner", ActorMattermostUserID: ownerMM, IsOwner: true,
-		ChannelID: coachDM, TurnID: "turn-no-agent", TaintClass: turncap.TaintTrustedOwner,
-	})
-
-	for name, tok := range map[string]string{
-		"scheduled owner taint":    scheduledOwnerTok,
-		"collaborator non-owner":   collabTok,
-		"collaborator owner taint": collabOwnerRawTok,
-		"empty owner taint":        emptyTaintOwnerRawTok,
-		"empty agentId":            emptyAgentIDTok,
-	} {
-		req := httptest.NewRequest(http.MethodPost, "/agent-usage-status", strings.NewReader(`{"agentId":"octogee-alice-coach"}`)).WithContext(gwCtx)
-		req.Header.Set(turncap.HeaderName, tok)
-		rec := httptest.NewRecorder()
-		byokH.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%s: expected 403 from byok /agent-usage-status, got %d: %s", name, rec.Code, rec.Body.String())
-		}
+	v, err := TurnVerifierFromEnv(func(k string) string { return env[k] }, turncap.WithVerifierClock(f.clock))
+	if err != nil {
+		t.Fatal(err)
 	}
+	return v
+}
 
-	validOwnerTok := mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", ActorMattermostUserID: ownerMM, IsOwner: true,
-		ChannelID: coachDM, TurnID: "turn-valid-owner", TaintClass: turncap.TaintTrustedOwner,
-	})
-	reqValidOwner := httptest.NewRequest(http.MethodPost, "/agent-usage-status", strings.NewReader(`{"agentId":"octogee-alice-coach"}`)).WithContext(gwCtx)
-	reqValidOwner.Header.Set(turncap.HeaderName, validOwnerTok)
-	recValidOwner := httptest.NewRecorder()
-	byokH.ServeHTTP(recValidOwner, reqValidOwner)
-	if recValidOwner.Code != http.StatusOK {
-		t.Fatalf("valid trusted_owner token: expected 200 from byok /agent-usage-status, got %d: %s", recValidOwner.Code, recValidOwner.Body.String())
+// token signs the owner's own turn in the coach channel, after change.
+func (f *ownerTurnFixture) token(t *testing.T, change func(*turncap.Claims)) string {
+	t.Helper()
+	claims := turncap.Claims{
+		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: ownerTurnAgent,
+		ActorUID: "u-owner", ActorMattermostUserID: f.ownerMM, IsOwner: true,
+		ChannelID: f.coachDM, TurnID: "turn-1", TaintClass: turncap.TaintTrustedOwner,
+		IssuedAt: f.now.Unix(), ExpiresAt: f.now.Add(5 * time.Minute).Unix(),
 	}
+	if change != nil {
+		change(&claims)
+	}
+	return mintRawTestTurnToken(t, f.privPEM, claims)
+}
 
-	// VerifyOwnerAutomation and OwnerAutomationAuthorizationBroker must also reject empty agentId.
-	reqEmptyAgent := httptest.NewRequest(http.MethodPost, "/authorize", nil)
-	reqEmptyAgent.Header.Set(turncap.HeaderName, emptyAgentIDTok)
-	if _, _, ok := rtDeps.VerifyOwnerAutomation(t.Context(), reqEmptyAgent, "gw-1", "octogee-alice-coach", "u-owner", u, nil); ok {
-		t.Fatal("VerifyOwnerAutomation must reject empty agentId")
-	}
-	oaH := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, TurnVerifier: verifier, Now: clock})
-	oaBody := `{"gatewayId":"gw-1","agentId":"octogee-alice-coach","action":"list"}`
-	reqOA := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(oaBody)).WithContext(gwCtx)
-	reqOA.Header.Set(turncap.HeaderName, emptyAgentIDTok)
-	recOA := httptest.NewRecorder()
-	oaH.ServeHTTP(recOA, reqOA)
-	if recOA.Code != http.StatusForbidden {
-		t.Fatalf("owner-automations with empty agentId expected 403, got %d: %s", recOA.Code, recOA.Body.String())
+func (f *ownerTurnFixture) requestContext() map[string]any {
+	return map[string]any{
+		"channel": "mattermost", "accountId": "alice-coach", "requesterSenderId": f.ownerMM,
+		"nativeChannelId": f.coachDM, "to": "channel:" + f.coachDM,
 	}
 }
 
-func TestTurnCapabilityStagedRolloutFallbackAndStrictEnforcement(t *testing.T) {
-	pubPEM, privPEM := generateTestTurnKeyPair(t)
-	now := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+func (f *ownerTurnFixture) post(t *testing.T, h http.Handler, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set(turncap.HeaderName, token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req.WithContext(middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u-owner"})))
+	return rec
+}
 
-	// TURN_CAPABILITY_ENFORCE=true without keys fails fast at startup.
-	if _, err := TurnVerifierFromEnv(func(k string) string {
-		if k == "TURN_CAPABILITY_ENFORCE" {
-			return "true"
-		}
-		return ""
-	}); err == nil {
-		t.Fatal("expected error when TURN_CAPABILITY_ENFORCE=true without public keys")
-	}
-	// Invalid TURN_CAPABILITY_ENFORCE fails fast at startup.
-	if _, err := TurnVerifierFromEnv(func(k string) string {
-		if k == "TURN_CAPABILITY_ENFORCE" {
-			return "maybe"
-		}
-		return ""
-	}); err == nil {
-		t.Fatal("expected error for invalid TURN_CAPABILITY_ENFORCE")
-	}
+func TestOwnerTurnDecision(t *testing.T) {
+	f := newOwnerTurnFixture(t)
+	signed := func(change func(*turncap.Claims)) string { return f.token(t, change) }
+	taint := func(class turncap.TaintClass) string { return signed(func(c *turncap.Claims) { c.TaintClass = class }) }
+	for _, tc := range []struct {
+		name             string
+		enforce, token   string
+		owner, automates bool
+	}{
+		// Without a token, enforcement decides. The request also carries the older unsigned context.
+		{"no token, no verifier", "", "", true, true},
+		{"no token, rollout", "false", "", true, true},
+		{"no token, enforced", "true", "", false, false},
+		// A token that is present must always be good.
+		{"invalid token, no verifier", "", "v1.invalid.token", false, false},
+		{"invalid token, rollout", "false", "v1.invalid.token", false, false},
+		{"invalid token, enforced", "true", "v1.invalid.token", false, false},
+		{"own turn, no verifier", "", signed(nil), false, false},
+		{"own turn, rollout", "false", signed(nil), true, true},
+		{"own turn, enforced", "true", signed(nil), true, true},
+		{"external content, rollout", "false", taint(turncap.TaintUntrustedExternal), false, false},
 
-	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rolloutVerifier, err := TurnVerifierFromEnv(func(k string) string {
-		switch k {
-		case "TURN_CAPABILITY_PUBLIC_KEY":
-			return pubPEM
-		case "TURN_CAPABILITY_ENFORCE":
-			return "false"
-		}
-		return ""
-	}, turncap.WithVerifierClock(clock))
-	if err != nil || rolloutVerifier == nil || rolloutVerifier.Enforce() {
-		t.Fatalf("expected non-enforcing TurnVerifier from env, got %+v err=%v", rolloutVerifier, err)
-	}
-	strictVerifier, err := TurnVerifierFromEnv(func(k string) string {
-		switch k {
-		case "TURN_CAPABILITY_PUBLIC_KEY":
-			return pubPEM
-		case "TURN_CAPABILITY_ENFORCE":
-			return "true"
-		}
-		return ""
-	}, turncap.WithVerifierClock(clock))
-	if err != nil || strictVerifier == nil || !strictVerifier.Enforce() {
-		t.Fatalf("expected enforcing TurnVerifier from env, got %+v err=%v", strictVerifier, err)
-	}
-
-	slug := "alice"
-	active := true
-	ownerMM := strings.Repeat("a", 26)
-	coachDM := strings.Repeat("d", 26)
-	u := &platformstate.PlatformUserRecord{
-		UID:              "u-owner",
-		Slug:             &slug,
-		WorkspaceID:      &slug,
-		MattermostUserID: &ownerMM,
-		Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: "gw-1"},
-		OpenClaw:         platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"},
-	}
-	store := &mockBrokerAllStore{
-		users:    map[string]*platformstate.PlatformUserRecord{"u-owner": u},
-		slugs:    map[string]*platformstate.PlatformUserRecord{"alice": u},
-		roots:    map[string]*platformstate.GatewayRoot{"gw-1": {GatewayID: "gw-1", GatewayClass: "isolated", OwnerUID: strPtr("u-owner")}},
-		secrets:  map[string]*platformstate.UserSecret{"u-owner:coachMattermost": {SecretID: "coachMattermost", Kind: "coach-mattermost", PersonalToken: "coach-pat"}},
-		ws:       map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "u-owner", OwnerActive: &active}},
-		channels: map[string]*platformstate.WorkspaceChannel{"alice:coach-dm": {MattermostChannelID: &coachDM}},
-	}
-	gwCtx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u-owner"})
-
-	// 1. Unconfigured verifier (nil) and rollout verifier (enforce=false) allow legacy tokenless VerifyAgentOwner,
-	//    but strictly reject any invalid/tainted token when presented.
-	for name, tv := range map[string]*TurnVerifier{"unconfigured": nil, "rollout": rolloutVerifier} {
-		deps := OpenClawRuntimeDeps{Store: store, TurnVerifier: tv}
-		byokH := NewByokBrokerHandler(ByokBrokerDeps{
-			TurnVerifier: deps.VerifyAgentOwner,
-			Store:        store,
-			Secrets:      &mockSecretStore{values: map[string]string{}},
-			TokenStore:   &mockTokenStore{},
-			Now:          clock,
+		{"external content", "true", taint(turncap.TaintUntrustedExternal), false, false},
+		{"scheduled turn", "true", taint(turncap.TaintScheduled), false, false},
+		{"collaborator class", "true", taint(turncap.TaintCollaborator), false, false},
+		{"no class", "true", taint(""), false, false},
+		{"collaborator", "true", signed(func(c *turncap.Claims) {
+			c.ActorUID, c.IsOwner, c.TaintClass = "u-collab", false, turncap.TaintCollaborator
+		}), false, false},
+		{"not marked as the owner", "true", signed(func(c *turncap.Claims) { c.IsOwner = false }), false, false},
+		{"another actor marked as the owner", "true", signed(func(c *turncap.Claims) { c.ActorUID = "u-other" }), false, false},
+		{"no agent", "true", signed(func(c *turncap.Claims) { c.AgentID = "" }), false, false},
+		{"another agent", "true", signed(func(c *turncap.Claims) { c.AgentID = "octogee-bob-coach" }), false, false},
+		{"another workspace", "true", signed(func(c *turncap.Claims) { c.WorkspaceID = "bob" }), false, false},
+		{"another gateway", "true", signed(func(c *turncap.Claims) { c.GatewayID = "gw-2" }), false, false},
+		// Automations also need the owner's coach channel and Mattermost account.
+		{"another channel", "true", signed(func(c *turncap.Claims) { c.ChannelID = strings.Repeat("e", 26) }), true, false},
+		{"another Mattermost account", "true", signed(func(c *turncap.Claims) { c.ActorMattermostUserID = strings.Repeat("b", 26) }), true, false},
+		{"no Mattermost account", "true", signed(func(c *turncap.Claims) { c.ActorMattermostUserID = "" }), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := OpenClawRuntimeDeps{Store: f.store, TurnVerifier: f.verifier(t, tc.enforce)}
+			req := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
+			if tc.token != "" {
+				req.Header.Set(turncap.HeaderName, tc.token)
+			}
+			if got := deps.VerifyAgentOwner(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner); got != tc.owner {
+				t.Errorf("acts as the owner: %v, want %v", got, tc.owner)
+			}
+			mm, channel, ok := deps.VerifyOwnerAutomation(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner, map[string]any{"requestContext": f.requestContext()})
+			want := [2]string{}
+			if tc.automates {
+				want = [2]string{f.ownerMM, f.coachDM}
+			}
+			if ok != tc.automates || [2]string{mm, channel} != want {
+				t.Errorf("manages automations: %v as %q in %q, want %v %q", ok, mm, channel, tc.automates, want)
+			}
 		})
-		recLegacy := httptest.NewRecorder()
-		byokH.ServeHTTP(recLegacy, httptest.NewRequest(http.MethodPost, "/agent-usage-status", strings.NewReader(`{"agentId":"octogee-alice-coach"}`)).WithContext(gwCtx))
-		if recLegacy.Code != http.StatusOK {
-			t.Fatalf("%s: expected 200 on tokenless legacy fallback, got %d: %s", name, recLegacy.Code, recLegacy.Body.String())
-		}
-
-		reqBadTok := httptest.NewRequest(http.MethodPost, "/agent-usage-status", strings.NewReader(`{"agentId":"octogee-alice-coach"}`)).WithContext(gwCtx)
-		reqBadTok.Header.Set(turncap.HeaderName, "v1.invalid.token")
-		recBadTok := httptest.NewRecorder()
-		byokH.ServeHTTP(recBadTok, reqBadTok)
-		if recBadTok.Code != http.StatusForbidden {
-			t.Fatalf("%s: invalid turn token must still return 403, got %d", name, recBadTok.Code)
-		}
 	}
+}
 
-	// 2. Rollout verifier strictly verifies valid tokens AND rejects tainted tokens when presented.
-	taintedTok, _, err := signer.Mint(turncap.Claims{
-		GatewayID: "gw-1", WorkspaceID: "alice", AgentID: "octogee-alice-coach",
-		ActorUID: "u-owner", IsOwner: true, ChannelID: coachDM, TurnID: "turn-tainted",
-		TaintClass: turncap.TaintUntrustedExternal,
-	})
+// The owner's record and the store may hold nothing beyond what the turn itself is checked against.
+func TestOwnerTurnNeedsNoCoachStateOnTheAccount(t *testing.T) {
+	f := newOwnerTurnFixture(t)
+	f.owner.OpenClaw = platformstate.UserOpenClawState{}
+	f.store.slugs, f.store.roots, f.store.secrets = nil, nil, nil
+	deps := OpenClawRuntimeDeps{Store: f.store, TurnVerifier: f.verifier(t, "true")}
+	req := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
+	req.Header.Set(turncap.HeaderName, f.token(t, nil))
+	if !deps.VerifyAgentOwner(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner) {
+		t.Error("the owner's turn does not act as the owner")
+	}
+	if mm, channel, ok := deps.VerifyOwnerAutomation(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner, nil); !ok || mm != f.ownerMM || channel != f.coachDM {
+		t.Errorf("manages automations: %v as %q in %q", ok, mm, channel)
+	}
+}
+
+func TestModelKeyBrokerRequiresAnOwnerTurnExceptToInspect(t *testing.T) {
+	const usage, inspect = `{"agentId":"octogee-alice-coach"}`, `{"agentId":"octogee-alice-coach","requesterUid":"u-owner"}`
+	f := newOwnerTurnFixture(t)
+	for _, tc := range []struct {
+		name, enforce, token, path, body string
+		inactive                         bool
+		want                             int
+	}{
+		{name: "usage without a turn", enforce: "true", path: "/agent-usage-status", body: usage, want: 403},
+		{name: "usage without a turn during rollout", enforce: "false", path: "/agent-usage-status", body: usage, want: 200},
+		{name: "usage without a turn or a verifier", path: "/agent-usage-status", body: usage, want: 200},
+		{name: "usage with an invalid token and no verifier", token: "v1.invalid.token", path: "/agent-usage-status", body: usage, want: 403},
+		{name: "usage with an invalid token during rollout", enforce: "false", token: "v1.invalid.token", path: "/agent-usage-status", body: usage, want: 403},
+		{name: "usage in the owner's turn", enforce: "true", token: f.token(t, nil), path: "/agent-usage-status", body: usage, want: 200},
+		{name: "usage in a tainted turn", enforce: "true", token: f.token(t, func(c *turncap.Claims) { c.TaintClass = turncap.TaintScheduled }), path: "/agent-usage-status", body: usage, want: 403},
+		{name: "inspection without a turn", enforce: "true", path: "/broker-inspect", body: inspect, want: 200},
+		{name: "inspection for another user", enforce: "true", path: "/broker-inspect", body: `{"agentId":"octogee-alice-coach","requesterUid":"u-other"}`, want: 403},
+		{name: "inspection with an invalid token", enforce: "true", token: "invalid", path: "/broker-inspect", body: inspect, want: 403},
+		{name: "inspection of an inactive workspace", enforce: "true", path: "/broker-inspect", body: inspect, inactive: true, want: 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.workspaceIsActive = !tc.inactive
+			h := NewByokBrokerHandler(ByokBrokerDeps{
+				TurnVerifier: OpenClawRuntimeDeps{Store: f.store, TurnVerifier: f.verifier(t, tc.enforce)}.VerifyAgentOwner,
+				Store:        f.store, Secrets: &mockSecretStore{values: map[string]string{}}, TokenStore: &mockTokenStore{}, Now: f.clock,
+			})
+			if rec := f.post(t, h, tc.path, tc.token, tc.body); rec.Code != tc.want {
+				t.Fatalf("status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOwnerAutomationBrokerAcceptsASignedProofOnlyDuringRollout(t *testing.T) {
+	f := newOwnerTurnFixture(t)
+	encode := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	input := map[string]any{"agentId": ownerTurnAgent, "action": "list", "requestContext": f.requestContext()}
+	signedInput, ts := encode(input), strconv.FormatInt(f.now.UnixMilli(), 10)
+	proof := encode(map[string]any{"gatewayId": "gw-1", "proof": map[string]any{
+		"timestamp": ts, "body": signedInput,
+		"signature": ComputeProofSignature("octogee-owner-automation-v1", "coach-pat", ts, OwnerAutomationsProofPath, signedInput),
+	}})
+	input["gatewayId"] = "gw-1"
+	unsigned := encode(input)
+	noAgent := f.token(t, func(c *turncap.Claims) { c.AgentID = "" })
+	type row struct {
+		name, enforce, token, body string
+		want                       int
+		ownCheck                   bool // no shared owner check is configured, so the handler checks the turn itself
+	}
+	rows := []row{
+		{"signed proof during rollout", "false", "", proof, 200, false},
+		{"signed proof once enforced", "true", "", proof, 403, false},
+		{"unsigned request during rollout", "false", "", unsigned, 403, false},
+		{"owner's turn once enforced", "true", f.token(t, nil), unsigned, 200, false},
+		{"turn without an agent", "true", noAgent, unsigned, 403, false},
+		{"own check: owner's turn", "true", f.token(t, nil), unsigned, 200, true},
+		{"own check: no turn", "true", "", unsigned, 403, true},
+	}
+	for name, change := range map[string]func(*turncap.Claims){
+		"no agent":                   func(c *turncap.Claims) { c.AgentID = "" },
+		"another agent":              func(c *turncap.Claims) { c.AgentID = "octogee-bob-coach" },
+		"another workspace":          func(c *turncap.Claims) { c.WorkspaceID = "bob" },
+		"not marked as the owner":    func(c *turncap.Claims) { c.IsOwner = false },
+		"another actor":              func(c *turncap.Claims) { c.ActorUID = "u-other" },
+		"external content":           func(c *turncap.Claims) { c.TaintClass = turncap.TaintUntrustedExternal },
+		"another Mattermost account": func(c *turncap.Claims) { c.ActorMattermostUserID = strings.Repeat("b", 26) },
+		"another channel":            func(c *turncap.Claims) { c.ChannelID = strings.Repeat("e", 26) },
+	} {
+		rows = append(rows, row{"own check: " + name, "true", f.token(t, change), unsigned, 403, true})
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := AuthBrokersDeps{Store: f.store, TurnVerifier: f.verifier(t, tc.enforce), Now: f.clock}
+			if !tc.ownCheck {
+				deps.VerifyOwnerTurn = OpenClawRuntimeDeps{Store: f.store, TurnVerifier: deps.TurnVerifier}.VerifyOwnerAutomation
+			}
+			h := NewOwnerAutomationAuthorizationBrokerHandler(deps)
+			if rec := f.post(t, h, "/authorize", tc.token, tc.body); rec.Code != tc.want {
+				t.Fatalf("status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestTurnVerifierFromKeysEnforcesTurns(t *testing.T) {
+	f := newOwnerTurnFixture(t)
+	v, err := NewTurnVerifierFromPEM(f.pubPEM, turncap.WithVerifierClock(f.clock))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rolloutDeps := OpenClawRuntimeDeps{Store: store, TurnVerifier: rolloutVerifier}
-	reqTainted := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
-	reqTainted.Header.Set(turncap.HeaderName, taintedTok)
-	if rolloutDeps.VerifyAgentOwner(t.Context(), reqTainted, "gw-1", "octogee-alice-coach", "u-owner", u) {
-		t.Fatal("rollout verifier must reject tainted token when presented")
+	if _, err := v.VerifyRequest(nil, map[string]any{"turnToken": f.token(t, nil)}, "gw-1"); err != nil || !v.Enforce() {
+		t.Fatalf("owner's turn: %v, enforced %v", err, v.Enforce())
 	}
-
-	// 3. Legacy HMAC proof on owner-automations/authorize succeeds during rollout, fails under strict enforcement,
-	//    and unsigned body with requestContext (no proof, no token) is always rejected.
-	legacySignedRaw, _ := json.Marshal(map[string]any{
-		"agentId": "octogee-alice-coach",
-		"action":  "list",
-		"requestContext": map[string]any{
-			"channel":           "mattermost",
-			"accountId":         "alice-coach",
-			"requesterSenderId": ownerMM,
-			"nativeChannelId":   coachDM,
-			"to":                "channel:" + coachDM,
-		},
-	})
-	ts := strconv.FormatInt(now.UnixMilli(), 10)
-	sig := ComputeProofSignature("octogee-owner-automation-v1", "coach-pat", ts, OwnerAutomationsProofPath, string(legacySignedRaw))
-	legacyReqBody, _ := json.Marshal(map[string]any{
-		"gatewayId": "gw-1",
-		"proof": map[string]any{
-			"timestamp": ts,
-			"signature": sig,
-			"body":      string(legacySignedRaw),
-		},
-	})
-
-	oaRollout := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{
-		Store:           store,
-		TurnVerifier:    rolloutVerifier,
-		VerifyOwnerTurn: rolloutDeps.VerifyOwnerAutomation,
-		Now:             clock,
-	})
-	recOALegacy := httptest.NewRecorder()
-	oaRollout.ServeHTTP(recOALegacy, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(legacyReqBody))).WithContext(gwCtx))
-	if recOALegacy.Code != http.StatusOK {
-		t.Fatalf("owner-automations legacy HMAC proof during rollout expected 200, got %d: %s", recOALegacy.Code, recOALegacy.Body.String())
+	if v, err := NewTurnVerifierFromPEM("not a key"); err == nil || v != nil {
+		t.Fatalf("unusable key gave %v, %v", v, err)
 	}
+}
 
-	// Unsigned request without proof and without turn token MUST still be rejected even during rollout.
-	unsignedBody, _ := json.Marshal(map[string]any{
-		"gatewayId": "gw-1",
-		"agentId":   "octogee-alice-coach",
-		"action":    "list",
-		"requestContext": map[string]any{
-			"channel":           "mattermost",
-			"accountId":         "alice-coach",
-			"requesterSenderId": ownerMM,
-			"nativeChannelId":   coachDM,
-			"to":                "channel:" + coachDM,
-		},
-	})
-	recOAUnsigned := httptest.NewRecorder()
-	oaRollout.ServeHTTP(recOAUnsigned, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(unsignedBody))).WithContext(gwCtx))
-	if recOAUnsigned.Code != http.StatusForbidden {
-		t.Fatalf("owner-automations unsigned request without proof/token expected 403, got %d: %s", recOAUnsigned.Code, recOAUnsigned.Body.String())
-	}
-
-	// Under strict enforcement, legacy HMAC proof is rejected with 403.
-	strictDeps := OpenClawRuntimeDeps{Store: store, TurnVerifier: strictVerifier}
-	oaStrict := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{
-		Store:           store,
-		TurnVerifier:    strictVerifier,
-		VerifyOwnerTurn: strictDeps.VerifyOwnerAutomation,
-		Now:             clock,
-	})
-	recOAStrict := httptest.NewRecorder()
-	oaStrict.ServeHTTP(recOAStrict, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(string(legacyReqBody))).WithContext(gwCtx))
-	if recOAStrict.Code != http.StatusForbidden {
-		t.Fatalf("owner-automations legacy HMAC proof under strict enforcement expected 403, got %d", recOAStrict.Code)
+func TestTurnEnforcementSettingMustBeUsable(t *testing.T) {
+	for _, value := range []string{"true", "maybe"} {
+		if _, err := TurnVerifierFromEnv(func(k string) string { return map[string]string{"TURN_CAPABILITY_ENFORCE": value}[k] }); err == nil {
+			t.Errorf("TURN_CAPABILITY_ENFORCE=%s without a key was accepted", value)
+		}
 	}
 }
 
@@ -1747,4 +1620,99 @@ func TestTurnCapabilitySlowFetchRejectsExpiredCachePublishAndPreservesErrors(t *
 			t.Fatalf("expected refresh registry error %v, got %v", refreshErr, err)
 		}
 	})
+}
+
+// turnKeyRegistry counts how often the verifier asks for a gateway's keys.
+type turnKeyRegistry struct {
+	verifier *TurnVerifier
+	now      time.Time
+	pem      string
+	err      error
+	lookups  map[string]int
+}
+
+func newTurnKeyRegistry(t *testing.T) (*turnKeyRegistry, string) {
+	t.Helper()
+	pub, priv := generateTestTurnKeyPair(t)
+	r := &turnKeyRegistry{now: time.UnixMilli(1_800_000_000_000), pem: pub, lookups: map[string]int{}}
+	v, err := TurnVerifierFromEnvWithLookup(func(string) string { return "" }, func(_ context.Context, gatewayID string) (string, error) {
+		r.lookups[gatewayID]++
+		return r.pem, r.err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.verifier = v.WithClock(func() time.Time { return r.now })
+	return r, priv
+}
+
+func TestTurnKeyCacheWindowsToTheNanosecond(t *testing.T) {
+	outage := errors.New("registry unavailable")
+	registry, priv := newTurnKeyRegistry(t)
+	start := registry.now
+	check := func(after time.Duration, lookups int, want error) {
+		t.Helper()
+		registry.now = start.Add(after)
+		token := mintTestPerGatewayToken(t, priv, "gw-1", func() time.Time { return registry.now })
+		if _, err := registry.verifier.VerifyRequest(nil, map[string]any{"turnToken": token}, "gw-1"); !errors.Is(err, want) {
+			t.Fatalf("after %s: %v, want %v", after, err, want)
+		}
+		if got := registry.lookups["gw-1"]; got != lookups {
+			t.Fatalf("after %s: %d lookups, want %d", after, got, lookups)
+		}
+	}
+	const tick = time.Nanosecond
+	check(0, 1, nil)
+	check(60*time.Second-tick, 1, nil)
+	registry.err = outage
+	check(60*time.Second, 2, nil)
+	check(65*time.Second-tick, 2, nil)
+	check(65*time.Second, 3, nil)
+	check(90*time.Second-tick, 4, nil)
+	check(90*time.Second+tick, 5, outage)
+	check(95*time.Second, 5, outage)
+	registry.err = nil
+	check(95*time.Second+tick, 6, nil)
+}
+
+func TestTurnKeyCacheDropsItsOldestGatewayAtCapacity(t *testing.T) {
+	for name, outage := range map[string]error{"keys": nil, "failures": errors.New("registry unavailable")} {
+		t.Run(name, func(t *testing.T) {
+			registry, _ := newTurnKeyRegistry(t)
+			registry.err = outage
+			look := func(gateway string, lookups int) {
+				t.Helper()
+				if _, err := registry.verifier.verifierForGateway(t.Context(), gateway, ""); !errors.Is(err, outage) {
+					t.Fatalf("%s: %v, want %v", gateway, err, outage)
+				}
+				if got := registry.lookups[gateway]; got != lookups {
+					t.Fatalf("%s was looked up %d times, want %d", gateway, got, lookups)
+				}
+			}
+			for i := range 2048 {
+				look(fmt.Sprintf("gw-%d", i), 1)
+			}
+			look("gw-0", 1)
+			look("gw-2048", 1)
+			look("gw-1", 1)
+			look("gw-0", 2)
+		})
+	}
+}
+
+// A token of the wrong type is still a token: it must neither verify nor open the legacy path.
+func TestTurnTokenThatIsNotAStringIsRefused(t *testing.T) {
+	registry, _ := newTurnKeyRegistry(t)
+	for _, token := range []any{1.0, true, []any{"token"}, map[string]any{"token": "value"}} {
+		body := map[string]any{"turnToken": token}
+		if registry.verifier.AllowLegacyFallback(nil, body) {
+			t.Errorf("turnToken %v opened the legacy path", token)
+		}
+		if _, err := registry.verifier.VerifyRequest(nil, body, "gw-1"); !errors.Is(err, turncap.ErrInvalidToken) {
+			t.Errorf("turnToken %v: %v, want %v", token, err, turncap.ErrInvalidToken)
+		}
+	}
+	if !registry.verifier.AllowLegacyFallback(nil, map[string]any{"turnToken": nil}) {
+		t.Error("a null turnToken closed the legacy path before enforcement")
+	}
 }

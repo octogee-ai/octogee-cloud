@@ -576,9 +576,6 @@ func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 	if err != nil || len(warnHTTP) != 1 || !strings.Contains(warnHTTP[0], "not an https url") {
 		t.Fatalf("expected https avatar warning, got warn=%v err=%v", warnHTTP, err)
 	}
-	if mm.users[mm.id("user")] != nil {
-		t.Fatalf("unexpected id")
-	}
 
 	mm.fail("POST", `^/users$`, 503, 1)
 	_, _, err = host.EnsureUser(ctx, ChatUserInput{UID: "u_503", Slug: "err503"})
@@ -600,22 +597,22 @@ func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 }
 
 type fakeGiteaServer struct {
-	mu           sync.Mutex
-	nextID       int64
-	accounts     map[string]map[string]any
-	orgs         map[string]struct{}
-	teams        map[int64]map[string]any
-	teamMembers  map[int64]map[string]struct{}
-	repos        map[string]map[string]any
-	keys         map[string][]map[string]any
-	sysContents  map[string]string
-	sysMain      string
-	racingErrors int
-	failStatus   map[string]int
+	teamExists  int
+	mu          sync.Mutex
+	nextID      int64
+	accounts    map[string]map[string]any
+	orgs        map[string]struct{}
+	teams       map[int64]map[string]any
+	teamMembers map[int64]map[string]struct{}
+	repos       map[string]map[string]any
+	keys        map[string][]map[string]any
+	sysContents map[string]string
+	sysMain     string
 }
 
 func newFakeGiteaServer() *fakeGiteaServer {
 	return &fakeGiteaServer{
+		teamExists:  http.StatusUnprocessableEntity,
 		accounts:    make(map[string]map[string]any),
 		orgs:        make(map[string]struct{}),
 		teams:       make(map[int64]map[string]any),
@@ -623,7 +620,6 @@ func newFakeGiteaServer() *fakeGiteaServer {
 		repos:       make(map[string]map[string]any),
 		keys:        make(map[string][]map[string]any),
 		sysContents: make(map[string]string),
-		failStatus:  make(map[string]int),
 	}
 }
 
@@ -631,12 +627,6 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if status, ok := s.failStatus[r.Method+" "+path]; ok && status > 0 {
-		delete(s.failStatus, r.Method+" "+path)
-		writeJSONResp(w, status, map[string]any{"message": "injected error"})
-		return
-	}
 
 	var body map[string]any
 	raw, _ := io.ReadAll(r.Body)
@@ -651,11 +641,6 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && path == "/admin/users":
 		uname, _ := body["username"].(string)
 		if _, exists := s.accounts[uname]; exists {
-			if s.racingErrors > 0 {
-				s.racingErrors--
-				writeJSONResp(w, 500, map[string]any{"message": "unique violation"})
-				return
-			}
 			writeJSONResp(w, 422, map[string]any{"message": "user already exists"})
 			return
 		}
@@ -692,7 +677,7 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, tm := range s.teams {
 			if tm["org"] == org && tm["name"] == body["name"] {
-				writeJSONResp(w, 422, map[string]any{"message": "exists"})
+				writeJSONResp(w, s.teamExists, map[string]any{"message": "exists"})
 				return
 			}
 		}
@@ -838,6 +823,43 @@ func (s *fakeGiteaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	default:
 		writeJSONResp(w, 501, map[string]any{"message": "unrouted"})
+	}
+}
+
+func TestGiteaReusesExistingBuildersTeam(t *testing.T) {
+	for _, status := range []int{http.StatusConflict, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			gt := newFakeGiteaServer()
+			gt.teamExists = status
+			gt.orgs["lin"] = struct{}{}
+			gt.teams[42] = map[string]any{"id": 42, "org": "lin", "name": "builders"}
+			gt.teamMembers[42] = make(map[string]struct{})
+			// Both owner checks can race with the new team's visibility.
+			var visible atomic.Bool
+			client, cleanup := newPipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/orgs/lin/teams" && !visible.Load() {
+					writeJSONResp(w, http.StatusOK, []any{})
+					return
+				}
+				gt.ServeHTTP(w, r)
+			}))
+
+			defer cleanup()
+			host := NewGiteaGitHost(GiteaConfig{APIBaseURL: "http://git.invalid/api/v1", HTTPClient: client})
+			if _, err := host.EnsureOwner(t.Context(), "lin", "lin"); err == nil || GetHostErrorKind(err) != HostErrorTransient {
+				t.Fatalf("expected transient error while team is hidden, got %v", err)
+			}
+			visible.Store(true)
+			owner, err := host.EnsureOwner(t.Context(), "lin", "lin")
+			if err != nil || owner != "lin" {
+				t.Fatalf("EnsureOwner = %q, %v", owner, err)
+			}
+			for _, member := range []string{"ws-lin", "gw-lin"} {
+				if _, ok := gt.teamMembers[42][member]; !ok {
+					t.Errorf("missing %s in existing builders team", member)
+				}
+			}
+		})
 	}
 }
 

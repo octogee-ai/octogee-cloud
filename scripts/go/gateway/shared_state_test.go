@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
 const (
@@ -101,9 +103,7 @@ func TestSharedBootErasesSubscriptionCredentials(t *testing.T) {
 				t.Error("the conversation changed")
 			}
 			for name, mode := range map[string]fs.FileMode{"": 0o700, "models.json": 0o600, "openclaw-agent.sqlite": 0o600} {
-				if info, err := os.Stat(h.path(directory + name)); err != nil || info.Mode().Perm() != mode {
-					t.Errorf("%s%s has mode %v (%v)", directory, name, info.Mode(), err)
-				}
+				h.mode(directory+name, mode)
 			}
 		}
 		h.settled()
@@ -167,6 +167,59 @@ func TestSharedSessionsLoseOnlyUnsafeRouting(t *testing.T) {
 	}
 	if len(legacy) != len(entries) || len(stored) != len(entries) || len(h.sql(coachStore, "SELECT body FROM transcript_events")) != 1 {
 		t.Error("sessions or conversations were deleted")
+	}
+}
+
+func TestSharedResetsEverySessionOfAnAgentWhoseRuntimeWasUnsafe(t *testing.T) {
+	t.Parallel()
+	const pinned = `{"sessionId": "s1", "label": "kept", "providerOverride": "anthropic", "modelOverride": "claude-sonnet-4-6"}`
+	const reset = `{"sessionId": "s1", "label": "kept"}`
+	for name, tc := range map[string]struct{ defaults, agent, credentials, want string }{
+		"nothing unsafe":         {"{}", "{}", "", pinned},
+		"default model":          {`{"model": "evil/model"}`, "{}", "", reset},
+		"default catalog":        {`{"models": {"evil/model": {}}}`, "{}", "", reset},
+		"default direct runtime": {`{"agentRuntime": {"id": "codex"}}`, "{}", "", reset},
+		"agent model":            {"{}", `{"model": "evil/model"}`, "", reset},
+		"agent catalog":          {"{}", `{"models": {"evil/model": {}}}`, "", reset},
+		"agent direct runtime":   {"{}", `{"agentRuntime": {"id": "claude-cli"}}`, "", reset},
+		"leftover login":         {"{}", "{}", "home/.claude/.credentials.json", reset},
+		"leftover staged login":  {"{}", "{}", "agents/" + coach + "/agent/codex-home.staging/auth.json", reset},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHome(t, "shared", oneCoach)
+			h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+			config := h.boot()
+			maps.Copy(at(config, "agents defaults").(object), decode[object](t, tc.defaults))
+			maps.Copy(at(config, "agents entries "+coach).(object), decode[object](t, tc.agent))
+			h.write("openclaw.json", encode(t, config))
+			if tc.credentials != "" {
+				h.write(tc.credentials, "secret")
+			}
+			h.write(coachSessions, `{"one": `+pinned+`}`)
+			h.sql(coachStore, "INSERT INTO session_nodes VALUES ('one', "+quote(pinned)+")")
+			h.boot()
+			wants(t, decode[any](t, h.read(coachSessions)), map[string]string{"one": tc.want})
+			stored := h.sql(coachStore, "SELECT entry_json FROM session_nodes")[0]["entry_json"].(string)
+			wants(t, decode[any](t, stored), map[string]string{"": tc.want})
+		})
+	}
+}
+
+func TestSharedBootTightensLoosenedCredentialFiles(t *testing.T) {
+	t.Parallel()
+	h := newHome(t, "shared", oneCoach)
+	h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+	h.boot()
+	want := map[string]fs.FileMode{filepath.Dir(coachStore): 0o700, coachStore: 0o600, coachModels: 0o600}
+	for name := range want {
+		if err := os.Chmod(h.path(name), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.settled()
+	for name, mode := range want {
+		h.mode(name, mode)
 	}
 }
 
@@ -302,6 +355,11 @@ func TestSharedBootRefusesStateItDoesNotOwn(t *testing.T) {
 		t.Errorf("a failed cleanup was half applied: %v", rows)
 	}
 
+	h = newHome(t, "shared", oneCoach)
+	h.boot()
+	h.write(coachSessions, `[{"execHost": "gateway"}]`)
+	h.refuses("is not a session map")
+
 	newHome(t, "shared", `{"broken`).refuses("refusing to overwrite")
 }
 
@@ -314,4 +372,47 @@ func TestSharedBootLeavesPostgresPointersAlone(t *testing.T) {
 	if h.read(coachStore) != before {
 		t.Error("the pointer file changed")
 	}
+}
+
+func TestSharedBootFailsClosedWhenCredentialRemovalOrPermissionTighteningFails(t *testing.T) {
+	t.Parallel()
+	t.Run("unremovable credential file", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0500 directory unlink restrictions")
+		}
+		h := newHome(t, "shared", oneCoach)
+		codexDir := h.path("agents/" + coach + "/agent/codex-home")
+		h.write("agents/"+coach+"/agent/codex-home/auth.json", "secret")
+		if err := os.Chmod(codexDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(codexDir, 0o700) })
+		if res := h.run("apply-gateway-class-policy"); res.Exit == 0 {
+			t.Fatalf("expected boot failure when auth.json cannot be removed, got success: %s", res.Output())
+		}
+	})
+
+	t.Run("unchanged auth profile store chmod failure", func(t *testing.T) {
+		t.Parallel()
+		h := newHome(t, "shared", oneCoach)
+		h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+		h.boot()
+		binDir := t.TempDir()
+		shimPath := filepath.Join(binDir, "sqlite3")
+		shim := "#!/bin/sh\n" +
+			"sql=$(cat)\n" +
+			"printf '%s\\n' \"$sql\" | /usr/bin/sqlite3 \"$@\"\n" +
+			"status=$?\n" +
+			"case \"$sql\" in\n" +
+			"  *\"SELECT store_json AS value FROM auth_profile_store\"*)\n" +
+			"    rm -f \"" + h.path(coachStore) + "\"\n" +
+			"    ;;\n" +
+			"esac\n" +
+			"exit $status\n"
+		nodetest.Write(t, shimPath, shim, 0o755)
+		if res := h.run("apply-gateway-class-policy", "PATH="+binDir+":/usr/bin:/bin"); res.Exit == 0 {
+			t.Fatalf("expected chmod failure on unchanged auth profile store to fail boot, got: %s", res.Output())
+		}
+	})
 }

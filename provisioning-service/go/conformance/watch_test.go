@@ -16,25 +16,33 @@ func watch(from uint64, timeout int) string {
 }
 
 func TestWatchWindow(t *testing.T) {
-	s := start(t, 1, "PROVISIONING_CHANGE_RETENTION_SECONDS=2")[0]
-	from := version(t, s.get(t, list))
-	s.request(t, "GET", watch(999999999999, 0), writer, nil, 410).problem(t, "resource-version-expired")
-	s.put(t, "old", spec("old"), 201)
-	s.get(t, watch(from, 0))
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		time.Sleep(250 * time.Millisecond)
-		r, err := s.send(t.Context(), "GET", watch(from, 0), writer, nil)
-		check(t, err)
-		if r.status == 410 {
-			r.problem(t, "resource-version-expired")
-			break
-		}
-		if r.status != 200 || time.Now().After(deadline) {
-			t.Fatalf("expired watch returned %d", r.status)
-		}
+	for name, writing := range map[string]bool{"while writes keep arriving": true, "in an idle service": false} {
+		t.Run(name, func(t *testing.T) {
+			s := start(t, 1, "PROVISIONING_CHANGE_RETENTION_SECONDS=2")[0]
+			from := version(t, s.get(t, list))
+			s.request(t, "GET", watch(999999999999, 0), writer, nil, 410).problem(t, "resource-version-expired")
+			s.put(t, "old", spec("old"), 201)
+			s.get(t, watch(from, 0))
+			deadline := time.Now().Add(15 * time.Second)
+			for i := 0; ; i++ {
+				time.Sleep(250 * time.Millisecond)
+				if writing {
+					uid := fmt.Sprintf("later-%d", i)
+					s.put(t, uid, spec(uid), 201)
+				}
+				r, err := s.send(t.Context(), "GET", watch(from, 0), writer, nil)
+				check(t, err)
+				if r.status == 410 {
+					r.problem(t, "resource-version-expired")
+					break
+				}
+				if r.status != 200 || time.Now().After(deadline) {
+					t.Fatalf("expired watch returned %d", r.status)
+				}
+			}
+			s.get(t, watch(version(t, s.get(t, list)), 0))
+		})
 	}
-	s.get(t, watch(version(t, s.get(t, list)), 0))
 }
 
 func TestDeletionWakesWaiterAndFencesOldRevision(t *testing.T) {
@@ -191,30 +199,53 @@ func (s *service) gauge(t *testing.T, name string) float64 {
 }
 
 func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
-	const uid = "recover-owner"
-	launch := replicaLauncher(t)
-	victim := launch(0, "PROVISIONING_FAKE_HOST_DELAY_MS=1500")
-	victim.put(t, uid, spec(uid), 201)
-	// Only one provisioning exists. A successful host call and a held lease
-	// must belong to the same unfinished attempt.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		metrics := victim.request(t, "GET", "/metrics", "", nil, 200)
-		if strings.Contains(string(metrics.data), `provisioning_host_call_seconds_count{host="chat",operation="ensureUser",status="ok"} 1`) && victim.gauge(t, "provisioning_leases_held") == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no successful host write during lease: %s", metrics.data)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	check(t, victim.crash())
-	if _, err := victim.send(t.Context(), "GET", "/readyz", "", nil); err == nil {
-		t.Fatal("victim still serves requests")
-	}
-	survivor := launch(1)
-	survivor.ready(t, uid, 1)
-	if survivor.gauge(t, "provisioning_lease_expired_total") <= 0 {
-		t.Fatal("survivor never recovered the interrupted lease")
+	for name, running := range map[string]bool{"by a replica already running": true, "by a replica started later": false} {
+		t.Run(name, func(t *testing.T) {
+			const uid = "recover-owner"
+			launch := replicaLauncher(t)
+			victim := launch(0, "PROVISIONING_FAKE_HOST_DELAY_MS=1500")
+			const lease = 60 * time.Second
+			started := time.Now()
+			victim.put(t, uid, spec(uid), 201)
+			// Only one provisioning exists. A successful host call and a held lease
+			// must belong to the same unfinished attempt.
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				metrics := victim.request(t, "GET", "/metrics", "", nil, 200)
+				if strings.Contains(string(metrics.data), `provisioning_host_call_seconds_count{host="chat",operation="ensureUser",status="ok"} 1`) && victim.gauge(t, "provisioning_leases_held") == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no successful host write during lease: %s", metrics.data)
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			check(t, victim.crash())
+			if _, err := victim.send(t.Context(), "GET", "/readyz", "", nil); err == nil {
+				t.Fatal("victim still serves requests")
+			}
+			var seconds float64
+			check(t, victim.db.QueryRow(t.Context(), "SELECT extract(epoch FROM lease_expires_at - now())::float8 FROM provisioning_work").Scan(&seconds))
+			if remaining := time.Duration(seconds * float64(time.Second)); remaining > lease || remaining < lease-time.Since(started) {
+				t.Fatalf("the lost replica's lease expires in %s, want %s from its last renewal", remaining, lease)
+			}
+			var survivor *service
+			if running {
+				survivor = launch(1)
+				time.Sleep(500 * time.Millisecond)
+				if survivor.gauge(t, "provisioning_lease_expired_total") != 0 || survivor.gauge(t, "provisioning_leases_held") != 0 {
+					t.Fatal("survivor took work whose lease is still live")
+				}
+			}
+			_, err := victim.db.Exec(t.Context(), "UPDATE provisioning_work SET lease_expires_at = now() - interval '1 second'")
+			check(t, err)
+			if !running {
+				survivor = launch(1)
+			}
+			survivor.ready(t, uid, 1)
+			if survivor.gauge(t, "provisioning_lease_expired_total") <= 0 {
+				t.Fatal("survivor never recovered the interrupted lease")
+			}
+		})
 	}
 }

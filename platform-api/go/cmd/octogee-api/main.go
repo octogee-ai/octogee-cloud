@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,25 +37,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/whiteboard"
 )
-
-type gatewayAndSidecarMux struct {
-	next          http.Handler
-	gatewayCredMW func(http.Handler) http.Handler
-	sidecarMW     func(http.Handler) http.Handler
-}
-
-func (g *gatewayAndSidecarMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := middleware.NormalizeTenantPolicyPath(r.URL.Path)
-	if _, ok := middleware.GatewayCredentialRoutes[path]; ok && g.gatewayCredMW != nil {
-		g.gatewayCredMW(g.next).ServeHTTP(w, r)
-		return
-	}
-	if _, ok := middleware.SidecarBrokerRoutes[path]; ok && g.sidecarMW != nil {
-		g.sidecarMW(g.next).ServeHTTP(w, r)
-		return
-	}
-	g.next.ServeHTTP(w, r)
-}
 
 func stripMount(prefix string, h http.Handler) http.Handler {
 	return http.StripPrefix(prefix, h)
@@ -224,14 +206,26 @@ func main() {
 	defer pool.Close()
 
 	var encryptor secretstore.Encryptor
+	prevRootKey := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY_PREVIOUS", "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS")
 	if keyName := firstNonEmptyEnv("OCTOGEE_KMS_KEY_NAME"); keyName != "" {
-		encryptor, err = secretstore.NewCloudKMSEncryptor(keyName)
+		var fallbackEnc secretstore.Encryptor
+		if rootKey := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY", "SECRET_STORE_ROOT_KEY"); rootKey != "" {
+			fallbackEnc, err = secretstore.NewRootKeyEncryptor(rootKey, prevRootKey)
+		}
+		if err == nil {
+			encryptor, err = secretstore.NewCloudKMSEncryptorWithOptions(keyName, secretstore.CloudKMSOptions{
+				Fallback: fallbackEnc,
+			})
+		}
 	} else if key := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY", "SECRET_STORE_ROOT_KEY"); key != "" {
-		encryptor, err = secretstore.NewRootKeyEncryptor(key, firstNonEmptyEnv("ENCRYPTION_ROOT_KEY_PREVIOUS", "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
+		encryptor, err = secretstore.NewRootKeyEncryptor(key, prevRootKey)
 	}
 	if err != nil {
 		logger.Error("Failed to initialize credential encryptor", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
+	}
+	if closer, ok := encryptor.(io.Closer); ok {
+		defer closer.Close()
 	}
 	store := platformstate.NewStore(platformstate.StoreOptions{
 		Pool:      pool,
@@ -313,7 +307,12 @@ func main() {
 	}
 	var vm *middleware.GCEIdentityReviewerOptions
 	if vmConfig != nil {
-		vm = &middleware.GCEIdentityReviewerOptions{ProjectID: vmConfig.ProjectID, ServiceAccountEmail: vmConfig.ServiceAccountEmail, Namespace: namespace}
+		vm = &middleware.GCEIdentityReviewerOptions{
+			ProjectID:            vmConfig.ProjectID,
+			ServiceAccountEmail:  vmConfig.ServiceAccountEmail,
+			Namespace:            namespace,
+			DisableSidecarBroker: middleware.RejectGCESidecarBrokerFromEnv(os.Getenv),
+		}
 	}
 	reviewers := middleware.NewGatewayIdentityReviewers(k8sauth.KubernetesTokenReviewerOptions{
 		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
@@ -692,7 +691,7 @@ func main() {
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		WebLedger:           ledger,
 		WorkspaceAccess:     brokers.WorkspaceAccess{Runtime: runtimeDeps},
-		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
+		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, Product: productModelAccess, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
@@ -810,31 +809,12 @@ func main() {
 	}
 	routesMux.Handle("/internal/agent-imports/", authenticatedUserBroker("/internal/agent-imports", userVerifier, brokers.NewAgentImportBrokerHandler(imports)))
 
-	credProtected := &gatewayAndSidecarMux{
-		next: routesMux,
-		gatewayCredMW: func(next http.Handler) http.Handler {
-			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:         reviewers.Gateway,
-				Store:            tenantAdapter,
-				TokenHeader:      k8sauth.GatewayCredentialTokenHeader,
-				Audience:         k8sauth.GatewayCredentialTokenAudience,
-				Namespace:        namespace,
-				GatewayNamespace: gatewayNamespace,
-				Logger:           logger,
-			}, next)
-		},
-		sidecarMW: func(next http.Handler) http.Handler {
-			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:         reviewers.Sidecar,
-				Store:            tenantAdapter,
-				TokenHeader:      k8sauth.SidecarBrokerTokenHeader,
-				Audience:         k8sauth.SidecarBrokerTokenAudience,
-				Namespace:        namespace,
-				GatewayNamespace: gatewayNamespace,
-				Logger:           logger,
-			}, next)
-		},
-	}
+	credProtected := middleware.NewBrokerRouteAuth(reviewers, middleware.GatewayCredentialAuthOptions{
+		Store:            tenantAdapter,
+		Namespace:        namespace,
+		GatewayNamespace: gatewayNamespace,
+		Logger:           logger,
+	}, routesMux)
 
 	enforced, err := middleware.NewTenantRouter(middleware.TenantEnforcementOptions{
 		Store:           tenantAdapter,

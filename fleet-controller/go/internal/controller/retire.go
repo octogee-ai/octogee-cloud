@@ -122,14 +122,88 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
-// recoveredBeforeServing reports a computer that the recovery stopped because it
-// went silent after a start and before its owner moved to it. A computer that is
-// off cannot send a newer health sample. retirementVM asks the provider whether
-// it is really off and still has its disks.
-func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+// savedBeforeStart reports a whole home checkpoint of this computer from before
+// its last start, and no workload since that start.
+func savedBeforeStart(rt *platformstate.FleetRegistryRecord) bool {
+	start, beat := number(rt.VM["startedAt"]), number(rt.Heartbeat["lastHeartbeatAt"])
+	last := nestedMap(rt.VMHome, "lastCheckpoint")
+	saved := number(last["completedAt"])
+	return beat > 0 && beat < start && saved > 0 && saved < start && last["instanceId"] == rt.VM["instanceId"] && last["coverage"] == "builder-home-v2"
+}
+
+// servingShared returns the owner's only assignment if a shared gateway serves them.
+func servingShared(ctx context.Context, tx *platformstate.Store, owner *platformstate.PlatformUserRecord) (*platformstate.GatewayAssignment, error) {
+	if owner.Gateway == nil || !strings.HasPrefix(owner.Gateway.GatewayID, "shared-") {
+		return nil, nil
+	}
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, owner.UID)
+	if err != nil || len(rows) != 1 || rows[0].GatewayID != owner.Gateway.GatewayID || rows[0].State != "serving" || rows[0].Slug != value(owner.Slug) {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+
+// A background update that failed to start the computer was rolled back. The
+// computer is off again and its owner never left Shared.
+func updateRolledBack(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
 	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
-	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+	if owner == nil || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) || !savedBeforeStart(rt) {
 		return false, nil
+	}
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil {
+		return false, err
+	}
+	update, err := adminapi.RolledBackBeforeRetirement(ctx, tx, root, rt, owner)
+	return update != nil, err
+}
+
+// A failed start after a completed return can report an unavailable bundle
+// without ever starting the workload. Require evidence from both leases.
+func failedStartAfterReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	a, l, prior := root.Allocation, owner.ActivationLease, owner.Fences.PendingNativeSchedulerRetirement
+	if !vmhealth.StoppedBeforeService(rt) || a == nil || prior == nil || l["status"] != "failed" ||
+		l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) ||
+		l["targetGatewayId"] != root.GatewayID || l["activationOperationId"] != nil || l["pendingDemand"] != nil ||
+		l["returnOperationId"] != nil || l["activeAt"] != nil || number(l["failedAt"]) < number(rt.VM["updatedAt"]) {
+		return false, nil
+	}
+	start, requested := number(rt.VM["startedAt"]), number(l["requestedAt"])
+	if prior["sourceGatewayId"] != root.GatewayID || prior["instanceId"] != rt.VM["instanceId"] ||
+		prior["instanceName"] != rt.VM["instanceName"] || prior["zone"] != rt.VM["zone"] ||
+		number(prior["completedAt"]) >= requested || requested > start ||
+		!savedBeforeStart(rt) || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < number(prior["completedAt"]) {
+		return false, nil
+	}
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil || l["sourceGatewayId"] != shared.GatewayID || int64(shared.Epoch) != number(l["sourceAssignmentEpoch"]) {
+		return false, err
+	}
+	activated, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activated")
+	if err != nil || activated != nil {
+		return false, err
+	}
+	receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activation-failed")
+	if err != nil || receipt["gatewayId"] != root.GatewayID || number(receipt["at"]) != number(l["failedAt"]) {
+		return false, err
+	}
+	return adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
+}
+
+// A stopped computer cannot send another sample. retirementVM separately
+// verifies that it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, reason string) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	if vmhealth.EarlierBootSampleBlocked(rt) {
+		if reason != "provisioning-target-paused" {
+			return false, nil
+		}
+		if ok, err := failedStartAfterReturn(ctx, tx, root, rt, owner); err != nil || !ok {
+			return false, err
+		}
 	}
 	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
 	if err != nil || !recovered {
@@ -279,7 +353,8 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return invalid("rebuild candidate")
 		}
 	}
-	if !expiredCandidate && claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
+	closingCluster := adminapi.ClosingIsolatedClusterGateway(root, rt, owner, value(op.CreatedBy), textField(op.Input, "source"))
+	if !expiredCandidate && !closingCluster && claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || number(claim["liveRelease"]) != int64(*root.LiveRelease) {
 			return invalid("release")
 		}
@@ -301,7 +376,12 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		} else {
 			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
 			if !healthy {
-				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner, textField(op.Input, "reason")); err != nil {
+					return err
+				}
+			}
+			if !healthy {
+				if healthy, err = updateRolledBack(ctx, tx, root, rt, owner); err != nil {
 					return err
 				}
 			}
@@ -315,6 +395,11 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 					return err
 				}
 				absent = recoveredNoVM
+			}
+			if !absent && rt.VM == nil && rt.VMInstance == nil {
+				if absent, err = adminapi.ReplacedComputer(ctx, tx, id, owner); err != nil {
+					return err
+				}
 			}
 			withoutComputer = absent
 			if rt.VM == nil && !absent {
@@ -412,10 +497,23 @@ func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gateway
 	if err != nil || ss == nil {
 		return err
 	}
+	drv := d.sleepDriver
+	if ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		warm, ok := drv.(*sleepdriver.WarmPoolGCSDriver)
+		if !ok {
+			return fmt.Errorf("cannot erase warm homes for %s without warm-pool-gcs", gatewayID)
+		}
+		if err := warm.DeleteGatewayArchives(ctx, gatewayID, value(ss.SnapshotRef)); err != nil {
+			return err
+		}
+		if value(ss.SnapshotRef) != "" {
+			return d.store.SleepState.ClearSnapshotRef(ctx, gatewayID)
+		}
+		return nil
+	}
 	if ss.SnapshotRef == nil || *ss.SnapshotRef == "" {
 		return nil
 	}
-	drv := d.sleepDriver
 	if drv == nil {
 		if ss.SleepDriver == platformstate.SleepDriverNoop || ss.SleepDriver == "" {
 			drv = sleepdriver.NewNoopDriver()
@@ -459,6 +557,33 @@ func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gateway
 	return nil
 }
 
+func emitRetirementFailed(emit func(string), op platformstate.OperationRecord, stage string, err error) {
+	if emit == nil {
+		return
+	}
+	payload := map[string]any{
+		"schema":      "octogee.retirement.v1",
+		"severity":    "ERROR",
+		"recordType":  "retirement_failed",
+		"message":     "[retire-gateway] " + stage + " failed",
+		"gatewayId":   textField(op.Input, "gatewayId"),
+		"stage":       stage,
+		"operationId": op.ID,
+	}
+	if err != nil {
+		payload["error"] = err.Error()
+	}
+	body, _ := json.Marshal(payload)
+	emit(string(body))
+}
+
+func (d *deploymentReconciler) verifyRetirementVM(ctx context.Context, r retirement, stage *string) (map[string]any, error) {
+	if stage != nil {
+		*stage = "retirement-vm"
+	}
+	return d.retirementVM(ctx, r)
+}
+
 func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformstate.OperationRecord) error {
 	now := func() int64 { return d.now().UnixMilli() }
 	stage := "authority"
@@ -466,14 +591,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if d.emit != nil {
-			body, _ := json.Marshal(map[string]any{
-				"schema": "octogee.retirement.v1", "severity": "ERROR", "recordType": "retirement_failed",
-				"message": "[retire-gateway] " + stage + " failed", "gatewayId": textField(op.Input, "gatewayId"),
-				"stage": stage, "operationId": op.ID,
-			})
-			d.emit(string(body))
-		}
+		emitRetirementFailed(d.emit, op, stage, err)
 		return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": err.Error(), "completedAt": now(), "lastProgressAt": now()}, opFence(op))
 	}
 	var r retirement
@@ -510,7 +628,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if err := d.deleteRebuildCandidateVM(ctx, r, authority); err != nil {
 			return finish(err)
 		}
-	} else if _, err := d.retirementVM(ctx, r); err != nil {
+	} else if _, err := d.verifyRetirementVM(ctx, r, &stage); err != nil {
 		return finish(err)
 	}
 	source := *r.root
@@ -540,6 +658,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	stage = "helm-uninstall"
 	if err := d.removeRetiredInstances(ctx, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
+	}
+	if pod.Name != "" && value(pod.UID) != "" && strings.HasPrefix(pod.Name, "octogee-warm-") && d.k8s != nil {
+		for _, ns := range d.gatewayNamespaces() {
+			if err := d.k8s.DeleteOwnedWarmPod(ctx, ns, pod.Name, value(pod.UID), id); err != nil {
+				return finish(fmt.Errorf("warm pod deletion failed: %w", err))
+			}
+		}
 	}
 	stage = "pod-observation"
 	r.removedPod = pod
@@ -601,7 +726,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	var parked map[string]any
 	if !r.rebuildCandidate {
 		var err error
-		parked, err = d.retirementVM(ctx, r)
+		parked, err = d.verifyRetirementVM(ctx, r, &stage)
 		if err != nil {
 			return finish(err)
 		}

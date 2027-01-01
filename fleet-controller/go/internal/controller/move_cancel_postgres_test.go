@@ -152,10 +152,6 @@ func newMoveBetween(t *testing.T, db *platformstate.Store, n int, from, to strin
 
 func TestPostgresCancelUncommittedMove(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -163,16 +159,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_fleet_cancel_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db := testStore(t)
 	boot := deploymentReconciler{store: db, now: time.Now}
 	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build", "profileImages": map[string]any{"isolated": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": "build"}}}
 	for _, id := range []string{"shared-a", "shared-b"} {
@@ -473,10 +460,6 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 
 func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	t.Parallel()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm binary not installed")
 	}
@@ -489,17 +472,7 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 	type rec = map[string]any
 
 	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-cancel-final-held-test")
-	check(err)
-	defer pool.Close()
-	schema := fmt.Sprintf("go_cancel_final_held_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
-	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
-
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	db, dsn := testStore(t), testDSN(t)
 	tmp := t.TempDir()
 	values := filepath.Join(tmp, "values.yaml")
 	ca := filepath.Join(tmp, "ca.crt")
@@ -829,32 +802,24 @@ func TestPostgresCancelUncommittedFinalHeldRetainedVMAndPark(t *testing.T) {
 			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
 		},
 	}
-	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, _ bool) ([]migration.SourceAnchor, error) {
+	d.storeHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, mode storeHandoffMode) ([]migration.SourceAnchor, error) {
 		if err := checkClaim(ctx); err != nil {
 			return nil, err
 		}
-		h, _, err := d.resolveHandoff(ctx, in)
+		h, _, err := d.resolveHandoff(ctx, in, mode)
 		if err != nil {
 			return nil, err
+		}
+		if mode == storeRollback {
+			if h.Source.Gateway != id || h.Target.Gateway != source || len(h.Anchors) != 1 || h.Anchors[0].AgentID != agent {
+				t.Fatalf("unexpected rollback store handoff %+v", h)
+			}
+			if !targetUnreserved {
+				t.Fatal("store rollback called before target unmount")
+			}
+			sends["revert-stores"]++
 		}
 		return h.Anchors, checkClaim(ctx)
-	}
-	d.revertStoreHandoff = func(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) error {
-		if err := checkClaim(ctx); err != nil {
-			return err
-		}
-		h, _, err := d.resolveRollbackHandoff(ctx, in)
-		if err != nil {
-			return err
-		}
-		if h.Source.Gateway != id || h.Target.Gateway != source || len(h.Anchors) != 1 || h.Anchors[0].AgentID != agent {
-			t.Fatalf("unexpected rollback store handoff %+v", h)
-		}
-		if !targetUnreserved {
-			t.Fatal("revertStoreHandoff called before target unmount")
-		}
-		sends["revert-stores"]++
-		return checkClaim(ctx)
 	}
 
 	root, err := db.Gateways.GetRoot(ctx, id)

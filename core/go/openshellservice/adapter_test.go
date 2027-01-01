@@ -44,6 +44,7 @@ func attachFixture(t testing.TB, s *Service, dir string) {
 }
 
 func TestRestartAfterConfirmation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := processServiceAt(t, dir)
 	ctx := t.Context()
@@ -123,6 +124,7 @@ func roundTrip(t testing.TB, s *Service, i int, check bool) {
 }
 
 func TestCLIReconciliation(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	roundTrip(t, s, 1, true)
 	if _, err := s.Command(t.Context(), request(2)); err != nil {
@@ -156,6 +158,7 @@ func (c delayedConfirmation) Ensure(ctx context.Context, t worker.Target) (strin
 }
 
 func TestReplacementAfterCreateIsNeverAdoptedOrRemoved(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := processServiceAt(t, dir)
 	ctx := t.Context()
@@ -213,6 +216,7 @@ func TestLateCLIConfirmation(t *testing.T) {
 // A provider can finish creating a workspace after an initial inventory
 // already showed absence. A new scan must invalidate the previous evidence.
 func TestLateProviderMaterialization(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := processServiceAt(t, dir)
 	ctx := t.Context()
@@ -281,6 +285,7 @@ func confirmedLease(t *testing.T, s *Service) pool.Command {
 }
 
 func TestRenewRequiresLiveGrantOnEveryRequest(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := processServiceAt(t, dir)
 	ctx := t.Context()
@@ -350,6 +355,7 @@ func TestReleaseWinsOverInFlightRenewal(t *testing.T) {
 }
 
 func TestExpiredPlacementCannotBeRenewedOrConfirmedLive(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	ctx := t.Context()
 	c := confirmedLease(t, s)

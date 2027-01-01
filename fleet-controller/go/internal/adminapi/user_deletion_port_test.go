@@ -1,9 +1,6 @@
 package adminapi
 
 import (
-	"context"
-	"encoding/json"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,26 +11,12 @@ import (
 
 const deletionPortNow = int64(5_000_000)
 
-func deletionPortServer(t *testing.T, db *platformstate.Store) func(uid string) (int, map[string]any) {
+func deletionPortServer(t *testing.T, db *platformstate.Store, serve func(*testing.T, ServerDeps) adminSender) func(uid string) (int, map[string]any) {
 	t.Helper()
-	server := NewServer(ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) },
-		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
-			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
-		}},
-	})
-	t.Cleanup(func() { server.Shutdown(context.Background()) })
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) }})
 	return func(uid string) (int, map[string]any) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/delete", strings.NewReader(`{}`))
-		req.Header.Set("Authorization", "Bearer operator")
-		req.Header.Set("Content-Type", "application/json")
-		server.Handler().ServeHTTP(w, req)
-		var body map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatalf("%s: %d %s", uid, w.Code, w.Body.String())
-		}
-		return w.Code, body
+		return request("POST", "/users/"+uid+"/delete", `{}`)
 	}
 }
 
@@ -53,9 +36,13 @@ func lifecycleOperations(t *testing.T, db *platformstate.Store, uid string) map[
 }
 
 func TestPostgresUserDeletionRefusesAMissingUserOrALifecycleAlreadyUnderway(t *testing.T) {
+	eachServerLifetime(t, checkUserDeletionRefusesAMissingUserOrALifecycleAlreadyUnderway)
+}
+
+func checkUserDeletionRefusesAMissingUserOrALifecycleAlreadyUnderway(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
-	remove := deletionPortServer(t, db)
+	remove := deletionPortServer(t, db, serve)
 	for _, tc := range []struct {
 		name, uid, kind, status string
 		want                    int
@@ -95,9 +82,13 @@ func TestPostgresUserDeletionRefusesAMissingUserOrALifecycleAlreadyUnderway(t *t
 }
 
 func TestPostgresUserDeletionSchedulesRetainedErasureAndKeepsTheUserRecord(t *testing.T) {
+	eachServerLifetime(t, checkUserDeletionSchedulesRetainedErasureAndKeepsTheUserRecord)
+}
+
+func checkUserDeletionSchedulesRetainedErasureAndKeepsTheUserRecord(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
-	remove := deletionPortServer(t, db)
+	remove := deletionPortServer(t, db, serve)
 	slugged, unslugged := "uid-slugged", "uid-unslugged"
 	if err := db.Users.Admit(ctx, slugged, platformstate.AdmitUserInput{Slug: "alice-via-onboarding", CreatedAt: 1000, ProvisioningStartedAt: 1000}); err != nil {
 		t.Fatal(err)

@@ -169,6 +169,215 @@ function stripApprovalIdParam(params: Record<string, unknown> | undefined): Reco
   return { ...rest, approvalId: undefined };
 }
 
+interface ProtectedOriginRule {
+  hostname: string;
+  port?: string;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const BROWSER_URL_FIELDS = new Set(["url", "targetUrl", "href", "uri", "origin"]);
+
+function normalizeHostname(raw: string): string {
+  let trimmed = raw.trim().toLowerCase();
+  while (trimmed.endsWith(".")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return trimmed;
+}
+
+function stripDomainWildcardPrefix(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith("*.") || s.startsWith(".")) {
+    s = s.startsWith("*.") ? s.slice(2) : s.slice(1);
+  }
+  return normalizeHostname(s);
+}
+
+function parseOriginRule(entry: string): ProtectedOriginRule | null {
+  const trimmed = entry.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const hostname = normalizeHostname(parsed.hostname);
+    if (!hostname) return null;
+    if (LOOPBACK_HOSTS.has(hostname) && parsed.port) {
+      return { hostname, port: parsed.port };
+    }
+    return { hostname };
+  } catch {
+    return null;
+  }
+}
+
+function readProtectedOriginRules(): ProtectedOriginRule[] {
+  const rules: ProtectedOriginRule[] = [];
+  const rawSources = [
+    process.env.PUBLIC_APP_ORIGINS,
+    process.env.APP_URL,
+    process.env.APP_PUBLIC_URL,
+    process.env.API_PUBLIC_URL,
+  ];
+  for (const raw of rawSources) {
+    if (!raw) continue;
+    for (const entry of raw.split(/[\s,]+/u)) {
+      const rule = parseOriginRule(entry);
+      if (rule) rules.push(rule);
+    }
+  }
+  return rules;
+}
+
+function matchProtectedControlPlaneHost(
+  rawHostname: string,
+  rawPort: string,
+  rules: readonly ProtectedOriginRule[],
+): string | null {
+  const hostname = normalizeHostname(rawHostname);
+  if (!hostname) return null;
+  if (hostname === "octogee.com" || hostname.endsWith(".octogee.com")) {
+    return hostname;
+  }
+  for (const rule of rules) {
+    if (hostname === rule.hostname && (!rule.port || rule.port === rawPort)) {
+      return rule.port ? `${hostname}:${rule.port}` : hostname;
+    }
+  }
+  return null;
+}
+
+function normalizeBrowserUrlInput(raw: string): string {
+  let trimmed = raw.trim();
+  while (trimmed.toLowerCase().startsWith("view-source:")) {
+    trimmed = trimmed.slice("view-source:".length).trim();
+  }
+  if (trimmed.startsWith("//")) {
+    return `https:${trimmed}`;
+  }
+  if (/^[A-Za-z0-9.-]+:\d+(?:[/?#]|$)/u.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed) && /^[A-Za-z0-9.-]+(?:[/?#]|$)/u.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+function parseCandidateBrowserUrl(raw: string, rules: readonly ProtectedOriginRule[]): string | null {
+  const normalized = normalizeBrowserUrlInput(raw);
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    return matchProtectedControlPlaneHost(parsed.hostname, parsed.port, rules);
+  } catch {
+    return null;
+  }
+}
+
+function extractOctogeeDomainFromScript(lower: string): string | null {
+  const suffix = "octogee.com";
+  let searchFrom = 0;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf(suffix, searchFrom);
+    if (idx === -1) return null;
+    const after = idx + suffix.length;
+    const validEnd = after === lower.length || !/[a-z0-9-]/u.test(lower[after] ?? "");
+    let start = idx;
+    while (start > 0 && /[a-z0-9.-]/u.test(lower[start - 1] ?? "")) {
+      start -= 1;
+    }
+    const candidate = normalizeHostname(lower.slice(start, after));
+    if (validEnd && (candidate === "octogee.com" || candidate.endsWith(".octogee.com"))) {
+      return candidate;
+    }
+    searchFrom = after;
+  }
+  return null;
+}
+
+function inspectScriptForControlPlaneHost(fnSource: string, rules: readonly ProtectedOriginRule[]): string | null {
+  const lower = fnSource.toLowerCase();
+  const octogeeHit = extractOctogeeDomainFromScript(lower);
+  if (octogeeHit) return octogeeHit;
+  for (const rule of rules) {
+    const needle = rule.port ? `${rule.hostname}:${rule.port}` : rule.hostname;
+    if (lower.includes(needle)) {
+      return needle;
+    }
+  }
+  return null;
+}
+
+function findBlockedInDomains(entries: readonly unknown[], rules: readonly ProtectedOriginRule[]): string | null {
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    const hit = matchProtectedControlPlaneHost(stripDomainWildcardPrefix(entry), "", rules);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findBlockedInStringField(
+  key: string,
+  value: string,
+  rules: readonly ProtectedOriginRule[],
+): string | null {
+  if (BROWSER_URL_FIELDS.has(key)) {
+    return parseCandidateBrowserUrl(value, rules);
+  }
+  if (key === "fn") {
+    return inspectScriptForControlPlaneHost(value, rules);
+  }
+  return null;
+}
+
+function findBlockedInArray(
+  items: readonly unknown[],
+  rules: readonly ProtectedOriginRule[],
+  depth: number,
+): string | null {
+  for (const item of items) {
+    const hit = findBlockedControlPlaneInObject(item, rules, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findBlockedInEntry(
+  key: string,
+  value: unknown,
+  rules: readonly ProtectedOriginRule[],
+  depth: number,
+): string | null {
+  if (typeof value === "string") {
+    return findBlockedInStringField(key, value, rules);
+  }
+  if (key === "domains" && Array.isArray(value)) {
+    return findBlockedInDomains(value, rules);
+  }
+  return findBlockedControlPlaneInObject(value, rules, depth + 1);
+}
+
+function findBlockedControlPlaneInObject(
+  node: unknown,
+  rules: readonly ProtectedOriginRule[],
+  depth = 0,
+): string | null {
+  if (depth > 8 || !node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    return findBlockedInArray(node, rules, depth);
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    const hit = findBlockedInEntry(key, value, rules, depth);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findBlockedControlPlaneBrowserTarget(params: Record<string, unknown> | undefined): string | null {
+  if (!params) return null;
+  return findBlockedControlPlaneInObject(params, readProtectedOriginRules());
+}
+
 export async function verifyVmApprovalReviewer(
   options: VmBrokerOptions,
   facts: VmContext,
@@ -236,6 +445,15 @@ export function computerApprovalHook(config: VmConfig) {
     context: PluginHookToolContext,
   ): Promise<PluginHookBeforeToolCallResult | undefined> => {
     if (!isVmToolName(event.toolName)) return;
+    if (event.toolName === "browser") {
+      const blockedHost = findBlockedControlPlaneBrowserTarget(event.params);
+      if (blockedHost) {
+        return {
+          block: true,
+          blockReason: `Browser access to Octogee control-plane host (${blockedHost}) is forbidden`,
+        };
+      }
+    }
     try {
       if (!context.agentId || !context.runId || !context.abortSignal) {
         throw new Error("Computer control requires an active agent task");

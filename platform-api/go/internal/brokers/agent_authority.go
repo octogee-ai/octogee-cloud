@@ -31,7 +31,8 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	if !ok || slug != val(u.Slug) || !d.ownerWorkspace(ctx, u, "octogee-"+slug+"-coach") {
 		return false
 	}
-	if !d.TurnVerifier.AllowLegacyFallback(r, nil) {
+	inspection := r.Method == http.MethodPost && r.URL.Path == "/broker-inspect"
+	if HasTurnToken(r, nil) || (!inspection && d.TurnVerifier.Enforce()) {
 		claims, err := d.TurnVerifier.VerifyRequest(r, nil, gw)
 		if err != nil {
 			return false
@@ -43,7 +44,7 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	if pid == "" {
 		return true
 	}
-	if !strings.HasSuffix(r.URL.Path, "/broker-inspect") {
+	if !inspection {
 		return false
 	}
 	p, err := d.Store.GetWorkspaceProject(ctx, slug, pid)
@@ -103,6 +104,7 @@ type AgentChat struct {
 	Runtime      OpenClawRuntimeDeps
 	TurnVerifier *TurnVerifier
 	Host         *hosts.MattermostChatHost
+	Product      *HTTPProductModelAccess
 	RenderAvatar func([]byte) ([]byte, error)
 	Limiter      *middleware.RateLimiter
 }
@@ -394,14 +396,14 @@ func (h AgentChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.execute(w, r, body)
 }
 func (h AgentChat) syncIdentity(ctx context.Context, w http.ResponseWriter, uid string, body record) {
-	updated := []string{}
+	updated, text := []string{}, map[string]any{}
 	name := strings.TrimSpace(stringValue(body["name"]))
 	if len([]rune(name)) > 80 {
 		server.WriteError(w, 400, "invalid_name")
 		return
 	}
 	if name != "" {
-		updated = append(updated, "name")
+		updated, text["name"] = append(updated, "name"), name
 	}
 	vibe, ok := body["vibe"].(string)
 	if !ok {
@@ -412,15 +414,15 @@ func (h AgentChat) syncIdentity(ctx context.Context, w http.ResponseWriter, uid 
 			server.WriteError(w, 400, "invalid_persona")
 			return
 		}
-		updated = append(updated, "persona")
+		updated, text["persona"] = append(updated, "persona"), vibe
 	}
 	if v, ok := body["emoji"]; ok {
-		emoji := stringValue(v)
-		if strings.TrimSpace(emoji) == "" || len([]rune(emoji)) > 32 {
+		emoji := strings.TrimSpace(stringValue(v))
+		if emoji == "" || len([]rune(emoji)) > 32 {
 			server.WriteError(w, 400, "invalid_emoji")
 			return
 		}
-		updated = append(updated, "emoji")
+		updated, text["emoji"] = append(updated, "emoji"), emoji
 	}
 	var avatar []byte
 	if raw := stringValue(body["avatarBase64"]); raw != "" {
@@ -446,6 +448,10 @@ func (h AgentChat) syncIdentity(ctx context.Context, w http.ResponseWriter, uid 
 	repo := h.Runtime.DB.Workspaces
 	record, err := repo.GetAgentIdentity(ctx, uid)
 	if err != nil {
+		server.WriteError(w, 503, "identity_unavailable")
+		return
+	}
+	if len(text) > 0 && (h.Product == nil || h.Product.saveIdentity(ctx, uid, "sync", text) != nil) {
 		server.WriteError(w, 503, "identity_unavailable")
 		return
 	}

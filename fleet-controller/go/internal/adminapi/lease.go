@@ -451,3 +451,16 @@ func handleLeaseCommand(deps *ServerDeps, action string) http.HandlerFunc {
 		})
 	}
 }
+
+func leaseOwned(user *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, assignment *platformstate.GatewayAssignment, leaseID string, generation int) bool {
+	if user == nil || root == nil || assignment == nil || user.Gateway == nil || root.Allocation == nil {
+		return false
+	}
+	lease := user.ActivationLease
+	gen, ok := parseJSONNumberInt64(lease["generation"])
+	alloc := root.Allocation
+	return ok && int64(generation) == gen && lease["leaseId"] == leaseID && lease["status"] == "active" && lease["targetGatewayId"] == root.GatewayID &&
+		user.Gateway.GatewayID == root.GatewayID && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) == user.UID && root.RetirementClaim == nil &&
+		alloc.Kind == "disposable-builder" && alloc.ClaimedByUID == user.UID && alloc.Generation == generation && alloc.LeaseID == leaseID &&
+		assignment.GatewayID == root.GatewayID && assignment.UID == user.UID && assignment.State == "serving"
+}

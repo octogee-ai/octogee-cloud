@@ -35,6 +35,16 @@ func RateWindowStartMs(nowMs int64) int64 {
 	return (nowMs / ModelBrokerRateWindowMs) * ModelBrokerRateWindowMs
 }
 
+// SpendPercentUsed rounds down so that 100 always means the limit is reached.
+func SpendPercentUsed(usedUSD, limitUSD float64) int {
+	if usedUSD >= limitUSD || limitUSD <= 0 {
+		return 100
+	}
+	// Float division can land just below a whole percent, such as 57.999... for 58.
+	const tolerance = 1e-9
+	return min(99, int(math.Floor(usedUSD/limitUSD*100+tolerance)))
+}
+
 type SpendPeriod string
 
 const (
@@ -89,14 +99,15 @@ type AdjustBalanceResult struct {
 }
 
 type StoredFundedBudgetLedger struct {
-	LedgerKey    string         `json:"ledgerKey"`
-	OwnerUID     string         `json:"ownerUid"`
-	Binding      map[string]any `json:"binding"`
-	ChargeUsd    float64        `json:"chargeUsd"`
-	RequestCount int64          `json:"requestCount"`
-	TotalTokens  int64          `json:"totalTokens"`
-	UpdatedAt    int64          `json:"updatedAt"`
-	ExpiresAtMs  int64          `json:"expiresAtMs"`
+	ResetFloorUsd float64        `json:"resetFloorUsd,omitempty"`
+	LedgerKey     string         `json:"ledgerKey"`
+	OwnerUID      string         `json:"ownerUid"`
+	Binding       map[string]any `json:"binding"`
+	ChargeUsd     float64        `json:"chargeUsd"`
+	RequestCount  int64          `json:"requestCount"`
+	TotalTokens   int64          `json:"totalTokens"`
+	UpdatedAt     int64          `json:"updatedAt"`
+	ExpiresAtMs   int64          `json:"expiresAtMs"`
 }
 
 type UpsertFundedBudgetInput struct {
@@ -252,6 +263,7 @@ func (l *PostgresUsageLedger) EnsureSchema(ctx context.Context) error {
 			updated_at bigint NOT NULL,
 			expires_at bigint NOT NULL
 		)`, l.tables.fundedBudgets),
+		fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS reset_floor_usd double precision NOT NULL DEFAULT 0 CHECK (reset_floor_usd >= 0)", l.tables.fundedBudgets),
 		fmt.Sprintf("CREATE INDEX IF NOT EXISTS model_broker_funded_budgets_owner_idx ON %s (owner_uid)", l.tables.fundedBudgets),
 	}
 	for _, stmt := range stmts {
@@ -597,7 +609,7 @@ func scanFundedBudgetRow(row pgx.Row) (StoredFundedBudgetLedger, error) {
 	var bindingBytes []byte
 	err := row.Scan(
 		&item.LedgerKey, &item.OwnerUID, &bindingBytes,
-		&item.ChargeUsd, &item.RequestCount, &item.TotalTokens, &item.UpdatedAt, &item.ExpiresAtMs,
+		&item.ChargeUsd, &item.RequestCount, &item.TotalTokens, &item.UpdatedAt, &item.ExpiresAtMs, &item.ResetFloorUsd,
 	)
 	if err != nil {
 		return StoredFundedBudgetLedger{}, err
@@ -615,7 +627,7 @@ func (l *PostgresUsageLedger) ReadFundedBudgetLedger(ctx context.Context, ledger
 	}
 	row := l.pool.QueryRow(
 		ctx,
-		fmt.Sprintf("SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at FROM %s WHERE ledger_key = $1", l.tables.fundedBudgets),
+		fmt.Sprintf("SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd FROM %s WHERE ledger_key = $1", l.tables.fundedBudgets),
 		key,
 	)
 	item, err := scanFundedBudgetRow(row)
@@ -663,7 +675,7 @@ func (l *PostgresUsageLedger) UpsertFundedBudgetLedger(ctx context.Context, inpu
        expires_at = GREATEST(current.expires_at, EXCLUDED.expires_at)
      WHERE current.owner_uid = EXCLUDED.owner_uid
        AND current.binding = EXCLUDED.binding
-     RETURNING ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at`, l.tables.fundedBudgets),
+     RETURNING ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd`, l.tables.fundedBudgets),
 		ledgerKey, ownerUID, string(bindingJSON), nowMs, expiresAtMs,
 	)
 	item, err := scanFundedBudgetRow(row)
@@ -836,7 +848,7 @@ func (l *PostgresUsageLedger) ReadOwnerUsageSummary(ctx context.Context, ownerUI
 
 	fRows, err := l.pool.Query(
 		ctx,
-		fmt.Sprintf("SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at FROM %s WHERE owner_uid = $1 AND expires_at > $2::bigint ORDER BY expires_at ASC, ledger_key ASC", l.tables.fundedBudgets),
+		fmt.Sprintf("SELECT ledger_key, owner_uid, binding, charge_usd, request_count, total_tokens, updated_at, expires_at, reset_floor_usd FROM %s WHERE owner_uid = $1 AND expires_at > $2::bigint ORDER BY expires_at ASC, ledger_key ASC", l.tables.fundedBudgets),
 		uid, now,
 	)
 	if err != nil {

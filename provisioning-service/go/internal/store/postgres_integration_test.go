@@ -3,7 +3,6 @@ package store_test
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -77,6 +76,21 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 		_, _ = db.Pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS "go_integration_test" CASCADE`)
 	}()
 
+	// Return to the version 5 shape, with a tombstone that release wrote.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE "go_integration_test"."deleted_sources" DROP COLUMN deleted_at;
+		INSERT INTO "go_integration_test"."deleted_sources" (uid, source_revision) VALUES ('u-old', 7);
+		UPDATE "go_integration_test"."schema_version" SET version = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if from, to, err := db.Migrate(ctx); err != nil || from != 5 || to != 6 {
+		t.Fatalf("Migrate failed: from=%d to=%d err=%v", from, to, err)
+	}
+	var tombstones, indexes int
+	if err := db.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM "go_integration_test"."deleted_sources" WHERE uid = 'u-old' AND source_revision = 7 AND deleted_at <= now()),
+		(SELECT count(*) FROM pg_indexes WHERE schemaname = 'go_integration_test' AND indexname = 'deleted_sources_deleted_at')`).Scan(&tombstones, &indexes); err != nil || tombstones != 1 || indexes != 1 {
+		t.Fatalf("after migration: tombstones=%d indexes=%d err=%v", tombstones, indexes, err)
+	}
+
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	credStore, err := store.NewPostgresCredentialStore(db, key)
@@ -136,10 +150,6 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 	if err != nil || len(list.Items) != 1 {
 		t.Fatalf("List failed: %+v err=%v", list, err)
 	}
-	rawSpec, _ := json.Marshal(list.Items[0])
-	if len(rawSpec) == 0 {
-		t.Fatalf("empty JSON")
-	}
 
 	// Regression: deleting a user at revision 7, aging deleted_at well past change_log retention, and running
 	// PruneChangeLog MUST preserve the deleted_sources tombstone so a stale/replayed lower-revision Put is still rejected!
@@ -164,11 +174,26 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 	if pruned, err := provStore.PruneChangeLog(ctx); err != nil || pruned == 0 {
 		t.Fatalf("PruneChangeLog failed: pruned=%d err=%v", pruned, err)
 	}
+	if pruned, err := provStore.PruneChangeLog(ctx); err != nil || pruned != 0 {
+		t.Fatalf("PruneChangeLog with nothing to prune: pruned=%d err=%v", pruned, err)
+	}
 	for _, staleRev := range []int64{6, 7} {
 		_, _, err := provStore.Put(ctx, "u-erased", erasedSpec, staleRev, nil)
 		var apiErr *apierr.APIError
 		if !errors.As(err, &apiErr) || apiErr.Status != 409 || apiErr.Code != "stale-source-revision" {
 			t.Fatalf("expected 409 stale-source-revision for u-erased rev %d after PruneChangeLog, got %v", staleRev, err)
 		}
+	}
+
+	if err := provStore.Delete(ctx, "u-unseen", 3); err != nil {
+		t.Fatalf("deleting a user that was never stored: %v", err)
+	}
+	var announced int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM "go_integration_test"."deletions" WHERE uid = 'u-unseen'`).Scan(&announced); err != nil || announced != 0 {
+		t.Fatalf("deleting a user that was never stored announced %d deletions, err=%v", announced, err)
+	}
+	var late *apierr.APIError
+	if _, _, err := provStore.Put(ctx, "u-unseen", erasedSpec, 2, nil); !errors.As(err, &late) || late.Status != 409 || late.Code != "stale-source-revision" {
+		t.Fatalf("a create older than the deletion returned %v, want 409 stale-source-revision", err)
 	}
 }

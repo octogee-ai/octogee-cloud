@@ -232,18 +232,17 @@ describe("gateway-edge relay client", () => {
     await expect(client.publishVoice("mom-coach", { kind: "inbound", messageId: "post-1", sessionKey: "agent:mom-coach:mattermost:channel:c1", ts: 11 }))
       .resolves.toEqual({ listening: false });
 
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      `${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`,
-      `${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`,
-    ]);
-    expect(fetchMock.mock.calls[0]?.[1]?.keepalive).toBe(false);
-    expect(fetchMock.mock.calls[1]?.[1]?.keepalive).toBe(false);
-    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
-      schemaVersion: 1,
-      agentId: "mom-coach",
-      kind: "ready",
-      ts: 10,
-    });
+    const bodies = [
+      { schemaVersion: 1, agentId: "mom-coach", kind: "ready", ts: 10 },
+      { schemaVersion: 1, agentId: "mom-coach", event: { kind: "inbound", messageId: "post-1", sessionKey: "agent:mom-coach:mattermost:channel:c1", ts: 11 } },
+    ];
+    expect(fetchMock.mock.calls).toEqual(bodies.map((body) => [`${EDGE_URL}${VOICE_EVENT_RELAY_PATH}`, {
+      keepalive: false,
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: "Bearer token", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }]));
   });
 
   it("reports a failed heartbeat without retrying it", async () => {
@@ -271,18 +270,18 @@ describe("gateway-edge relay client", () => {
       .rejects.toThrow("voice relay returned a malformed acknowledgement");
   });
 
-  it("refuses a voice event over the relay limit without sending it", async () => {
-    const fetchMock = vi.fn(async () => voiceAck(true));
+  it("sends a voice event of exactly the relay limit and refuses one a byte larger", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => voiceAck(true));
     const client = createEdgeRelayClient({ gatewayToken: "token", fetchImpl: fetchMock as unknown as typeof fetch, env: EDGE_ENV });
+    const event = (text: string) => ({ kind: "agent" as const, runId: "run", stream: "assistant", ts: 1, data: { text } });
+    const envelopeBytes = Buffer.byteLength(JSON.stringify({ schemaVersion: 1, agentId: "mom-coach", event: event("é") })) - 2;
+    const fill = "é" + "x".repeat(VOICE_EVENT_MAX_BYTES - envelopeBytes - 2);
 
-    await expect(client.publishVoice("mom-coach", {
-      kind: "agent",
-      runId: "run",
-      stream: "assistant",
-      ts: 1,
-      data: { text: "x".repeat(VOICE_EVENT_MAX_BYTES) },
-    })).rejects.toThrow(/exceeds the 32768-byte voice relay limit/);
-    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(client.publishVoice("mom-coach", event(fill))).resolves.toEqual({ listening: true });
+    expect(Buffer.byteLength(String(fetchMock.mock.calls[0]?.[1]?.body))).toBe(32_768);
+
+    await expect(client.publishVoice("mom-coach", event(`${fill}x`))).rejects.toThrow(/32769 bytes exceeds the 32768-byte voice relay limit/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("projects agent events onto the lifecycle phase and assistant text a Talk session reads", () => {

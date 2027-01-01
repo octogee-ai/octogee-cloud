@@ -69,6 +69,7 @@ type HelmInstance struct {
 	ImageProfile                    string                          `json:"imageProfile,omitempty"`
 	SizingTier                      string                          `json:"sizingTier,omitempty"`
 	Replicas                        *int                            `json:"replicas,omitempty"`
+	WarmPoolManaged                 bool                            `json:"warmPoolManaged,omitempty"`
 }
 
 type SharedInstallationObservation struct {
@@ -109,6 +110,7 @@ type UpsertInstanceOpts struct {
 	RollStrategy                    string
 	WaitForReady                    *bool
 	EphemeralHomeGiB                *int
+	WarmPoolManaged                 bool
 	DeferVMPause                    bool
 	TurnCapabilitySecretName        string
 	OpenShell                       *OpenShellConfig
@@ -439,8 +441,6 @@ type RunnerDeps struct {
 	Logger                     *servicelogger.Logger
 	UpgradeTimeout             string
 	UninstallTimeout           string
-	ApplyViaServerSide         bool
-	FieldManager               string
 	Now                        func() time.Time
 	Wait                       func(ctx context.Context, d time.Duration) error
 	WorkloadDrainTimeoutMs     int
@@ -614,6 +614,9 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.EphemeralHomeGiB != nil {
 		args = append(args, "--set", fmt.Sprintf("ephemeralHomeGiB=%d", *opts.EphemeralHomeGiB))
 	}
+	if opts.WarmPoolManaged {
+		args = append(args, "--set", "warmPoolManaged=true")
+	}
 	if opts.ServiceAccount != nil {
 		b, _ := json.Marshal(opts.ServiceAccount)
 		args = append(args, "--set-json", "serviceAccount="+string(b))
@@ -730,9 +733,6 @@ func NewSubprocessRunner(deps RunnerDeps) *SubprocessRunner {
 			}
 		}
 	}
-	if deps.FieldManager == "" {
-		deps.FieldManager = kube.DefaultHelmFieldManager
-	}
 	return &SubprocessRunner{
 		deps:             deps,
 		upgradeTimeout:   up,
@@ -788,6 +788,9 @@ func (r *SubprocessRunner) instanceFromConfig(v map[string]any, releaseName stri
 	}
 	if rep, ok := asInt(v["replicas"]); ok && rep >= 0 {
 		inst.Replicas = &rep
+	}
+	if wpm, ok := v["warmPoolManaged"].(bool); ok {
+		inst.WarmPoolManaged = wpm
 	}
 	if sri, ok := v["sharedRuntimeIntent"].(string); ok && deployedRev > 0 && inst.GatewayClass == "shared" &&
 		releaseName == ReleaseNameForGateway(gatewayID) && sharedIntentRe.MatchString(sri) {
@@ -1055,22 +1058,26 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 		if err != nil {
 			return err
 		}
-		effectiveSecretName, _, err := EnsureAndRegisterTurnCapabilitySecret(ctx, TurnCapabilityEnsureParams{
-			Namespace:              opts.Namespace,
-			GatewayID:              opts.GatewayID,
-			GatewayRootRevision:    opts.GatewayRootRevision,
-			SecretName:             opts.TurnCapabilitySecretName,
-			AuthEnsurer:            r.deps.AuthEnsurer,
-			RegisterTurnPublicKey:  r.deps.RegisterTurnPublicKey,
-			InspectGatewayState:    r.deps.InspectTurnCapabilityState,
-			Logger:                 r.deps.Logger,
-			NewlyCreatedAuthSecret: &authRes,
-			AuthSecretName:         authSecretName,
-		})
-		if err != nil {
-			return err
+		// The bare edge signs with the slot key registered during pre-bind.
+		// Reconciling its Services must never replace that registration.
+		if !opts.WarmPoolManaged {
+			effectiveSecretName, _, err := EnsureAndRegisterTurnCapabilitySecret(ctx, TurnCapabilityEnsureParams{
+				Namespace:              opts.Namespace,
+				GatewayID:              opts.GatewayID,
+				GatewayRootRevision:    opts.GatewayRootRevision,
+				SecretName:             opts.TurnCapabilitySecretName,
+				AuthEnsurer:            r.deps.AuthEnsurer,
+				RegisterTurnPublicKey:  r.deps.RegisterTurnPublicKey,
+				InspectGatewayState:    r.deps.InspectTurnCapabilityState,
+				Logger:                 r.deps.Logger,
+				NewlyCreatedAuthSecret: &authRes,
+				AuthSecretName:         authSecretName,
+			})
+			if err != nil {
+				return err
+			}
+			opts.TurnCapabilitySecretName = effectiveSecretName
 		}
-		opts.TurnCapabilitySecretName = effectiveSecretName
 	}
 	if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
 		if err := r.deps.SharedSecretsEnsurer.EnsureSharedGatewaySecrets(ctx, opts.ControlPlaneNamespace, opts.Namespace); err != nil {
@@ -1134,26 +1141,6 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 				})
 			}
 		}
-	}
-
-	if r.deps.ApplyViaServerSide && r.deps.K8sClient != nil {
-		tplArgs, err := BuildTemplateArgs(callOpts, release, sharedIntent)
-		if err != nil {
-			return err
-		}
-		tplRes, err := r.deps.RunHelm(ctx, tplArgs, 0)
-		if err != nil {
-			return err
-		}
-		if tplRes.Code != 0 {
-			return fmt.Errorf("helm template %s failed (code=%d): %s", release, tplRes.Code, strings.TrimSpace(tplRes.Stderr))
-		}
-		_, err = r.deps.K8sClient.ApplyManifestsServerSide(ctx, tplRes.Stdout, r.deps.FieldManager)
-		if err != nil {
-			return err
-		}
-		cleanupLegacyGlobalTurnSecret()
-		return nil
 	}
 
 	upArgs, err := BuildUpgradeArgs(callOpts, release, r.upgradeTimeout, sharedIntent)

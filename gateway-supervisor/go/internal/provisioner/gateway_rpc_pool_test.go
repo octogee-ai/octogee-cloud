@@ -557,3 +557,190 @@ func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
 		})
 	}
 }
+
+func reloadTestClient(t *testing.T, handle func() (bool, any, string, bool)) GatewayRPCClient {
+	t.Helper()
+	id, err := GenerateDeviceIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewGatewayRPCClient(GatewayRPCOptions{
+		URL: "ws://pipe.local:18789", Token: "fixture", Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go serveConcurrentMockGatewayWS(s, func(method string, _ map[string]any) (bool, any, string, bool) {
+				if method != "secrets.reload" {
+					return false, nil, "unexpected " + method, false
+				}
+				return handle()
+			})
+			return c, nil
+		},
+	})
+}
+
+func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
+	t.Run("success", func(t *testing.T) { checkQueuedReloads(t, false, false) })
+	t.Run("cancel-active", func(t *testing.T) { checkQueuedReloads(t, true, false) })
+	t.Run("lost-reply", func(t *testing.T) { checkQueuedReloads(t, true, true) })
+}
+
+func checkQueuedReloads(t *testing.T, cancelActive, lostReply bool) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		blocked := make(chan struct{})
+		release := sync.OnceFunc(func() { close(blocked) })
+		rpc := reloadTestClient(t, func() (bool, any, string, bool) {
+			switch calls.Add(1) {
+			case 1:
+				<-blocked
+			case 2:
+				// A request following a timeout may join the old snapshot.
+				if lostReply {
+					return true, map[string]any{"ok": true, "warningCount": 42}, "", false
+				}
+			}
+			return true, map[string]any{"ok": true, "warningCount": 0}, "", false
+		})
+		defer rpc.Close()
+		defer release()
+
+		reload := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				got, err := rpc.SecretsReload(ctx)
+				if err == nil && got.WarningCount != 0 {
+					err = errors.New("caller accepted the earlier snapshot after a lost reply")
+				}
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+		active, stop := context.WithCancel(t.Context())
+		defer stop()
+		first := reload(active)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("first reload made %d calls, want 1", got)
+		}
+
+		// Each caller has run until blocked before we cancel or release anything.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		queued := reload(ctx)
+		second := reload(t.Context())
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("overlapping reloads reached the gateway: %d", got)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-queued:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("queued reload returned %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("queued reload did not unblock on cancellation")
+		}
+
+		if cancelActive {
+			stop()
+			synctest.Wait()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("active cancellation let %d reloads reach the gateway before its first reply", got)
+			}
+			select {
+			case err := <-first:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("active reload returned %v, want context.Canceled", err)
+				}
+			default:
+				t.Fatal("active caller did not unblock on cancellation")
+			}
+		}
+		want := int32(2)
+		if lostReply {
+			// Leave the old handler blocked through the client's own timeout.
+			want = 3
+		} else {
+			release()
+		}
+		if !cancelActive {
+			if err := <-first; err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case err := <-second:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(DefaultCallTimeout + time.Second):
+			t.Fatal("queued reload remained blocked after the RPC timeout")
+		}
+		if got := calls.Load(); got != want {
+			t.Fatalf("got %d reload calls, want %d", got, want)
+		}
+		if lostReply {
+			if _, err := rpc.SecretsReload(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := calls.Load(); got != want+1 {
+				t.Fatalf("after recovery got %d calls, want %d", got, want+1)
+			}
+		}
+	})
+}
+
+func TestReloadAfterRejection(t *testing.T) {
+	testReloadRecovery(t, false)
+}
+
+func TestCancelReloadDuringRecovery(t *testing.T) {
+	testReloadRecovery(t, true)
+}
+
+func testReloadRecovery(t *testing.T, loseReply bool) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		blocked := make(chan struct{})
+		release := sync.OnceFunc(func() { close(blocked) })
+		rpc := reloadTestClient(t, func() (bool, any, string, bool) {
+			switch calls.Add(1) {
+			case 1:
+				return false, nil, "rejected", loseReply
+			case 2:
+				if loseReply {
+					<-blocked
+				}
+			}
+			return true, map[string]any{"ok": true}, "", false
+		})
+		defer rpc.Close()
+		defer release()
+		if _, err := rpc.SecretsReload(t.Context()); err == nil {
+			t.Fatal("first reload unexpectedly succeeded")
+		}
+		if loseReply {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := rpc.SecretsReload(ctx); done <- err }()
+			synctest.Wait()
+			if calls.Load() != 2 {
+				t.Fatal("recovery request did not reach the gateway")
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("recovery returned %v", err)
+			}
+			release()
+			synctest.Wait()
+		} else if _, err := rpc.SecretsReload(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("unexpected confirmation request, got %d calls, want 2", got)
+		}
+	})
+}

@@ -1,5 +1,5 @@
-ARG OS_PACKAGE_REFRESH=2026-12-21
-ARG OPENCLAW_RUNTIME_MODE=node
+ARG OS_PACKAGE_REFRESH=2026-12-31
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
 
@@ -13,7 +13,7 @@ RUN test -n "$OS_PACKAGE_REFRESH" && bash /tmp/build-debian-backports.sh
 
 FROM gateway-debian AS gateway-core-system
 
-ARG NPM_VERSION=12.2.1
+ARG NPM_VERSION=12.2.3
 ARG PNPM_VERSION=12.23.0
 ARG OS_PACKAGE_REFRESH
 
@@ -37,16 +37,16 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.npm
 
-ARG OPENSHELL_VERSION=0.1.13
+ARG OPENSHELL_VERSION=0.1.14
 
 RUN set -euo pipefail; \
     case "$(dpkg --print-architecture)" in \
       amd64) \
         OPENSHELL_ARCH=x86_64; \
-        OPENSHELL_SHA256=7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d ;; \
+        OPENSHELL_SHA256=227cdf8cc2f02441002e8a4d5a85292acc2ee2dc83446233e6f14f57f64dbfbb ;; \
       arm64) \
         OPENSHELL_ARCH=aarch64; \
-        OPENSHELL_SHA256=9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29 ;; \
+        OPENSHELL_SHA256=e6f350c18270e96a6eea9a1c921b2a76f4280f1ee399f7248118e21bd3b4a1f0 ;; \
       *) echo "Unsupported openshell architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
     OPENSHELL_TMP="$(mktemp -d)"; \
@@ -68,17 +68,23 @@ ENV DBUS_SESSION_BUS_ADDRESS=disabled:
 FROM gateway-core-system AS gateway-workstation-system
 
 ARG FD_VERSION=10.5.2
+ARG BUILDER_DESKTOP_PROFILE=workstation
 
-RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
-    python3-pip python3-venv xxd \
-    bash-completion vim less ripgrep tree cloc \
-    wget unzip zip file bc \
-    ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji \
-    pandoc htop strace net-tools fzf \
-    btrfs-progs gettext-base libx11-6 libxi6 libxkbcommon0 \
-    tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad \
-    adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils \
-    x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin \
+RUN set -eu; \
+    case "$BUILDER_DESKTOP_PROFILE" in \
+      workstation|headless) ;; \
+      *) echo "BUILDER_DESKTOP_PROFILE must be workstation or headless" >&2; exit 2 ;; \
+    esac; \
+    WORKSTATION_PKGS=""; \
+    if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+      WORKSTATION_PKGS="ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji pandoc btrfs-progs libx11-6 libxi6 libxkbcommon0 tigervnc-standalone-server tigervnc-tools openbox tint2 sakura pcmanfm mousepad adwaita-icon-theme fonts-noto-core dbus-x11 at-spi2-core wmctrl x11-utils x11-xserver-utils xdotool libglib2.0-bin libgtk-3-bin"; \
+    fi; \
+    chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
+      python3-pip python3-venv xxd \
+      bash-completion vim less ripgrep tree cloc \
+      wget unzip zip file bc \
+      htop strace net-tools fzf gettext-base \
+      $WORKSTATION_PKGS \
     && case "$(dpkg --print-architecture)" in \
       amd64) FD_SHA256=342a9d1618c4340668cb7ad96d353064bf226ac403add80e587103975d5fa49c ;; \
       arm64) FD_SHA256=5e42e06db345fe3b0b337c7efb2ec6b29eb2cf955e3826a152160940770c6db6 ;; \
@@ -90,13 +96,15 @@ RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recomme
     && rm /tmp/fd.deb \
     && rm -rf /var/lib/apt/lists/*
 
-RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
-    && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
+RUN if [ "$BUILDER_DESKTOP_PROFILE" = "workstation" ]; then \
+      sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
+      && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop; \
+    fi
 
 FROM gateway-workstation-system AS gateway-runtime-system
 
-ARG CLAUDE_CODE_VERSION=2.1.347
-ARG CODEX_VERSION=0.177.4
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CODEX_VERSION=0.180.0
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null \
@@ -220,28 +228,7 @@ RUN set -e; \
     rm -f /tmp/oc-plugin.log /tmp/oc-codex-inspect.json; \
     npm cache clean --force
 
-FROM gateway-core-system AS openclaw-selected-node
-
-COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/parallel /usr/local/lib/node_modules/openclaw/dist/extensions/parallel
-COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/openshell /usr/local/lib/node_modules/openclaw/dist/extensions/openshell
-COPY --from=openclaw-full-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/codex /usr/local/lib/node_modules/openclaw/dist/extensions/codex
-COPY --from=openclaw-full-plugin-installer --chown=node:node /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
-RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json').bin.openclaw")" = "openclaw.mjs" \
-    && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
-    && openclaw --version \
-    && test -d /opt/openclaw-runtime-deps/npm \
-    && for plugin in mattermost parallel codex openshell; do \
-      test -f "/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json" \
-        || { echo "Missing bundled OpenClaw plugin: $plugin" >&2; exit 1; }; \
-    done \
-    && for package in mattermost parallel-plugin codex; do \
-      test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
-        || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
-    done
-
-FROM gateway-core-system AS openclaw-selected-bun-aot
+FROM gateway-core-system AS gateway-runtime
 
 RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/tmp/openclaw-aot.tgz,readonly \
     set -euo pipefail; \
@@ -272,5 +259,3 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/t
       test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
         || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
     done
-
-FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime

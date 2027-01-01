@@ -3,42 +3,10 @@ package adminapi
 import (
 	"context"
 	"fmt"
-	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
-	"time"
 )
-
-func postgresAdminFixture(t *testing.T) *platformstate.Store {
-	t.Helper()
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
-	ctx := t.Context()
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	check(err)
-	pool, err := platformstate.NewPool(ctx, settings, "fleet-admin-contract")
-	check(err)
-	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("admin_contract_%d", time.Now().UnixNano())
-	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "admin-fixture"})
-	check(err)
-	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
-	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
-	check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}))
-	check(db.Users.Patch(ctx, "u1", map[string]any{"role": "admin"}, nil))
-	return db
-}
 
 func TestPostgresPlatformAdminContract(t *testing.T) {
 	ctx := t.Context()

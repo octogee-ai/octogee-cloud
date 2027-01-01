@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const PUBLISHED_PACKAGES = ["shared", "core", "core-testing"];
+export const PUBLISHED_PACKAGES = ["shared"];
 export const SOURCE_REPOSITORY = "https://github.com/octogee-ai/octogee-cloud";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -48,18 +48,16 @@ export function exportFiles(manifest) {
   return exportEntries(manifest).flatMap(entry => [entry.types, entry.default]);
 }
 
-function pinnedDependencies(manifest, section, version, publishedNames) {
+function publishedDependencies(manifest, section) {
   const dependencies = manifest[section];
   if (!dependencies) return undefined;
-  return Object.fromEntries(Object.entries(dependencies).map(([name, spec]) => {
-    if (publishedNames.includes(name)) return [name, version];
-    if (name.startsWith("@octogee/")) throw new Error(`${manifest.name} ${section} names ${name}, which is not in the published set`);
+  for (const [name, spec] of Object.entries(dependencies)) {
     if (LOCAL_SPEC.test(spec)) throw new Error(`${manifest.name} ${section} names ${name} at ${spec}, which only resolves inside this repository`);
-    return [name, spec];
-  }));
+  }
+  return dependencies;
 }
 
-export function publishedManifest(manifest, { version, directory, publishedNames }) {
+export function publishedManifest(manifest, { version, directory }) {
   if (!manifest.license) throw new Error(`${manifest.name} names no license`);
   if (!Array.isArray(manifest.files) || manifest.files.length !== 1 || manifest.files[0] !== "dist") {
     throw new Error(`${manifest.name} must publish exactly its dist directory ("files": ["dist"])`);
@@ -68,7 +66,7 @@ export function publishedManifest(manifest, { version, directory, publishedNames
   const published = { ...manifest, version, files: [...manifest.files, NOTICES] };
   for (const field of UNPUBLISHED_FIELDS) delete published[field];
   for (const section of DEPENDENCY_SECTIONS) {
-    const dependencies = pinnedDependencies(manifest, section, version, publishedNames);
+    const dependencies = publishedDependencies(manifest, section);
     if (dependencies) published[section] = dependencies;
   }
   published.repository = { type: "git", url: `git+${SOURCE_REPOSITORY}.git`, directory };
@@ -110,21 +108,21 @@ function runtimeModules(directory, prefix = "") {
 }
 const run = (command, args, options = {}) => execFileSync(command, args, { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", ...options });
 
-function packOne({ root, directory, version, publishedNames, out }) {
+function packOne({ root, directory, version, out }) {
   const source = join(root, directory);
   const manifest = readJson(join(source, MANIFEST));
   const stage = join(out, "stage", directory);
   rmSync(stage, { recursive: true, force: true });
   mkdirSync(stage, { recursive: true });
   run(join(source, "node_modules/.bin/tsc"), ["-p", join(source, "tsconfig.json"), "--outDir", join(stage, "dist")], { cwd: source, stdio: "inherit" });
-  const published = publishedManifest(manifest, { version, directory, publishedNames });
+  const published = publishedManifest(manifest, { version, directory });
   const undeclared = undeclaredImports(published, runtimeModules(stage));
   if (undeclared.length) throw new Error(`${manifest.name} imports packages it does not declare:\n  ${undeclared.join("\n  ")}`);
   writeFileSync(join(stage, MANIFEST), `${JSON.stringify(published, null, 2)}\n`);
   cpSync(join(root, NOTICES), join(stage, NOTICES));
   cpSync(join(root, "LICENSE"), join(stage, "LICENSE"));
   if (existsSync(join(source, "README.md"))) cpSync(join(source, "README.md"), join(stage, "README.md"));
-  const [packed] = JSON.parse(run(NPM, ["pack", stage, "--pack-destination", out, "--ignore-scripts", "--json"], { cwd: out }));
+  const [packed] = Object.values(JSON.parse(run(NPM, ["pack", stage, "--pack-destination", out, "--ignore-scripts", "--json"], { cwd: out })));
   const problems = unexpectedPackedFiles(manifest, packed.files.map(file => file.path));
   if (problems.length) throw new Error(`${manifest.name} would publish wrongly:\n  ${problems.join("\n  ")}`);
   return { name: manifest.name, version, directory, tarball: join(out, packed.filename) };
@@ -134,8 +132,7 @@ export function pack({ root = ROOT, tag, out }) {
   const version = releaseVersion(tag);
   const directory = resolve(out);
   mkdirSync(directory, { recursive: true });
-  const publishedNames = PUBLISHED_PACKAGES.map(name => readJson(join(root, name, MANIFEST)).name);
-  const packages = PUBLISHED_PACKAGES.map(name => packOne({ root, directory: name, version, publishedNames, out: directory }));
+  const packages = PUBLISHED_PACKAGES.map(name => packOne({ root, directory: name, version, out: directory }));
   writeFileSync(join(directory, "packages.json"), `${JSON.stringify(packages, null, 2)}\n`);
   return packages;
 }
@@ -170,7 +167,7 @@ export function consumerDependencies(manifests) {
   for (const manifest of manifests) {
     for (const [name, meta] of Object.entries(manifest.peerDependenciesMeta ?? {})) {
       const range = manifest.peerDependencies?.[name];
-      if (meta?.optional && range && !manifests.some(other => other.name === name)) dependencies[name] = range;
+      if (meta?.optional && range) dependencies[name] = range;
     }
   }
   return dependencies;
@@ -232,8 +229,8 @@ const option = (argv, name) => argv.find(arg => arg.startsWith(`--${name}=`))?.s
 const COMMANDS = {
   pack: argv => pack({ tag: option(argv, "tag"), out: option(argv, "out") }),
   verify: argv => {
-    const versions = readJson(join(ROOT, "core/package.json")).devDependencies;
-    return verify({ out: option(argv, "out"), typescript: versions.typescript, typesNode: readJson(join(ROOT, "shared/package.json")).devDependencies["@types/node"] });
+    const versions = readJson(join(ROOT, "shared/package.json")).devDependencies;
+    return verify({ out: option(argv, "out"), typescript: versions.typescript, typesNode: versions["@types/node"] });
   },
   publish: argv => publish({ out: option(argv, "out"), dryRun: argv.includes("--dry-run") }),
 };

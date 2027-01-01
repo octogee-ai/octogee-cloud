@@ -9,15 +9,20 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-// Model a parked VM whose latest guest update failed and rolled back. The
-// retry never started, while a newer demand is waiting for Shared to drain.
-func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.GatewayAssignment, move *PlacementMove) func() {
+// A newer wake waits for Shared to drain. The stalled update never started,
+// either on a settled VM or as a retry of a rolled-back update.
+func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.GatewayAssignment, move *PlacementMove, afterRollback bool) func() {
 	t.Helper()
 	ctx := t.Context()
 	const id, prior, retry = "builder-mara", "failed-prewarm", "stalled-retry"
-	f.check(f.db.Users.Patch(ctx, a.UID, placementRow{"home": placementRow{"homeDisk": placementRow{"id": "44", "source": "projects/project/zones/zone/disks/home-mara"}}}, nil))
+	home := placementRow{"id": "44", "source": "projects/project/zones/zone/disks/home-mara", "projectId": "project", "zone": "zone", "name": "home-mara", "diskType": "pd-balanced", "sizeGb": 20}
+	f.check(f.db.Users.Patch(ctx, a.UID, placementRow{"home": placementRow{"homeDisk": home}}, nil))
+	latest, updatedBy := 33, "return"
+	if afterRollback {
+		latest, updatedBy = 35, prior
+	}
 	f.isolated(id, a.UID, a.Slug, placementRow{
-		"desiredStatus": "paused", "latestRelease": 35, "liveRelease": 33, "desiredRelease": 33, "updatedBy": prior, "updatedAt": 3000,
+		"desiredStatus": "paused", "latestRelease": latest, "liveRelease": 33, "desiredRelease": 33, "updatedBy": updatedBy, "updatedAt": 3000,
 		"allocation": placementRow{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "old-lease", "generation": 1, "claimedByUid": a.UID},
 	})
 	vm := placementRow{"instanceId": "456", "instanceName": "fixture", "status": "SUSPENDED", "zone": "zone"}
@@ -33,10 +38,12 @@ func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.Gat
 	disks := placementRow{"bootDiskId": "111", "homeDiskId": "44"}
 	out := placementRow{"retainedVersion": "1", "prewarmState": "parked", "release": 35, "previousRelease": 33,
 		"sourceGatewayId": a.GatewayID, "sourceAssignmentEpoch": a.Epoch, "instanceId": "456", "previousInstanceId": "456", "guestDisks": disks}
-	f.operation(prior, placementRow{
-		"kind": "prewarm-gateway", "input": input, "inputUid": a.UID, "gatewayId": id, "status": "failed",
-		"createdAt": 1600, "startedAt": 1800, "completedAt": 3000, "rolledBack": true, "output": out,
-	})
+	if afterRollback {
+		f.operation(prior, placementRow{
+			"kind": "prewarm-gateway", "input": input, "inputUid": a.UID, "gatewayId": id, "status": "failed",
+			"createdAt": 1600, "startedAt": 1800, "completedAt": 3000, "rolledBack": true, "output": out,
+		})
+	}
 	history := []any{placementRow{"attempt": 1, "steps": []any{}}, placementRow{"attempt": 2, "steps": []any{}}}
 	f.operation(retry, placementRow{"kind": "prewarm-gateway", "input": input, "inputUid": a.UID, "gatewayId": id, "status": "pending", "createdAt": 3500,
 		"attempts": 2, "attemptHistory": history, "stallPark": placementRow{"reason": "repeated-failure", "parkedAt": 5000}})
@@ -76,22 +83,39 @@ func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.Gat
 		deny("missing " + key)
 	}
 	f.check(f.db.Users.SetActivationLease(ctx, a.UID, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
-	f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"rolledBack": false}, nil))
-	deny("unconfirmed rollback")
-	f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"rolledBack": true}, nil))
-	for key, v := range (placementRow{
-		"release": 34, "previousRelease": 32, "instanceId": "other", "previousInstanceId": "other",
-		"sourceAssignmentEpoch": a.Epoch + 1, "sourceGatewayId": "unrelated", "prewarmState": "booting",
-		"guestDisks": placementRow{"bootDiskId": "111", "homeDiskId": "99"},
-	}) {
-		receipt := maps.Clone(out)
-		receipt[key] = v
-		f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"output": receipt}, nil))
-		deny("rollback " + key)
+	if afterRollback {
+		f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"rolledBack": false}, nil))
+		deny("unconfirmed rollback")
+		f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"rolledBack": true}, nil))
+		for key, v := range (placementRow{
+			"release": 34, "previousRelease": 32, "instanceId": "other", "previousInstanceId": "other",
+			"sourceAssignmentEpoch": a.Epoch + 1, "sourceGatewayId": "unrelated", "prewarmState": "booting",
+			"guestDisks": placementRow{"bootDiskId": "111", "homeDiskId": "99"},
+		}) {
+			receipt := maps.Clone(out)
+			receipt[key] = v
+			f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"output": receipt}, nil))
+			deny("rollback " + key)
+		}
+		f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"output": out}, nil))
+	} else {
+		candidate := placementRow{"uid": a.UID, "phase": "promoted", "sourceGatewayId": "previous-builder", "sourceAssignmentEpoch": a.Epoch - 1, "instanceId": "456", "home": home,
+			"targetRelease": placementRow{"release": 33, "openclawSourceSha": strings.Repeat("a", 40), "payloadHash": strings.Repeat("b", 64)}}
+		setHome := func(h placementRow) { f.check(f.db.FleetRegistry.Patch(ctx, id, placementRow{"vmHome": h}, nil)) }
+		setHome(placementRow{"parkRequestedAt": 1000})
+		deny("pending park")
+		wrong := maps.Clone(candidate)
+		wrong["instanceId"] = "999"
+		setHome(placementRow{"durableRebuildCandidate": wrong})
+		deny("another promoted VM")
+		setHome(placementRow{"durableRebuildCandidate": candidate})
 	}
-	f.check(f.db.Journal.PatchOperation(ctx, prior, placementRow{"output": out}, nil))
 	newInput := maps.Clone(input)
-	newInput["sourceSha"] = strings.Repeat("d", 40)
+	if afterRollback {
+		newInput["sourceSha"] = strings.Repeat("d", 40)
+	} else {
+		delete(newInput, "sourceSha")
+	}
 	for key, v := range (placementRow{
 		"input": newInput, "firstStartedAt": 3700, "lastResumedAt": 4600, "cutoverCommittedAt": 4700,
 		"cancellationRequestedAt": 4600, "lastProgressAt": 3900, "progress": []any{"started"},
@@ -153,6 +177,46 @@ func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.Gat
 		}
 		if v, err := move.Enqueue(ctx, f.db, f.now, false); err != nil || v["outcome"] != "already-enqueued" {
 			t.Fatalf("repeat: %v %v", v, err)
+		}
+	}
+}
+
+func TestUntouchedBackgroundPrewarmClassification(t *testing.T) {
+	gw := "vm-a"
+	base := platformstate.OperationRecord{
+		Kind:      "prewarm-gateway",
+		Status:    "pending",
+		GatewayID: &gw,
+		Input:     map[string]any{"mode": "guest-release", "environmentRollout": true},
+	}
+	if !UntouchedBackgroundPrewarm(base, gw) {
+		t.Fatal("expected untouched environment prewarm to match")
+	}
+	manual := base
+	manual.Input = map[string]any{"mode": "guest-release"}
+	if !UntouchedBackgroundPrewarm(manual, gw) {
+		t.Fatal("expected untouched manual guest-release prewarm to match")
+	}
+	if UntouchedBackgroundPrewarm(base, "vm-other") {
+		t.Fatal("matched different gateway")
+	}
+	for _, mutate := range []func(*platformstate.OperationRecord){
+		func(o *platformstate.OperationRecord) { o.Kind = "rollout" },
+		func(o *platformstate.OperationRecord) { o.Status = "running" },
+		func(o *platformstate.OperationRecord) { o.StartedAt = new(int64) },
+		func(o *platformstate.OperationRecord) { o.FirstStartedAt = new(int64) },
+		func(o *platformstate.OperationRecord) { o.Steps = []any{"booting"} },
+		func(o *platformstate.OperationRecord) { o.Output = map[string]any{"prewarmState": "booting"} },
+		func(o *platformstate.OperationRecord) { o.Input["operatorMove"] = "move-1" },
+		func(o *platformstate.OperationRecord) { o.Input["leaseId"] = "operator-1" },
+		func(o *platformstate.OperationRecord) { o.Input["operatorReturn"] = "ret-1" },
+		func(o *platformstate.OperationRecord) { o.Input["mode"] = "other" },
+	} {
+		op := base
+		op.Input = map[string]any{"mode": "guest-release", "environmentRollout": true}
+		mutate(&op)
+		if UntouchedBackgroundPrewarm(op, gw) {
+			t.Fatalf("misclassified non-untouched prewarm: %+v", op)
 		}
 	}
 }

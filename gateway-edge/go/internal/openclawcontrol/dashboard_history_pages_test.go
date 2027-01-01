@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -52,18 +53,20 @@ func mattermostPage(rows []map[string]any, q url.Values) string {
 }
 
 type historyChannel struct {
-	t      *testing.T
-	ctx    context.Context
-	posts  []map[string]any
-	native []any
-	id     string
-	grant  func()
-	budget int
-	reads  int
-	bytes  int
-	reply  func(url.Values) string
-	socket dashboardHistory
-	broker *HTTPBroker
+	t             *testing.T
+	ctx           context.Context
+	posts         []map[string]any
+	native        []any
+	id            string
+	grant         func()
+	budget        int
+	reads         int
+	bytes         int
+	activityBytes int
+	patience      time.Duration
+	reply         func(url.Values) string
+	socket        dashboardHistory
+	broker        *HTTPBroker
 }
 
 func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
@@ -93,6 +96,7 @@ func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
 		case "/api/v4/channels/" + dashboardChannel + "/posts":
 			c.reads++
 			body = c.reply(r.URL.Query())
+			body += strings.Repeat(" ", strings.Count(body, `"projectionKind":"activity"`)*c.activityBytes)
 			c.bytes += len(body)
 		default:
 			t.Errorf("unexpected route %s", r.URL.Path)
@@ -106,6 +110,16 @@ func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
 		return ""
 	})
 	return c
+}
+
+// addActivity appends hidden replies that Mattermost would send as 40 KB each.
+func (c *historyChannel) addActivity(count, firstID int, root string, when int) {
+	for i := range count {
+		p := fixtureReply(fmt.Sprintf("%026d", firstID+i), root, dashboardAgent, "tool", when+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	c.activityBytes = 40 << 10
 }
 
 func nativeTurn(when int, digest string) any {
@@ -138,7 +152,13 @@ func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, 
 	if len(c.native) > refreshLimit {
 		payloadIn["hasMore"] = true
 	}
-	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": payloadIn})
+	ctx := c.ctx
+	if c.patience != 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.patience)
+		defer cancel()
+	}
+	out := c.socket.restore(ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": payloadIn})
 	if out["ok"] != true {
 		return nil, nil, false
 	}
@@ -378,23 +398,26 @@ func TestDashboardHistoryReplacesAMessageLargerThanTheResponseBudget(t *testing.
 }
 
 func TestDashboardHistoryDropsAnAnswerWhosePartIsDeletedDuringTheScan(t *testing.T) {
-	root := postID("d")
-	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1),
-		fixtureReply(postID("f"), root, dashboardAgent, "answer", 80), fixtureReceipt(postID("g"), root, root, "run-1", 81, postID("f")))
-	for i := range 60 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, "tool", 2+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
+	for name, activityBytes := range map[string]int{"small thread": 0, "large thread": 40 << 10} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := postID("d")
+				c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1),
+					fixtureReply(postID("f"), root, dashboardAgent, "answer", 80), fixtureReceipt(postID("g"), root, root, "run-1", 81, postID("f")))
+				c.addActivity(60, 0, root, 2)
+				c.activityBytes = activityBytes
+				cursor := c.open(nativeTurn(100, ""))
+				c.reply = func(q url.Values) string {
+					page := mattermostPage(c.posts, q)
+					if q.Get("per_page") == "50" {
+						c.posts[1]["delete_at"] = 90
+					}
+					return page
+				}
+				c.expect(c.all(cursor, 100), "question")
+			})
+		})
 	}
-	cursor := c.open(nativeTurn(100, ""))
-	c.reply = func(q url.Values) string {
-		page := mattermostPage(c.posts, q)
-		if q.Get("per_page") == "50" {
-			c.posts[1]["delete_at"] = 90
-		}
-		return page
-	}
-	c.expect(c.all(cursor, 100), "question")
 }
 
 func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
@@ -408,40 +431,36 @@ func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
 		{"deleted part", postID("f"), []string{"earlier", "root", "question"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := postID("d")
-			c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1), fixtureDashboardPost(root, dashboardHuman, "root", 2),
-				fixtureReply(postID("e"), root, dashboardHuman, "question", 3), fixtureReply(postID("f"), root, dashboardAgent, "first", 4))
-			for i := range 220 {
-				p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
-				p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-				c.posts = append(c.posts, p)
-			}
-			c.posts = append(c.posts, fixtureReply(postID("g"), root, dashboardAgent, "second", 400), fixtureReceipt(postID("h"), root, postID("e"), "run-1", 401, postID("f"), postID("g")))
-			if tc.name == "retried" {
-				c.posts = append(c.posts, fixtureReply(postID("j"), root, dashboardAgent, "abandoned", 5), fixtureReceipt(postID("k"), root, postID("e"), "run-0", 6, postID("j")))
-			}
-			for _, p := range c.posts {
-				if p["id"] == tc.deleted {
-					p["delete_at"] = 500
+			synctest.Test(t, func(t *testing.T) {
+				root := postID("d")
+				c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1), fixtureDashboardPost(root, dashboardHuman, "root", 2),
+					fixtureReply(postID("e"), root, dashboardHuman, "question", 3), fixtureReply(postID("f"), root, dashboardAgent, "first", 4))
+				c.addActivity(220, 0, root, 10)
+				c.posts = append(c.posts, fixtureReply(postID("g"), root, dashboardAgent, "second", 400), fixtureReceipt(postID("h"), root, postID("e"), "run-1", 401, postID("f"), postID("g")))
+				if tc.name == "retried" {
+					c.posts = append(c.posts, fixtureReply(postID("j"), root, dashboardAgent, "abandoned", 5), fixtureReceipt(postID("k"), root, postID("e"), "run-0", 6, postID("j")))
 				}
-			}
-			c.expect(c.all(c.open(nativeTurn(1000, "")), 1), tc.want...)
+				for _, p := range c.posts {
+					if p["id"] == tc.deleted {
+						p["delete_at"] = 500
+					}
+				}
+				c.expect(c.all(c.open(nativeTurn(1000, "")), 1), tc.want...)
+			})
 		})
 	}
 }
 
 func TestDashboardHistoryPassesAnOversizedThreadBehindAPageTheNativeTranscriptCovers(t *testing.T) {
-	root := postID("d")
-	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1))
-	for i := range 220 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
-	}
-	for i := range 50 {
-		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 1000+i))
-	}
-	c.expect(c.all(c.open(nativeTurn(900, "")), 100), "question")
+	synctest.Test(t, func(t *testing.T) {
+		root := postID("d")
+		c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1))
+		c.addActivity(220, 0, root, 10)
+		for i := range 50 {
+			c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 1000+i))
+		}
+		c.expect(c.all(c.open(nativeTurn(900, "")), 100), "question")
+	})
 }
 
 func TestDashboardHistoryWithholdsSplitAnswerPartWhenReceiptIsAboveSeekAnchorInOversizedThread(t *testing.T) {
@@ -454,120 +473,115 @@ func TestDashboardHistoryWithholdsSplitAnswerPartWhenReceiptIsAboveSeekAnchorInO
 		{"deleted second part", "delete_at"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := postID("d")
-			second := fixtureReply(postID("g"), root, dashboardAgent, "second", 400)
-			if tc.field != "" {
-				second[tc.field], second["update_at"] = 600, 600
-			}
-			c := newHistoryChannel(t,
-				fixtureDashboardPost(root, dashboardHuman, "question", 1),
-				fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
-				second,
-				fixtureReceipt(postID("h"), root, root, "run-1", 500, postID("f"), postID("g")),
-			)
-			for i := range 220 {
-				p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
-				p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-				c.posts = append(c.posts, p)
-			}
-			for i := range 60 {
-				c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 401+i))
-			}
-			c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+			synctest.Test(t, func(t *testing.T) {
+				root := postID("d")
+				second := fixtureReply(postID("g"), root, dashboardAgent, "second", 400)
+				if tc.field != "" {
+					second[tc.field], second["update_at"] = 600, 600
+				}
+				c := newHistoryChannel(t,
+					fixtureDashboardPost(root, dashboardHuman, "question", 1),
+					fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
+					second,
+					fixtureReceipt(postID("h"), root, root, "run-1", 500, postID("f"), postID("g")),
+				)
+				c.addActivity(220, 0, root, 10)
+				for i := range 60 {
+					c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 401+i))
+				}
+				c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+			})
 		})
 	}
 }
 
 func TestDashboardHistoryResumesReceiptCollectionAcrossOverEightMebibytesOfCoveredThreadReplies(t *testing.T) {
-	root := postID("d")
-	c := newHistoryChannel(t,
-		fixtureDashboardPost(root, dashboardHuman, "question", 1),
-		fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
-		fixtureReply(postID("g"), root, dashboardAgent, "second", 700),
-		fixtureReceipt(postID("h"), root, root, "run-1", 701, postID("f"), postID("g")),
-	)
-	for i := range 220 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 400+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
-	}
-	c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+	synctest.Test(t, func(t *testing.T) {
+		root := postID("d")
+		c := newHistoryChannel(t,
+			fixtureDashboardPost(root, dashboardHuman, "question", 1),
+			fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
+			fixtureReply(postID("g"), root, dashboardAgent, "second", 700),
+			fixtureReceipt(postID("h"), root, root, "run-1", 701, postID("f"), postID("g")),
+		)
+		c.addActivity(220, 0, root, 400)
+		c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+	})
 }
 
-func TestDashboardHistoryKeepsBoundaryWhenFallbackStopsAtBoundaryAfterReceiptCollection(t *testing.T) {
-	root := postID("d")
-	c := newHistoryChannel(t,
-		fixtureDashboardPost(root, dashboardHuman, "question", 1),
-		fixtureDashboardPost(postID("e"), dashboardHuman, "at boundary", 300),
-		fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
-		fixtureReply(postID("g"), root, dashboardAgent, "second", 700),
-		fixtureReceipt(postID("h"), root, root, "run-1", 701, postID("f"), postID("g")),
-	)
-	for i := range 100 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 400+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
+func TestDashboardHistoryContinuesAfterRunningOutOfTimeInAnOversizedThread(t *testing.T) {
+	for name, pageTime := range map[string]time.Duration{
+		"while collecting receipts": 300 * time.Millisecond,
+		"after collecting receipts": 200 * time.Millisecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := postID("d")
+				c := newHistoryChannel(t,
+					fixtureDashboardPost(root, dashboardHuman, "question", 1),
+					fixtureDashboardPost(postID("e"), dashboardHuman, "at boundary", 300),
+					fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
+					fixtureReply(postID("g"), root, dashboardAgent, "second", 700),
+					fixtureReceipt(postID("h"), root, root, "run-1", 701, postID("f"), postID("g")),
+				)
+				c.addActivity(100, 0, root, 400)
+				c.addActivity(120, 200, root, 10)
+				for i := range 49 {
+					c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 301+i))
+				}
+				c.patience = 2 * time.Second
+				c.reply = func(q url.Values) string {
+					if q.Get("per_page") == "50" {
+						time.Sleep(pageTime)
+					}
+					return mattermostPage(c.posts, q)
+				}
+				cursor := c.open(nativeTurn(300, ""))
+				started := time.Now()
+				page, next, ok := c.older(cursor, 100)
+				if !ok || next == nil || len(page) != 0 {
+					t.Fatalf("expected partial continuation before context deadline, got ok=%v next=%v len=%d", ok, next, len(page))
+				}
+				if took := time.Since(started); took > c.patience/2+pageTime {
+					t.Fatalf("read for %s of a %s request", took, c.patience)
+				}
+				c.patience = 0
+				c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
+				c.expect(c.all(next, 100), "question")
+			})
+		})
 	}
-	for i := range 120 {
-		p := fixtureReply(fmt.Sprintf("%026d", 200+i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
-	}
-	for i := range 49 {
-		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 301+i))
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	c.ctx = ctx
-	c.reply = func(q url.Values) string {
-		if q.Get("per_page") == "50" {
-			time.Sleep(150 * time.Millisecond)
-		}
-		return mattermostPage(c.posts, q)
-	}
-	cursor := c.open(nativeTurn(300, ""))
-	page, next, ok := c.older(cursor, 100)
-	if !ok || next == nil || len(page) != 0 {
-		t.Fatalf("expected partial continuation before context deadline, got ok=%v next=%v len=%d", ok, next, len(page))
-	}
-	c.ctx = t.Context()
-	c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
-	c.expect(c.all(next, 100), "question")
 }
 
 func TestDashboardHistoryKeepsAnAnswerWholeWhenALaterPageMeetsAnOversizedThread(t *testing.T) {
-	root, busy := postID("d"), postID("b")
-	c := newHistoryChannel(t,
-		fixtureDashboardPost(busy, dashboardHuman, "other", 8), fixtureDashboardPost(root, dashboardHuman, "question", 9),
-		fixtureReply(postID("f"), root, dashboardAgent, "first", 10), fixtureReply(postID("g"), root, dashboardAgent, "second", 400),
-		fixtureReceipt(postID("h"), root, root, "run-1", 401, postID("f"), postID("g")),
-	)
-	want := []string{"other", "question"}
-	for i := range 60 {
-		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, strconv.Itoa(i), 330+i))
-		want = append(want, strconv.Itoa(i))
-	}
-	for i := range 220 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), busy, dashboardAgent, strings.Repeat("a", 40<<10), 100+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
-	}
-	c.expect(c.all(c.open(nativeTurn(1000, "")), 40), append(want, "first\n\nsecond")...)
+	synctest.Test(t, func(t *testing.T) {
+		root, busy := postID("d"), postID("b")
+		c := newHistoryChannel(t,
+			fixtureDashboardPost(busy, dashboardHuman, "other", 8), fixtureDashboardPost(root, dashboardHuman, "question", 9),
+			fixtureReply(postID("f"), root, dashboardAgent, "first", 10), fixtureReply(postID("g"), root, dashboardAgent, "second", 400),
+			fixtureReceipt(postID("h"), root, root, "run-1", 401, postID("f"), postID("g")),
+		)
+		want := []string{"other", "question"}
+		for i := range 60 {
+			c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, strconv.Itoa(i), 330+i))
+			want = append(want, strconv.Itoa(i))
+		}
+		c.addActivity(220, 0, busy, 100)
+		c.expect(c.all(c.open(nativeTurn(1000, "")), 40), append(want, "first\n\nsecond")...)
+	})
 }
 
 func TestDashboardHistorySendsAnEmptyListWhenAPageHoldsOnlyActivity(t *testing.T) {
-	root := postID("d")
-	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardAgent, "Answer committed", 1))
-	for i := range 400 {
-		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
-		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
-		c.posts = append(c.posts, p)
-	}
-	page, next, ok := c.older(c.open(nativeTurn(1000, "")), 100)
-	raw, _ := json.Marshal(page)
-	if !ok || next == nil || string(raw) != "[]" {
-		t.Fatalf("activity page sent %s, continuation %v", raw, next)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		root := postID("d")
+		c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardAgent, "Answer committed", 1))
+		c.addActivity(400, 0, root, 10)
+		page, next, ok := c.older(c.open(nativeTurn(1000, "")), 100)
+		raw, _ := json.Marshal(page)
+		if !ok || next == nil || string(raw) != "[]" {
+			t.Fatalf("activity page sent %s, continuation %v", raw, next)
+		}
+	})
 }
 
 func TestDashboardHistoryRefusesAPageWhoseNativeTranscriptWasReplaced(t *testing.T) {
@@ -641,11 +655,13 @@ func TestDashboardHistoryReachesPostsBehindMoreActivityThanOneRequestMayRead(t *
 	}
 	for name, native := range map[string]int{"newer than the native transcript start": 50, "older than the native transcript start": 1000} {
 		t.Run(name, func(t *testing.T) {
-			c := newHistoryChannel(t, posts...)
-			c.expect(c.all(c.open(nativeTurn(native, "")), 1000), "0", "1", "2")
-			if native == 50 && c.bytes > 4<<20 {
-				t.Fatalf("read %d bytes of posts the native transcript already covers", c.bytes)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				c := newHistoryChannel(t, posts...)
+				c.expect(c.all(c.open(nativeTurn(native, "")), 1000), "0", "1", "2")
+				if native == 50 && c.bytes > 4<<20 {
+					t.Fatalf("read %d bytes of posts the native transcript already covers", c.bytes)
+				}
+			})
 		})
 	}
 }
@@ -699,27 +715,30 @@ func TestDashboardHistoryKeepsPostsThatShareATimestampAcrossPages(t *testing.T) 
 
 // The pinned browser requests 1,000 older messages with a 3 MiB limit.
 func TestDashboardHistoryRecoversPinnedBrowserPageWithoutRepeatingNativeTurn(t *testing.T) {
-	c := newHistoryChannel(t)
-	for n := 1; n <= 1022; n++ {
-		author := dashboardAgent
-		if n == 1022 {
-			author = dashboardHuman
+	synctest.Test(t, func(t *testing.T) {
+		c := newHistoryChannel(t)
+		c.patience = time.Minute
+		for n := 1; n <= 1022; n++ {
+			author := dashboardAgent
+			if n == 1022 {
+				author = dashboardHuman
+			}
+			c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", n), author, strconv.Itoa(n), 1+n/3))
 		}
-		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", n), author, strconv.Itoa(n), 1+n/3))
-	}
-	page, next, ok := c.older(c.open(nativeTurn(350, "891d4e69b7d0e309427690b7afa39e4ecab5e2b60e51ce005942d7f42e0d97cf")), 1000)
-	if !ok || len(page) != 1000 || next == nil || c.reads > 24 {
-		t.Fatalf("first page restored %d messages in %d reads", len(page), c.reads)
-	}
-	last, end, ok := c.older(next, 1000)
-	if !ok || len(last) != 21 || end != nil {
-		t.Fatalf("last page restored %d messages", len(last))
-	}
-	for i, m := range append(last, page...) {
-		if m.Metadata.ID != fmt.Sprintf("%026d", i+1) {
-			t.Fatalf("position %d holds %s", i, m.Metadata.ID)
+		page, next, ok := c.older(c.open(nativeTurn(350, "891d4e69b7d0e309427690b7afa39e4ecab5e2b60e51ce005942d7f42e0d97cf")), 1000)
+		if !ok || len(page) != 1000 || next == nil || c.reads > 24 {
+			t.Fatalf("first page restored %d messages in %d reads", len(page), c.reads)
 		}
-	}
+		last, end, ok := c.older(next, 1000)
+		if !ok || len(last) != 21 || end != nil {
+			t.Fatalf("last page restored %d messages", len(last))
+		}
+		for i, m := range append(last, page...) {
+			if m.Metadata.ID != fmt.Sprintf("%026d", i+1) {
+				t.Fatalf("position %d holds %s", i, m.Metadata.ID)
+			}
+		}
+	})
 }
 
 func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
@@ -739,25 +758,33 @@ func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
 		"oversized": func(c *historyChannel) {
 			c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) + strings.Repeat(" ", 8<<20) }
 		},
+		"out of time": func(c *historyChannel) { c.patience = -time.Second },
+		"out of time now": func(c *historyChannel) {
+			ctx, cancel := context.WithTimeout(c.ctx, 0)
+			c.t.Cleanup(cancel)
+			c.ctx = ctx
+		},
 		"canceled": func(c *historyChannel) {
-			ctx, cancel := context.WithTimeout(c.t.Context(), time.Second)
+			ctx, cancel := context.WithCancel(c.ctx)
 			cancel()
 			c.ctx = ctx
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := newHistoryChannel(t)
-			for i := range 60 {
-				c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", i), dashboardHuman, "line", i+1))
-			}
-			cursor := c.open(nativeTurn(1000, ""))
-			damage(c)
-			if page, _, ok := c.older(cursor, 1000); ok {
-				t.Fatalf("returned %d messages from an unusable page", len(page))
-			}
-			if c.reads > 4 {
-				t.Fatalf("continued for %d reads", c.reads)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				c := newHistoryChannel(t)
+				for i := range 60 {
+					c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", i), dashboardHuman, "line", i+1))
+				}
+				cursor := c.open(nativeTurn(1000, ""))
+				damage(c)
+				if page, _, ok := c.older(cursor, 1000); ok {
+					t.Fatalf("returned %d messages from an unusable page", len(page))
+				}
+				if c.reads > 4 {
+					t.Fatalf("continued for %d reads", c.reads)
+				}
+			})
 		})
 	}
 }

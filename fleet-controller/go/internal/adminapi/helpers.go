@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -77,6 +80,15 @@ func decodeJSONObjectBody(r *http.Request) (map[string]any, error) {
 		return nil, errors.New("request body must be a JSON object")
 	}
 	return out, nil
+}
+
+func onlyFields(body map[string]any, names ...string) error {
+	for _, field := range slices.Sorted(maps.Keys(body)) {
+		if !slices.Contains(names, field) {
+			return fmt.Errorf("%s is not accepted; the fields are %s", field, strings.Join(names, ", "))
+		}
+	}
+	return nil
 }
 
 func isValidEmailAddress(value string) bool {
@@ -260,4 +272,17 @@ func mapPlatformErrorStatus(err error) (int, bool) {
 		return http.StatusConflict, true
 	}
 	return 0, false
+}
+
+func fields(src map[string]any, keys ...string) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := map[string]any{}
+	for _, k := range keys {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+	return dst
 }

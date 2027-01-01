@@ -25,21 +25,24 @@ import (
 )
 
 func TestRetainedBuilderPreCopy(t *testing.T) {
-	testRetainedBuilderPreCopy(t, false, false, 0)
+	testRetainedBuilderPreCopy(t, false, false, false, 0)
 }
 func TestRetainedBuilderAgent(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, false, 0)
+	testRetainedBuilderPreCopy(t, true, false, false, 0)
 }
 func TestRetainedBuilderAgentHeld(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 0)
+	testRetainedBuilderPreCopy(t, true, true, false, 0)
+}
+func TestRetainedBuilderAgentSuperseded(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true, true, true, 0)
 }
 
 func TestRetainedOperatorRebind(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 1)
+	testRetainedBuilderPreCopy(t, true, true, false, 1)
 }
 
 func TestRetainedOperatorReactivation(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, 2)
+	testRetainedBuilderPreCopy(t, true, true, false, 2)
 }
 
 func TestRetainedBuilderGeneratedOnly(t *testing.T) {
@@ -87,8 +90,8 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	if err := os.WriteFile(history, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
-		t.Fatal("accepted session entry with conflicting identity")
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected session entries of a superseded identity: %v", err)
 	}
 	if err := os.Remove(history); err != nil {
 		t.Fatal(err)
@@ -199,7 +202,9 @@ func TestRetainedBuilderUnrecognizedAgentFiles(t *testing.T) {
 			}
 			refuse("held-missing")
 			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: "different"}))
-			refuse("held-mismatch")
+			if err := verify(); err != nil || !slices.Equal(logs, []string{"[native-sync] publish-agent-retained-superseded accepted"}) {
+				t.Fatalf("refused files of a superseded identity: %v %q", err, logs)
+			}
 			check(os.Remove(held))
 			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: anchor.Schema}))
 			if err := verify(); err != nil || len(logs) != 0 {
@@ -375,24 +380,54 @@ func TestRetainedBuilderDetachedLegacyMkdirTempHeldArchive(t *testing.T) {
 	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
 		t.Fatalf("rejected detached agent with legacy os.MkdirTemp held anchor: %v", err)
 	}
-	// Conflicting legacy archive for the same agent must still be rejected.
-	conflict := filepath.Join(root, ".octogee-prelaunch-anchors", "held-123456789", id+".sqlite")
-	if err := os.MkdirAll(filepath.Dir(conflict), 0700); err != nil {
+	// Homes that detached before superseded archives were pruned still hold
+	// several generations. Directory order must not decide the outcome.
+	for _, name := range []string{"held-123456789", "held-zzzzzz"} {
+		superseded := filepath.Join(root, ".octogee-prelaunch-anchors", name, id+".sqlite")
+		if err := os.MkdirAll(filepath.Dir(superseded), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := plan.Ops.WriteAnchorTempFile(t.Context(), superseded, runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: plan.Anchors[0].Schema}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected a matching held anchor next to superseded ones: %v", err)
+	}
+	damaged := filepath.Join(root, ".octogee-prelaunch-anchors", "held-damage", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(damaged), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.Ops.WriteAnchorTempFile(t.Context(), conflict, runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: plan.Anchors[0].Schema}); err != nil {
+	if err := os.WriteFile(damaged, []byte("not an anchor"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
-		t.Fatal("accepted conflicting legacy os.MkdirTemp held anchor")
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-invalid" {
+		t.Fatalf("expected held-invalid for a damaged held anchor, got reason=%q err=%v", reason, err)
 	}
-	if err := os.RemoveAll(filepath.Dir(conflict)); err != nil {
+	if err := os.RemoveAll(filepath.Dir(damaged)); err != nil {
 		t.Fatal(err)
 	}
-	// Unrecognized directory names must not satisfy held-anchor verification.
 	if err := os.RemoveAll(filepath.Dir(held)); err != nil {
 		t.Fatal(err)
 	}
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err != nil || reason != sourcetransferstage.SupersededIdentity {
+		t.Fatalf("rejected an agent with only superseded anchors: reason=%q err=%v", reason, err)
+	}
+	check := retainedCheck(t)
+	check(os.WriteFile(filepath.Join(root, ".octogee-prelaunch-anchors", "held-zzzzzz", id+".sqlite"), []byte("not an anchor"), 0600))
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-invalid" {
+		t.Fatalf("accepted a damaged anchor next to a superseded one: reason=%q err=%v", reason, err)
+	}
+	first := plan
+	first.FirstActivation = true
+	check(os.RemoveAll(filepath.Join(root, ".octogee-prelaunch-anchors", "held-zzzzzz")))
+	if reason, err := first.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-mismatch" {
+		t.Fatalf("a first activation accepted a superseded identity: reason=%q err=%v", reason, err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, ".octogee-prelaunch-anchors")); err != nil {
+		t.Fatal(err)
+	}
+	// Unrecognized directory names must not satisfy held-anchor verification.
 	invalid := filepath.Join(root, ".octogee-prelaunch-anchors", "held-notnumeric1", id+".sqlite")
 	if err := os.MkdirAll(filepath.Dir(invalid), 0700); err != nil {
 		t.Fatal(err)
@@ -630,7 +665,7 @@ func testFirstProjectStorageHandoff(t *testing.T, lease, migration string) {
 	}
 }
 
-func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, superseded bool, operatorGeneration int64) {
 	operator := operatorGeneration > 0
 	ctx := t.Context()
 	check := retainedCheck(t)
@@ -742,6 +777,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 	filePath := runtimerestore.AgentStorePath(root, claim.roster.Anchors[0].AgentID)
 	var heldPath string
 	var incoming []byte
+	var former runtimerestore.PostgresAnchor
 	if withAnchor {
 		plan, orig, _ := anchorTransferFixture(t)
 		claim.roster.Anchors = plan.Anchors
@@ -751,6 +787,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 		anchor, err := os.ReadFile(runtimerestore.AgentStorePath(orig, plan.Anchors[0].AgentID))
 		check(err)
 		incoming = anchor
+		former = runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}
 		check(os.WriteFile(filePath, anchor, 0600))
 		if held {
 			// prepareIsolatedPrelaunchConfig moves the standalone PG identity
@@ -758,6 +795,11 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 			heldPath = filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", plan.Anchors[0].AgentID+".sqlite")
 			check(os.MkdirAll(filepath.Dir(heldPath), 0700))
 			check(os.Rename(filePath, heldPath))
+			if superseded {
+				former = runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: "former_schema"}
+				check(os.Remove(heldPath))
+				check(plan.Ops.WriteAnchorTempFile(ctx, heldPath, former))
+			}
 			for _, path := range leftovers {
 				write(root, path, "leftover")
 			}
@@ -788,13 +830,14 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("committed finishFiles left stale prelaunch anchor behind")
 				}
-				return
+				store = filepath.Join(filepath.Dir(base), "held", "held-abc123", a.AgentID+".sqlite")
+			} else {
+				store = heldPath
 			}
-			store = heldPath
 		}
 		old, err := m.finalCandidate.ops.ReadPostgresAgentAnchor(ctx, store)
 		check(err)
-		if old == nil || old.StoreID != a.StoreID || old.Schema != a.Schema {
+		if old == nil || old.StoreID != former.StoreID || old.Schema != former.Schema {
 			t.Fatal("original anchor changed")
 		}
 	}
@@ -862,7 +905,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				t.Fatal("accepted active writer")
 			}
 			check(os.Remove(filePath + "-wal"))
-			if held && rollback {
+			if held && !superseded && rollback {
 				saved := filepath.Join(root, "saved.sqlite")
 				check(os.Rename(heldPath, saved))
 				reject("session history without a held anchor")
@@ -877,13 +920,10 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				reject("hard-linked archive")
 				check(os.Remove(heldPath))
 				check(m.finalCandidate.ops.WriteAnchorTempFile(ctx, heldPath, runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: "different"}))
-				reject("held anchor with stale identity")
 				stale := filepath.Join(root, ".octogee-prelaunch-anchors", "held-xyz789", a.AgentID+".sqlite")
 				check(os.MkdirAll(filepath.Dir(stale), 0700))
 				check(os.Rename(heldPath, stale))
 				check(os.Rename(saved, heldPath))
-				reject("conflicting held identities even with a matching archive")
-				check(os.Remove(stale))
 				for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 					check(os.WriteFile(heldPath+suffix, nil, 0600))
 					reject("held anchor with " + suffix)
@@ -945,6 +985,28 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 		}
 		tx, err = m.pendingPublication(ctx, scope, claim, current)
 		check(err)
+		if held {
+			anchors := filepath.Dir(filepath.Dir(heldPath))
+			check(os.Rename(anchors, anchors+".saved"))
+			check(os.WriteFile(anchors, nil, 0600))
+			if err := tx.finishFiles(ctx); err == nil {
+				t.Fatal("archived the journal without reading the held identities")
+			}
+			check(os.Remove(anchors))
+			check(os.Rename(anchors+".saved", anchors))
+			finished := *tx
+			finished.dir = filepath.Join(filepath.Dir(tx.dir), "finished")
+			if err := finished.journalHeldAnchors(); err == nil {
+				t.Fatal("moved held identities into a journal that is already gone")
+			}
+			if _, err := os.Lstat(heldPath); err != nil {
+				t.Fatalf("lost the held identity to an archived journal: %v", err)
+			}
+			// Stop after the held identity moves but before the journal is archived.
+			check(tx.journalHeldAnchors())
+			tx, err = m.pendingPublication(ctx, scope, claim, current)
+			check(err)
+		}
 		check(tx.finishFiles(ctx))
 		check(m.checkBuilderArchive(ctx, req, claim, current))
 		verify(root, "final")
@@ -1144,7 +1206,7 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 
 	// 3. Before publishing, verify rollbackIncoming refuses if publishing/ exists,
-	// and verify finishFiles prunes superseded .octogee-prelaunch-anchors for mounted agents.
+	// and verify finishFiles archives .octogee-prelaunch-anchors for mounted agents only.
 	check(m.noteIncoming(ctx, sValid, "", nil, nil))
 	slot, err := publicationFile(root, "alice", "publishing")
 	check(err)
@@ -1172,7 +1234,7 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	check(tx.finishFiles(ctx))
 
 	if _, err := os.Stat(staleCoach); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected mounted agent held anchor %s pruned by finishFiles, err=%v", staleCoach, err)
+		t.Fatalf("expected mounted agent held anchor %s archived by finishFiles, err=%v", staleCoach, err)
 	}
 	if _, err := os.Stat(staleHeldDir1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected empty held dir %s removed by finishFiles, err=%v", staleHeldDir1, err)
@@ -1182,13 +1244,14 @@ func TestRetainedBuilderRolledClaimedAtAcrossVMUpgrade(t *testing.T) {
 	}
 }
 
-func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
-	ctx := t.Context()
+// heldRetainedTarget is a Builder that kept alice's files, held and reserved for
+// the migration, behind a supervisor that can only give the reservation back.
+func heldRetainedTarget(t *testing.T, gen int64, migration string) (*MigrationHTTPState, string, func(base, rel, body string)) {
+	t.Helper()
 	check := retainedCheck(t)
-	const migration = "mig-builder-activate-builder-g26"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-cancel-")
+	rawRoot, err := os.MkdirTemp("/tmp", "held-tgt-")
 	check(err)
-	defer os.RemoveAll(rawRoot)
+	t.Cleanup(func() { os.RemoveAll(rawRoot) })
 	root, err := filepath.EvalSymlinks(rawRoot)
 	check(err)
 	write := func(base, rel, body string) {
@@ -1199,13 +1262,12 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 	}
 
 	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 26, "lease-26", migration, plan.Anchors)
+	m, _ := retainedBuilderTarget(t, root, gen, fmt.Sprintf("lease-%d", gen), migration, plan.Anchors)
 	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
 	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
 	write(root, "customers/alice/local", "retained-workspace")
 	write(root, "git-metadata/alice/head", "retained-git")
 
-	// Transition target to held pre-cutover migration target ("pod").
 	check(m.ReadinessGate.Hold())
 	_, err = m.ProcessGate.HoldPrelaunch("pod")
 	check(err)
@@ -1230,7 +1292,31 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(st)
 	})}
 	go server.Serve(sock)
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
+	return m, root, write
+}
+
+func installRetainedPreCopy(t *testing.T, m *MigrationHTTPState, migration string) {
+	t.Helper()
+	ctx, check := t.Context(), retainedCheck(t)
+	preScope := transferScope{migration, "alice", "pre"}
+	preClaim, err := m.transferClaim(ctx, preScope, false)
+	check(err)
+	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
+	for _, rel := range []string{"customers/alice/local", "git-metadata/alice/head"} {
+		path := filepath.Join(preSession.stage, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte("incoming"), 0600))
+	}
+	check(m.noteIncoming(ctx, preSession, "", nil, nil))
+	check(m.installReceived(ctx, preSession))
+}
+
+func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
+	ctx := t.Context()
+	check := retainedCheck(t)
+	const migration = "mig-builder-activate-builder-g26"
+	m, root, write := heldRetainedTarget(t, 26, migration)
 
 	// Stage keys + retained pre + final prepare (all before publishing/).
 	keysScope := transferScope{migration, "alice", "keys"}
@@ -1241,14 +1327,7 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 	check(m.noteIncoming(ctx, keysSession, "", nil, nil))
 	check(m.installReceived(ctx, keysSession))
 
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	finalScope := transferScope{migration, "alice", "final"}
 	finalClaim, err := m.transferClaim(ctx, finalScope, false)
@@ -1292,66 +1371,11 @@ func TestRetainedHeldBuilderRollbackFromUncommittedFinal(t *testing.T) {
 
 func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
 	ctx := t.Context()
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	check := retainedCheck(t)
 	const migration = "mig-builder-activate-builder-g27"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-src-")
-	check(err)
-	defer os.RemoveAll(rawRoot)
-	root, err := filepath.EvalSymlinks(rawRoot)
-	check(err)
-	write := func(base, rel, body string) {
-		t.Helper()
-		path := filepath.Join(base, rel)
-		check(os.MkdirAll(filepath.Dir(path), 0700))
-		check(os.WriteFile(path, []byte(body), 0600))
-	}
+	m, root, _ := heldRetainedTarget(t, 27, migration)
 
-	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 27, "lease-27", migration, plan.Anchors)
-	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
-	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
-	write(root, "customers/alice/local", "retained-workspace")
-	write(root, "git-metadata/alice/head", "retained-git")
-
-	check(m.ReadinessGate.Hold())
-	_, err = m.ProcessGate.HoldPrelaunch("pod")
-	check(err)
-	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
-	check(err)
-
-	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
-	check(err)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var action surgeopenclaw.SupervisorRequest
-		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
-			w.WriteHeader(400)
-			return
-		}
-		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
-			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
-		})
-		if e != nil {
-			w.WriteHeader(409)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(st)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
 	writeSource := func(migID string) {
@@ -1416,66 +1440,11 @@ func TestRetainedBuilderRollbackSourceReceipt(t *testing.T) {
 
 func TestRetainedBuilderRollbackTargetCapture(t *testing.T) {
 	ctx := t.Context()
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	check := retainedCheck(t)
 	const migration = "mig-builder-activate-builder-g28"
-	rawRoot, err := os.MkdirTemp("/tmp", "held-tgt-")
-	check(err)
-	defer os.RemoveAll(rawRoot)
-	root, err := filepath.EvalSymlinks(rawRoot)
-	check(err)
-	write := func(base, rel, body string) {
-		t.Helper()
-		path := filepath.Join(base, rel)
-		check(os.MkdirAll(filepath.Dir(path), 0700))
-		check(os.WriteFile(path, []byte(body), 0600))
-	}
+	m, root, _ := heldRetainedTarget(t, 28, migration)
 
-	plan, _, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 28, "lease-28", migration, plan.Anchors)
-	m.finalCandidate = &finalTransferCandidate{ops: plan.Ops}
-	check(os.MkdirAll(filepath.Join(root, "agents"), 0700))
-	write(root, "customers/alice/local", "retained-workspace")
-	write(root, "git-metadata/alice/head", "retained-git")
-
-	check(m.ReadinessGate.Hold())
-	_, err = m.ProcessGate.HoldPrelaunch("pod")
-	check(err)
-	_, err = m.ProcessGate.HydrateTarget("pod", surgeopenclaw.MigrationRequest{MigrationID: migration, Slug: "alice", TargetPodUID: "pod"})
-	check(err)
-
-	sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
-	check(err)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var action surgeopenclaw.SupervisorRequest
-		if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != "unreserve" {
-			w.WriteHeader(400)
-			return
-		}
-		st, e := m.ProcessGate.UnreserveTarget("pod", surgeopenclaw.MigrationRequest{
-			MigrationID: action.MigrationID, Slug: action.Slug, TargetPodUID: action.TargetPodUID,
-		})
-		if e != nil {
-			w.WriteHeader(409)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(st)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-
-	preScope := transferScope{migration, "alice", "pre"}
-	preClaim, err := m.transferClaim(ctx, preScope, false)
-	check(err)
-	preSession := &rsyncImportSession{transferScope: preScope, stage: t.TempDir(), finalClaim: &preClaim}
-	write(preSession.stage, "customers/alice/local", "incoming")
-	write(preSession.stage, "git-metadata/alice/head", "incoming")
-	check(m.noteIncoming(ctx, preSession, "", nil, nil))
-	check(m.installReceived(ctx, preSession))
+	installRetainedPreCopy(t, m, migration)
 
 	receiptFile := filepath.Join(root, ".octogee-migration-activation", "alice", "activation.json")
 	writeEnvelope := func(srcGW, srcPod, tgtGW, tgtPod, tgtUID string, includeTarget bool) {

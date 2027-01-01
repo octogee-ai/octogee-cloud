@@ -176,7 +176,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 	})
 	defer srv.Shutdown(ctx)
 
-	postRetry := func(t *testing.T, query, idemKey string, want int) string {
+	postRetry := func(t *testing.T, query, idemKey string, want int) placementRow {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/operations/"+parentID+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
 		req.Header.Set("Content-Type", "application/json")
@@ -189,7 +189,14 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		}
 		var reply placementRow
 		f.check(json.Unmarshal(rec.Body.Bytes(), &reply))
-		return asString(reply["retryOperationId"])
+		return reply
+	}
+
+	refuse := func(t *testing.T, idemKey string) {
+		t.Helper()
+		if message := asString(postRetry(t, "", idemKey, 409)["error"]); message != "Shared rollback no longer has its original sole source and empty destination" {
+			t.Fatalf("refused for another reason: %s", message)
+		}
 	}
 
 	// Negative security tests: active/non-idle leases must still return 409.
@@ -198,7 +205,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 			l := maps.Clone(baseLease)
 			l["status"] = status
 			setLease(l)
-			postRetry(t, "", "neg-"+status, 409)
+			refuse(t, "neg-"+status)
 		})
 	}
 
@@ -207,13 +214,13 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		l := maps.Clone(baseLease)
 		l["pendingDemand"] = placementRow{"requestedAt": f.now}
 		setLease(l)
-		postRetry(t, "", "neg-pending-demand", 409)
+		refuse(t, "neg-pending-demand")
 	})
 	t.Run("reject-failed-with-current-epoch", func(t *testing.T) {
 		l := maps.Clone(baseLease)
 		l["sourceAssignmentEpoch"] = epoch
 		setLease(l)
-		postRetry(t, "", "neg-epoch", 409)
+		refuse(t, "neg-epoch")
 	})
 	t.Run("reject-failed-with-isolated-root", func(t *testing.T) {
 		setLease(baseLease)
@@ -223,7 +230,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 				return tx.Gateways.DeleteRoot(ctx, guest, nil)
 			}))
 		}()
-		postRetry(t, "", "neg-isolated-root", 409)
+		refuse(t, "neg-isolated-root")
 	})
 	t.Run("reject-parked-pending-demand-with-scheduler-retirement", func(t *testing.T) {
 		l := maps.Clone(baseLease)
@@ -235,7 +242,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		defer func() {
 			f.check(f.db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", platformstate.Clear, fence))
 		}()
-		postRetry(t, "", "neg-parked-retirement", 409)
+		refuse(t, "neg-parked-retirement")
 	})
 	t.Run("reject-failed-with-non-draining-source", func(t *testing.T) {
 		setLease(baseLease)
@@ -243,7 +250,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		defer func() {
 			f.check(f.db.Gateways.PatchRoot(ctx, from, placementRow{"desiredStatus": "draining"}, nil))
 		}()
-		postRetry(t, "", "neg-non-draining", 409)
+		refuse(t, "neg-non-draining")
 	})
 	t.Run("reject-failed-with-target-draining", func(t *testing.T) {
 		setLease(baseLease)
@@ -251,7 +258,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		defer func() {
 			f.check(f.db.Gateways.PatchRoot(ctx, to, placementRow{"desiredStatus": "running"}, nil))
 		}()
-		postRetry(t, "", "neg-target-draining", 409)
+		refuse(t, "neg-target-draining")
 	})
 
 	// Restore superseded failed lease on draining source -> running target.
@@ -264,8 +271,8 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		t.Fatal("dry run created an operation")
 	}
 
-	childID := postRetry(t, "", "retry-oscar", 202)
-	if childID == "" || postRetry(t, "", "retry-oscar", 202) != childID {
+	childID := asString(postRetry(t, "", "retry-oscar", 202)["retryOperationId"])
+	if childID == "" || postRetry(t, "", "retry-oscar", 202)["retryOperationId"] != childID {
 		t.Fatal("retry did not create/replay child operation")
 	}
 	child, err := f.db.Journal.GetOperation(ctx, childID)

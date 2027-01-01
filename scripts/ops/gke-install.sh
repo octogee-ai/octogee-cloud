@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/lib/removal.sh
+source "$ROOT/scripts/lib/removal.sh"
 NAME="octogee"
 NAMESPACE="octogee"
 SHA=""
@@ -412,7 +414,7 @@ mattermost_bootstrap() {
   if ! mmctl user search "$user" >/dev/null 2>&1; then
     mmctl user create --username "$user" --password "$password" --email admin@users.invalid --system-admin --email-verified >/dev/null
   fi
-  mmctl team search octogee 2>/dev/null | grep -q '"name": "octogee"' \
+  mmctl team search octogee 2>/dev/null | grep '"name": "octogee"' >/dev/null \
     || mmctl team create --name octogee --display-name Octogee --private >/dev/null
   mmctl team users add octogee "$user" >/dev/null
   local current
@@ -528,34 +530,78 @@ Then: octogee-fleet --env=gke gateway ls
 EOF
 }
 
+# Print the --zone or --region flag for a disk handle, or --zones and --regions with the suffix s.
+disk_location() {
+  local scope location
+  IFS=/ read -r _ _ scope location _ <<<"$1"
+  printf -- '--%s%s=%s' "${scope%s}" "${2:-}" "$location"
+}
+
+find_resource() {
+  case "$1" in
+    cluster) g container clusters list --zone "$GCP_ZONE" --filter="name=$NAME" --format='value(name)' ;;
+    database) g sql instances list --filter="name=$SQL_INSTANCE" --format='value(name)' ;;
+    assets-bucket) g storage buckets list --filter="name=$ASSETS_BUCKET" --format='value(name)' ;;
+    workspaces-bucket) g storage buckets list --filter="name=$WORKSPACES_BUCKET" --format='value(name)' ;;
+    blob-account) g iam service-accounts list --filter="email=$BLOB_EMAIL" --format='value(email)' ;;
+    database-addresses) g compute addresses list --global --filter="name=$NAME-sql" --format='value(name)' ;;
+    router) g compute routers list --regions="$GCP_REGION" --filter="name=$NAME" --format='value(name)' ;;
+    network) g compute networks list --filter="name=$NAME" --format='value(name)' ;;
+    namespace) k get namespace "$NAMESPACE" --ignore-not-found -o name ;;
+    projects/*) g compute disks list "$(disk_location "$1" s)" --filter="name=${1##*/}" --format='value(name)' ;;
+    *) die "unknown resource $1" ;;
+  esac
+}
+
 down() {
   log "Deleting the platform in $GCP_PROJECT"
-  if [[ -s "$KUBECONFIG_FILE" ]] && k get namespace "$NAMESPACE" >/dev/null 2>&1; then
+  REMOVABLE=(cluster database assets-bucket workspaces-bucket blob-account database-addresses router network)
+  DISK_DRIVER=pd.csi.storage.gke.io
+  DISK_PATTERN="^projects/$GCP_PROJECT/(zones|regions)/[a-z0-9-]+/disks/[a-z0-9-]+\$"
+  trap report_stopped_removal EXIT
+  local bucket id peering
+  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && namespace_exists; then
+    record_volumes
     k delete namespace "$NAMESPACE" --wait=true --timeout=10m \
       || echo "gke-install: namespace $NAMESPACE did not finish deleting; the cluster goes next" >&2
   fi
-  delete_present "$NAME" container clusters --zone "$GCP_ZONE"
-  delete_present "$SQL_INSTANCE" sql instances
-  local bucket id
-  for bucket in "$ASSETS_BUCKET" "$WORKSPACES_BUCKET"; do
-    if g storage buckets describe "gs://$bucket" >/dev/null 2>&1; then
-      g storage rm -r "gs://$bucket"
+  if resource_exists cluster; then
+    g container clusters delete "$NAME" --zone "$GCP_ZONE"
+  fi
+  for id in $(recorded_disks); do
+    if resource_exists "$id"; then
+      g compute disks delete "${id##*/}" "$(disk_location "$id")"
     fi
   done
-  if blob_account_exists; then
+  if resource_exists database; then
+    g sql instances delete "$SQL_INSTANCE"
+  fi
+  for bucket in assets workspaces; do
+    if resource_exists "$bucket-bucket"; then
+      g storage rm -r "gs://$GCP_PROJECT-$NAME-$bucket"
+    fi
+  done
+  if resource_exists blob-account; then
     for id in $(g storage hmac list --service-account="$BLOB_EMAIL" --format='value(accessId)'); do
       g storage hmac update "$id" --deactivate >/dev/null
       g storage hmac delete "$id" >/dev/null
     done
     g iam service-accounts delete "$BLOB_EMAIL" >/dev/null
   fi
-  local peering
-  peering="$(g services vpc-peerings list --network="$NAME" --format='value(peering)' 2>/dev/null || true)"
-  [[ -z "$peering" ]] || delete_sql_peering "$peering"
-  delete_present "$NAME-sql" compute addresses --global
-  delete_present "$NAME" compute routers --region "$GCP_REGION"
-  delete_present "$NAME" compute networks
-  rm -rf "$STATE"
+  if resource_exists network; then
+    peering="$(g services vpc-peerings list --network="$NAME" --format='value(peering)')"
+    [[ -z "$peering" ]] || delete_sql_peering "$peering"
+  fi
+  if resource_exists database-addresses; then
+    g compute addresses delete "$NAME-sql" --global
+  fi
+  if resource_exists router; then
+    g compute routers delete "$NAME" --region "$GCP_REGION"
+  fi
+  if resource_exists network; then
+    g compute networks delete "$NAME"
+  fi
+  remove_local_state
 }
 
 delete_sql_peering() {
@@ -570,19 +616,11 @@ delete_sql_peering() {
   fi
   echo "  Cloud SQL still holds the service networking connection; removing the network's own peering"
   own="$(g compute networks describe "$NAME" --format='value(peerings[].name)' | tr ';' '\n')"
-  while IFS= read -r peering; do
+  while IFS= read -r peering <&3; do
     if [[ -n "$peering" ]] && grep -qxF -- "$peering" <<<"$own"; then
       g compute networks peerings delete "$peering" --network="$NAME"
     fi
-  done <<<"$listed"
-}
-
-delete_present() {
-  local resource="$1" group="$2" kind="$3"
-  shift 3
-  if g "$group" "$kind" describe "$resource" "$@" >/dev/null 2>&1; then
-    g "$group" "$kind" delete "$resource" "$@"
-  fi
+  done 3<<<"$listed"
 }
 
 case "$COMMAND" in

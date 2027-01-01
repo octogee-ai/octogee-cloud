@@ -3,16 +3,13 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
@@ -300,22 +297,9 @@ func expectPlacement(t *testing.T, got, want placementRow) {
 }
 
 func TestPostgresPlacementView(t *testing.T) {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := platformstate.NewPool(t.Context(), settings, "admin-placement-view")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
 	run := func(name string, body func(*testing.T, *placementFixture)) {
 		t.Run(name, func(t *testing.T) {
-			body(t, newPlacementFixture(t, pool))
+			body(t, &placementFixture{t: t, db: postgresStore(t), now: 1_795_006_800_000})
 		})
 	}
 
@@ -358,6 +342,19 @@ func TestPostgresPlacementView(t *testing.T) {
 			t.Fatal(body["config"])
 		}
 		expectPlacement(t, placementItems(body, "gateways")[0], placementRow{"gatewayId": "shared-a", "gatewayClass": "shared"})
+	})
+
+	run("a held assignment preserves custody without selecting a gateway", func(t *testing.T, f *placementFixture) {
+		f.root("shared-a", nil)
+		f.user("uid-ada", "ada", "", placementRow{"openclaw": placementRow{"managedBy": "operator"}})
+		f.assignment("shared-a", "uid-ada", "ada", "serving", 5)
+		body := f.get()
+		if gateways := placementItems(body, "gateways"); len(gateways) != 1 || gateways[0]["gatewayId"] != "shared-a" {
+			t.Fatal(gateways)
+		}
+		expectPlacement(t, placementItems(body, "users")[0], placementRow{
+			"assignedGatewayId": nil, "policyTargetGatewayId": "", "rosterRevisionId": "shared-a", "rosterEpoch": float64(5), "driftState": "healthy",
+		})
 	})
 
 	run("reports each gateway's observed status", func(t *testing.T, f *placementFixture) {
@@ -567,21 +564,6 @@ func TestPostgresPlacementView(t *testing.T) {
 			t.Fatal(got)
 		}
 	})
-}
-
-func newPlacementFixture(t *testing.T, pool *pgxpool.Pool) *placementFixture {
-	t.Helper()
-	ctx := t.Context()
-	schema := fmt.Sprintf("admin_placement_%d", time.Now().UnixNano())
-	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "admin-placement-fixture"}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	return &placementFixture{t: t, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), now: 1_795_006_800_000}
 }
 
 func TestMixedHeartbeatWriters(t *testing.T) {

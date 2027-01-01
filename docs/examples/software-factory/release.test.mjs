@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("release.mjs", import.meta.url));
@@ -49,67 +49,68 @@ console.log(JSON.stringify({
 }));
 `;
 
-function simulate(t, scenario) {
+async function simulate(t, scenario) {
   const cwd = mkdtempSync(join(tmpdir(), "orders-gate-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, "ci"));
   writeFileSync(join(cwd, "package.json"), '{"type":"module"}');
   writeFileSync(join(cwd, "ci/release-adapter"), stub, { mode: 0o700 });
   if (scenario === "busy") writeFileSync(join(cwd, "lock"), "other");
-  const result = spawnSync(process.execPath, [script], {
+  const { status, stderr } = await new Promise(resolve => execFile(process.execPath, [script], {
     cwd, encoding: "utf8", timeout: 30_000,
     env: { PATH: process.env.PATH, GITHUB_SHA: sha, GITHUB_EVENT_NAME: "push",
       GITHUB_REF: "refs/heads/main", RELEASE_IMAGE: image, SCENARIO: scenario },
-  });
-  assert.ifError(result.error);
+  }, (error, _stdout, output) => resolve({ status: error ? error.code : 0, stderr: output })));
   const calls = readFileSync(join(cwd, "calls"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.ok(calls.every(c => c.run === calls[0].run && c.sha === sha && c.image === image));
-  assert.equal(result.status, scenario === "ok" ? 0 : 1, result.stderr);
+  assert.equal(status, scenario === "ok" ? 0 : 1, stderr);
   return { locked: existsSync(join(cwd, "lock")), ops: calls.map(c => c.op), calls, read: name => readFileSync(join(cwd, name), "utf8") };
 }
 
-test("one immutable image advances through staging and a five percent canary", t => {
-  const { ops, calls, read } = simulate(t, "ok");
-  assert.deepEqual(ops, ["acquire", "tip", "stage", "accept", "tip", "canary", "observe", "tip", "promote", "unlock"]);
-  assert.equal(calls.find(c => c.op === "canary").share, "5");
-  assert.equal(read("live"), "promote");
+describe("release gate", { concurrency: true }, () => {
+  test("one immutable image advances through staging and a five percent canary", async t => {
+    const { ops, calls, read } = await simulate(t, "ok");
+    assert.deepEqual(ops, ["acquire", "tip", "stage", "accept", "tip", "canary", "observe", "tip", "promote", "unlock"]);
+    assert.equal(calls.find(c => c.op === "canary").share, "5");
+    assert.equal(read("live"), "promote");
+  });
+
+  test("overlapping release leaves the original owner's lock intact", async t => {
+    const { ops, read } = await simulate(t, "busy");
+    assert.deepEqual(ops, ["acquire"]);
+    assert.equal(read("lock"), "other");
+  });
+
+  for (const scenario of ["malformed", "unpinned", "wrong-owner"]) {
+    test("release only this reservation on invalid acquisition reply " + scenario, async t => {
+      const { ops, locked } = await simulate(t, scenario);
+      assert.deepEqual(ops, ["acquire", "unlock"]);
+      assert.equal(locked, false);
+    });
+  }
+
+  for (const scenario of ["bad-lock", "wrong-build", "stale"]) {
+    test("reject before production " + scenario, async t => {
+      const { ops } = await simulate(t, scenario);
+      assert.ok(!ops.includes("canary") && !ops.includes("promote") && !ops.includes("rollback"));
+      assert.equal(ops.at(-1), "unlock");
+    });
+  }
+
+  for (const scenario of ["tiny", "early", "poor", "unsafe", "global", "overtaken", "lost-reply", "partial"]) {
+    test("restore previous production " + scenario, async t => {
+      const { ops, read } = await simulate(t, scenario);
+      assert.equal(ops.includes("promote"), scenario === "partial");
+      assert.deepEqual(ops.slice(-2), ["rollback", "unlock"]);
+      assert.equal(read("live"), "previous");
+    });
+  }
+
+  for (const scenario of ["rollback-failure", "wrong-rollback"]) {
+    test("block further releases " + scenario, async t => {
+      const { ops, calls, read } = await simulate(t, scenario);
+      assert.equal(ops.at(-1), "rollback");
+      assert.equal(read("lock"), calls[0].run);
+    });
+  }
 });
-
-test("overlapping release leaves the original owner's lock intact", t => {
-  const { ops, read } = simulate(t, "busy");
-  assert.deepEqual(ops, ["acquire"]);
-  assert.equal(read("lock"), "other");
-});
-
-for (const scenario of ["malformed", "unpinned", "wrong-owner"]) {
-  test("release only this reservation on invalid acquisition reply " + scenario, t => {
-    const { ops, locked } = simulate(t, scenario);
-    assert.deepEqual(ops, ["acquire", "unlock"]);
-    assert.equal(locked, false);
-  });
-}
-
-for (const scenario of ["bad-lock", "wrong-build", "stale"]) {
-  test("reject before production " + scenario, t => {
-    const { ops } = simulate(t, scenario);
-    assert.ok(!ops.includes("canary") && !ops.includes("promote") && !ops.includes("rollback"));
-    assert.equal(ops.at(-1), "unlock");
-  });
-}
-
-for (const scenario of ["tiny", "early", "poor", "unsafe", "global", "overtaken", "lost-reply", "partial"]) {
-  test("restore previous production " + scenario, t => {
-    const { ops, read } = simulate(t, scenario);
-    assert.equal(ops.includes("promote"), scenario === "partial");
-    assert.deepEqual(ops.slice(-2), ["rollback", "unlock"]);
-    assert.equal(read("live"), "previous");
-  });
-}
-
-for (const scenario of ["rollback-failure", "wrong-rollback"]) {
-  test("block further releases " + scenario, t => {
-    const { ops, calls, read } = simulate(t, scenario);
-    assert.equal(ops.at(-1), "rollback");
-    assert.equal(read("lock"), calls[0].run);
-  });
-}
