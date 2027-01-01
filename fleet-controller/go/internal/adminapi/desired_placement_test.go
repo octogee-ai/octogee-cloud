@@ -7,7 +7,7 @@ import (
 
 func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 	db := postgresAdminFixture(t)
-	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}
+	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }})
 	for _, step := range []struct {
 		name, uid, body string
 		want            int
@@ -18,7 +18,7 @@ func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 		{"refuses a stale generation", "u1", `{"desiredMode":"shared","generation":1}`, 409},
 		{"refuses an unknown user", "missing", `{"desiredMode":"shared","generation":1}`, 404},
 	} {
-		if code, out := adminCall(t, deps, "PUT", "/users/"+step.uid+"/desired-placement", step.body); code != step.want {
+		if code, out := request("PUT", "/users/"+step.uid+"/desired-placement", step.body); code != step.want {
 			t.Fatalf("%s: status %d want %d: %v", step.name, code, step.want, out)
 		}
 	}

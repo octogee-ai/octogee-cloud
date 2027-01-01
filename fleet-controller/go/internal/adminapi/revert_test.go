@@ -18,10 +18,10 @@ func TestPostgresRevertToShared(t *testing.T) {
 		}
 	}
 	const at = int64(900000)
-	deps := ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }}
+	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }})
 	apply := func(want int) rec {
 		t.Helper()
-		code, response := adminCall(t, deps, "POST", "/users/u1/revert-to-shared", `{"reason":"fixture recovery"}`)
+		code, response := request("POST", "/users/u1/revert-to-shared", `{"reason":"fixture recovery"}`)
 		if code != want {
 			t.Fatalf("revert status %d want %d: %v", code, want, response)
 		}

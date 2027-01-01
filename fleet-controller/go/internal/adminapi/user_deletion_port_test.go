@@ -13,10 +13,10 @@ const deletionPortNow = int64(5_000_000)
 
 func deletionPortServer(t *testing.T, db *platformstate.Store) func(uid string) (int, map[string]any) {
 	t.Helper()
-	deps := ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) }}
+	request := adminServer(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(deletionPortNow) }})
 	return func(uid string) (int, map[string]any) {
 		t.Helper()
-		return adminCall(t, deps, "POST", "/users/"+uid+"/delete", `{}`)
+		return request("POST", "/users/"+uid+"/delete", `{}`)
 	}
 }
 
