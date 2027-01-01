@@ -185,6 +185,25 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 	discovered.Add(users)
 	var running atomic.Int32
 	running.Store(users)
+	// A drop ends within its 60 s statement timeout, so retries stop once none has succeeded for much longer.
+	const stall = 3 * time.Minute
+	var progress sync.Mutex
+	remaining, dropped := users*stores, time.Now()
+	stalled := func() error {
+		progress.Lock()
+		defer progress.Unlock()
+		var left int
+		if err := f.pool.QueryRow(f.ctx, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE $1", "agent_"+f.run+"_%_u_").Scan(&left); err != nil {
+			return err
+		}
+		if left < remaining {
+			remaining, dropped = left, time.Now()
+		}
+		if time.Since(dropped) < stall {
+			return nil
+		}
+		return fmt.Errorf("no store was dropped for %v: %d of %d remain, %d of %d erasures finished", stall, left, users*stores, users-int(running.Load()), users)
+	}
 	results := make(chan error, users)
 	for _, e := range custody {
 		arrive := sync.OnceFunc(discovered.Done)
@@ -207,6 +226,10 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 				if retry = contended && platformstate.SQLState(err) == "55P03"; !retry {
 					running.Add(-1)
 					results <- err
+					return
+				}
+				if stuck := stalled(); stuck != nil {
+					results <- errors.Join(stuck, err)
 					return
 				}
 			}
