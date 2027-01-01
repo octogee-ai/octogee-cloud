@@ -153,50 +153,52 @@ func testBrokerEnv(
 }
 
 func TestHealthzAndCatalog(t *testing.T) {
-	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeEmbeddings, OwnerUID: new("u1"), SecretName: "agent-embedding-token"})
-		deps.ProviderKeys[model.ProviderMeta] = ""
-	})
-	defer cleanup()
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+			tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeEmbeddings, OwnerUID: new("u1"), SecretName: "agent-embedding-token"})
+			deps.ProviderKeys[model.ProviderMeta] = ""
+		})
+		defer cleanup()
 
-	rec := bearerCall(h, "/healthz", "", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("healthz status = %d", rec.Code)
-	}
-	var hz map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &hz)
-	provs, _ := hz["providers"].(map[string]any)
-	if provs["anthropic"] != true || provs["meta"] != false || provs["vertex"] != false {
-		t.Fatalf("unexpected healthz providers: %+v", provs)
-	}
-
-	if rec = bearerCall(h, "/v1/catalog", "bad-tok", ""); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on invalid catalog token, got %d", rec.Code)
-	}
-	if rec = bearerCall(h, "/v1/catalog", "ogk_gw1_emb", ""); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on embeddings catalog token, got %d", rec.Code)
-	}
-
-	rec = brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 catalog, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	var cat map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &cat)
-	if cat["provider"] != "anthropic" || cat["providerCredentialConfigured"] != true {
-		t.Fatalf("unexpected catalog response: %+v", cat)
-	}
-
-	for i := 0; i < 119; i++ {
-		w := brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("catalog call %d unexpected status %d", i, w.Code)
+		rec := call(h, "/healthz", "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("healthz status = %d", rec.Code)
 		}
-	}
-	wOver := brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
-	if wOver.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on 121st catalog call, got %d", wOver.Code)
-	}
+		var hz map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &hz)
+		provs, _ := hz["providers"].(map[string]any)
+		if provs["anthropic"] != true || provs["meta"] != false || provs["vertex"] != false {
+			t.Fatalf("unexpected healthz providers: %+v", provs)
+		}
+
+		if rec = call(h, "/v1/catalog", "bad-tok", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on invalid catalog token, got %d", rec.Code)
+		}
+		if rec = call(h, "/v1/catalog", "ogk_gw1_emb", ""); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on embeddings catalog token, got %d", rec.Code)
+		}
+
+		rec = call(h, "/v1/catalog", "ogk_gw1_tok", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 catalog, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		var cat map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &cat)
+		if cat["provider"] != "anthropic" || cat["providerCredentialConfigured"] != true {
+			t.Fatalf("unexpected catalog response: %+v", cat)
+		}
+
+		for i := 0; i < 119; i++ {
+			w := call(h, "/v1/catalog", "ogk_gw1_tok", "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("catalog call %d unexpected status %d", i, w.Code)
+			}
+		}
+		wOver := call(h, "/v1/catalog", "ogk_gw1_tok", "")
+		if wOver.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on 121st catalog call, got %d", wOver.Code)
+		}
+	})
 }
 
 func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
@@ -340,377 +342,385 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 }
 
 func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
-	for _, tc := range []struct {
-		name, body, upstreamID string
-		input, output          float64
-	}{
-		{"missing", `{"usage":{}}`, "", 7, 3},
-		{"unrelated field", `{"Usage":{"input_tokens":42}}`, "", 7, 8},
-		{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, "good", 5, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, ledger, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, tc.body)
-			}), nil)
-			defer cleanup()
-			rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
-				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
-			}
-			page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 2})
-			if err != nil || len(page.Events) != 1 {
-				t.Fatalf("got %d usage events, want 1, err=%v", len(page.Events), err)
-			}
-			e := page.Events[0].Event
-			usage := e["usage"].(map[string]any)
-			if e["upstreamId"] != nil && e["upstreamId"] != tc.upstreamID || usage["inputTokens"] != tc.input || usage["outputTokens"] != tc.output {
-				t.Fatalf("wrong buffered attribution: %+v", e)
-			}
-		})
-	}
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		for _, tc := range []struct {
+			name, body, upstreamID string
+			input, output          float64
+		}{
+			{"missing", `{"usage":{}}`, "", 7, 3},
+			{"unrelated field", `{"Usage":{"input_tokens":42}}`, "", 7, 8},
+			{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, "good", 5, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, ledger, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.body)
+				}), nil)
+				defer cleanup()
+				rec := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+				if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
+					t.Fatalf("buffered passthrough changed, status %d", rec.Code)
+				}
+				page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 2})
+				if err != nil || len(page.Events) != 1 {
+					t.Fatalf("got %d usage events, want 1, err=%v", len(page.Events), err)
+				}
+				e := page.Events[0].Event
+				usage := e["usage"].(map[string]any)
+				if e["upstreamId"] != nil && e["upstreamId"] != tc.upstreamID || usage["inputTokens"] != tc.input || usage["outputTokens"] != tc.output {
+					t.Fatalf("wrong buffered attribution: %+v", e)
+				}
+			})
+		}
+	})
 }
 
 func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
-	var logMu sync.Mutex
-	var logs []string
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		var logMu sync.Mutex
+		var logs []string
 
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["model"] == "secret-error-529" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(529)
-			_, _ = io.WriteString(w, `{"error":"sensitive upstream payload should not be logged"}`)
-			return
-		}
-		if body["model"] == "slow-upstream" {
-			<-r.Context().Done()
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"msg_buf_1","model":"claude-haiku-4-5","usage":{"input_tokens":12,"output_tokens":8}}`)
-	})
-
-	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		deps.BodyLimitBytes = 256
-		deps.UpstreamHeaderTimeoutMs = 60
-		deps.Log = func(msg string, fields map[string]any) {
-			b, _ := json.Marshal(map[string]any{"msg": msg, "fields": fields})
-			logMu.Lock()
-			logs = append(logs, string(b))
-			logMu.Unlock()
-		}
-	})
-	defer cleanup()
-
-	bigBody := fmt.Sprintf(`{"model":"claude-haiku-4-5","pad":"%s"}`, strings.Repeat("a", 300))
-	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", bigBody)
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
-	}
-
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"secret-error-529"}`)
-	if rec.Code != 529 {
-		t.Fatalf("expected passthrough status 529, got %d", rec.Code)
-	}
-	logMu.Lock()
-	joined := strings.Join(logs, "\n")
-	logMu.Unlock()
-	if strings.Contains(joined, "sensitive upstream payload") {
-		t.Fatalf("upstream error body leaked into logs: %s", joined)
-	}
-
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"slow-upstream"}`)
-	if rec.Code != http.StatusGatewayTimeout {
-		t.Fatalf("expected 504 on upstream header timeout, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 buffered response, got %d", rec.Code)
-	}
-	evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 10})
-	if len(evPage.Events) != 1 || evPage.Events[0].Event["upstreamId"] != "msg_buf_1" {
-		t.Fatalf("unexpected buffered usage event: %+v", evPage.Events)
-	}
-}
-
-func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
-	var sawVertexRawPredict atomic.Bool
-	var sawOpenRouterBody map[string]any
-
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/v1/chat/completions":
-			_ = json.NewDecoder(r.Body).Decode(&sawOpenRouterBody)
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "data: {\"id\":\"or_1\",\"model\":\"z-ai/glm-5.2\",\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"cost\":0.0123}}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		case strings.Contains(r.URL.Path, ":rawPredict"):
-			sawVertexRawPredict.Store(true)
-			if r.Header.Get("Authorization") != "Bearer vertex-tok" {
-				w.WriteHeader(http.StatusUnauthorized)
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["model"] == "secret-error-529" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(529)
+				_, _ = io.WriteString(w, `{"error":"sensitive upstream payload should not be logged"}`)
+				return
+			}
+			if body["model"] == "slow-upstream" {
+				<-r.Context().Done()
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"id":"vtx_1","model":"claude-haiku-4-5@20251001","usage":{"input_tokens":100,"output_tokens":50}}`)
-		case strings.HasSuffix(r.URL.Path, "/endpoints/openapi/chat/completions"):
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "data: {\"id\":\"vtx_gem_1\",\"model\":\"google/gemini-3.1-flash-lite\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		case r.URL.Path == "/v1/responses":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"id":"resp_1","model":"muse-ember-1.0","usage":{"input_tokens":50,"output_tokens":20}}`)
-		case r.URL.Path == "/v1/embeddings":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, embeddingsUpstreamBody)
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"id":"msg_buf_1","model":"claude-haiku-4-5","usage":{"input_tokens":12,"output_tokens":8}}`)
+		})
+
+		h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+			deps.BodyLimitBytes = 256
+			deps.UpstreamHeaderTimeoutMs = 60
+			deps.Log = func(msg string, fields map[string]any) {
+				b, _ := json.Marshal(map[string]any{"msg": msg, "fields": fields})
+				logMu.Lock()
+				logs = append(logs, string(b))
+				logMu.Unlock()
+			}
+		})
+		defer cleanup()
+
+		bigBody := fmt.Sprintf(`{"model":"claude-haiku-4-5","pad":"%s"}`, strings.Repeat("a", 300))
+		rec := call(h, "/v1/messages", "ogk_gw1_tok", bigBody)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
+		}
+
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"secret-error-529"}`)
+		if rec.Code != 529 {
+			t.Fatalf("expected passthrough status 529, got %d", rec.Code)
+		}
+		logMu.Lock()
+		joined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		if strings.Contains(joined, "sensitive upstream payload") {
+			t.Fatalf("upstream error body leaked into logs: %s", joined)
+		}
+
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"slow-upstream"}`)
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504 on upstream header timeout, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 buffered response, got %d", rec.Code)
+		}
+		evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 10})
+		if len(evPage.Events) != 1 || evPage.Events[0].Event["upstreamId"] != "msg_buf_1" {
+			t.Fatalf("unexpected buffered usage event: %+v", evPage.Events)
 		}
 	})
+}
 
-	h, ledger, state, cleanup := testBrokerEnv(t, upstream, func(state *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, ledger *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		owner := "u1"
-		tokens.PutToken("ogk_gw1_or", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderOpenRouter,
-			Purpose:    model.PurposeModel,
-			OwnerUID:   &owner,
-			SecretName: "agent-model-token",
+func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		var sawVertexRawPredict atomic.Bool
+		var sawOpenRouterBody map[string]any
+
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/chat/completions":
+				_ = json.NewDecoder(r.Body).Decode(&sawOpenRouterBody)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"or_1\",\"model\":\"z-ai/glm-5.2\",\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"cost\":0.0123}}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			case strings.Contains(r.URL.Path, ":rawPredict"):
+				sawVertexRawPredict.Store(true)
+				if r.Header.Get("Authorization") != "Bearer vertex-tok" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"vtx_1","model":"claude-haiku-4-5@20251001","usage":{"input_tokens":100,"output_tokens":50}}`)
+			case strings.HasSuffix(r.URL.Path, "/endpoints/openapi/chat/completions"):
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"vtx_gem_1\",\"model\":\"google/gemini-3.1-flash-lite\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			case r.URL.Path == "/v1/responses":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"resp_1","model":"muse-ember-1.0","usage":{"input_tokens":50,"output_tokens":20}}`)
+			case r.URL.Path == "/v1/embeddings":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, embeddingsUpstreamBody)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
 		})
-		tokens.PutToken("ogk_gw1_vtx", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderVertex,
-			Purpose:    model.PurposeModel,
-			OwnerUID:   &owner,
-			SecretName: "agent-model-token",
-		})
-		tokens.PutToken("ogk_gw1_meta", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderMeta,
-			Purpose:    model.PurposeModel,
-			OwnerUID:   &owner,
-			SecretName: "agent-model-token",
-		})
-		tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderOpenAI,
-			Purpose:    model.PurposeEmbeddings,
-			OwnerUID:   &owner,
-			SecretName: "agent-embedding-token",
-		})
-		state.PlatformModels = &model.PlatformModelConfig{
-			FreeTierModelRef: "platform-openrouter/z-ai/glm-5.2",
-		}
-		deps.RequireHouseModelProvider = true
-		deps.ResolveHouseModel = NewCachedHouseModelResolver(state, 60000, deps.Now, nil).Resolve
-		deps.Vertex = &VertexBrokerConfig{
-			VertexProviderConfig: VertexProviderConfig{
-				ProjectID: "p-vtx",
-				Location:  "global",
-				BaseURL:   "http://vertex.pipe",
-				Prices: VertexModelPriceTable{
-					"claude-haiku-4-5@20251001": VertexModelPrice{
-						VertexModelRates: VertexModelRates{
-							InputPerMTok:  1.0,
-							OutputPerMTok: 5.0,
+
+		h, ledger, state, cleanup := testBrokerEnv(t, upstream, func(state *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, ledger *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+			owner := "u1"
+			tokens.PutToken("ogk_gw1_or", model.ModelBrokerTokenRecord{
+				GatewayID:  "gw1",
+				Provider:   model.ProviderOpenRouter,
+				Purpose:    model.PurposeModel,
+				OwnerUID:   &owner,
+				SecretName: "agent-model-token",
+			})
+			tokens.PutToken("ogk_gw1_vtx", model.ModelBrokerTokenRecord{
+				GatewayID:  "gw1",
+				Provider:   model.ProviderVertex,
+				Purpose:    model.PurposeModel,
+				OwnerUID:   &owner,
+				SecretName: "agent-model-token",
+			})
+			tokens.PutToken("ogk_gw1_meta", model.ModelBrokerTokenRecord{
+				GatewayID:  "gw1",
+				Provider:   model.ProviderMeta,
+				Purpose:    model.PurposeModel,
+				OwnerUID:   &owner,
+				SecretName: "agent-model-token",
+			})
+			tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{
+				GatewayID:  "gw1",
+				Provider:   model.ProviderOpenAI,
+				Purpose:    model.PurposeEmbeddings,
+				OwnerUID:   &owner,
+				SecretName: "agent-embedding-token",
+			})
+			state.PlatformModels = &model.PlatformModelConfig{
+				FreeTierModelRef: "platform-openrouter/z-ai/glm-5.2",
+			}
+			deps.RequireHouseModelProvider = true
+			deps.ResolveHouseModel = NewCachedHouseModelResolver(state, 60000, deps.Now, nil).Resolve
+			deps.Vertex = &VertexBrokerConfig{
+				VertexProviderConfig: VertexProviderConfig{
+					ProjectID: "p-vtx",
+					Location:  "global",
+					BaseURL:   "http://vertex.pipe",
+					Prices: VertexModelPriceTable{
+						"claude-haiku-4-5@20251001": VertexModelPrice{
+							VertexModelRates: VertexModelRates{
+								InputPerMTok:  1.0,
+								OutputPerMTok: 5.0,
+							},
 						},
-					},
-					"google/gemini-3.1-flash-lite": VertexModelPrice{
-						VertexModelRates: VertexModelRates{
-							InputPerMTok:  0.1,
-							OutputPerMTok: 0.4,
+						"google/gemini-3.1-flash-lite": VertexModelPrice{
+							VertexModelRates: VertexModelRates{
+								InputPerMTok:  0.1,
+								OutputPerMTok: 0.4,
+							},
 						},
 					},
 				},
-			},
-			AccessToken: func(context.Context) (string, error) {
-				return "vertex-tok", nil
-			},
+				AccessToken: func(context.Context) (string, error) {
+					return "vertex-tok", nil
+				},
+			}
+			_, _ = ledger.PutOwnerGrant(context.Background(), owner, model.OwnerModelBrokerGrant{
+				Rail: SpendWindowRailID,
+				Limits: model.ModelBrokerTokenLimits{
+					SpendWindowUsd:    float64Ptr(10),
+					SpendWeekUsd:      float64Ptr(50),
+					RequestsPerMinute: float64Ptr(60),
+				},
+				Policy: model.ModelBrokerTokenPolicy{
+					FreeTier:      true,
+					HouseFallback: false,
+				},
+			}, deps.Now())
+		})
+		defer cleanup()
+
+		_ = state
+
+		rec := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-sonnet-4-6"}`)
+		if rec.Code != http.StatusPaymentRequired {
+			t.Fatalf("expected 402 when freeTier points to openrouter while using anthropic token, got %d (%s)", rec.Code, rec.Body.String())
 		}
-		_, _ = ledger.PutOwnerGrant(context.Background(), owner, model.OwnerModelBrokerGrant{
-			Rail: SpendWindowRailID,
-			Limits: model.ModelBrokerTokenLimits{
-				SpendWindowUsd:    float64Ptr(10),
-				SpendWeekUsd:      float64Ptr(50),
-				RequestsPerMinute: float64Ptr(60),
-			},
+
+		rec = call(h, "/v1/chat/completions", "ogk_gw1_or", `{"model":"anthropic/claude-opus-4-6","stream":true}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 openrouter house model call, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if sawOpenRouterBody["model"] != "z-ai/glm-5.2" {
+			t.Fatalf("expected substituted house model z-ai/glm-5.2, got %v", sawOpenRouterBody["model"])
+		}
+
+		_, _ = ledger.PutOwnerGrant(context.Background(), "u1", model.OwnerModelBrokerGrant{
+			Rail: OperatorRailID,
 			Policy: model.ModelBrokerTokenPolicy{
-				FreeTier:      true,
+				FreeTier:      false,
 				HouseFallback: false,
 			},
-		}, deps.Now())
+		}, h.now())
+		h.deps.GrantResolver.InvalidateOwner("u1")
+
+		rec = call(h, "/v1/messages", "ogk_gw1_vtx", `{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK || !sawVertexRawPredict.Load() {
+			t.Fatalf("expected 200 Vertex rawPredict, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		rec = call(h, "/v1/chat/completions", "ogk_gw1_vtx", `{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"choices"`) {
+			t.Fatalf("expected 200 Vertex Gemini translated SSE, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		rec = call(h, "/v1/models", "ogk_gw1_vtx", "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "claude-haiku-4-5") {
+			t.Fatalf("expected 200 synthetic Vertex /v1/models, got %d", rec.Code)
+		}
+
+		rec = call(h, "/v1/responses", "ogk_gw1_meta", `{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 stateful Meta request rejected, got %d", rec.Code)
+		}
+
+		rec = call(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"wrong-model","input":"hello"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 unsupported embedding model, got %d", rec.Code)
+		}
+
+		rec = call(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"text-embedding-3-small","input":"hello"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if rec.Body.String() != embeddingsUpstreamBody {
+			t.Fatalf("embeddings response was not forwarded unchanged: %s", rec.Body.String())
+		}
+		evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 100})
+		embeddingEvent := evPage.Events[len(evPage.Events)-1].Event
+		embeddingUsage, _ := embeddingEvent["usage"].(map[string]any)
+		if embeddingEvent["provider"] != "openai" || embeddingEvent["model"] != "text-embedding-3-small" ||
+			embeddingEvent["totalTokens"] != float64(24) || embeddingUsage["inputTokens"] != float64(24) || embeddingUsage["outputTokens"] != float64(0) ||
+			embeddingEvent["costUsd"] != 4.800000000000001e-07 || embeddingEvent["usageKind"] != "embedding" {
+			t.Fatalf("unexpected embeddings usage event: %+v", embeddingEvent)
+		}
 	})
-	defer cleanup()
-
-	_ = state
-
-	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-sonnet-4-6"}`)
-	if rec.Code != http.StatusPaymentRequired {
-		t.Fatalf("expected 402 when freeTier points to openrouter while using anthropic token, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	rec = bearerCall(h, "/v1/chat/completions", "ogk_gw1_or", `{"model":"anthropic/claude-opus-4-6","stream":true}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 openrouter house model call, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	if sawOpenRouterBody["model"] != "z-ai/glm-5.2" {
-		t.Fatalf("expected substituted house model z-ai/glm-5.2, got %v", sawOpenRouterBody["model"])
-	}
-
-	_, _ = ledger.PutOwnerGrant(context.Background(), "u1", model.OwnerModelBrokerGrant{
-		Rail: OperatorRailID,
-		Policy: model.ModelBrokerTokenPolicy{
-			FreeTier:      false,
-			HouseFallback: false,
-		},
-	}, h.now())
-	h.deps.GrantResolver.InvalidateOwner("u1")
-
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_vtx", `{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`)
-	if rec.Code != http.StatusOK || !sawVertexRawPredict.Load() {
-		t.Fatalf("expected 200 Vertex rawPredict, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	rec = bearerCall(h, "/v1/chat/completions", "ogk_gw1_vtx", `{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"choices"`) {
-		t.Fatalf("expected 200 Vertex Gemini translated SSE, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	rec = bearerCall(h, "/v1/models", "ogk_gw1_vtx", "")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "claude-haiku-4-5") {
-		t.Fatalf("expected 200 synthetic Vertex /v1/models, got %d", rec.Code)
-	}
-
-	rec = bearerCall(h, "/v1/responses", "ogk_gw1_meta", `{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 stateful Meta request rejected, got %d", rec.Code)
-	}
-
-	rec = bearerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"wrong-model","input":"hello"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 unsupported embedding model, got %d", rec.Code)
-	}
-
-	rec = bearerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"text-embedding-3-small","input":"hello"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	if rec.Body.String() != embeddingsUpstreamBody {
-		t.Fatalf("embeddings response was not forwarded unchanged: %s", rec.Body.String())
-	}
-	evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 100})
-	embeddingEvent := evPage.Events[len(evPage.Events)-1].Event
-	embeddingUsage, _ := embeddingEvent["usage"].(map[string]any)
-	if embeddingEvent["provider"] != "openai" || embeddingEvent["model"] != "text-embedding-3-small" ||
-		embeddingEvent["totalTokens"] != float64(24) || embeddingUsage["inputTokens"] != float64(24) || embeddingUsage["outputTokens"] != float64(0) ||
-		embeddingEvent["costUsd"] != 4.800000000000001e-07 || embeddingEvent["usageKind"] != "embedding" {
-		t.Fatalf("unexpected embeddings usage event: %+v", embeddingEvent)
-	}
 }
 
 const embeddingsUpstreamBody = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.0023064255,-0.009327292,0.015797347]},{"object":"embedding","index":1,"embedding":[-0.0069746673,0.0076122168,-0.010382852]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":24,"total_tokens":24}}`
 
 func TestOwnerAccessIsRecheckedForEachRequest(t *testing.T) {
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"m1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
-	})
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"m1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
+		})
 
-	var secretCalls atomic.Int32
-	var stateRef *pgstore.InMemoryStateStore
+		var secretCalls atomic.Int32
+		var stateRef *pgstore.InMemoryStateStore
 
-	h, ledger, state, cleanup := testBrokerEnv(t, upstream, func(state *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		stateRef = state
-		owner := "u1"
-		slug := "owner-one"
-		gw := "gw1"
-		state.ModelCredentials[owner] = &model.ModelCredentialRecord{
-			Active:     true,
-			Provider:   "anthropic",
-			Mode:       "api_key",
-			SecretName: "byok-" + slug + "-anthropic",
-		}
-		readSec := func(_ context.Context, name string, _ string) (string, error) {
-			n := secretCalls.Add(1)
-			if n == 2 {
-				stateRef.Gateways[gw] = &model.GatewayAuthorization{
-					GatewayID:    gw,
-					GatewayClass: "isolated",
-					OwnerUID:     &owner,
-					BuilderSlug:  strPtr("other-slug"),
+		h, ledger, state, cleanup := testBrokerEnv(t, upstream, func(state *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+			stateRef = state
+			owner := "u1"
+			slug := "owner-one"
+			gw := "gw1"
+			state.ModelCredentials[owner] = &model.ModelCredentialRecord{
+				Active:     true,
+				Provider:   "anthropic",
+				Mode:       "api_key",
+				SecretName: "byok-" + slug + "-anthropic",
+			}
+			readSec := func(_ context.Context, name string, _ string) (string, error) {
+				n := secretCalls.Add(1)
+				if n == 2 {
+					stateRef.Gateways[gw] = &model.GatewayAuthorization{
+						GatewayID:    gw,
+						GatewayClass: "isolated",
+						OwnerUID:     &owner,
+						BuilderSlug:  strPtr("other-slug"),
+					}
 				}
+				if name != "byok-owner-one-anthropic" {
+					return "", errors.New("unexpected secret")
+				}
+				return "byok-secret-key", nil
 			}
-			if name != "byok-owner-one-anthropic" {
-				return "", errors.New("unexpected secret")
-			}
-			return "byok-secret-key", nil
+			deps.ProviderKeyResolver = NewProviderKeyResolver(state, deps.ProviderKeys, readSec, 0, 100, deps.Now)
+		})
+		defer cleanup()
+
+		rec := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 with valid BYOK secret, got %d (%s)", rec.Code, rec.Body.String())
 		}
-		deps.ProviderKeyResolver = NewProviderKeyResolver(state, deps.ProviderKeys, readSec, 0, 100, deps.Now)
+
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 when BYOK gateway slug changed before secret resolution finished, got %d", rec.Code)
+		}
+
+		slug := "owner-one"
+		owner := "u1"
+		gw := "gw1"
+		state.Gateways[gw] = &model.GatewayAuthorization{
+			GatewayID:    gw,
+			GatewayClass: "isolated",
+			OwnerUID:     &owner,
+			BuilderSlug:  &slug,
+		}
+		state.ModelCredentials[owner] = &model.ModelCredentialRecord{Active: false}
+		state.Users[owner] = &model.PlatformUserRecord{
+			UID:       owner,
+			GatewayID: &gw,
+			Slug:      &slug,
+			AccountLifecycle: &model.AccountLifecycle{
+				Status: "suspended",
+			},
+		}
+		h.deps.OwnerResolver.ClearCache()
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for suspended user, got %d", rec.Code)
+		}
+
+		state.Users[owner] = &model.PlatformUserRecord{
+			UID:       owner,
+			GatewayID: &gw,
+			Slug:      &slug,
+			AccountLifecycle: &model.AccountLifecycle{
+				Status: "active",
+			},
+		}
+		h.deps.OwnerResolver.ClearCache()
+
+		nowMs := h.now()
+		_, _ = ledger.PutOwnerGrant(context.Background(), owner, model.OwnerModelBrokerGrant{
+			Rail: PrepaidBalanceRailID,
+		}, nowMs)
+		h.deps.GrantResolver.InvalidateOwner(owner)
+		rec = call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+		if rec.Code != http.StatusPaymentRequired {
+			t.Fatalf("expected 402 when prepaid_balance has 0 balance, got %d (%s)", rec.Code, rec.Body.String())
+		}
 	})
-	defer cleanup()
-
-	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid BYOK secret, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when BYOK gateway slug changed before secret resolution finished, got %d", rec.Code)
-	}
-
-	slug := "owner-one"
-	owner := "u1"
-	gw := "gw1"
-	state.Gateways[gw] = &model.GatewayAuthorization{
-		GatewayID:    gw,
-		GatewayClass: "isolated",
-		OwnerUID:     &owner,
-		BuilderSlug:  &slug,
-	}
-	state.ModelCredentials[owner] = &model.ModelCredentialRecord{Active: false}
-	state.Users[owner] = &model.PlatformUserRecord{
-		UID:       owner,
-		GatewayID: &gw,
-		Slug:      &slug,
-		AccountLifecycle: &model.AccountLifecycle{
-			Status: "suspended",
-		},
-	}
-	h.deps.OwnerResolver.ClearCache()
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for suspended user, got %d", rec.Code)
-	}
-
-	state.Users[owner] = &model.PlatformUserRecord{
-		UID:       owner,
-		GatewayID: &gw,
-		Slug:      &slug,
-		AccountLifecycle: &model.AccountLifecycle{
-			Status: "active",
-		},
-	}
-	h.deps.OwnerResolver.ClearCache()
-
-	nowMs := h.now()
-	_, _ = ledger.PutOwnerGrant(context.Background(), owner, model.OwnerModelBrokerGrant{
-		Rail: PrepaidBalanceRailID,
-	}, nowMs)
-	h.deps.GrantResolver.InvalidateOwner(owner)
-	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
-	if rec.Code != http.StatusPaymentRequired {
-		t.Fatalf("expected 402 when prepaid_balance has 0 balance, got %d (%s)", rec.Code, rec.Body.String())
-	}
 }
 
 func float64Ptr(v float64) *float64 { return &v }
@@ -746,106 +756,110 @@ func TestFixedWindowRateLimiterBoundsBucketsWithO1Eviction(t *testing.T) {
 }
 
 func TestNon2xxUpstreamErrorScrubsResolvedProviderAPIKey(t *testing.T) {
-	secretAPIKey := "fixture-provider-" + strings.Repeat("z", 16)
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error":{"message":"Incorrect API key provided: `+secretAPIKey+`. Check your account."}}`)
-	})
-	h, _, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		deps.ProviderKeys[model.ProviderAnthropic] = secretAPIKey
-	})
-	defer cleanup()
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		secretAPIKey := "fixture-provider-" + strings.Repeat("z", 16)
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"message":"Incorrect API key provided: `+secretAPIKey+`. Check your account."}}`)
+		})
+		h, _, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+			deps.ProviderKeys[model.ProviderAnthropic] = secretAPIKey
+		})
+		defer cleanup()
 
-	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		rec := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 status forwarded, got %d", rec.Code)
-	}
-	if strings.Contains(rec.Body.String(), secretAPIKey) {
-		t.Fatalf("upstream API key leaked in forwarded non-2xx error body: %s", rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "Incorrect API key provided:") {
-		t.Fatalf("expected non-secret error message preserved, got: %s", rec.Body.String())
-	}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 status forwarded, got %d", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), secretAPIKey) {
+			t.Fatalf("upstream API key leaked in forwarded non-2xx error body: %s", rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "Incorrect API key provided:") {
+			t.Fatalf("expected non-secret error message preserved, got: %s", rec.Body.String())
+		}
+	})
 }
 
 func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T) {
-	var failUpstream atomic.Bool
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if failUpstream.Load() {
+	withEachCredential(t, func(t *testing.T, call brokerCaller) {
+		var failUpstream atomic.Bool
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if failUpstream.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":"overloaded"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = io.WriteString(w, `{"error":"overloaded"}`)
-			return
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"m1","model":"unknown-future-claude-99","usage":{"input_tokens":10,"output_tokens":5}}`)
+		})
+
+		h, _, _, cleanup := testBrokerEnv(t, upstream, nil)
+		defer cleanup()
+
+		// 1. Successful request (with unknown pricing model -> triggers OnMeteringError).
+		recOk := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		if recOk.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", recOk.Code)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"m1","model":"unknown-future-claude-99","usage":{"input_tokens":10,"output_tokens":5}}`)
+
+		// 2. Upstream 503 error.
+		failUpstream.Store(true)
+		recErr := call(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		if recErr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", recErr.Code)
+		}
+
+		// 2b. Unrecognized / XSS-shaped method and path must map strictly to closed-set constants.
+		xssReq := httptest.NewRequest("GET", "/evil-script-path", nil)
+		xssReq.Method = "<script>alert(1)</script>"
+		xssRec := httptest.NewRecorder()
+		h.ServeHTTP(xssRec, xssReq)
+		if xssRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("expected X-Content-Type-Options=nosniff on broker response, got %q", xssRec.Header().Get("X-Content-Type-Options"))
+		}
+
+		// 3. Scrape GET /metrics.
+		mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		mRec := httptest.NewRecorder()
+		h.ServeHTTP(mRec, mReq)
+		if mRec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics status = %d, want 200 (%s)", mRec.Code, mRec.Body.String())
+		}
+		if gotCT := mRec.Header().Get("Content-Type"); gotCT != "text/plain; version=0.0.4; charset=utf-8" {
+			t.Fatalf("unexpected /metrics Content-Type: %q", gotCT)
+		}
+		if gotNosniff := mRec.Header().Get("X-Content-Type-Options"); gotNosniff != "nosniff" {
+			t.Fatalf("expected /metrics X-Content-Type-Options=nosniff, got %q", gotNosniff)
+		}
+		body := mRec.Body.String()
+		for _, forbidden := range []string{"<script>", "evil-script-path"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("/metrics reflected untrusted label content %q:\n%s", forbidden, body)
+			}
+		}
+		for _, want := range []string{
+			"# TYPE llm_broker_requests_total counter",
+			`llm_broker_requests_total{route="other",method="OTHER",status_class="4xx"} 1`,
+			"# TYPE llm_broker_metering_errors_total counter",
+			"llm_broker_metering_errors_total 1",
+			"# TYPE llm_broker_upstream_errors_total counter",
+			`llm_broker_upstream_errors_total{provider="anthropic",reason="http_5xx"} 1`,
+			"# TYPE llm_broker_request_duration_seconds histogram",
+			"llm_broker_request_duration_seconds_bucket{",
+			"llm_broker_request_duration_seconds_count{",
+			"# TYPE llm_broker_upstream_ttfb_seconds histogram",
+			`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="2xx",le="+Inf"} 1`,
+			`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="2xx"} 1`,
+			`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="5xx",le="+Inf"} 1`,
+			`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="5xx"} 1`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("/metrics output missing %q:\n%s", want, body)
+			}
+		}
 	})
-
-	h, _, _, cleanup := testBrokerEnv(t, upstream, nil)
-	defer cleanup()
-
-	// 1. Successful request (with unknown pricing model -> triggers OnMeteringError).
-	recOk := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
-	if recOk.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", recOk.Code)
-	}
-
-	// 2. Upstream 503 error.
-	failUpstream.Store(true)
-	recErr := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
-	if recErr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503, got %d", recErr.Code)
-	}
-
-	// 2b. Unrecognized / XSS-shaped method and path must map strictly to closed-set constants.
-	xssReq := httptest.NewRequest("GET", "/evil-script-path", nil)
-	xssReq.Method = "<script>alert(1)</script>"
-	xssRec := httptest.NewRecorder()
-	h.ServeHTTP(xssRec, xssReq)
-	if xssRec.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("expected X-Content-Type-Options=nosniff on broker response, got %q", xssRec.Header().Get("X-Content-Type-Options"))
-	}
-
-	// 3. Scrape GET /metrics.
-	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	mRec := httptest.NewRecorder()
-	h.ServeHTTP(mRec, mReq)
-	if mRec.Code != http.StatusOK {
-		t.Fatalf("GET /metrics status = %d, want 200 (%s)", mRec.Code, mRec.Body.String())
-	}
-	if gotCT := mRec.Header().Get("Content-Type"); gotCT != "text/plain; version=0.0.4; charset=utf-8" {
-		t.Fatalf("unexpected /metrics Content-Type: %q", gotCT)
-	}
-	if gotNosniff := mRec.Header().Get("X-Content-Type-Options"); gotNosniff != "nosniff" {
-		t.Fatalf("expected /metrics X-Content-Type-Options=nosniff, got %q", gotNosniff)
-	}
-	body := mRec.Body.String()
-	for _, forbidden := range []string{"<script>", "evil-script-path"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("/metrics reflected untrusted label content %q:\n%s", forbidden, body)
-		}
-	}
-	for _, want := range []string{
-		"# TYPE llm_broker_requests_total counter",
-		`llm_broker_requests_total{route="other",method="OTHER",status_class="4xx"} 1`,
-		"# TYPE llm_broker_metering_errors_total counter",
-		"llm_broker_metering_errors_total 1",
-		"# TYPE llm_broker_upstream_errors_total counter",
-		`llm_broker_upstream_errors_total{provider="anthropic",reason="http_5xx"} 1`,
-		"# TYPE llm_broker_request_duration_seconds histogram",
-		"llm_broker_request_duration_seconds_bucket{",
-		"llm_broker_request_duration_seconds_count{",
-		"# TYPE llm_broker_upstream_ttfb_seconds histogram",
-		`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="2xx",le="+Inf"} 1`,
-		`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="2xx"} 1`,
-		`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="5xx",le="+Inf"} 1`,
-		`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="5xx"} 1`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("/metrics output missing %q:\n%s", want, body)
-		}
-	}
 }

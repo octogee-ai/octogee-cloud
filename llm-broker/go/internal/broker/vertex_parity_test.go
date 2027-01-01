@@ -141,6 +141,15 @@ func bearerCall(h http.Handler, path, token, body string) *httptest.ResponseReco
 	return sendToBroker(h, path, body, header)
 }
 
+type brokerCaller func(h http.Handler, path, token, body string) *httptest.ResponseRecorder
+
+func withEachCredential(t *testing.T, test func(*testing.T, brokerCaller)) {
+	t.Helper()
+	for name, call := range map[string]brokerCaller{"API key": brokerCall, "bearer token": bearerCall} {
+		t.Run(name, func(t *testing.T) { test(t, call) })
+	}
+}
+
 func sendToBroker(h http.Handler, path, body string, header http.Header) *httptest.ResponseRecorder {
 	method := http.MethodGet
 	if body != "" {
