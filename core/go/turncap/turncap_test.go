@@ -213,11 +213,14 @@ func TestVerifyRejectsTamperingExpiryGatewayMismatchAndOversizedTTL(t *testing.T
 	}
 }
 
-func TestParsePublicKeysPEMRejectsTrailingCorruptedInput(t *testing.T) {
+func TestParsePublicKeysPEMRejectsCorruptedInput(t *testing.T) {
 	pub1, _ := generatePEMPair(t)
 	for name, bundle := range map[string]string{
 		"trailing garbage":     pub1 + "\ngarbage-not-a-pem-block",
 		"truncated second key": pub1 + "\n-----BEGIN PUBLIC KEY-----\ntruncated",
+		"leading garbage":      "garbage-not-a-pem-block\n" + pub1,
+		"truncated first key":  "-----BEGIN PUBLIC KEY-----\ntruncated\n" + pub1,
+		"unreadable first key": "-----BEGIN PUBLIC KEY-----\n!!!!\n-----END PUBLIC KEY-----\n" + pub1,
 	} {
 		if _, err := ParsePublicKeysPEM(bundle); !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("%s: expected ErrInvalidKey, got %v", name, err)
