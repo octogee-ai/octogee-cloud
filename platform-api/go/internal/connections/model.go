@@ -23,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/netaddr"
 )
 
 const modelCredentials = "/api/model-credentials"
@@ -95,7 +96,7 @@ func validateKey(provider string, b map[string]any) (string, string) {
 // follow redirects or use the fleet's proxy settings for a custom endpoint.
 func compatibleDial(_ context.Context, _, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
-	ip := ap.Addr().Unmap()
+	ip := netaddr.Destination(ap.Addr())
 	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || netip.MustParsePrefix("0.0.0.0/8").Contains(ip) || netip.MustParsePrefix("34.118.224.0/20").Contains(ip) {
 		return errProbeHost
 	}

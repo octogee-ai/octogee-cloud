@@ -327,6 +327,35 @@ func TestCompatibleProviderResolvesOnce(t *testing.T) {
 	}
 }
 
+func TestCompatibleProviderClassifiesEmbeddedIPv4(t *testing.T) {
+	public := netip.MustParseAddr("192.0.2.25")
+	for _, tc := range []struct {
+		addr    string
+		allowed bool
+	}{
+		{"::7f00:1", false}, {"::127.0.0.1", false}, {"::a00:1", false}, {"::808:808", true},
+		{"::ffff:0:7f00:1", false}, {"::ffff:0:808:808", true},
+		{"64:ff9b::7f00:1", false}, {"64:ff9b::a9fe:a9fe", false}, {"64:ff9b::2276:e002", false}, {"64:ff9b::808:808", true},
+		{"64:ff9b:1::a00:1", false}, {"64:ff9b:1::808:808", false}, {"64:ff9b:2::a00:1", true},
+		{"2002:7f00:1::", false}, {"2002:a00:1::", false}, {"2002:808:808::a00:1", true},
+	} {
+		t.Run(tc.addr, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.addr)
+			for _, answers := range [][]netip.Addr{{ip}, {public, ip}, {ip, public}} {
+				lookup := func(context.Context, string, string) ([]netip.Addr, error) { return answers, nil }
+				_, _, _, err := compatibleEndpoint(t.Context(), "https://models.example.org/v1", lookup)
+				if tc.allowed && err != nil || !tc.allowed && !errors.Is(err, errProbeHost) {
+					t.Errorf("answers %v: err=%v, want allowed=%t", answers, err, tc.allowed)
+				}
+			}
+			err := compatibleDial(t.Context(), "tcp", netip.AddrPortFrom(ip, 443).String(), nil)
+			if tc.allowed && err != nil || !tc.allowed && !errors.Is(err, errProbeHost) {
+				t.Errorf("dial: err=%v, want allowed=%t", err, tc.allowed)
+			}
+		})
+	}
+}
+
 func testGatewayRotation(t *testing.T, s *platformstate.Store) {
 	ctx := t.Context()
 	store := brokers.PlatformStateTokenStore{Store: s}
