@@ -15,13 +15,18 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
-func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
+const blobClientTimeout = 300 * time.Millisecond
+
+// blobStreamStores gives each test its own objects behind both stores, on an in-memory network.
+func blobStreamStores(t *testing.T) map[string]BlobStreamStore {
+	t.Helper()
 	var mu sync.Mutex
 	objects := map[string][]byte{}
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	remote := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := "s3:" + strings.TrimPrefix(r.URL.Path, "/exports/")
 		if r.Method == http.MethodPost {
 			key = "gcs:" + r.URL.Query().Get("name")
@@ -56,9 +61,7 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 		}
 		objects[key] = data
 	}))
-	defer remote.Close()
-	const timeout = 300 * time.Millisecond
-	client := &http.Client{Timeout: timeout, Transport: remote.Client().Transport}
+	client := &http.Client{Timeout: blobClientTimeout, Transport: remote.Client().Transport}
 	gcs, err := NewGCSBlobStore(GCSClientOptions{Bucket: "bucket", StorageAPIBaseURL: remote.URL, UploadAPIBaseURL: remote.URL, HTTPClient: client, TokenProvider: func(context.Context) (string, error) { return "fixture", nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -67,73 +70,79 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return map[string]BlobStreamStore{"gcs": gcs, "s3": s3}
+}
+
+func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 	payload := make([]byte, 4<<20)
 	_, _ = rand.Read(payload)
 	size := int64(len(payload))
-	for name, store := range map[string]BlobStreamStore{"gcs": gcs, "s3": s3} {
+	for _, name := range []string{"gcs", "s3"} {
 		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			if _, _, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json"); !errors.Is(err, ErrBlobNotFound) {
-				t.Fatal(err)
-			}
-			broken := io.MultiReader(bytes.NewReader(payload[:size/2]), iotest.ErrReader(errors.New("source closed")))
-			if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", broken, size, "application/json", "0"); err == nil {
-				t.Fatal("interrupted upload reported success")
-			}
-			if _, _, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json"); !errors.Is(err, ErrBlobNotFound) {
-				t.Fatal("interrupted upload left an object", err)
-			}
-			if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", iotest.HalfReader(bytes.NewReader(payload)), size, "application/json", "0"); err != nil {
-				t.Fatal(err)
-			}
-			if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", bytes.NewReader(payload), size, "application/json", "0"); !errors.Is(err, ErrBlobPreconditionFailed) {
-				t.Fatal("existing object overwritten", err)
-			}
-			body, n, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer body.Close()
-			got, err := io.ReadAll(body)
-			if err != nil || n != size || !bytes.Equal(got, payload) {
-				t.Fatal("round trip changed the object", err, n, len(got))
-			}
-
-			var parts [][]byte
-			for i := range 6 {
-				parts = append(parts, payload[int64(i)*size/6:int64(i+1)*size/6])
-			}
-			slow := &pacedReader{parts: parts, pause: timeout / 2}
-			if err := store.SaveStream(ctx, "agent-imports/u1/slow/export.json", slow, size, "application/json", "0"); err != nil {
-				t.Fatal("slow upload cut off by the client timeout", err)
-			}
-			body, _, err = store.OpenStream(ctx, "agent-imports/u1/slow/export.json")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer body.Close()
-			var read bytes.Buffer
-			for {
-				_, err := io.CopyN(&read, body, size/6+1)
-				if err != nil {
-					if err != io.EOF {
-						t.Fatal("slow download cut off by the client timeout", err)
-					}
-					break
+			synctest.Test(t, func(t *testing.T) {
+				ctx, store := t.Context(), blobStreamStores(t)[name]
+				if _, _, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json"); !errors.Is(err, ErrBlobNotFound) {
+					t.Fatal(err)
 				}
-				time.Sleep(timeout / 2)
-			}
-			if !bytes.Equal(read.Bytes(), payload) {
-				t.Fatal("slow round trip changed the object")
-			}
+				broken := io.MultiReader(bytes.NewReader(payload[:size/2]), iotest.ErrReader(errors.New("source closed")))
+				if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", broken, size, "application/json", "0"); err == nil {
+					t.Fatal("interrupted upload reported success")
+				}
+				if _, _, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json"); !errors.Is(err, ErrBlobNotFound) {
+					t.Fatal("interrupted upload left an object", err)
+				}
+				if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", iotest.HalfReader(bytes.NewReader(payload)), size, "application/json", "0"); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.SaveStream(ctx, "agent-imports/u1/x/export.json", bytes.NewReader(payload), size, "application/json", "0"); !errors.Is(err, ErrBlobPreconditionFailed) {
+					t.Fatal("existing object overwritten", err)
+				}
+				body, n, err := store.OpenStream(ctx, "agent-imports/u1/x/export.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer body.Close()
+				got, err := io.ReadAll(body)
+				if err != nil || n != size || !bytes.Equal(got, payload) {
+					t.Fatal("round trip changed the object", err, n, len(got))
+				}
 
-			stalled, cancel := context.WithCancel(ctx)
-			time.AfterFunc(timeout/4, cancel)
-			if err := store.SaveStream(stalled, "agent-imports/u1/stalled/export.json", io.MultiReader(bytes.NewReader(payload[:1024]), stalledBody{stalled}), 2048, "application/json", "0"); err == nil {
-				t.Fatal("stalled upload outlived its request")
-			} else if !errors.Is(err, context.Canceled) {
-				t.Fatal("stalled upload failed for another reason", err)
-			}
+				var parts [][]byte
+				for i := range 6 {
+					parts = append(parts, payload[int64(i)*size/6:int64(i+1)*size/6])
+				}
+				slow := &pacedReader{parts: parts, pause: blobClientTimeout / 2}
+				if err := store.SaveStream(ctx, "agent-imports/u1/slow/export.json", slow, size, "application/json", "0"); err != nil {
+					t.Fatal("slow upload cut off by the client timeout", err)
+				}
+				body, _, err = store.OpenStream(ctx, "agent-imports/u1/slow/export.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer body.Close()
+				var read bytes.Buffer
+				for {
+					_, err := io.CopyN(&read, body, size/6+1)
+					if err != nil {
+						if err != io.EOF {
+							t.Fatal("slow download cut off by the client timeout", err)
+						}
+						break
+					}
+					time.Sleep(blobClientTimeout / 2)
+				}
+				if !bytes.Equal(read.Bytes(), payload) {
+					t.Fatal("slow round trip changed the object")
+				}
+
+				stalled, cancel := context.WithCancel(ctx)
+				time.AfterFunc(blobClientTimeout/4, cancel)
+				if err := store.SaveStream(stalled, "agent-imports/u1/stalled/export.json", io.MultiReader(bytes.NewReader(payload[:1024]), stalledBody{stalled}), 2048, "application/json", "0"); err == nil {
+					t.Fatal("stalled upload outlived its request")
+				} else if !errors.Is(err, context.Canceled) {
+					t.Fatal("stalled upload failed for another reason", err)
+				}
+			})
 		})
 	}
 }
