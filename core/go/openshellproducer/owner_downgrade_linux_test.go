@@ -20,6 +20,7 @@ type legacyTail struct {
 }
 
 func TestLiveCommittedJournalDowngrade(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)
@@ -97,6 +98,7 @@ func TestLiveCommittedJournalDowngrade(t *testing.T) {
 }
 
 func TestLiveIntentPrefixReplay(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, opening := dispatchFixture(t)
 	if err := o.Stage(opening); err != nil {
 		t.Fatal(err)
@@ -173,6 +175,7 @@ func TestLiveIntentPrefixReplay(t *testing.T) {
 }
 
 func TestLiveCommittedJournalUpgrade(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, session := dispatchFixture(t)
 	// The first record contains no staging metadata. Its encoding must
 	// remain readable by owners which support direct observations only.

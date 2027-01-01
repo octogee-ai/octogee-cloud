@@ -3,6 +3,7 @@ package platformstate
 import "testing"
 
 func TestDeferredMigrationCancellation(t *testing.T) {
+	t.Parallel()
 	op := OperationRecord{Kind: "migrate-user", ID: "op", Input: map[string]any{"uid": "u1", "fromGatewayId": "a", "toGatewayId": "b"}}
 	op.UserMigrationV2 = map[string]any{"operationId": "op", "uid": "u1", "sourceGatewayId": "a", "targetGatewayId": "b"}
 	for _, tc := range []struct {

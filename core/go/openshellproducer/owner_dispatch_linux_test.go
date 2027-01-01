@@ -32,6 +32,7 @@ func dispatchFixture(t *testing.T) (*Owner, *lifecycleFixture, LifecycleConfig, 
 }
 
 func TestLiveDispatchNoWriteAfterAdmission(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, session := dispatchFixture(t)
 	var effective Confirmation
 	var admitted int64
@@ -78,6 +79,7 @@ func TestLiveDispatchNoWriteAfterAdmission(t *testing.T) {
 }
 
 func TestLiveDispatchRecoveredIntent(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, first, session := dispatchFixture(t)
 	var intent []byte
 	rejected, failure := o.StageDispatch(session, func() error {
@@ -129,6 +131,7 @@ func writeDispatchCheckpoint(dir string, body []byte) error {
 }
 
 func TestLiveDispatchNextStage(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, session := dispatchFixture(t)
 	var effective Confirmation
 	rejected, failure := o.StageDispatch(session, func() error {

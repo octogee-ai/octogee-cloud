@@ -14,6 +14,7 @@ import (
 )
 
 func TestWriterKeepsBothCancellations(t *testing.T) {
+	t.Parallel()
 	for _, busy := range []bool{true, false} {
 		cfg, p := concurrentOwner(t)
 		job, withdraw := context.WithCancelCause(t.Context())
@@ -40,6 +41,7 @@ func TestWriterKeepsBothCancellations(t *testing.T) {
 }
 
 func TestRejectedDispatchCannotHideStorageFailure(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	refused := errors.New("grant revoked")
 	ctx, end := context.WithTimeout(t.Context(), 5*time.Second)

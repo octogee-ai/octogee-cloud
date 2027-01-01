@@ -3,6 +3,7 @@ package platformstate
 import "testing"
 
 func TestExplicitNullFence(t *testing.T) {
+	t.Parallel()
 	for _, column := range []ColumnSpec{col("redeemedAt", ColBigint), col("actionClaimId", ColText), col("allocationGeneration", ColInteger)} {
 		checks := EqualsFence("absent", column, nil)
 		if len(checks) != 1 {

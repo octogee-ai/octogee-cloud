@@ -27,6 +27,7 @@ func (h blockedGrantProbe) CheckWorkspace(ctx context.Context, _ pool.Placement)
 }
 
 func TestExpiryWhileWorkspaceProbeBlocked(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// Model resume with the original wall lease expired while the
 		// monotonic budget and the controller's renewed lease still run.

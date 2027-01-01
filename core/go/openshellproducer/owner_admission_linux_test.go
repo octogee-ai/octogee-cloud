@@ -8,6 +8,7 @@ import (
 )
 
 func TestLiveAdmissionLookupRollback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                   string
 		prefix, rejectAtAccept bool
@@ -17,6 +18,7 @@ func TestLiveAdmissionLookupRollback(t *testing.T) {
 		{"earlier pending head", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, cfg, start, _ := ownerEdges(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -84,6 +86,7 @@ func TestLiveAdmissionLookupRollback(t *testing.T) {
 }
 
 func TestLiveAdmissionWorkloadClock(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, _ := ownerEdges(t)
 	o, err := OpenOwner(t.Context(), cfg, privateDir(t), f)
 	if err != nil {

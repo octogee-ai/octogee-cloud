@@ -40,8 +40,10 @@ func (h *delayedCleanup) Placement(ctx context.Context, id string, epoch uint64,
 }
 
 func TestPersistBeforeSlowCleanup(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"monitor", "confirmation"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			h := &delayedCleanup{completionAuthority: completionAuthority{p}, release: make(chan struct{}), settled: make(chan struct{})}
 			barrier := make(chan struct{})

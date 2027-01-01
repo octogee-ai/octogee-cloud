@@ -17,6 +17,7 @@ import (
 )
 
 func TestScheduledWitnessExtension(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -106,6 +107,7 @@ func (c lockCollision) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.Trace
 }
 
 func TestScheduledWriterRetriesCollision(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	s, q, _ := journal(t)
@@ -143,6 +145,7 @@ func TestScheduledWriterRetriesCollision(t *testing.T) {
 }
 
 func TestScheduledAllocationQuarantine(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -179,6 +182,7 @@ func TestScheduledAllocationQuarantine(t *testing.T) {
 }
 
 func TestMonitorResponseDelay(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, _ := journal(t)
 	pub, _, err := ed25519.GenerateKey(nil)
@@ -247,6 +251,7 @@ func legacyCorrectionFixture(t *testing.T) (UsageArchive, usage.Query, []ClockPr
 }
 
 func TestScheduledLegacyWithdrawal(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := legacyCorrectionFixture(t)
 	_, refreshErr := a.Refresh(ctx, q, 2, samples[:1])
@@ -264,6 +269,7 @@ func TestScheduledLegacyWithdrawal(t *testing.T) {
 }
 
 func TestScheduledReindexFirstReceipt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
 	// Recreate the mixed-version state left by an earlier scheduler:
@@ -293,6 +299,7 @@ func TestScheduledReindexFirstReceipt(t *testing.T) {
 }
 
 func TestScheduledLegacyReceiptCannotSkipIndex(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
 	_, err := a.Refresh(ctx, q, 0, samples)
@@ -311,6 +318,7 @@ func TestScheduledLegacyReceiptCannotSkipIndex(t *testing.T) {
 }
 
 func TestScheduledWithdrawalAcrossDays(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	a, q, samples := withdrawalFixture(t)
 	today := q.ToMS + dayMS
@@ -366,6 +374,7 @@ func TestScheduledWithdrawalAcrossDays(t *testing.T) {
 }
 
 func TestScheduledClockAgreement(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, _ := journal(t)
 	db := shiftedClock(t, s, time.Now())
@@ -399,6 +408,7 @@ func (delayedCommit) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.TraceQu
 	}
 }
 func TestScheduledMidnightCommit(t *testing.T) {
+	t.Parallel()
 	s, q, _ := journal(t)
 	s.mustExec(t, t.Context(), `CREATE FUNCTION openshell_test.statement_timestamp() RETURNS timestamptz LANGUAGE SQL STABLE
  AS $$ SELECT timestamptz '2000-01-01 23:59:59+00' $$`)
@@ -407,7 +417,7 @@ func TestScheduledMidnightCommit(t *testing.T) {
 	requireOK(t, (UsageArchive{DB: s.db}).Install(t.Context()))
 	cfg := s.db.Config()
 	cfg.ConnConfig.Tracer = delayedCommit{}
-	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+	useTestClock(cfg)
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(24*time.Hour - time.Second)
 		ctx := t.Context()
@@ -427,8 +437,10 @@ func TestScheduledMidnightCommit(t *testing.T) {
 }
 
 func TestScheduledMaskedClockEvidence(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"supplied", "withdrawn", "legacy", "replacement", "old-writer"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			s, q, session := journal(t)
 			today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -518,6 +530,7 @@ func TestScheduledMaskedClockEvidence(t *testing.T) {
 }
 
 func TestScheduledUnrelatedDuplicateClock(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	q.ToMS = time.Now().UTC().Truncate(24 * time.Hour).UnixMilli()

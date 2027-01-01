@@ -26,6 +26,7 @@ func (c *enteringConfirm) Err() error {
 }
 
 func TestLiveWithdrawQueuedConfirm(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	open := func() *Owner {
@@ -128,6 +129,7 @@ func TestLiveWithdrawQueuedConfirm(t *testing.T) {
 }
 
 func TestLiveWithdrawFirstRefusalCheckpoint(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, _ := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)
@@ -187,6 +189,7 @@ func TestLiveWithdrawFirstRefusalCheckpoint(t *testing.T) {
 }
 
 func TestLiveWithdrawRestageCheckpoint(t *testing.T) {
+	t.Parallel()
 	o, f, cfg, dir, _, session := dispatchFixture(t)
 	var effective Confirmation
 	rejected, failed := o.StageDispatch(session, func() error { return nil }, func(a Confirmation) error {
@@ -222,6 +225,7 @@ func TestLiveWithdrawRestageCheckpoint(t *testing.T) {
 }
 
 func TestLiveWithdrawLegacyCheckpoint(t *testing.T) {
+	t.Parallel()
 	// Existing journal entries are byte-hashed. Re-encoding a record
 	// without a staging identity must preserve the original encoding.
 	const legacy = `{"BootID":"boot","WorkerID":"node","Realm":"test-node","WorkspaceID":"w","PlacementID":"p","Epoch":3,"Sequence":1,"MonotonicMS":42,"UnixMS":99,"WorkloadID":"sandbox","SessionID":"","AttemptID":"running","Kind":"workload_start"}`

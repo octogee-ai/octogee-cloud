@@ -20,8 +20,10 @@ type unavailableHistory struct {
 }
 
 func TestAcceptedDispatchFencesBothCancellationSources(t *testing.T) {
+	t.Parallel()
 	for _, source := range []string{"worker", "lease", "expiry"} {
 		t.Run(source, func(t *testing.T) {
+			t.Parallel()
 			ctx, fail := context.WithCancelCause(t.Context())
 			defer fail(nil)
 			job, stop := context.WithCancelCause(t.Context())
@@ -52,6 +54,7 @@ func (h unavailableHistory) Placement(context.Context, string, uint64, int64) (p
 }
 
 func TestShutdownKeepsCheckpointAndLookupFailures(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	fault := errors.New("missing controller record")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

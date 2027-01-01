@@ -18,6 +18,7 @@ func runtimeController(t *testing.T) *Service {
 }
 
 func TestPlacementAuthorityRetainsExactAttribution(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := runtimeController(t)
 	a, err := s.PlacementAuthority("node", "realm")
@@ -100,6 +101,7 @@ func TestPlacementAuthorityRetainsExactAttribution(t *testing.T) {
 }
 
 func TestPlacementAuthorityRefusesAmbiguousAdmission(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := runtimeController(t)
 	c := confirmedLease(t, s)
@@ -161,6 +163,7 @@ func TestPlacementAuthorityRefusesAmbiguousAdmission(t *testing.T) {
 }
 
 func TestPlacementAuthorityWaitsForDrain(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := runtimeController(t)
 	c := confirmedLease(t, s)
@@ -189,6 +192,7 @@ func TestPlacementAuthorityWaitsForDrain(t *testing.T) {
 // unmetered reservation into a witnessed placement. Shutdown also closes new
 // admissions while the owner can still attribute a final stop.
 func TestPlacementAuthorityOptInAndShutdown(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, observe := range []bool{false, true} {
 		name := "reserved-before-enable"
@@ -196,6 +200,7 @@ func TestPlacementAuthorityOptInAndShutdown(t *testing.T) {
 			name = "stopped-controller"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			s := processService(t)
 			s.meterAllocations = observe
 			c := confirmedLease(t, s)
@@ -222,6 +227,7 @@ func TestPlacementAuthorityOptInAndShutdown(t *testing.T) {
 }
 
 func TestPlacementAuthorityBlocksPendingFleetTakeover(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := runtimeController(t)
 	c := request(1)
@@ -248,6 +254,7 @@ func TestPlacementAuthorityBlocksPendingFleetTakeover(t *testing.T) {
 }
 
 func TestPlacementAuthorityRereadsDisputeAfterPlacementWait(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := runtimeController(t)
 	c := confirmedLease(t, s)

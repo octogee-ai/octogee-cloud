@@ -71,6 +71,7 @@ func ownerLog(t *testing.T) *lifecycleFixture {
 }
 
 func TestLiveLifecycleReconcile(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	uid := uint32(os.Geteuid())
@@ -209,6 +210,7 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 }
 
 func TestLiveLifecycleRejectsInvalidAuthority(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	if !ValidPeerUID(uid) {
 		t.Skip("requires a dedicated eligible non-root UID for peer authentication")
@@ -258,6 +260,7 @@ func TestLiveLifecycleRejectsInvalidAuthority(t *testing.T) {
 // A replacement must stay unready while its owner is reconciling, even
 // when the previous meter left an empty directory on disk.
 func TestLiveDelayedReconciliation(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	if !ValidPeerUID(uid) {
 		t.Skip("requires an eligible non-root UID")
@@ -353,6 +356,7 @@ func TestLiveDelayedReconciliation(t *testing.T) {
 // Run twice in the same isolated Linux fixture with the two chart identities.
 // The owner has no sender credentials. The meter cannot edit the socket directory.
 func TestCollectionPair(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("OPENSHELL_UID_FIXTURE") != "1" {
 		t.Skip("requires the private dual-UID fixture")
 	}
@@ -488,6 +492,7 @@ func TestCollectionPair(t *testing.T) {
 // Let the reader, not the watcher, initiate shutdown. A failed checkpoint
 // wakes the tail immediately and may win the race to cancel the dispatcher.
 func TestLiveLifecycleWatcherCause(t *testing.T) {
+	t.Parallel()
 	for _, shutdown := range []error{nil, context.Canceled, errors.New("controller ownership lost")} {
 		f, cfg, start, _ := ownerEdges(t)
 		cfg.JournalDir = privateDir(t)

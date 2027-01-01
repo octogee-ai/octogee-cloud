@@ -8,8 +8,10 @@ import (
 )
 
 func TestLiveWithdrawalDirectWitness(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"queued", "retried", "restart"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			f, cfg, start, _ := ownerEdges(t)
 			dir := privateDir(t)
 			open := func() *Owner {
@@ -78,6 +80,7 @@ func TestLiveWithdrawalDirectWitness(t *testing.T) {
 }
 
 func TestLiveWithdrawalPendingPrefix(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, _ := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)

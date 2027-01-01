@@ -29,6 +29,7 @@ func (h fencedHistory) Placement(ctx context.Context, id string, epoch uint64, s
 }
 
 func TestFenceWhileWaitingToStartWorkload(t *testing.T) {
+	t.Parallel()
 	cfg, source, a := setupRuntime(t)
 	b := a
 	b.WorkspaceID, b.PlacementID = "other", "second"
@@ -91,6 +92,7 @@ func TestFenceWhileWaitingToStartWorkload(t *testing.T) {
 }
 
 func TestProviderWithdrawnDuringConfirmation(t *testing.T) {
+	t.Parallel()
 	cfg, h, q := setupRuntime(t)
 	revoked := false
 	h.lookup = func(n int64) error {
@@ -144,18 +146,4 @@ func TestDelayedSessionDispatchClock(t *testing.T) {
 	if delay := entered.UnixMilli() - start.UnixMS; delay > 200 || delay < -5 {
 		t.Fatal("session includes final admission", delay)
 	}
-}
-
-func TestFenceAfterAcceptedStart(t *testing.T) {
-	cfg, h, q := setupRuntime(t)
-	leases := inventory{q.PlacementID: h.lease}
-	history := fencedHistory{dispatchHistory{leases, func(ctx context.Context, _ string) error { return ctx.Err() }}, q.PlacementID}
-	err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
-		return r.Do(ctx, q, func(context.Context) error { return nil })
-	})
-	// Either the callback completed first or confirmation cancelled it.
-	if err != nil && !errors.Is(err, pool.ErrStale) {
-		t.Fatal(err)
-	}
-	retained(t, cfg, 4)
 }

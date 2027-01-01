@@ -12,9 +12,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -93,13 +93,8 @@ func TestOperatorTokenGoldenAndValidation(t *testing.T) {
 }
 
 func TestKubernetesTokenReviewerCacheAndParsing(t *testing.T) {
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	caPath := filepath.Join(dir, "ca.crt")
+	tokenPath, caPath := reviewerFiles(t, []byte("ca-pem-content"))
 	if err := os.WriteFile(tokenPath, []byte("reviewer-token-1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, []byte("ca-pem-content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -295,88 +290,146 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T) {
+func reviewerFiles(t *testing.T, ca []byte) (tokenPath, caPath string) {
+	t.Helper()
 	dir := t.TempDir()
-	tokPath := filepath.Join(dir, "reviewer-tok")
-	caPath := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(tokPath, []byte("reviewer-bearer"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, []byte(""), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var calls atomic.Int32
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-
-	reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
-		ReviewerTokenPath: tokPath,
-		CAPath:            caPath,
-		Transport: func(_ context.Context, _ TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
-			calls.Add(1)
-			once.Do(func() { close(started) })
-			<-release
-			return TokenReviewHTTPResponse{
-				Status: http.StatusOK,
-				Body: map[string]any{
-					"status": map[string]any{
-						"authenticated": true,
-						"audiences":     []any{TenantBindingAudience},
-						"user": map[string]any{
-							"username": "system:serviceaccount:octogee:octogee-gw-gw1",
-						},
-					},
-				},
-			}, nil
-		},
-	})
-
-	jwt := strings.Repeat("a", 20) + "." + strings.Repeat("b", 20) + "." + strings.Repeat("c", 20)
-	const n = 20
-	var wg sync.WaitGroup
-	results := make(chan ReviewResult, n)
-	errs := make(chan error, n)
-	for range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res, err := reviewer.Review(t.Context(), jwt)
-			results <- res
-			errs <- err
-		}()
-	}
-	<-started
-	close(release)
-	wg.Wait()
-	close(results)
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent Review error: %v", err)
+	tokenPath, caPath = filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	for path, data := range map[string][]byte{tokenPath: []byte("reviewer"), caPath: ca} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for res := range results {
-		if !res.Authenticated || res.SAName != "octogee-gw-gw1" {
-			t.Fatalf("unexpected concurrent ReviewResult: %+v", res)
-		}
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected 20 concurrent Review calls to coalesce into 1 TokenReview RPC, got %d", got)
+	return tokenPath, caPath
+}
+
+func acceptedReview() map[string]any {
+	return map[string]any{
+		"authenticated": true,
+		"audiences":     []any{"other", TenantBindingAudience},
+		"user":          map[string]any{"username": "system:serviceaccount:octogee:octogee-gw-gw1"},
 	}
 }
 
+func TestKubernetesTokenReviewerRefusalIsNeverCached(t *testing.T) {
+	status := func(change func(map[string]any)) TokenReviewHTTPResponse {
+		review := acceptedReview()
+		change(review)
+		return TokenReviewHTTPResponse{Status: http.StatusCreated, Body: map[string]any{"status": review}}
+	}
+	username := func(name any) TokenReviewHTTPResponse {
+		return status(func(s map[string]any) { s["user"] = map[string]any{"username": name} })
+	}
+	for name, tc := range map[string]struct {
+		reply TokenReviewHTTPResponse
+		err   string
+	}{
+		"not authenticated":       {reply: status(func(s map[string]any) { s["authenticated"] = false })},
+		"authenticated is text":   {reply: status(func(s map[string]any) { s["authenticated"] = "true" })},
+		"no authenticated field":  {reply: status(func(s map[string]any) { delete(s, "authenticated") })},
+		"another audience":        {reply: status(func(s map[string]any) { s["audiences"] = []any{TenantBindingAudience + "-2"} })},
+		"no audience":             {reply: status(func(s map[string]any) { delete(s, "audiences") })},
+		"audience is not a list":  {reply: status(func(s map[string]any) { s["audiences"] = TenantBindingAudience })},
+		"no user":                 {reply: status(func(s map[string]any) { delete(s, "user") })},
+		"human user":              {reply: username("alice")},
+		"node user":               {reply: username("system:node:octogee:gw1")},
+		"no namespace":            {reply: username("system:serviceaccount::gw1")},
+		"no account name":         {reply: username("system:serviceaccount:octogee:")},
+		"extra username segment":  {reply: username("system:serviceaccount:octogee:gw1:gw2")},
+		"username is not text":    {reply: username(1)},
+		"no status":               {reply: TokenReviewHTTPResponse{Status: http.StatusOK, Body: map[string]any{}}},
+		"body is not an object":   {reply: TokenReviewHTTPResponse{Status: http.StatusOK, Body: "authenticated"}},
+		"redirect":                {reply: TokenReviewHTTPResponse{Status: 300, Body: map[string]any{"status": acceptedReview()}}, err: "TokenReview HTTP 300"},
+		"reviewer is not allowed": {reply: TokenReviewHTTPResponse{Status: 403, Body: map[string]any{"status": acceptedReview()}}, err: "TokenReview HTTP 403"},
+		"informational":           {reply: TokenReviewHTTPResponse{Status: 199, Body: map[string]any{"status": acceptedReview()}}, err: "TokenReview HTTP 199"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tokenPath, caPath := reviewerFiles(t, nil)
+			calls, reply := 0, status(func(map[string]any) {})
+			reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
+				ReviewerTokenPath: tokenPath, CAPath: caPath,
+				Transport: func(context.Context, TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+					calls++
+					return reply, nil
+				},
+			})
+			if res, err := reviewer.Review(t.Context(), "jwt"); err != nil || !res.Authenticated {
+				t.Fatalf("accepted review: %+v %v", res, err)
+			}
+			reply = tc.reply
+			// A fresh review drops the accepted entry before it asks, so a refusal or
+			// an HTTP error leaves nothing cached and every later review asks again.
+			for i, opts := range []ReviewOptions{{Fresh: true}, {}, {}} {
+				res, err := reviewer.Review(t.Context(), "jwt", opts)
+				if tc.err == "" && err != nil || tc.err != "" && (err == nil || err.Error() != tc.err) {
+					t.Fatalf("review %d error %v, want %q", i, err, tc.err)
+				}
+				if res.Authenticated || res.SAName != "" || res.Namespace != "" || calls != i+2 {
+					t.Fatalf("review %d after %d calls: %+v", i, calls, res)
+				}
+			}
+		})
+	}
+}
+
+func TestKubernetesTokenReviewerEvictsOldestEntry(t *testing.T) {
+	tokenPath, caPath := reviewerFiles(t, nil)
+	calls := map[string]int{}
+	reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: tokenPath, CAPath: caPath, CacheMaxEntries: 2,
+		Transport: func(_ context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			calls[req.Body["spec"].(map[string]any)["token"].(string)]++
+			return TokenReviewHTTPResponse{Status: http.StatusOK, Body: map[string]any{"status": acceptedReview()}}, nil
+		},
+	})
+	for _, jwt := range []string{"a", "b", "c", "b", "c", "a", "c"} {
+		if _, err := reviewer.Review(t.Context(), jwt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls["a"] != 2 || calls["b"] != 1 || calls["c"] != 1 {
+		t.Fatalf("reviews per token %v, want only the evicted token reviewed twice", calls)
+	}
+}
+
+func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T) {
+	tokenPath, caPath := reviewerFiles(t, nil)
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
+			ReviewerTokenPath: tokenPath, CAPath: caPath,
+			Transport: func(context.Context, TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+				calls.Add(1)
+				<-release
+				return TokenReviewHTTPResponse{Status: http.StatusOK, Body: map[string]any{"status": acceptedReview()}}, nil
+			},
+		})
+		finished := make(chan struct{}, 20)
+		for range cap(finished) {
+			go func() {
+				res, err := reviewer.Review(t.Context(), "jwt")
+				if err != nil || !res.Authenticated || res.SAName != "octogee-gw-gw1" {
+					t.Errorf("concurrent review: %+v %v", res, err)
+				}
+				finished <- struct{}{}
+			}()
+		}
+		synctest.Wait()
+		if calls.Load() != 1 || len(finished) != 0 {
+			t.Errorf("20 waiting callers made %d requests and %d returned before the reply", calls.Load(), len(finished))
+		}
+		close(release)
+		for range cap(finished) {
+			<-finished
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("20 joined callers made %d requests in all", got)
+		}
+	})
+}
+
 func TestKubernetesTokenReviewerAtomicCachePublishAndFlightRemoval(t *testing.T) {
-	dir := t.TempDir()
-	tokPath := filepath.Join(dir, "reviewer-tok")
-	caPath := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(tokPath, []byte("reviewer-bearer"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, []byte(""), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	tokPath, caPath := reviewerFiles(t, nil)
 
 	t0 := time.Unix(1_800_000_000, 0).UTC()
 	var calls atomic.Int32

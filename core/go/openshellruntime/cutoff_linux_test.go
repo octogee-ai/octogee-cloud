@@ -38,8 +38,10 @@ func (h *cancelDuringGrant) CheckWorkspace(ctx context.Context, p pool.Placement
 }
 
 func TestCallerWithdrawalBeforeDispatch(t *testing.T) {
-	for name, check := range map[string]int32{"preflight": 1, "workload": 2, "final": 4} {
+	t.Parallel()
+	for name, check := range map[string]int32{"preflight": 1, "workload": 2, "dispatch": 3, "final": 4} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			cfg, p := concurrentOwner(t)
 			q := Request{PlacementID: p.PlacementID, WorkspaceID: p.WorkspaceID, TenantID: p.TenantID, BuilderID: p.BuilderID, Epoch: p.Epoch, WorkloadID: "job", SessionID: "session"}
 			parent, cancel := context.WithCancelCause(t.Context())
@@ -60,6 +62,7 @@ func TestCallerWithdrawalBeforeDispatch(t *testing.T) {
 }
 
 func TestRenewalCannotReplaceSuspendedLease(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// Model a resume after the original wall expiry with budget
 		// remaining on the monotonic clock and a renewed controller lease.
@@ -85,6 +88,7 @@ func TestRenewalCannotReplaceSuspendedLease(t *testing.T) {
 }
 
 func TestExpiredCompletionKeepsBothCauses(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	entered := false
 	p.ExpiresAt = time.Now().Add(1125 * time.Millisecond).UTC()

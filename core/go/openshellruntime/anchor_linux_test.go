@@ -19,6 +19,7 @@ func (a decodedLease) CheckWorkspace(ctx context.Context, _ pool.Placement) erro
 }
 
 func TestPreflightKeepsMonotonicDeadline(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	p.ExpiresAt = p.ExpiresAt.UTC()
 	h := decodedLease{completionAuthority{p}}

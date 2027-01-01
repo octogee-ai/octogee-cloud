@@ -34,6 +34,7 @@ func queued(t *testing.T, fenced, reserved int) *Service {
 }
 
 func TestConflictAfterGraceReturnsClaim(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	claims, err := s.due(t.Context(), 1)
 	requireOK(t, err)
@@ -48,6 +49,7 @@ func TestConflictAfterGraceReturnsClaim(t *testing.T) {
 }
 
 func TestOddBatchesAlternatePriority(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 5, 5)
 	s.provider = make(chan struct{}, 3)
 	for _, first := range []bool{true, false} {
@@ -68,6 +70,7 @@ func TestOddBatchesAlternatePriority(t *testing.T) {
 }
 
 func TestQueueFairClaimsAndRetry(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 32, 2)
 	ctx := t.Context()
 	tx, err := s.db.Begin(ctx)
@@ -100,6 +103,7 @@ func TestQueueFairClaimsAndRetry(t *testing.T) {
 }
 
 func TestQueueClaimsOnlyLocallyRoutablePlacements(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	older := configured(t)
 	if _, err := older.Command(ctx, request(0)); err != nil {
@@ -150,6 +154,7 @@ func TestQueueClaimsOnlyLocallyRoutablePlacements(t *testing.T) {
 }
 
 func TestQueuePartialClaimScanRollsBack(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 1, 1)
 	ctx := t.Context()
 	// The database can commit both UPDATEs before the client discovers
@@ -193,6 +198,7 @@ CREATE TRIGGER break_claim BEFORE UPDATE ON openshell_test.placements
 }
 
 func TestQueueReturnClaimWhileCommitPending(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 1, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -219,6 +225,7 @@ func TestQueueReturnClaimWhileCommitPending(t *testing.T) {
 }
 
 func TestQueueOldRetryPrecedesFreshReservation(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 3)
 	ctx := t.Context()
 	// Older writers serialized zero time rather than omitting fencedAt.
@@ -322,6 +329,7 @@ func (b *heldCleanup) Remove(ctx context.Context, t worker.Target) error {
 }
 
 func TestRenewUnderCleanupPressureAndFinishStartedWork(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 4, 0)
 	b := &heldCleanup{started: make(chan string, 4), resume: make(chan struct{})}
 	s.routes["node"] = route{"realm", b}
@@ -508,6 +516,7 @@ func TestShutdownDrainsReleaseAfterProviderReturns(t *testing.T) {
 }
 
 func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 2, 2)
 	_, resume := holdProviderSlots(t, s)
 	defer resume()
@@ -531,6 +540,7 @@ func TestQueueLeavesWorkForIdleReplica(t *testing.T) {
 }
 
 func TestQueueShutdownReturnsOnlyUnstartedOwnedClaims(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 4)
 	ctx := t.Context()
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET retry_after=now()+interval '1 minute' WHERE id IN ('p0','p1')")
@@ -578,6 +588,7 @@ func holdRealm(t *testing.T, s *Service) pgx.Tx {
 }
 
 func TestQueueShutdownInterruptsRealmWait(t *testing.T) {
+	t.Parallel()
 	for _, grace := range []time.Duration{0, 4 * time.Second} {
 		t.Run(grace.String(), func(t *testing.T) { checkRealmShutdown(t, grace) })
 	}
@@ -681,6 +692,7 @@ func TestDisconnectedRealmWaiterReleasesPlacement(t *testing.T) {
 }
 
 func TestProviderGuardSurvivesDatabaseSessionLoss(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 2)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
@@ -739,6 +751,7 @@ func TestProviderGuardSurvivesDatabaseSessionLoss(t *testing.T) {
 }
 
 func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	tx := holdRealm(t, s)
@@ -765,6 +778,7 @@ func TestQueueRechecksClaimAfterRealmLock(t *testing.T) {
 }
 
 func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
+	t.Parallel()
 	first := queued(t, 0, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
@@ -820,6 +834,7 @@ func TestQueueRetriesCleanupAfterCreateLockConflict(t *testing.T) {
 }
 
 func TestReleaseRetrySurvivesSweepTimeout(t *testing.T) {
+	t.Parallel()
 	s := queued(t, 0, 1)
 	ctx := t.Context()
 	token, _, err := s.guardWrite(ctx, "p0")

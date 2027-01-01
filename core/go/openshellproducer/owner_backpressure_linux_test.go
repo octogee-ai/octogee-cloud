@@ -12,8 +12,10 @@ import (
 )
 
 func TestLiveRejectedStopReleasesOrdinal(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"in flight", "fresh"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			f, cfg, start, stop := ownerEdges(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -65,6 +67,7 @@ func TestLiveRejectedStopReleasesOrdinal(t *testing.T) {
 }
 
 func TestLiveCapturedStopRetriesOnCapacity(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	o, err := OpenOwner(t.Context(), cfg, privateDir(t), f)
 	if err != nil {
@@ -123,6 +126,7 @@ func TestLiveCapturedStopRetriesOnCapacity(t *testing.T) {
 }
 
 func TestLiveFencedOpeningBlocksDispatch(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)

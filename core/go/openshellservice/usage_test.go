@@ -32,6 +32,7 @@ func journal(t testing.TB) (*Service, usage.Query, []usage.Event) {
 }
 
 func TestUsageActivePlacementWithoutFence(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	r, err := s.Command(ctx, request(1))
@@ -70,6 +71,7 @@ func TestUsageActivePlacementWithoutFence(t *testing.T) {
 }
 
 func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", events))
@@ -93,8 +95,10 @@ func TestUsageCutoffTruncatesFractionBeforeComparison(t *testing.T) {
 }
 
 func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"fence", "expiry"} {
 		t.Run(field, func(t *testing.T) {
+			t.Parallel()
 			s, q, base := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
@@ -138,6 +142,7 @@ func TestUsageLateStartsKeepSharedBootContiguous(t *testing.T) {
 }
 
 func TestUsageOutOfOrderGapAndConcurrentReplay(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	events[0].Sequence, events[1].Sequence = 2, 3
@@ -243,6 +248,7 @@ func TestCanceledCollectionReusesConnection(t *testing.T) {
 }
 
 func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	before := usageCheckpoint(t, s)
@@ -270,8 +276,10 @@ func TestUsageInvalidBindingsRollbackEntireBatch(t *testing.T) {
 }
 
 func TestUsageQuarantineSurvivesRetry(t *testing.T) {
+	t.Parallel()
 	for _, problem := range []string{"collision", "clock", "sequence"} {
 		t.Run(problem, func(t *testing.T) {
+			t.Parallel()
 			s, q, events := journal(t)
 			ctx := t.Context()
 			requireOK(t, s.Collect(ctx, "node", events))
@@ -401,6 +409,7 @@ func BenchmarkUsageJournal(b *testing.B) {
 }
 
 func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
+	t.Parallel()
 	s, q, base := journal(t)
 	ctx := t.Context()
 	facts := observedSessions(q, base, 2)
@@ -433,6 +442,7 @@ func TestUsageLateStopPreservesOtherAttemptsAndResourceEvidence(t *testing.T) {
 }
 
 func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
+	t.Parallel()
 	s, q, base := journal(t)
 	ctx := t.Context()
 	receipt := pool.Receipt{VerifiedAt: time.UnixMilli(q.ToMS + 500).UTC()}
@@ -460,6 +470,7 @@ func TestUsageExcludesPostReceiptFactsFromEvidence(t *testing.T) {
 }
 
 func TestLegacyCollectorAfterMigration(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest)
@@ -510,8 +521,10 @@ func TestReportSkipsLargeExcludedHistory(t *testing.T) {
 }
 
 func TestReceiptExclusionBoundToPayloadAcrossDisputes(t *testing.T) {
+	t.Parallel()
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			t.Parallel()
 			s, q, base := journal(t)
 			ctx := t.Context()
 			valid := base[1]
@@ -544,6 +557,7 @@ func TestReceiptExclusionBoundToPayloadAcrossDisputes(t *testing.T) {
 }
 
 func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
+	t.Parallel()
 	s, proof, late := removedPlacement(t)
 	ctx := t.Context()
 	if _, err := s.Verify(ctx, proof); err != nil {
@@ -594,8 +608,10 @@ func TestPostReceiptSequencePreservesNextTenant(t *testing.T) {
 }
 
 func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
+	t.Parallel()
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			t.Parallel()
 			s, q, original := journal(t)
 			ctx := t.Context()
 			st, err := s.Inspect(ctx, "lease")
@@ -644,8 +660,10 @@ func TestConflictingSequenceQuarantinesAllOwners(t *testing.T) {
 }
 
 func TestUsageClockInversionAcrossMissingSequence(t *testing.T) {
+	t.Parallel()
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse-%t", reverse), func(t *testing.T) {
+			t.Parallel()
 			s, q, events := journal(t)
 			events[0].Sequence, events[1].Sequence = 3, 1
 			if reverse {
@@ -666,6 +684,7 @@ func TestUsageClockInversionAcrossMissingSequence(t *testing.T) {
 }
 
 func TestUsageSameMillisecondFenceReplay(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	e := events[0]
@@ -699,6 +718,7 @@ func TestUsageSameMillisecondFenceReplay(t *testing.T) {
 }
 
 func TestUsageSameMillisecondFenceDisputedReplay(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	primary := events[0]
@@ -795,6 +815,7 @@ func TestReportBudgetCountsDistinctFacts(t *testing.T) {
 }
 
 func TestLegacyConflictWhileCollecting(t *testing.T) {
+	t.Parallel()
 	s, _, events := journal(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", events))
@@ -819,6 +840,7 @@ func TestLegacyConflictWhileCollecting(t *testing.T) {
 }
 
 func TestUsageGapFillsBeforeConcurrentNewerBatch(t *testing.T) {
+	t.Parallel()
 	s, q, events := journal(t)
 	ctx := t.Context()
 	requireOK(t, s.Collect(ctx, "node", events[1:]))

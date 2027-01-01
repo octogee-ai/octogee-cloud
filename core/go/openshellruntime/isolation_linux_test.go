@@ -11,6 +11,7 @@ import (
 )
 
 func TestLocalRefusalLeavesPeerActive(t *testing.T) {
+	t.Parallel()
 	cfg, h, q := setupRuntime(t)
 	other := q
 	other.PlacementID, other.WorkspaceID = "other", "other-workspace"

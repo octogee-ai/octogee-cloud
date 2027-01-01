@@ -38,8 +38,10 @@ func TestDatabaseBudgetForRenewal(t *testing.T) {
 }
 
 func TestObservedExpirySurvivesDatabaseRollback(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"renew", "reconcile", "reserve"} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			s := configured(t)
 			s.routes["node"] = route{"realm", &heldCleanup{}}
 			c := confirmedLease(t, s)
@@ -49,7 +51,7 @@ func TestObservedExpirySurvivesDatabaseRollback(t *testing.T) {
 			s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
  AS $$ SELECT pg_catalog.clock_timestamp() + interval '5 minutes' $$`)
 			cfg := s.db.Config()
-			cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+			useTestClock(cfg)
 			db, err := pgxpool.NewWithConfig(ctx, cfg)
 			requireOK(t, err)
 			defer db.Close()

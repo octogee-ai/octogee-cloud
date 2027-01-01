@@ -8,6 +8,7 @@ import (
 )
 
 func TestFleetClaimFencesLateReservation(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	c := request(1)
@@ -59,6 +60,7 @@ func TestFleetClaimFencesLateReservation(t *testing.T) {
 }
 
 func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
+	t.Parallel()
 	s := processService(t)
 	ctx := t.Context()
 	c := request(2)
@@ -132,6 +134,7 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 }
 
 func TestFleetVacancyOwnership(t *testing.T) {
+	t.Parallel()
 	s := configured(t)
 	ctx := t.Context()
 	c := request(3)
@@ -151,6 +154,7 @@ func TestFleetVacancyOwnership(t *testing.T) {
 }
 
 func TestFleetIndexUpgrade(t *testing.T) {
+	t.Parallel()
 	s := fixture(t)
 	ctx := t.Context()
 	s.mustExec(t, ctx, `DROP INDEX IF EXISTS openshell_test.os_leased_with_holds;
@@ -160,8 +164,9 @@ func TestFleetIndexUpgrade(t *testing.T) {
 	_, err := New(ctx, s.db, testRoutes())
 	requireOK(t, err)
 	var covers bool
-	requireOK(t, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_indexes WHERE schemaname='openshell_test' AND tablename='placements'
-        AND indexdef LIKE '%held%' AND indexdef LIKE '%reserved%' AND indexdef LIKE '%active%')`).Scan(&covers))
+	requireOK(t, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM (SELECT pg_get_indexdef(indexrelid) AS indexdef FROM pg_index
+        WHERE indrelid='openshell_test.placements'::regclass) AS own
+        WHERE indexdef LIKE '%held%' AND indexdef LIKE '%reserved%' AND indexdef LIKE '%active%')`).Scan(&covers))
 	if !covers {
 		t.Fatal("sweep index omits holds after upgrade")
 	}

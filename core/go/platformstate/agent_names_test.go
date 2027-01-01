@@ -8,6 +8,7 @@ import (
 )
 
 func TestPostgresOwnAgentNames(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, fmt.Sprintf("agent_names_%d", time.Now().UnixNano()))
 	defer cleanup()
 	ctx := t.Context()

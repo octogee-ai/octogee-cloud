@@ -6,6 +6,7 @@ import (
 )
 
 func TestLiveStopPairOverlappingSessions(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"issued", "pending", "committed"} {
 		for _, typo := range []string{"workload", "session", "session-workload", "neither"} {
 			badSession := typo == "session" || typo == "session-workload"
@@ -13,6 +14,7 @@ func TestLiveStopPairOverlappingSessions(t *testing.T) {
 				continue // only a valid session can already be retained
 			}
 			t.Run(state+"/"+typo, func(t *testing.T) {
+				t.Parallel()
 				o, log, witness := stopScopeFixture(t)
 				otherStart, otherEnd := log[3], log[4]
 				otherStart.SessionID, otherEnd.SessionID = "other", "other"

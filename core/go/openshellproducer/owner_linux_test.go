@@ -15,6 +15,7 @@ import (
 // The runtime witness and historical placement authority are independent.
 // The latter must not be consulted again for an already committed ordinal.
 func TestLiveOwnerEvidence(t *testing.T) {
+	t.Parallel()
 	if !ValidPeerUID(uint32(os.Geteuid())) {
 		t.Skip("requires dedicated UID")
 	}
@@ -142,6 +143,7 @@ func TestLiveOwnerEvidence(t *testing.T) {
 }
 
 func TestLiveOwnerTail(t *testing.T) {
+	t.Parallel()
 	if !ValidPeerUID(uint32(os.Geteuid())) {
 		t.Skip("requires dedicated UID")
 	}
@@ -189,6 +191,7 @@ func TestLiveOwnerTail(t *testing.T) {
 }
 
 func TestLiveOwnerReconciliation(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	if !ValidPeerUID(uid) {
 		t.Skip("requires dedicated UID")
@@ -220,6 +223,7 @@ func TestLiveOwnerReconciliation(t *testing.T) {
 }
 
 func TestLiveOwnerRecovery(t *testing.T) {
+	t.Parallel()
 	if !ValidPeerUID(uint32(os.Geteuid())) {
 		t.Skip("requires dedicated UID")
 	}

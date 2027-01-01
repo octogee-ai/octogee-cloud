@@ -7,6 +7,7 @@ import (
 )
 
 func TestLiveUnconfirmedBootClock(t *testing.T) {
+	t.Parallel()
 	// Advance only the UTC sample. Linux CLOCK_BOOTTIME continues to
 	// measure the actual elapsed time between the two observations.
 	synctest.Test(t, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 )
 
 func TestLeaseTimerIndependentOfCaller(t *testing.T) {
+	t.Parallel()
 	cfg, p := concurrentOwner(t)
 	p.ExpiresAt = time.Now().Add(time.Second)
 	checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {
@@ -28,6 +29,7 @@ func TestLeaseTimerIndependentOfCaller(t *testing.T) {
 }
 
 func TestHistoryNotificationSurvivesTimeout(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := blockedHistory{p: pool.Placement{PlacementID: "other"}, lookup: make(chan struct{}), release: make(chan struct{})}
 		w := witnessHistory{History: h}

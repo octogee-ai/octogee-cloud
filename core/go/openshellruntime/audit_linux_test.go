@@ -41,6 +41,7 @@ func (i *inventoryProbe) CheckWorkspace(ctx context.Context, p pool.Placement) e
 }
 
 func TestAuditLosesGrantDuringDispatch(t *testing.T) {
+	t.Parallel()
 	cfg, h, q := setupRuntime(t)
 	provider := &inventoryProbe{authority: h, revokeOnDispatch: true}
 	err := live.Run(t.Context(), cfg, provider, func(ctx context.Context, r *live.Runtime) error {
@@ -62,6 +63,7 @@ func TestAuditLosesGrantDuringDispatch(t *testing.T) {
 }
 
 func TestPlacementAuditMeasuresFreshInventory(t *testing.T) {
+	t.Parallel()
 	cfg, h, q := setupRuntime(t)
 	provider := &inventoryProbe{authority: h}
 	var result usage.AuditReceipt

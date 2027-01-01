@@ -25,6 +25,7 @@ func (h firstFence) Placement(ctx context.Context, id string, epoch uint64, n in
 }
 
 func TestFenceAtWorkloadConfirmation(t *testing.T) {
+	t.Parallel()
 	cfg, source, q := setupRuntime(t)
 	leases := inventory{q.PlacementID: source.lease}
 	for _, history := range []live.History{firstFence{leases}, leases} {
@@ -68,6 +69,7 @@ func (h *delayedWorkspace) CheckWorkspace(ctx context.Context, p pool.Placement)
 }
 
 func TestNoMonitorDuringStopPersistence(t *testing.T) {
+	t.Parallel()
 	cfg, source, a := setupRuntime(t)
 	b := a
 	b.WorkspaceID, b.PlacementID = "space-b", "peer"
