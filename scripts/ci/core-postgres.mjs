@@ -200,11 +200,16 @@ function stopPrivateCluster({ started, data, directory, server }) {
 }
 
 export function runCorePostgresChecks({ only = "all" } = {}) {
+  const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
+  if (only === "native-checkout") {
+    if (!process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim()) throw new Error("native-checkout needs OCTOGEE_CI_NATIVE_CACHE_DIR");
+    prepareNativeCheckout("", run, process.env);
+    return;
+  }
   const mode = parseMode(only);
   const { runGoFleetController, runGoFleetOther } = mode;
   const needsNative = runGoFleetController || runGoFleetOther;
   const bin = "/usr/lib/postgresql/16/bin";
-  const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
   const server = (command, args) => process.getuid?.() === 0
     ? run("/usr/sbin/runuser", ["-u", "postgres", "--", join(bin, command), ...args])
     : run(join(bin, command), args);
