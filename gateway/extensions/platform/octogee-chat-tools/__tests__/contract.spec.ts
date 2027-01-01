@@ -670,22 +670,25 @@ describe("plugin contract", () => {
     return { result, errors };
   }
 
-  it.each([
+  const brokerFailures = [
     ["unavailable", "I couldn't verify access to this conversation right now, so I haven't started your request. Please try again."],
     ["auth-unavailable", undefined],
     ["control-error", undefined],
     ["bad-response", undefined],
     ["a plain error", undefined],
-  ] as const)("stops a dispatch the broker could not verify (%s), replying only when a retry can help", async (code, text) => {
-    const { SessionContextError } = await import("../session-context-client.js");
-    sessionContext.authorizeDispatch.mockReset().mockRejectedValue(
-      code === "a plain error" ? new Error("private detail") : new SessionContextError(code, "private detail"),
-    );
-    const { result, errors } = await dispatch(mikeGroup);
-    expect(result).toEqual(text ? { handled: true, text } : { handled: true });
-    expect(sessionContext.authorizeDispatch).toHaveBeenCalledTimes(1);
-    expect(errors).toEqual([expect.stringContaining("private detail")]);
-  });
+  ] as const;
+  it.each(brokerFailures.flatMap(([code, text]) => [["channel", code, text, {}], ["group", code, text, mikeGroup]] as const))(
+    "stops a %s dispatch the broker could not verify (%s), replying only when a retry can help", async (_kind, code, text, route) => {
+      const { SessionContextError } = await import("../session-context-client.js");
+      sessionContext.authorizeDispatch.mockReset().mockRejectedValue(
+        code === "a plain error" ? new Error("private detail") : new SessionContextError(code, "private detail"),
+      );
+      const { result, errors } = await dispatch(route);
+      expect(result).toEqual(text ? { handled: true, text } : { handled: true });
+      expect(sessionContext.authorizeDispatch).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual([expect.stringContaining("private detail")]);
+    },
+  );
 
   const conflict = "missing or conflicting identity";
   const badRoute = "invalid session route";
@@ -895,7 +898,8 @@ describe("plugin contract", () => {
   );
 
   it.each([
-    ["the edge is down and the sender is not the owner", refused(503, "unavailable"), "", { ...deliveredCtx, requesterSenderId: member, senderIsOwner: false }, 3],
+    ["the edge is down and the sender is not the owner", refused(503, "unavailable"), "", { ...turnCtx, senderIsOwner: false }, 3],
+    ["the edge is down and a member's run is not known", refused(503, "unavailable"), "", { ...deliveredCtx, requesterSenderId: member, senderIsOwner: false }, 3],
     ["the edge does not know the turn", refused(403, "turn_not_found"), "", { ...turnCtx, senderIsOwner: true }, 3],
     ["the edge forbids the turn", refused(403, "forbidden"), "", { ...turnCtx, senderIsOwner: true }, 3],
     ["enforcement is on and only a run id is known", minted, "true", { ...turnCtx, turnId: undefined, senderIsOwner: true }, 0],
@@ -907,6 +911,7 @@ describe("plugin contract", () => {
     const tools = await chatTools(mint, enforce);
     for (const name of toolNames) expect((await tools.call(name, ctx)).code, name).toBe("auth-unavailable");
     expect(tools.tokenRequests()).toHaveLength(tokenRequests);
+    expect(tools.brokerRequests()).toEqual([]);
     expect(tools.requestCount()).toBe(tokenRequests);
   });
 
