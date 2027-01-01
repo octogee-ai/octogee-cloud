@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 // A kubeconfig may still hold a working context of the right name after a refresh fails.
@@ -56,7 +57,7 @@ func TestScriptsStopWhenTheClusterCannotBeSelected(t *testing.T) {
 				files := map[string]string{".env.test": ""}
 				result := scripttest.Script{Path: checkout(t, files) + "/scripts/" + words[0], Args: words[1:],
 					Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("scripts/go/testdata/deployment-targets.json")},
-					Tools: tools{"go": goBuild(t), "gcloud": gcloud, "kubectl": kubectl, "helm": anything, "terraform": anything, "psql": anything,
+					Tools: tools{"go": targettest.Go(t), "gcloud": gcloud, "kubectl": kubectl, "helm": anything, "terraform": anything, "psql": anything,
 						"cloud-sql-proxy": anything, "firebase": anything, "curl": anything}}.Run(t)
 				result.Refused(t, reason)
 				for _, tool := range []string{"helm ", "terraform ", "psql ", "firebase ", "curl "} {
@@ -100,7 +101,7 @@ func TestGatewayShellOpensOnTheChosenCluster(t *testing.T) {
 	selected := target(t, "test-central")
 	scripttest.Script{Path: scripttest.Path("scripts/shell-gateway.sh"), Args: []string{"--env=test"},
 		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("scripts/go/testdata/deployment-targets.json")},
-		Tools: tools{"go": goBuild(t), "gcloud": func(call) reply { return reply{} }, "kubectl": func(c call) reply {
+		Tools: tools{"go": targettest.Go(t), "gcloud": func(call) reply { return reply{} }, "kubectl": func(c call) reply {
 			if c.Args[0] != "config" && (c.Args[0] != "exec" || c.Flag("--context") != selected.context() || c.Flag("-n") != selected.Namespace) {
 				t.Errorf("unexpected call: %s", c)
 			}

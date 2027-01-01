@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 const centralProject = "octogee"
@@ -87,7 +88,7 @@ func (i *installation) script(t *testing.T, script string, args ...string) scrip
 	return scripttest.Script{
 		Path: filepath.Join(i.root, "scripts", script), Args: args, Dir: i.root,
 		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": filepath.Join(i.root, "deployment-targets.json")},
-		Tools: tools{"go": goBuild(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
+		Tools: tools{"go": targettest.Go(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
 			"curl": func(call) reply { return scripttest.Out(i.openAI) }},
 	}
 }

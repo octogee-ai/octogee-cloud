@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 const (
@@ -224,7 +225,7 @@ func (m *monitoring) run(t *testing.T, script string, args ...string) scripttest
 			"OCTOGEE_CONTROL_PLANE_VARIABLES": filepath.Join(m.root, "product/variables.tf"),
 		},
 		Tools: tools{
-			"go": goBuild(t), "kubectl": m.kubectl(t),
+			"go": targettest.Go(t), "kubectl": m.kubectl(t),
 			"curl": func(c call) reply {
 				if !c.Has("https://" + grafanaDomain + "/") {
 					t.Errorf("unexpected probe: %s", c)
@@ -484,7 +485,7 @@ func TestMonitoringNeedsTheRealGcloud(t *testing.T) {
 	for _, script := range []string{"setup-monitoring.sh", "setup-monitoring-iap.sh", "setup-monitoring-secrets.sh", "verify-monitoring.sh"} {
 		scripttest.Script{Path: filepath.Join(root, "scripts", script), Args: []string{"--target=test-west"},
 			Env:   map[string]string{"PATH": bin, "OCTOGEE_DEPLOYMENT_TARGETS": filepath.Join(root, "deployment-targets.json"), "BASH_FUNC_gcloud%%": "() { return 0; }"},
-			Tools: tools{"go": goBuild(t), "kubectl": func(call) reply { return reply{} }, "helm": func(call) reply { return reply{} }, "curl": func(call) reply { return reply{} }}}.Run(t).
+			Tools: tools{"go": targettest.Go(t), "kubectl": func(call) reply { return reply{} }, "helm": func(call) reply { return reply{} }, "curl": func(call) reply { return reply{} }}}.Run(t).
 			Refused(t, "gcloud is required").Never(t, "kubectl")
 	}
 }

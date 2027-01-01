@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 // environment is an installed environment as verify-env.sh reads it. A key of objects is kind/name.
@@ -436,7 +437,7 @@ func (e *environment) verify(t *testing.T, args ...string) scripttest.Result {
 		"variables.tf": "variable \"project_id\" {\n  default = \"control-plane\"\n}\nvariable \"monitoring_iap_domain\" {\n  default = \"monitoring.example\"\n}\n"})
 	return scripttest.Script{Path: root + "/scripts/verify-env.sh", Args: append([]string{"--env=test", "--deployment-target=" + e.id}, args...),
 		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": root + "/targets.json", "OCTOGEE_CONTROL_PLANE_VARIABLES": filepath.Join(root, "variables.tf"), "SHARED_POOL_MIN_REPLICAS": e.floor},
-		Tools: tools{"go": goBuild(t), "kubectl": e.kubectl(t, server.URL), "curl": e.curl(t),
+		Tools: tools{"go": targettest.Go(t), "kubectl": e.kubectl(t, server.URL), "curl": e.curl(t),
 			"sleep": func(call) reply { return reply{} },
 			"git":   func(call) reply { return scripttest.Out(e.head + "\n") },
 			"helm": func(c call) reply {

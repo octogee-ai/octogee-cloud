@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/targettest"
 )
 
 // sqlInstance is a Terraform-owned database instance and the Secret Manager entries that hold its passwords.
@@ -104,7 +105,7 @@ func (s *sqlInstance) setup(t *testing.T, args ...string) scripttest.Result {
 	write(t, controlPlane, "variable \"project_id\" {\n  default = \"example\"\n}\n")
 	return scripttest.Script{Path: "scripts/setup-cloud-sql.sh", Args: append([]string{"--target=" + s.id}, args...),
 		Env:   map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": targets, "OCTOGEE_CONTROL_PLANE_VARIABLES": controlPlane},
-		Tools: tools{"go": goBuild(t), "gcloud": s.gcloud(t), "sleep": func(call) reply { return reply{} }}}.Run(t)
+		Tools: tools{"go": targettest.Go(t), "gcloud": s.gcloud(t), "sleep": func(call) reply { return reply{} }}}.Run(t)
 }
 
 // converged requires that each application can log in with the password that Secret Manager holds.
