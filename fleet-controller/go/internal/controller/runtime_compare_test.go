@@ -382,9 +382,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     stdout: { write: text => { result.out += text; } },
     exit: code => { result.code ||= code; throw exited; },
   };
+  const say = (...text) => { result.out += text.join(" ") + "\n"; };
+  const probeConsole = { log: say, info: say, warn: say, error: say };
   const probeFs = Object.assign(Object.create(fs), filesystem(fixture));
   try {
-    new Function("require", "process", script)(name => name === "node:fs" ? probeFs : require(name), probe);
+    new Function("require", "process", "console", script)(name => name === "node:fs" ? probeFs : require(name), probe, probeConsole);
   } catch (error) {
     if (error !== exited) Object.assign(result, { code: 1, out: String(error.stack) });
   }
@@ -824,7 +826,7 @@ func TestOpenClawFingerprintProbeRefusesChangesDuringTheRun(t *testing.T) {
 }
 
 func TestOpenClawProbesRefuseAnythingButOneSharedGateway(t *testing.T) {
-	runProbe, _ := startProbes(t)
+	runProbe, runAlone := startProbes(t)
 	gateway := openClawGateway("openclaw")
 	otherPort := []string{"gateway", "run", "--bind", "loopback", "--port", "18791"}
 	compiled := func(args ...string) probedProcess {
@@ -842,6 +844,12 @@ func TestOpenClawProbesRefuseAnythingButOneSharedGateway(t *testing.T) {
 				if got, err := runProbe(script, probedProcesses(p)); err != nil || !runtimeProof.MatchString(got) {
 					t.Errorf("%s gateway alone: %q %v", name, got, err)
 				}
+			}
+			if got, err := runAlone(script, probedProcesses(nodeGateway)); err != nil || !runtimeProof.MatchString(got) {
+				t.Errorf("Node gateway in a process of its own: %q %v", got, err)
+			}
+			if got, err := runAlone(script, probedProcesses(nodeGateway, openClawShellSnapshot())); err == nil {
+				t.Errorf("worker next to Node in a process of its own: accepted with %q", got)
 			}
 			for name, processes := range map[string][]probedProcess{
 				"no gateway":                   {},
