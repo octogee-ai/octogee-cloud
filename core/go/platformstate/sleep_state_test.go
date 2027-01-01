@@ -10,6 +10,7 @@ import (
 )
 
 func TestMigration39GatewaySleepStateContract(t *testing.T) {
+	t.Parallel()
 	mig := Migrations[38]
 	if mig.Version != 39 || mig.Name != "gateway-sleep-state" {
 		t.Fatalf("migration at index 38 = (%d, %q), want (39, %q)", mig.Version, mig.Name, "gateway-sleep-state")
@@ -34,6 +35,7 @@ func TestMigration39GatewaySleepStateContract(t *testing.T) {
 }
 
 func TestSleepStateWatchSource(t *testing.T) {
+	t.Parallel()
 	allSrc, err := buildWatchSource(WatchRequest{Aggregate: "sleepState"})
 	if err != nil {
 		t.Fatalf("buildWatchSource unfiltered: %v", err)
@@ -80,6 +82,7 @@ func TestSleepStateWatchSource(t *testing.T) {
 }
 
 func TestDecodeGatewaySleepStateRow(t *testing.T) {
+	t.Parallel()
 	row := map[string]any{
 		"gateway_id":             "gw-starter-1",
 		"sleep_state":            SleepStateSleeping,
@@ -138,6 +141,7 @@ func TestDecodeGatewaySleepStateRow(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var malformed *MalformedRecordError
 			if _, err := DecodeGatewaySleepStateRow(bad); !errors.As(err, &malformed) {
 				t.Fatalf("expected MalformedRecordError, got %v", err)
@@ -147,108 +151,86 @@ func TestDecodeGatewaySleepStateRow(t *testing.T) {
 }
 
 func TestSleepStateRepoInputValidation(t *testing.T) {
+	t.Parallel()
 	repo := &SleepStateRepo{}
 	ctx := t.Context()
-
-	var malformed *MalformedRecordError
-	if _, err := repo.EnsureAwake(ctx, "", SleepDriverNoop, "", 100); !errors.As(err, &malformed) {
-		t.Fatalf("EnsureAwake empty gatewayID: got %v", err)
-	}
-	if _, err := repo.BeginSleepPrep(ctx, "gw-1", "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("BeginSleepPrep empty owner: got %v", err)
-	}
-	if _, err := repo.BeginSleepPrep(ctx, "gw-1", "leader-1", 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("BeginSleepPrep deadline < now: got %v", err)
-	}
-	if _, err := repo.BeginWake(ctx, "gw-1", "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("BeginWake empty owner: got %v", err)
-	}
-	if _, err := repo.BeginWake(ctx, "gw-1", "leader-1", 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("BeginWake deadline < now: got %v", err)
-	}
-	if err := repo.CommitSleeping(ctx, "gw-1", -1, "snap", "hash", 1, nil, nil, 100); !errors.As(err, &malformed) {
-		t.Fatalf("CommitSleeping negative epoch: got %v", err)
-	}
-	if err := repo.AbortSleepPrep(ctx, "gw-1", -1, 100, "busy"); !errors.As(err, &malformed) {
-		t.Fatalf("AbortSleepPrep negative epoch: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredSleepPrep negative epoch: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredSleepPrep empty owner: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredSleepPrep deadline < now: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredWaking negative epoch: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredWaking empty owner: got %v", err)
-	}
-	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimExpiredWaking deadline < now: got %v", err)
-	}
-	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateSleeping, 1, "leader-1", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimRecoveryWake sleeping expectedState: got %v", err)
-	}
-	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimRecoveryWake negative epoch: got %v", err)
-	}
-	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimRecoveryWake empty owner: got %v", err)
-	}
-	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimRecoveryWake deadline < now: got %v", err)
-	}
-	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimSleepingCleanup negative epoch: got %v", err)
-	}
-	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimSleepingCleanup empty owner: got %v", err)
-	}
-	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimSleepingCleanup deadline < now: got %v", err)
-	}
-	if _, err := repo.BindCleanupOwner(ctx, "", 1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
-		t.Fatalf("BindCleanupOwner empty gatewayID: got %v", err)
-	}
-	if _, err := repo.BindCleanupOwner(ctx, "gw-1", -1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
-		t.Fatalf("BindCleanupOwner negative epoch: got %v", err)
-	}
-	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, "", "uid-1"); !errors.As(err, &malformed) {
-		t.Fatalf("BindCleanupOwner empty reason: got %v", err)
-	}
-	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, CleanupReasonSleepingCleanup, ""); !errors.As(err, &malformed) {
-		t.Fatalf("BindCleanupOwner empty deploymentUID: got %v", err)
-	}
-	if _, err := repo.ClaimOwnedCleanup(ctx, "", 1, "owner-a", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimOwnedCleanup empty gatewayID: got %v", err)
-	}
-	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimOwnedCleanup empty expectedOwner: got %v", err)
-	}
-	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "owner-a", "not-cleanup", 100, 200); !errors.As(err, &malformed) {
-		t.Fatalf("ClaimOwnedCleanup non-cleanup owner: got %v", err)
-	}
-	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
-		t.Fatalf("CommitAwake negative epoch: got %v", err)
-	}
-	if err := repo.InvalidateSnapshot(ctx, "gw-1", "not-a-mode", 100); !errors.As(err, &malformed) {
-		t.Fatalf("InvalidateSnapshot bad mode: got %v", err)
-	}
-	if err := repo.AbortWake(ctx, "gw-1", 1, 100, "not-a-mode", "timeout"); !errors.As(err, &malformed) {
-		t.Fatalf("AbortWake bad mode: got %v", err)
+	for name, call := range map[string]func() error{
+		"EnsureAwake empty gatewayID":          func() error { _, err := repo.EnsureAwake(ctx, "", SleepDriverNoop, "", 100); return err },
+		"BeginSleepPrep empty owner":           func() error { _, err := repo.BeginSleepPrep(ctx, "gw-1", "", 100, 200); return err },
+		"BeginSleepPrep deadline < now":        func() error { _, err := repo.BeginSleepPrep(ctx, "gw-1", "leader-1", 200, 100); return err },
+		"BeginWake empty owner":                func() error { _, err := repo.BeginWake(ctx, "gw-1", "", 100, 200); return err },
+		"BeginWake deadline < now":             func() error { _, err := repo.BeginWake(ctx, "gw-1", "leader-1", 200, 100); return err },
+		"CommitSleeping negative epoch":        func() error { return repo.CommitSleeping(ctx, "gw-1", -1, "snap", "hash", 1, nil, nil, 100) },
+		"AbortSleepPrep negative epoch":        func() error { return repo.AbortSleepPrep(ctx, "gw-1", -1, 100, "busy") },
+		"ClaimExpiredSleepPrep negative epoch": func() error { _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", -1, "leader-1", 100, 200); return err },
+		"ClaimExpiredSleepPrep empty owner":    func() error { _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "", 100, 200); return err },
+		"ClaimExpiredSleepPrep deadline < now": func() error { _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "leader-1", 200, 100); return err },
+		"ClaimExpiredWaking negative epoch":    func() error { _, err := repo.ClaimExpiredWaking(ctx, "gw-1", -1, "leader-1", 100, 200); return err },
+		"ClaimExpiredWaking empty owner":       func() error { _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "", 100, 200); return err },
+		"ClaimExpiredWaking deadline < now":    func() error { _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "leader-1", 200, 100); return err },
+		"ClaimRecoveryWake sleeping expectedState": func() error {
+			_, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateSleeping, 1, "leader-1", 100, 200)
+			return err
+		},
+		"ClaimRecoveryWake negative epoch": func() error {
+			_, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, -1, "leader-1", 100, 200)
+			return err
+		},
+		"ClaimRecoveryWake empty owner": func() error {
+			_, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "", 100, 200)
+			return err
+		},
+		"ClaimRecoveryWake deadline < now": func() error {
+			_, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100)
+			return err
+		},
+		"ClaimSleepingCleanup negative epoch": func() error {
+			_, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200)
+			return err
+		},
+		"ClaimSleepingCleanup empty owner": func() error { _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); return err },
+		"ClaimSleepingCleanup deadline < now": func() error {
+			_, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100)
+			return err
+		},
+		"BindCleanupOwner empty gatewayID": func() error {
+			_, err := repo.BindCleanupOwner(ctx, "", 1, CleanupReasonSleepingCleanup, "uid-1")
+			return err
+		},
+		"BindCleanupOwner negative epoch": func() error {
+			_, err := repo.BindCleanupOwner(ctx, "gw-1", -1, CleanupReasonSleepingCleanup, "uid-1")
+			return err
+		},
+		"BindCleanupOwner empty reason": func() error { _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, "", "uid-1"); return err },
+		"BindCleanupOwner empty deploymentUID": func() error {
+			_, err := repo.BindCleanupOwner(ctx, "gw-1", 1, CleanupReasonSleepingCleanup, "")
+			return err
+		},
+		"ClaimOwnedCleanup empty gatewayID": func() error {
+			_, err := repo.ClaimOwnedCleanup(ctx, "", 1, "owner-a", TransitionOwnerCleanupScaleDown, 100, 200)
+			return err
+		},
+		"ClaimOwnedCleanup empty expectedOwner": func() error {
+			_, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "", TransitionOwnerCleanupScaleDown, 100, 200)
+			return err
+		},
+		"ClaimOwnedCleanup non-cleanup owner": func() error {
+			_, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "owner-a", "not-cleanup", 100, 200)
+			return err
+		},
+		"CommitAwake negative epoch":       func() error { return repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100) },
+		"InvalidateSnapshot bad mode":      func() error { return repo.InvalidateSnapshot(ctx, "gw-1", "not-a-mode", 100) },
+		"AbortWake bad mode":               func() error { return repo.AbortWake(ctx, "gw-1", 1, 100, "not-a-mode", "timeout") },
+		"ClearSnapshotRef empty gatewayID": func() error { return repo.ClearSnapshotRef(ctx, "") },
+		"DeleteRow empty gatewayID":        func() error { return repo.DeleteRow(ctx, "") },
+	} {
+		var malformed *MalformedRecordError
+		if err := call(); !errors.As(err, &malformed) {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 	if err := repo.TouchActivityBatch(ctx, nil); err != nil {
 		t.Fatalf("TouchActivityBatch empty map: got %v", err)
-	}
-	if err := repo.ClearSnapshotRef(ctx, ""); !errors.As(err, &malformed) {
-		t.Fatalf("ClearSnapshotRef empty gatewayID: got %v", err)
-	}
-	if err := repo.DeleteRow(ctx, ""); !errors.As(err, &malformed) {
-		t.Fatalf("DeleteRow empty gatewayID: got %v", err)
 	}
 }
 
@@ -710,6 +692,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 }
 
 func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
+	t.Parallel()
 	store, cleanup := openTestPool(t, "go_sleep_schedule")
 	defer cleanup()
 	ctx := t.Context()
@@ -761,6 +744,7 @@ func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
 }
 
 func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
+	t.Parallel()
 	store, cleanup := openTestPool(t, "go_sleep_upgrade")
 	defer cleanup()
 	ctx := t.Context()

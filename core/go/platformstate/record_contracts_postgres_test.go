@@ -17,6 +17,7 @@ import (
 )
 
 func TestPostgresRecordContracts(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, "go_record_contracts")
 	defer cleanup()
 	for name, check := range map[string]func(*testing.T, *Store){

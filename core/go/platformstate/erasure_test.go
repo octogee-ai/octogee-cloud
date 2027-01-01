@@ -9,6 +9,7 @@ import (
 )
 
 func TestPostgresErasureAdmission(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, fmt.Sprintf("deletion_test_%d", time.Now().UnixNano()))
 	defer cleanup()
 	ctx := t.Context()
@@ -44,6 +45,7 @@ func TestPostgresErasureAdmission(t *testing.T) {
 }
 
 func TestPostgresErasureOfHeldAssignments(t *testing.T) {
+	t.Parallel()
 	db, cleanup := openTestPool(t, fmt.Sprintf("held_deletion_%d", time.Now().UnixNano()))
 	defer cleanup()
 	for _, id := range []string{"shared-a", "shared-b"} {
@@ -118,6 +120,7 @@ func TestPostgresErasureOfHeldAssignments(t *testing.T) {
 }
 
 func TestDeletionReceipt(t *testing.T) {
+	t.Parallel()
 	uid, archive := "owner", "archive"
 	done := int64(1000)
 	j := UserDeletionJob{DeletionID: "job", UID: &uid, Status: "hibernating"}

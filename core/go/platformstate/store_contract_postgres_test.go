@@ -201,6 +201,7 @@ func testMultiplexedWatch(t *testing.T, db *Store) {
 }
 
 func TestWatchNotificationRouting(t *testing.T) {
+	t.Parallel()
 	a, b, c := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 	l := listener{watches: map[chan struct{}]string{a: "gateways", b: "operations", c: "operations"}}
 	l.notify("operations")
