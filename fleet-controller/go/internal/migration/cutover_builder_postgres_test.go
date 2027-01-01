@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -47,31 +46,9 @@ type builderCutoverRefusal struct {
 }
 
 func builderCutoverDB(t *testing.T) *builderCutoverFixture {
-	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
-	}
-	ctx := context.Background()
-	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-builder-cutover-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("go_builder_cutover_%d", time.Now().UnixNano())
-	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"}); err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-		pool.Close()
-	})
-	return &builderCutoverFixture{t: t, ctx: ctx, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), pool: pool, schema: schema}
+	t.Helper()
+	db, pool, schema := fixtureDatabase(t)
+	return &builderCutoverFixture{t: t, ctx: context.Background(), db: db, pool: pool, schema: schema}
 }
 
 func (f *builderCutoverFixture) check(err error) {
