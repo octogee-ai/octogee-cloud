@@ -502,7 +502,7 @@ func TestDashboardHistoryResumesReceiptCollectionAcrossOverEightMebibytesOfCover
 func TestDashboardHistoryContinuesAfterRunningOutOfTimeInAnOversizedThread(t *testing.T) {
 	for name, pageTime := range map[string]time.Duration{
 		"while collecting receipts": 300 * time.Millisecond,
-		"after collecting receipts": 150 * time.Millisecond,
+		"after collecting receipts": 200 * time.Millisecond,
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -527,9 +527,13 @@ func TestDashboardHistoryContinuesAfterRunningOutOfTimeInAnOversizedThread(t *te
 					return mattermostPage(c.posts, q)
 				}
 				cursor := c.open(nativeTurn(300, ""))
+				started := time.Now()
 				page, next, ok := c.older(cursor, 100)
 				if !ok || next == nil || len(page) != 0 {
 					t.Fatalf("expected partial continuation before context deadline, got ok=%v next=%v len=%d", ok, next, len(page))
+				}
+				if took := time.Since(started); took > c.patience/2+pageTime {
+					t.Fatalf("read for %s of a %s request", took, c.patience)
 				}
 				c.patience = time.Minute
 				c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
