@@ -337,7 +337,8 @@ func TestNativeVoiceFallsBackWhenOpenAIVoiceEndsBeforeItIsReady(t *testing.T) {
 }
 
 func TestNativeVoiceClientCannotSelectPlatformVoice(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	withEachNative(t, func(t *testing.T, native nativeScript) {
+		waitOutSilentNative(t)
 		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
 			if method == "talk.session.create" {
 				createdOK(conn, reqID)
@@ -347,7 +348,7 @@ func TestNativeVoiceClientCannotSelectPlatformVoice(t *testing.T) {
 				}()
 				return
 			}
-			okNative(conn, reqID, method)
+			native(conn, reqID, method)
 		}, sessionStart(`,"provider":"octogee","engine":"platform","settings":{"voice":"alloy","endpointing":"patient"}`))
 		run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
 		for _, frame := range []string{
@@ -369,7 +370,7 @@ func TestNativeVoiceClientCannotSelectPlatformVoice(t *testing.T) {
 }
 
 func TestNativeVoiceDoesNotFallBackAfterOpenAIVoiceIsReady(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	withEachNative(t, func(t *testing.T, native nativeScript) {
 		run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
 			if method == "talk.session.create" {
 				createdOK(conn, reqID)
@@ -381,10 +382,12 @@ func TestNativeVoiceDoesNotFallBackAfterOpenAIVoiceIsReady(t *testing.T) {
 				}()
 				return
 			}
-			okNative(conn, reqID, method)
+			native(conn, reqID, method)
 		}, sessionStart(""))
+		waitOutSilentNative(t)
 		run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
 		run.waitFor(t, isFatalError)
+		time.Sleep(6 * time.Second)
 		run.none(t, isReadyWithEngine("platform-stt"))
 	})
 }

@@ -689,28 +689,36 @@ func TestInvalidSettlementsAreNotRecorded(t *testing.T) {
 	usage := func(input, output float64) model.AnthropicTokenUsage {
 		return model.AnthropicTokenUsage{InputTokens: input, OutputTokens: output}
 	}
-	settle := func(name string, usage model.AnthropicTokenUsage, reported, charge *float64) error {
+	type route struct {
+		provider    model.ModelBrokerProvider
+		model, path string
+	}
+	openRouter := route{model.ProviderOpenRouter, "z-ai/glm-5.2", chatCompletionsPath}
+	anthropic := route{model.ProviderAnthropic, "claude-haiku-4-5", "/v1/messages"}
+	settle := func(name string, to route, usage model.AnthropicTokenUsage, reported, charge *float64) error {
 		return store.RecordUsage(t.Context(), ModelBrokerUsageRecordInput{
-			EventID: name, RequestID: name, Provider: model.ProviderOpenRouter, GatewayID: "gw1", OwnerUID: new("u1"),
-			Model: "z-ai/glm-5.2", Usage: usage, Method: http.MethodPost, Path: chatCompletionsPath, UpstreamStatus: 200,
+			EventID: name, RequestID: name, Provider: to.provider, GatewayID: "gw1", OwnerUID: new("u1"),
+			Model: to.model, Usage: usage, Method: http.MethodPost, Path: to.path, UpstreamStatus: 200,
 			ReportedCostUsd: reported, ChargeUsd: charge,
 		})
 	}
-	for name, bad := range map[string]float64{"negative": -0.5, "NaN": math.NaN(), "infinite": math.Inf(1)} {
-		if settle(name+" charge", usage(10, 10), nil, &bad) == nil {
-			t.Errorf("recorded a %s charge", name)
+	for name, bad := range map[string]float64{"negative": -0.5, "large negative": -100, "NaN": math.NaN(), "infinite": math.Inf(1)} {
+		for _, to := range []route{openRouter, anthropic} {
+			if settle(name+" charge", to, usage(10, 10), nil, &bad) == nil {
+				t.Errorf("recorded a %s %s charge", name, to.provider)
+			}
+			if settle(name+" input", to, usage(bad, 200), nil, nil) == nil {
+				t.Errorf("recorded %s %s input tokens", name, to.provider)
+			}
+			if settle(name+" output", to, usage(200, bad), nil, nil) == nil {
+				t.Errorf("recorded %s %s output tokens", name, to.provider)
+			}
 		}
-		if settle(name+" reported cost", usage(10, 10), &bad, nil) == nil {
+		if settle(name+" reported cost", openRouter, usage(10, 10), &bad, nil) == nil {
 			t.Errorf("recorded a %s reported cost", name)
 		}
-		if settle(name+" input", usage(bad, 200), nil, nil) == nil {
-			t.Errorf("recorded %s input tokens", name)
-		}
-		if settle(name+" output", usage(200, bad), nil, nil) == nil {
-			t.Errorf("recorded %s output tokens", name)
-		}
 	}
-	if err := settle("valid", usage(10, 10), new(0.25), new(0.5)); err != nil {
+	if err := settle("valid", openRouter, usage(10, 10), new(0.25), new(0.5)); err != nil {
 		t.Fatal(err)
 	}
 	page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 20})
