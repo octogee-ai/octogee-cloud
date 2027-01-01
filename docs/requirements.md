@@ -28,7 +28,7 @@ The installer checks all of this and prints the install command for your system.
 | gcloud and `gke-gcloud-auth-plugin` | 592 | Google Cloud |
 | AWS CLI and eksctl | Not yet run | AWS |
 | Node.js | 24.22 | The kind install, and working on the code |
-| pnpm | 12.23.0 | Working on the code (`pnpm install --frozen-lockfile`) |
+| pnpm | 12.31.0 | Working on the code (`pnpm install --frozen-lockfile`) |
 
 The local install was tested with 10 CPUs and 16 GB of memory available to
 Docker. The installer warns below 8 GB. On Docker Desktop, set these under

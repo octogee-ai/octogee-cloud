@@ -72,7 +72,7 @@ virtual machine, the same containers run in Docker on the VM; see
 ## Test
 
 All 9 platform extensions under `extensions/platform/` are part of the root
-`pnpm@12.23.0` workspace and compile strictly (`tsc --noEmit`, zero
+`pnpm@12.31.0` workspace and compile strictly (`tsc --noEmit`, zero
 `@ts-expect-error`) against the self-contained `@octogee/openclaw-plugin-types`
 declarations in `gateway/openclaw-plugin-types/`:
 

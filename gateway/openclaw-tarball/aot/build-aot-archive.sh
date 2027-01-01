@@ -33,7 +33,7 @@ rm -rf "$support_out" "$standalone_out"
 trap 'rm -rf "$work_tmp" "$support_out" "$standalone_out"' EXIT
 
 if ! command -v pnpm >/dev/null 2>&1; then
-  pnpm_spec="$(node -e 'const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(pkg.packageManager || "pnpm@12.23.0");' "$checkout_dir/package.json")"
+  pnpm_spec="$(node -e 'const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(pkg.packageManager || "pnpm@12.31.0");' "$checkout_dir/package.json")"
   npm install --global "$pnpm_spec" --no-audit --no-fund >/dev/null
 fi
 
