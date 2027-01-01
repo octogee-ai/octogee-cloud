@@ -39,6 +39,29 @@ func TestWebOwnerAndOptions(t *testing.T) {
 	}
 }
 
+func TestWebExtractClassifiesEmbeddedIPv4(t *testing.T) {
+	store, bound := snapshotFixture()
+	store.users["u1"].OpenClaw.AgentID = "alice"
+	// A URL that passes validation stops at the absent billing ledger.
+	const refused, accepted = 400, 503
+	for host, status := range map[string]int{
+		"::7f00:1": refused, "::127.0.0.1": refused, "::a00:1": refused, "::808:808": accepted,
+		"::ffff:0:7f00:1": refused, "::ffff:0:808:808": accepted,
+		"64:ff9b::7f00:1": refused, "64:ff9b::a9fe:a9fe": refused, "64:ff9b::808:808": accepted,
+		"64:ff9b::808:808%25eth0": refused,
+		"64:ff9b:1::a00:1":        refused, "64:ff9b:1::808:808": refused, "64:ff9b:2::a00:1": accepted,
+		"2002:7f00:1::": refused, "2002:a00:1::": refused, "2002:808:808::a00:1": accepted,
+	} {
+		t.Run(host, func(t *testing.T) {
+			body := fmt.Sprintf(`{"agentId":"alice","requestId":"r","urls":["https://example.org","http://[%s]/"]}`, host)
+			out := postFleet(t, FleetDeps{Store: store}, bound, "/agent/web-extract", body, status)
+			if status == refused && out["error"] != "invalid_urls" {
+				t.Errorf("error = %v", out["error"])
+			}
+		})
+	}
+}
+
 type webFixture struct {
 	webLedger
 	grant    map[string]any
