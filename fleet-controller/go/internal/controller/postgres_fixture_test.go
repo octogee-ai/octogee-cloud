@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -82,15 +83,7 @@ func testDatabase(t *testing.T) (*platformstate.Store, *pgxpool.Pool, string) {
 	}
 	schema, err := takeFixtureSchema(t.Context(), pool)
 	t.Cleanup(func() {
-		ctx := context.Background()
-		definition, err := "", error(nil)
-		if !t.Failed() {
-			definition, err = fixtureSchemaDefinition(ctx, pool, schema.name)
-		}
-		reusable := definition != "" && definition == schema.definition
-		if !reusable && err == nil {
-			_, err = pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema.name+" CASCADE")
-		}
+		reusable, err := retireFixtureSchema(context.Background(), pool, schema, t.Failed())
 		pool.Close()
 		if err != nil {
 			t.Error(err)
@@ -105,6 +98,19 @@ func testDatabase(t *testing.T) (*platformstate.Store, *pgxpool.Pool, string) {
 		t.Fatal(err)
 	}
 	return platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema.name}), pool, schema.name
+}
+
+// retireFixtureSchema drops a schema that another test cannot use.
+func retireFixtureSchema(ctx context.Context, pool *pgxpool.Pool, schema fixtureSchema, failed bool) (reusable bool, err error) {
+	if !failed {
+		var definition string
+		definition, err = fixtureSchemaDefinition(ctx, pool, schema.name)
+		if err == nil && definition == schema.definition {
+			return true, nil
+		}
+	}
+	_, dropped := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema.name+" CASCADE")
+	return false, errors.Join(err, dropped)
 }
 
 func takeFixtureSchema(ctx context.Context, pool *pgxpool.Pool) (fixtureSchema, error) {
@@ -138,7 +144,8 @@ func emptyFixtureSchema(ctx context.Context, pool *pgxpool.Pool, schema string) 
 	return err
 }
 
-// fixtureSchemaDefinition changes when a test alters an object of the schema, its rights, or a row that emptying the schema keeps.
+// fixtureSchemaDefinition changes when a test adds an object of any kind to the schema, alters a table or function,
+// changes rights, or changes a row that emptying the schema keeps.
 func fixtureSchemaDefinition(ctx context.Context, pool *pgxpool.Pool, schema string) (string, error) {
 	var definition string
 	err := pool.QueryRow(ctx, strings.ReplaceAll(`WITH relation AS (SELECT * FROM pg_class WHERE relnamespace = $1::regnamespace)
@@ -150,6 +157,8 @@ func fixtureSchemaDefinition(ctx context.Context, pool *pgxpool.Pool, schema str
 			UNION ALL SELECT concat_ws(' ', relname, conname, convalidated, pg_get_constraintdef(pg_constraint.oid)) FROM relation JOIN pg_constraint ON conrelid = relation.oid
 			UNION ALL SELECT concat_ws(' ', relname, tgname, tgenabled) FROM relation JOIN pg_trigger ON tgrelid = relation.oid WHERE NOT tgisinternal
 			UNION ALL SELECT concat_ws(' ', proname, prosrc) FROM pg_proc WHERE pronamespace = $1::regnamespace
+			UNION ALL SELECT pg_describe_object(classid, objid, objsubid) FROM pg_depend
+				WHERE (refclassid = 'pg_namespace'::regclass AND refobjid = $1::regnamespace) OR (refclassid = 'pg_class'::regclass AND refobjid IN (SELECT oid FROM relation))
 			UNION ALL SELECT migration::text FROM SCHEMA.platform_state_migrations migration
 			UNION ALL SELECT target::text FROM SCHEMA.platform_deployment_target target
 		) parts(part)`, "SCHEMA", schema), schema).Scan(&definition)
