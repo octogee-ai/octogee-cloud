@@ -72,33 +72,40 @@ func retainedFixture(legacy bool) (*retirementStore, middleware.BoundTenant) {
 	return s, b
 }
 
+// checkRetiredTarget starts a native boot that reports terminal under field.
+func checkRetiredTarget(t *testing.T, s *retirementStore, b middleware.BoundTenant, field, terminal string, want bool) {
+	t.Helper()
+	body := fmt.Sprintf(`{"nativeBoot":true,%q:%q}`, field, terminal)
+	id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+	if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+		t.Fatalf("unexpected identity for %s=%s: %v", field, terminal, id)
+	}
+}
+
+func checkCompletedTarget(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+	t.Helper()
+	checkRetiredTarget(t, s, b, "completedTargetMigrationId", terminal, want)
+}
+
 func TestCompletedBuilderTarget(t *testing.T) {
 	const prior = "mig-builder-activate-gw1-g2"
 	const returned = "mig-builder-return-gw1-g2"
-	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
-		t.Helper()
-		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
-		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
-		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
-			t.Fatalf("unexpected identity %v", id)
-		}
-	}
 	for _, legacy := range []bool{false, true} {
 		s, b := retainedFixture(legacy)
-		check(t, s, b, prior, true)
-		check(t, s, b, returned, true)
-		check(t, s, b, "mig-builder-activate-gw1-g3", false)
-		check(t, s, b, "mig-builder-activate-gw1-g1", false)
-		check(t, s, b, "mig-builder-return-gw1-g1", false)
-		check(t, s, b, "mig-builder-return-gw1-g3", false)
-		check(t, s, b, "mig-builder-return-other-g2", false)
+		checkCompletedTarget(t, s, b, prior, true)
+		checkCompletedTarget(t, s, b, returned, true)
+		checkCompletedTarget(t, s, b, "mig-builder-activate-gw1-g3", false)
+		checkCompletedTarget(t, s, b, "mig-builder-activate-gw1-g1", false)
+		checkCompletedTarget(t, s, b, "mig-builder-return-gw1-g1", false)
+		checkCompletedTarget(t, s, b, "mig-builder-return-gw1-g3", false)
+		checkCompletedTarget(t, s, b, "mig-builder-return-other-g2", false)
 		s.users["u1"].ActivationLease = nil
 		s.ops[4] = platformstate.OperationRecord{ID: "prewarm", InputUID: &b.OwnerUID, GatewayID: &b.GatewayID, Kind: "prewarm-gateway", Status: "running", Input: map[string]any{"uid": b.OwnerUID, "generation": 3}, Output: map[string]any{"prewarmState": "booting", "release": 1, "sourceGatewayId": "shared-c", "sourceAssignmentEpoch": 9, "previousInstanceId": "123"}}
-		check(t, s, b, prior, true)
-		check(t, s, b, returned, true)
+		checkCompletedTarget(t, s, b, prior, true)
+		checkCompletedTarget(t, s, b, returned, true)
 		s.ops[4].Output["previousInstanceId"] = "other"
-		check(t, s, b, prior, false)
-		check(t, s, b, returned, false)
+		checkCompletedTarget(t, s, b, prior, false)
+		checkCompletedTarget(t, s, b, returned, false)
 	}
 	for name, change := range map[string]func(*retirementStore){
 		"return id in activation ack": func(s *retirementStore) {
@@ -131,27 +138,19 @@ func TestCompletedBuilderTarget(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, b := retainedFixture(true)
 			change(s)
-			check(t, s, b, prior, false)
-			check(t, s, b, returned, false)
+			checkCompletedTarget(t, s, b, prior, false)
+			checkCompletedTarget(t, s, b, returned, false)
 		})
 	}
 	s, b := retainedFixture(false)
 	s.ops[1].Output["sourcePodUid"] = "another"
-	check(t, s, b, prior, false)
-	check(t, s, b, returned, false)
+	checkCompletedTarget(t, s, b, prior, false)
+	checkCompletedTarget(t, s, b, returned, false)
 }
 
 func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
 	const prior = "mig-builder-activate-gw1-g2"
 	const returned = "mig-builder-return-gw1-g2"
-	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
-		t.Helper()
-		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
-		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
-		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
-			t.Fatalf("unexpected identity %v", id)
-		}
-	}
 	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
 		s, b := retainedFixture(legacy)
 		u := s.users["u1"]
@@ -183,8 +182,8 @@ func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
 	}
 	for _, legacy := range []bool{false, true} {
 		s, b := fixture(legacy)
-		check(t, s, b, prior, true)
-		check(t, s, b, returned, true)
+		checkCompletedTarget(t, s, b, prior, true)
+		checkCompletedTarget(t, s, b, returned, true)
 	}
 	for name, change := range map[string]func(*retirementStore){
 		"missing restoreAttempt":    func(s *retirementStore) { s.ops[2].RestoreAttempt = nil },
@@ -205,8 +204,8 @@ func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, b := fixture(true)
 			change(s)
-			check(t, s, b, prior, false)
-			check(t, s, b, returned, false)
+			checkCompletedTarget(t, s, b, prior, false)
+			checkCompletedTarget(t, s, b, returned, false)
 		})
 	}
 }
@@ -214,14 +213,6 @@ func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
 func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
 	const prior = "mig-builder-activate-gw1-g2"
 	const returned = "mig-builder-return-gw1-g2"
-	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
-		t.Helper()
-		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
-		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
-		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
-			t.Fatalf("unexpected identity %v", id)
-		}
-	}
 	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
 		s, b := retainedFixture(legacy)
 		s.ops = s.ops[:4]
@@ -238,8 +229,8 @@ func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
 	}
 	for _, legacy := range []bool{false, true} {
 		s, b := fixture(legacy)
-		check(t, s, b, prior, true)
-		check(t, s, b, returned, true)
+		checkCompletedTarget(t, s, b, prior, true)
+		checkCompletedTarget(t, s, b, returned, true)
 	}
 	for name, change := range map[string]func(*retirementStore){
 		"activating without pending op": func(s *retirementStore) {
@@ -261,22 +252,15 @@ func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
 			s, b := fixture(true)
 			change(s)
 			want := name == "nil builderSlug allowed"
-			check(t, s, b, prior, want)
-			check(t, s, b, returned, want)
+			checkCompletedTarget(t, s, b, prior, want)
+			checkCompletedTarget(t, s, b, returned, want)
 		})
 	}
 }
 
 func TestRolledBackBuilderTarget(t *testing.T) {
 	const prior = "mig-builder-activate-gw1-g2"
-	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, field, terminal string, want bool) {
-		t.Helper()
-		body := fmt.Sprintf(`{"nativeBoot":true,%q:%q}`, field, terminal)
-		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
-		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
-			t.Fatalf("unexpected identity for %s=%s: %v", field, terminal, id)
-		}
-	}
+
 	fixture := func(withSharedMoves bool) (*retirementStore, middleware.BoundTenant) {
 		s, b := retainedFixture(false)
 		u := s.users["u1"]
@@ -315,10 +299,10 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 	}
 	for _, withMoves := range []bool{false, true} {
 		s, b := fixture(withMoves)
-		check(t, s, b, "rolledBackTargetMigrationId", prior, true)
-		check(t, s, b, "completedTargetMigrationId", prior, false)
-		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-return-gw1-g2", false)
-		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-activate-gw1-g3", false)
+		checkRetiredTarget(t, s, b, "rolledBackTargetMigrationId", prior, true)
+		checkRetiredTarget(t, s, b, "completedTargetMigrationId", prior, false)
+		checkRetiredTarget(t, s, b, "rolledBackTargetMigrationId", "mig-builder-return-gw1-g2", false)
+		checkRetiredTarget(t, s, b, "rolledBackTargetMigrationId", "mig-builder-activate-gw1-g3", false)
 	}
 	for name, change := range map[string]func(*retirementStore){
 		"missing rollback unmount step": func(s *retirementStore) { s.ops[0].Steps = nil },
@@ -333,7 +317,7 @@ func TestRolledBackBuilderTarget(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, b := fixture(true)
 			change(s)
-			check(t, s, b, "rolledBackTargetMigrationId", prior, false)
+			checkRetiredTarget(t, s, b, "rolledBackTargetMigrationId", prior, false)
 		})
 	}
 }
