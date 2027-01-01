@@ -629,6 +629,9 @@ func (g *Gate) ResumeSource(podUID string, input MigrationRequest) (GateState, e
 	if state.Role != "source" {
 		return GateState{}, errors.New("surge OpenClaw process gate does not hold a source migration")
 	}
+	if err := requireMigrationOwner(state, input); err != nil {
+		return GateState{}, err
+	}
 	if state.Mode == "permitted" {
 		return state, nil
 	}
