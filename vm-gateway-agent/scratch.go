@@ -95,10 +95,9 @@ type vmLock struct {
 }
 
 type ScratchPermissionCache struct {
-	mu         sync.Mutex
-	ready      map[string]string
-	locks      map[string]*vmLock
-	onLockWait func(vmID string)
+	mu    sync.Mutex
+	ready map[string]string
+	locks map[string]*vmLock
 }
 
 func (c *ScratchPermissionCache) unlockVM(vmID string) {
@@ -411,12 +410,8 @@ func (c *ScratchPermissionCache) lockVM(ctx context.Context, vmID string) (func(
 	}
 	waitCh := make(chan struct{})
 	lk.waiters = append(lk.waiters, waitCh)
-	onWait := c.onLockWait
 	c.mu.Unlock()
 
-	if onWait != nil {
-		onWait(vmID)
-	}
 	select {
 	case <-waitCh:
 		var once sync.Once
@@ -1355,13 +1350,6 @@ func verifyInTreeHardLinks(
 		}
 	}
 	return nil
-}
-
-func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMode, afterLstat func(relPath string)) error {
-	return migrateScratchDirWithHooks(rootPath, uid, gid, rootMode, scratchMigrateHooks{
-		afterLstat:   afterLstat,
-		verifySetgid: runtime.GOOS == "linux",
-	})
 }
 
 func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileMode, hooks scratchMigrateHooks) (retErr error) {
