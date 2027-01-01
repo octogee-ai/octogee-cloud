@@ -18,6 +18,7 @@ func shippedTemplates(t *testing.T) map[string]map[string]any {
 }
 
 func TestShippedTemplatesOnlyLeaveGatewayRulesToBoot(t *testing.T) {
+	t.Parallel()
 	filledAtBoot := map[string][]string{
 		"shared": {
 			"plugins.entries.octogee-identity-tools.enabled", "gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback",
@@ -48,6 +49,7 @@ func TestShippedTemplatesOnlyLeaveGatewayRulesToBoot(t *testing.T) {
 }
 
 func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../../../core/go/modelcatalog/catalog.json")
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +94,7 @@ func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
 }
 
 func TestIsolatedTemplateKeepsTheSharedWiringWithoutTheHostFences(t *testing.T) {
+	t.Parallel()
 	templates := shippedTemplates(t)
 	shared, isolated := templates["shared"], templates["isolated"]
 	for _, path := range []string{"commands.bash", "commands.config", "commands.mcp", "commands.plugins", "commands.debug", "cron", "skills"} {

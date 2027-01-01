@@ -8,6 +8,7 @@ import (
 )
 
 func TestSystemConfigRestoreRecoversTheAcceptedConfigInsteadOfReseeding(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name            string
 		commitDeletion  bool
@@ -17,6 +18,7 @@ func TestSystemConfigRestoreRecoversTheAcceptedConfigInsteadOfReseeding(t *testi
 		{name: "deletion committed and pushed", commitDeletion: true, recoveryPublish: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			gitea := newFakeGitea(t)
 			root := t.TempDir()
 			openclawDir := filepath.Join(root, ".openclaw")

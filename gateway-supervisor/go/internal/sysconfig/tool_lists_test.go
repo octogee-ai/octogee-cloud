@@ -7,6 +7,7 @@ import (
 )
 
 func TestSupervisorToolListBoundariesStayDisjoint(t *testing.T) {
+	t.Parallel()
 	coachAllowed := SharedCoachAllowedTools()
 	wantCoachAllowed := slices.Concat(SharedCoachCoreTools(), UserWorkflowTools())
 	if !slices.Equal(coachAllowed, wantCoachAllowed) {

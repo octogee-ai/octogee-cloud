@@ -56,6 +56,7 @@ func (c *acceptedCheckout) head(t *testing.T) string {
 }
 
 func TestSystemConfigSyncPublishesOnlyAChangedTrackedConfig(t *testing.T) {
+	t.Parallel()
 	c := newAcceptedCheckout(t)
 	if err := os.WriteFile(filepath.Join(c.repoDir, "notes.txt"), []byte("untracked"), 0o600); err != nil {
 		t.Fatal(err)
@@ -97,6 +98,7 @@ func TestSystemConfigSyncPublishesOnlyAChangedTrackedConfig(t *testing.T) {
 }
 
 func TestSystemConfigSyncKeepsAnUnpushedCommitPendingUntilItIsPublished(t *testing.T) {
+	t.Parallel()
 	c := newAcceptedCheckout(t)
 	c.edit(t, "logging", map[string]any{"consoleStyle": "json", "level": "debug"})
 	c.gitea.mu.Lock()
@@ -126,7 +128,9 @@ func TestSystemConfigSyncKeepsAnUnpushedCommitPendingUntilItIsPublished(t *testi
 }
 
 func TestSystemConfigSyncReportsWhatItStagedAndBacksOffAStagingFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("edit racing the commit", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		c.edit(t, "version", 1)
 		staged := SystemConfigFingerprint(c.configPath)
@@ -147,6 +151,7 @@ func TestSystemConfigSyncReportsWhatItStagedAndBacksOffAStagingFailure(t *testin
 		}
 	})
 	t.Run("transient staging failure", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		c.edit(t, "version", 1)
 		opts := c.opts()
@@ -168,6 +173,7 @@ func TestSystemConfigSyncReportsWhatItStagedAndBacksOffAStagingFailure(t *testin
 }
 
 func TestSystemConfigSyncHonorsTheGatewayWriterLock(t *testing.T) {
+	t.Parallel()
 	c := newAcceptedCheckout(t)
 	c.edit(t, "version", 1)
 	lease, err := sysconfiglease.AcquireSyncLease(sysconfiglease.SyncLeaseOptions{OpenClawDir: c.openclawDir})
@@ -196,7 +202,9 @@ func TestSystemConfigSyncHonorsTheGatewayWriterLock(t *testing.T) {
 }
 
 func TestSystemConfigCheckpointAdoptsOnlyThePinnedRemoteCommitUnderTheLock(t *testing.T) {
+	t.Parallel()
 	t.Run("adopted and attributed", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		c.edit(t, "version", 1)
 		lockPath := sysconfiglease.SystemConfigSyncLockPath(c.openclawDir, "")
@@ -222,6 +230,7 @@ func TestSystemConfigCheckpointAdoptsOnlyThePinnedRemoteCommitUnderTheLock(t *te
 		}
 	})
 	t.Run("remote moved past the pin", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		c.edit(t, "version", 1)
 		moved := c.gitea.publish("acme", map[string]string{"notes.txt": "elsewhere\n"}, "other writer")
@@ -241,7 +250,9 @@ func TestSystemConfigCheckpointAdoptsOnlyThePinnedRemoteCommitUnderTheLock(t *te
 }
 
 func TestSystemConfigSyncRejectsAnInvalidEditAndRestoresTheAcceptedBytes(t *testing.T) {
+	t.Parallel()
 	t.Run("restored from the committed bytes without follow-up churn", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		acceptedBytes, _ := os.ReadFile(c.configPath)
 		if err := os.WriteFile(c.configPath, []byte("{ invalid"), 0o644); err != nil {
@@ -262,7 +273,7 @@ func TestSystemConfigSyncRejectsAnInvalidEditAndRestoresTheAcceptedBytes(t *test
 			t.Fatalf("rejected copy=%q err=%v", got, err)
 		}
 		audit, err := AuditSystemConfigForSlug("acme", AuditOptions{OpenClawDir: c.openclawDir, LookupEnv: c.lookup})
-		if err != nil || audit.State != StateClean || audit.NeedsSync || audit.WorktreeDirty {
+		if err != nil || audit.State != StateClean || audit.NeedsSync || audit.WorktreeDirty || audit.Head != c.accepted {
 			t.Fatalf("audit=%+v err=%v", audit, err)
 		}
 		followUp, err := SyncSystemConfigForSlug("acme", c.opts())
@@ -271,6 +282,7 @@ func TestSystemConfigSyncRejectsAnInvalidEditAndRestoresTheAcceptedBytes(t *test
 		}
 	})
 	t.Run("a newer edit during validation survives", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		if err := os.WriteFile(c.configPath, []byte("{\"candidate\":\"invalid\"}\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -299,6 +311,7 @@ func TestSystemConfigSyncRejectsAnInvalidEditAndRestoresTheAcceptedBytes(t *test
 }
 
 func TestSystemConfigSyncIgnoresALeftoverFreezeMarkerAndReclaimsAStaleLock(t *testing.T) {
+	t.Parallel()
 	c := newAcceptedCheckout(t)
 	writeJSONFile(t, filepath.Join(c.openclawDir, "system_config.freeze.json"), map[string]any{"migrationId": "migration-1", "slug": "acme", "directoryMode": 0o700, "configMode": 0o600})
 	lockPath := sysconfiglease.SystemConfigSyncLockPath(c.openclawDir, "")
@@ -329,6 +342,7 @@ func gitRequestsSince(gitea *fakeGitea, from int, kind string) []string {
 }
 
 func TestSystemConfigSyncRefreshesARevokedTokenButNeverRetriesAReadOnlyPush(t *testing.T) {
+	t.Parallel()
 	c := newAcceptedCheckout(t)
 	broker := giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: c.lookup})
 	opts := c.opts()
@@ -382,7 +396,9 @@ func TestSystemConfigSyncRefreshesARevokedTokenButNeverRetriesAReadOnlyPush(t *t
 }
 
 func TestSystemConfigMalformedMetadataFailsClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("restore leaves a malformed accepted head untouched", func(t *testing.T) {
+		t.Parallel()
 		gitea := newFakeGitea(t)
 		openclawDir := filepath.Join(t.TempDir(), ".openclaw")
 		files := trackedFiles(map[string]any{"agents": map[string]any{"list": []any{map[string]any{"id": "octogee-acme-coach"}}}}, 1)
@@ -402,6 +418,7 @@ func TestSystemConfigMalformedMetadataFailsClosed(t *testing.T) {
 		}
 	})
 	t.Run("sync rejects malformed dirty metadata and restores the accepted bytes", func(t *testing.T) {
+		t.Parallel()
 		c := newAcceptedCheckout(t)
 		metaPath := filepath.Join(c.repoDir, SystemConfigMetadataFilename)
 		accepted, _ := os.ReadFile(metaPath)
