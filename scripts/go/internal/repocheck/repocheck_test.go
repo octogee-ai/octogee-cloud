@@ -12,14 +12,18 @@ import (
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
-func problems(t *testing.T, root string) []string {
+// problems runs the named checks, or every check.
+func problems(t *testing.T, root string, names ...string) []string {
 	t.Helper()
+	if len(names) == 0 {
+		names = slices.Sorted(maps.Keys(Checks))
+	}
 	repository, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var found []string
-	for _, name := range slices.Sorted(maps.Keys(Checks)) {
+	for _, name := range names {
 		broken, err := Checks[name](repository)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -194,7 +198,8 @@ func TestEachRule(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			found := problems(t, root)
+			rule, _, _ := strings.Cut(test.want, ":")
+			found := problems(t, root, rule)
 			if err != nil {
 				err = os.Remove(path)
 			} else {
@@ -222,7 +227,7 @@ func TestServicesWithoutExceptions(t *testing.T) {
 		found := problems(t, checkout(t, map[string]string{
 			"scripts/lib/component-imports.json": `{"libraries":[],"exceptions":["` + service + `/a.mjs -> scripts"]}`,
 			service + "/a.mjs":                   `import "../scripts/tool.js";`,
-		}))
+		}), "component imports")
 		if !slices.ContainsFunc(found, func(problem string) bool { return strings.Contains(problem, "gets no exception") }) {
 			t.Errorf("%s was given an exception", service)
 		}
