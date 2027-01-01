@@ -110,4 +110,34 @@ describe("secret redaction", () => {
       nested: [{ refresh_token: "[redacted]", status: "failed" }],
     });
   });
+
+  it("redacts email address patterns and email-bearing structured fields", () => {
+    expect(redactSecrets("invited alice.smith+tag@sub.example.co.uk to project")).toBe(
+      "invited [redacted] to project",
+    );
+    expect(redactSecrets("contact=bob@example.com&ok=1")).toBe("contact=[redacted]&ok=1");
+    expect(redactSecrets("postgres://admin:supersecretpass@db.example.com:5432/app", {
+      keepLongTokens: true,
+    })).toBe("postgres://admin:[redacted]@db.example.com:5432/app");
+    const longLocal = `${"aB3".repeat(15)}@example.com`;
+    expect(redactSecrets(`user ${longLocal}`)).toBe("user [redacted]");
+    expect(redactSecrets("https://www.googleapis.com/auth/userinfo.email")).toBe(
+      "https://www.googleapis.com/auth/userinfo.email",
+    );
+    expect(redactStructuredSecrets({
+      email: "hidden",
+      user_email: "a@b.io",
+      emailAddress: "c@d.org",
+      contactEmail: "e@f.net",
+      message: "sent to alice@example.com",
+      status: "ok",
+    })).toEqual({
+      email: "[redacted]",
+      user_email: "[redacted]",
+      emailAddress: "[redacted]",
+      contactEmail: "[redacted]",
+      message: "sent to [redacted]",
+      status: "ok",
+    });
+  });
 });

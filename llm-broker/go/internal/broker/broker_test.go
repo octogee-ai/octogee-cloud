@@ -2,7 +2,6 @@ package broker
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -244,9 +243,12 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 	})
 
 	var gotHeader string
+	var abortMode atomic.Bool
+	var gotAbortQuery string
 	wrappedUpstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Get("anthropic-version")
-		if bytes.Contains([]byte(r.URL.RawQuery), []byte("abort=1")) {
+		if abortMode.Load() {
+			gotAbortQuery = r.URL.RawQuery
 			r.Header.Set("x-test-mode", "abort")
 		}
 		upstream.ServeHTTP(w, r)
@@ -302,6 +304,7 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 		t.Fatalf("unexpected pricing metadata: %+v", pricingMap)
 	}
 
+	abortMode.Store(true)
 	abortCtx, abortCancel := context.WithCancel(context.Background())
 	abortReq, _ := http.NewRequestWithContext(abortCtx, http.MethodPost, "http://broker.pipe/v1/messages?abort=1", strings.NewReader(reqBody))
 	abortReq.Header.Set("Authorization", "Bearer ogk_gw1_tok")
@@ -319,6 +322,9 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 	case <-upstreamCancelled:
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected client disconnect to cancel upstream request context")
+	}
+	if gotAbortQuery != "" {
+		t.Fatalf("expected unexpected upstream query params stripped, got %q", gotAbortQuery)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -862,4 +868,42 @@ func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T
 			}
 		}
 	})
+}
+
+func TestBuildUpstreamCallFiltersQueryParams(t *testing.T) {
+	h, err := NewBrokerHandler(AppDeps{
+		ProviderUpstreamBaseURLs: map[model.ModelBrokerProvider]string{
+			model.ProviderAnthropic: "https://api.anthropic.com",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBrokerHandler: %v", err)
+	}
+	record := model.ModelBrokerTokenRecord{Provider: model.ProviderAnthropic}
+	key := ProviderKey{APIKey: "test-key", Source: KeySourcePlatform}
+	body := []byte(`{"model":"claude-haiku-4-5","messages":[]}`)
+
+	cases := []struct {
+		rawQuery string
+		wantURL  string
+	}{
+		{"", "https://api.anthropic.com/v1/messages"},
+		{"foo=bar&api_key=leak", "https://api.anthropic.com/v1/messages"},
+		{"alt=sse", "https://api.anthropic.com/v1/messages?alt=sse"},
+		{"alt=sse&foo=bar&api-version=2024-10-21", "https://api.anthropic.com/v1/messages?alt=sse"},
+		{"alt=json", "https://api.anthropic.com/v1/messages"},
+		{"alt=sse&alt=json", "https://api.anthropic.com/v1/messages"},
+		{"alt=%ZZ", "https://api.anthropic.com/v1/messages"},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		req.URL.RawQuery = tc.rawQuery
+		call, err := h.buildUpstreamCall(req, record, key, body)
+		if err != nil {
+			t.Fatalf("query %q: unexpected err: %v", tc.rawQuery, err)
+		}
+		if call.URL != tc.wantURL {
+			t.Errorf("query %q: got URL %q, want %q", tc.rawQuery, call.URL, tc.wantURL)
+		}
+	}
 }

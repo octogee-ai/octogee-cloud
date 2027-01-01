@@ -84,9 +84,9 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			t.Fatal("audit missing")
 		}
 	}
-	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	q := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/resume-parked", strings.NewReader(`{"reason":"fixture recovered"}`))
-	q.Header.Set("X-Internal-Service-Key", "fixture")
+	q.Header.Set("Authorization", "Bearer fixture")
 	q.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, q)

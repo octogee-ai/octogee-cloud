@@ -116,7 +116,7 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 	}
 	pod = addSpareSharedGateway(t, db, old, to, pod, now)
 	d.now = func() time.Time { return now.Add(15 * time.Second) }
-	server := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
+	server := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, Identity: fixtureAdminIdentity()})
 	defer server.Shutdown(ctx)
 	post := func(dest, query string, status int) {
 		t.Helper()
@@ -165,7 +165,7 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 	update()
 	post(to, "?dryRun=true", 200)
 	cleaned := 0
-	server = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture", CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, assertCurrent func() error) (map[string]any, error) {
+	server = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, Identity: fixtureAdminIdentity(), CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, assertCurrent func() error) (map[string]any, error) {
 		if q.UID != uid || q.Old != old || q.From != op.Input["fromGatewayId"] || len(q.Source) != 1 || len(q.Bound) != 1 || q.Source[0].Schema != original.Schema || q.Bound[0].StoreID != fresh.StoreID {
 			t.Fatal("cleanup slipped custody")
 		}

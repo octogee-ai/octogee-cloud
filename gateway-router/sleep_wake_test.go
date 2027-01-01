@@ -1788,3 +1788,82 @@ func TestSleepWakeActivityConcurrentFlushRemoveStateAndRetryNoLoss(t *testing.T)
 		t.Fatalf("RecordActivity recorded timestamp %d, want 5000 (must sample clock under activityMu)", gotTs)
 	}
 }
+
+func TestSleepWakeVerifyTypAudIssClaims(t *testing.T) {
+	hmacSecret := []byte("typ-aud-iss-secret-key-0123456789")
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_798_220_000, 0).UTC()
+	futureExp := now.Add(10 * time.Minute).Unix()
+
+	signJWTWithHeader := func(hdr string, claims map[string]any) string {
+		t.Helper()
+		hdrB64 := base64.RawURLEncoding.EncodeToString([]byte(hdr))
+		raw, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := hdrB64 + "." + base64.RawURLEncoding.EncodeToString(raw)
+		sig := ed25519.Sign(edPriv, []byte(input))
+		return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	defaultAuth := NewSignedWakeAuthenticator(WakeAuthConfig{
+		HMACSecrets:       [][]byte{hmacSecret},
+		Ed25519PublicKeys: []ed25519.PublicKey{edPub},
+		Now:               func() time.Time { return now },
+	})
+	pinnedAuth := NewSignedWakeAuthenticator(WakeAuthConfig{
+		HMACSecrets:       [][]byte{hmacSecret},
+		Ed25519PublicKeys: []ed25519.PublicKey{edPub},
+		AllowedIssuers:    []string{"https://issuer.octogee.test"},
+		AllowedAudiences:  []string{"octogee-gateway-router"},
+		Now:               func() time.Time { return now },
+	})
+
+	reqWithBearer := func(tok string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/g/gw-1/chat", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return r
+	}
+
+	cases := []struct {
+		name string
+		auth WakeAuthenticator
+		tok  string
+		want bool
+	}{
+		{"default omits typ/aud/iss", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), true},
+		{"default typ JWT uppercase", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), true},
+		{"default typ jwt lowercase", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"jwt"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), true},
+		{"default rejects typ at+jwt", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"at+jwt"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), false},
+		{"default rejects typ empty", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":""}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), false},
+		{"default rejects typ null", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":null}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp}), false},
+		{"default accepts matching aud string", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": "gw-1"}), true},
+		{"default accepts matching aud list", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": []string{"other", "gw-1"}}), true},
+		{"default rejects wrong aud", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": "octogee-api"}), false},
+		{"default rejects empty aud array", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": []string{}}), false},
+		{"default rejects null aud", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": nil}), false},
+		{"default rejects empty string in aud list", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": []string{"gw-1", ""}}), false},
+		{"default rejects unexpected iss", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://other.example"}), false},
+		{"default rejects null iss", defaultAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": nil}), false},
+		{"default 2-part rejects wrong aud", defaultAuth, testSignHMAC2Part(t, hmacSecret, map[string]any{"gid": "gw-1", "exp": futureExp, "aud": "other"}), false},
+		{"default 2-part rejects unexpected iss", defaultAuth, testSignHMAC2Part(t, hmacSecret, map[string]any{"gid": "gw-1", "exp": futureExp, "iss": "https://other.example"}), false},
+		{"pinned accepts matching iss and aud", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://issuer.octogee.test", "aud": "octogee-gateway-router"}), true},
+		{"pinned accepts matching aud array", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://issuer.octogee.test", "aud": []string{"other", "octogee-gateway-router"}}), true},
+		{"pinned rejects missing iss", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "aud": "octogee-gateway-router"}), false},
+		{"pinned rejects wrong iss", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://evil.test", "aud": "octogee-gateway-router"}), false},
+		{"pinned rejects missing aud", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://issuer.octogee.test"}), false},
+		{"pinned rejects wrong aud", pinnedAuth, signJWTWithHeader(`{"alg":"EdDSA","typ":"JWT"}`, map[string]any{"gatewayId": "gw-1", "exp": futureExp, "iss": "https://issuer.octogee.test", "aud": "gw-1"}), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.auth(reqWithBearer(tc.tok), "gw-1"); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

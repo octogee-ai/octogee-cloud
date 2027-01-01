@@ -170,9 +170,9 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 	setLease(baseLease)
 
 	srv := NewServer(ServerDeps{
-		Store:              f.db,
-		Now:                func() time.Time { return time.UnixMilli(f.now) },
-		InternalServiceKey: "fixture",
+		Store:    f.db,
+		Now:      func() time.Time { return time.UnixMilli(f.now) },
+		Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
 	})
 	defer srv.Shutdown(ctx)
 
@@ -180,7 +180,7 @@ func TestPostgresRetrySharedRebuildSupersededFailedLease(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/operations/"+parentID+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Idempotency-Key", idemKey)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)

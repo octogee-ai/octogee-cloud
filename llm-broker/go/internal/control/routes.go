@@ -1,7 +1,9 @@
 package control
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,45 +132,56 @@ func newControlAuthConfig(deps RouterDeps) controlAuthConfig {
 	}
 }
 
-func (c controlAuthConfig) authenticate(r *http.Request) (status int, errMsg string, ok bool) {
+type controlPrincipal struct {
+	actor              string
+	canMutateFinancial bool
+}
+
+func (c controlAuthConfig) authenticate(r *http.Request) (principal controlPrincipal, status int, errMsg string, ok bool) {
 	if saToken := strings.TrimSpace(r.Header.Get(K8sSATokenHeader)); saToken != "" {
 		if !IsWellFormedServiceAccountJWT(saToken) {
-			return http.StatusUnauthorized, "malformed service account token", false
+			return controlPrincipal{}, http.StatusUnauthorized, "malformed service account token", false
 		}
 		review, err := c.reviewer(r.Context(), saToken)
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("llm-broker control TokenReview failed", map[string]any{"err": err.Error()})
 			}
-			return http.StatusServiceUnavailable, "control authentication unavailable", false
+			return controlPrincipal{}, http.StatusServiceUnavailable, "control authentication unavailable", false
 		}
 		if !review.Authenticated || !containsString(review.Audiences, c.audience) {
-			return http.StatusUnauthorized, "invalid service account token", false
+			return controlPrincipal{}, http.StatusUnauthorized, "invalid service account token", false
 		}
 		if _, allowed := c.allowedSAs[review.SAName]; review.Namespace != c.expectedNamespace || !allowed {
-			return http.StatusForbidden, "service account is not authorized for control API", false
+			return controlPrincipal{}, http.StatusForbidden, "service account is not authorized for control API", false
 		}
-		return http.StatusOK, "", true
+		_, canMutate := financialMutationServiceAccounts[review.SAName]
+		actor := fmt.Sprintf("system:serviceaccount:%s:%s", review.Namespace, review.SAName)
+		return controlPrincipal{actor: actor, canMutateFinancial: canMutate}, http.StatusOK, "", true
 	}
 
 	if bearer, hasBearer := bearerTokenFromRequest(r); hasBearer {
 		if c.staticBearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(c.staticBearer)) == 1 {
-			return http.StatusOK, "", true
+			return controlPrincipal{actor: "static-bearer", canMutateFinancial: true}, http.StatusOK, "", true
 		}
 		if c.operatorIdentity == nil {
-			return http.StatusUnauthorized, "invalid control bearer token", false
+			return controlPrincipal{}, http.StatusUnauthorized, "invalid control bearer token", false
 		}
-		isOp, err := c.operatorIdentity.VerifyBearer(bearer, c.now())
+		actor, isOp, err := c.operatorIdentity.VerifyBearer(bearer, c.now())
 		if err != nil {
-			return http.StatusUnauthorized, "invalid operator bearer token", false
+			return controlPrincipal{}, http.StatusUnauthorized, "invalid operator bearer token", false
 		}
 		if isOp {
-			return http.StatusOK, "", true
+			actor = strings.TrimSpace(actor)
+			if actor == "" {
+				actor = "operator"
+			}
+			return controlPrincipal{actor: actor, canMutateFinancial: true}, http.StatusOK, "", true
 		}
-		return http.StatusForbidden, "operator identity required", false
+		return controlPrincipal{}, http.StatusForbidden, "operator identity required", false
 	}
 
-	return http.StatusUnauthorized, "control authentication required", false
+	return controlPrincipal{}, http.StatusUnauthorized, "control authentication required", false
 }
 
 func containsString(items []string, target string) bool {
@@ -580,7 +593,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, "control API rate limit exceeded")
 		return
 	}
-	status, errMsg, ok := h.auth.authenticate(r)
+	principal, status, errMsg, ok := h.auth.authenticate(r)
 	if !ok {
 		writeJSONError(w, status, errMsg)
 		return
@@ -611,11 +624,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(segments) == 2 && segments[1] == "grant" {
 		switch r.Method {
 		case http.MethodPut:
-			h.handlePutGrant(w, r, uid)
+			h.handlePutGrant(w, r, uid, principal)
 		case http.MethodGet:
 			h.handleGetGrant(w, r, uid)
 		case http.MethodDelete:
-			h.handleDeleteGrant(w, r, uid)
+			h.handleDeleteGrant(w, r, uid, principal)
 		default:
 			writeJSONError(w, http.StatusNotFound, "unsupported control endpoint")
 		}
@@ -626,7 +639,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(segments) == 3 && segments[1] == "balance" && segments[2] == "adjust" && r.Method == http.MethodPost {
-		h.handleAdjustBalance(w, r, uid)
+		h.handleAdjustBalance(w, r, uid, principal)
 		return
 	}
 	if len(segments) == 3 && segments[1] == "funded-budgets" {
@@ -638,7 +651,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ledgerKey = strings.TrimSpace(ledgerKey)
 		switch r.Method {
 		case http.MethodPut:
-			h.handlePutFundedBudget(w, r, uid, ledgerKey)
+			h.handlePutFundedBudget(w, r, uid, ledgerKey, principal)
 		case http.MethodGet:
 			h.handleGetFundedBudget(w, r, uid, ledgerKey)
 		default:
@@ -685,7 +698,42 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSONError(w, http.StatusNotFound, "unsupported control endpoint")
 }
 
-func (h *Handler) handlePutGrant(w http.ResponseWriter, r *http.Request, uid string) {
+func (h *Handler) requireFinancialMutation(w http.ResponseWriter, principal controlPrincipal) bool {
+	if !principal.canMutateFinancial {
+		writeJSONError(w, http.StatusForbidden, "principal is not authorized for financial mutations")
+		return false
+	}
+	return true
+}
+
+func auditDigest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:12])
+}
+
+func (h *Handler) auditFinancialMutation(principal controlPrincipal, ownerUID string, action string, extra map[string]any) {
+	if h.deps.Logger == nil {
+		return
+	}
+	fields := map[string]any{
+		"actorDigest": auditDigest(principal.actor),
+		"ownerDigest": auditDigest(ownerUID),
+		"action":      action,
+	}
+	for k, v := range extra {
+		if s, ok := v.(string); ok {
+			fields[k+"Digest"] = auditDigest(s)
+		} else {
+			fields[k] = v
+		}
+	}
+	h.deps.Logger.Info("llm-broker control financial mutation", fields)
+}
+
+func (h *Handler) handlePutGrant(w http.ResponseWriter, r *http.Request, uid string, principal controlPrincipal) {
+	if !h.requireFinancialMutation(w, principal) {
+		return
+	}
 	body, err := readJSONBodyObject(r)
 	if err != nil {
 		h.handleError(w, err)
@@ -704,6 +752,11 @@ func (h *Handler) handlePutGrant(w http.ResponseWriter, r *http.Request, uid str
 	if h.deps.OnGrantChanged != nil {
 		h.deps.OnGrantChanged(uid)
 	}
+	auditExtra := map[string]any{"rail": grant.Rail}
+	if grant.FundedBudget != nil {
+		auditExtra["ledgerKey"] = grant.FundedBudget.LedgerKey
+	}
+	h.auditFinancialMutation(principal, uid, "put_grant", auditExtra)
 	writeJSON(w, http.StatusOK, stored)
 }
 
@@ -720,7 +773,10 @@ func (h *Handler) handleGetGrant(w http.ResponseWriter, r *http.Request, uid str
 	writeJSON(w, http.StatusOK, stored)
 }
 
-func (h *Handler) handleDeleteGrant(w http.ResponseWriter, r *http.Request, uid string) {
+func (h *Handler) handleDeleteGrant(w http.ResponseWriter, r *http.Request, uid string, principal controlPrincipal) {
+	if !h.requireFinancialMutation(w, principal) {
+		return
+	}
 	if _, err := h.deps.Ledger.DeleteOwnerGrant(r.Context(), uid); err != nil {
 		h.handleError(w, err)
 		return
@@ -728,6 +784,7 @@ func (h *Handler) handleDeleteGrant(w http.ResponseWriter, r *http.Request, uid 
 	if h.deps.OnGrantChanged != nil {
 		h.deps.OnGrantChanged(uid)
 	}
+	h.auditFinancialMutation(principal, uid, "delete_grant", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -740,7 +797,10 @@ func (h *Handler) handleGetBalance(w http.ResponseWriter, r *http.Request, uid s
 	writeJSON(w, http.StatusOK, map[string]any{"ownerUid": uid, "balanceUsd": bal})
 }
 
-func (h *Handler) handleAdjustBalance(w http.ResponseWriter, r *http.Request, uid string) {
+func (h *Handler) handleAdjustBalance(w http.ResponseWriter, r *http.Request, uid string, principal controlPrincipal) {
+	if !h.requireFinancialMutation(w, principal) {
+		return
+	}
 	body, err := readJSONBodyObject(r)
 	if err != nil {
 		h.handleError(w, err)
@@ -766,10 +826,19 @@ func (h *Handler) handleAdjustBalance(w http.ResponseWriter, r *http.Request, ui
 		h.handleError(w, err)
 		return
 	}
+	h.auditFinancialMutation(principal, uid, "adjust_balance", map[string]any{
+		"idempotencyKey": idempotencyKey,
+		"deltaUsd":       deltaUsd,
+		"applied":        res.Applied,
+		"balanceUsd":     res.BalanceUsd,
+	})
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (h *Handler) handlePutFundedBudget(w http.ResponseWriter, r *http.Request, uid string, ledgerKey string) {
+func (h *Handler) handlePutFundedBudget(w http.ResponseWriter, r *http.Request, uid string, ledgerKey string, principal controlPrincipal) {
+	if !h.requireFinancialMutation(w, principal) {
+		return
+	}
 	body, err := readJSONBodyObject(r)
 	if err != nil {
 		h.handleError(w, err)
@@ -805,6 +874,10 @@ func (h *Handler) handlePutFundedBudget(w http.ResponseWriter, r *http.Request, 
 		h.handleError(w, err)
 		return
 	}
+	h.auditFinancialMutation(principal, uid, "put_funded_budget", map[string]any{
+		"ledgerKey":   ledgerKey,
+		"expiresAtMs": expiresAtMs,
+	})
 	writeJSON(w, http.StatusOK, stored)
 }
 

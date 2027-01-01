@@ -158,6 +158,7 @@ func signTestRS256JWT(t *testing.T, priv *rsa.PrivateKey, kid string, claims map
 }
 
 func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
+	fixtureKey := t.Name()
 	privPEM, pubPEM := generateTestOperatorKeys(t)
 	pubKey, err := k8sauth.ParseOperatorPublicKey(pubPEM)
 	if err != nil {
@@ -216,7 +217,7 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 
 	srv := NewServer(ServerDeps{
 		Identity:           combined,
-		InternalServiceKey: "secret-internal-key",
+		InternalServiceKey: fixtureKey,
 		UserAuthLookup: fakeUserLookup{users: map[string]*platformstate.PlatformUserRecord{
 			"admin-uid":     {UID: "admin-uid", Role: &adminRole},
 			"normal-uid":    {UID: "normal-uid", Role: &userRole},
@@ -252,7 +253,8 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:4322" ||
-		rec.Header().Get("Access-Control-Max-Age") != "3600" {
+		rec.Header().Get("Access-Control-Max-Age") != "3600" ||
+		strings.Contains(strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), "x-internal-service-key") {
 		t.Fatalf("unexpected CORS preflight: %d %+v", rec.Code, rec.Header())
 	}
 
@@ -312,9 +314,26 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 		}
 	}
 
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/users/u1/provisioning/retry?dryRun=true", nil)
+	req.Header.Set("X-Internal-Service-Key", fixtureKey)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("X-Internal-Service-Key must be rejected with 401, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	dryRunOpToken, err := k8sauth.SignOperatorToken(k8sauth.SignOperatorTokenOptions{
+		Subject:       "ops-retry",
+		PrivateKeyPEM: privPEM,
+		Audience:      &aud,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatalf("sign dry-run operator token: %v", err)
+	}
 	for i := 0; i < 4; i++ {
 		req = httptest.NewRequest(http.MethodPost, "/api/admin/users/u1/provisioning/retry?dryRun=true", nil)
-		req.Header.Set("X-Internal-Service-Key", "secret-internal-key")
+		req.Header.Set("Authorization", "Bearer "+dryRunOpToken)
 		rec = httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if i < 3 {
@@ -323,7 +342,7 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 				t.Fatalf("dry-run expected 200, got %d %s", rec.Code, rec.Body.String())
 			}
 		} else if rec.Code != 429 {
-			t.Fatalf("expected 429 rate limit on 4th internal-service call, got %d", rec.Code)
+			t.Fatalf("expected 429 rate limit on 4th operator call, got %d", rec.Code)
 		}
 	}
 
@@ -367,14 +386,14 @@ func TestStateChangesAndFleetEventsSSE(t *testing.T) {
 	defer hub.Close()
 
 	srv := NewServer(ServerDeps{
-		InternalServiceKey: "k",
-		WatchClient:        watchClient,
-		StateFeed:          feed,
-		FleetEvents:        hub,
+		Identity:    stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil),
+		WatchClient: watchClient,
+		StateFeed:   feed,
+		FleetEvents: hub,
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/admin/state-changes?aggregates=builders&limit=2", nil)
-	req.Header.Set("X-Internal-Service-Key", "k")
+	req.Header.Set("Authorization", "Bearer fixture")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -389,7 +408,7 @@ func TestStateChangesAndFleetEventsSSE(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/state-changes?aggregates=builders&limit=2&after="+*page1.NextCursor, nil)
-	req.Header.Set("X-Internal-Service-Key", "k")
+	req.Header.Set("Authorization", "Bearer fixture")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	var page2 StateChangesResponse
@@ -409,7 +428,7 @@ func TestStateChangesAndFleetEventsSSE(t *testing.T) {
 	var delta StateChangesResponse
 	for time.Now().Before(deadline) {
 		req = httptest.NewRequest(http.MethodGet, "/api/admin/state-changes?aggregates=builders&after="+*page2.NextCursor, nil)
-		req.Header.Set("X-Internal-Service-Key", "k")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec = httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		_ = json.Unmarshal(rec.Body.Bytes(), &delta)
@@ -423,7 +442,7 @@ func TestStateChangesAndFleetEventsSSE(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/state-changes?aggregates=builders&after=c:oldep:5", nil)
-	req.Header.Set("X-Internal-Service-Key", "k")
+	req.Header.Set("Authorization", "Bearer fixture")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	var staleResp StateChangesResponse
@@ -442,7 +461,7 @@ func TestStateChangesAndFleetEventsSSE(t *testing.T) {
 	}()
 
 	sseReq, _ := http.NewRequest(http.MethodGet, "http://pipe/api/admin/fleet-events?once=1", nil)
-	sseReq.Header.Set("X-Internal-Service-Key", "k")
+	sseReq.Header.Set("Authorization", "Bearer fixture")
 	if err := sseReq.Write(clientConn); err != nil {
 		t.Fatalf("write sse req: %v", err)
 	}
@@ -532,8 +551,21 @@ func TestBuilderOwnerRebuildAndValidation(t *testing.T) {
 		"iss": "https://owner.example", "aud": "owner-ui", "sub": "customer-1", "exp": now.Add(time.Hour).Unix(),
 	})
 
+	operatorProv := IdentityProviderFunc{
+		IssuerList: []string{"https://operator.example"},
+		Fn: func(context.Context, string) (VerifiedIdentity, error) {
+			return VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil
+		},
+	}
+	combinedProv, err := CombineIdentityProviders(oidcProv, operatorProv)
+	if err != nil {
+		t.Fatalf("combine: %v", err)
+	}
+	operatorJWT := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://operator.example"}`)) + ".sig"
+
 	srv := NewServer(ServerDeps{
-		Identity:           oidcProv,
+		Identity:           combinedProv,
 		InternalServiceKey: "k",
 		WatchClient:        newFakeWatchClient(),
 		ReviewBuilderOwnerProduct: func(_ context.Context, token string) (bool, error) {
@@ -568,7 +600,7 @@ func TestBuilderOwnerRebuildAndValidation(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/state-changes?aggregates=nope", nil)
-	req.Header.Set("X-Internal-Service-Key", "k")
+	req.Header.Set("Authorization", "Bearer "+operatorJWT)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 400 {
@@ -579,11 +611,11 @@ func TestBuilderOwnerRebuildAndValidation(t *testing.T) {
 	req.Header.Set("X-Internal-Service-Key", "k")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != 403 {
-		t.Fatalf("internal credential must not grant log access, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("internal credential must be rejected with 401, got %d", rec.Code)
 	}
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?unknown=1", nil)
-	req.Header.Set("X-Internal-Service-Key", "k")
+	req.Header.Set("Authorization", "Bearer "+operatorJWT)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 400 {

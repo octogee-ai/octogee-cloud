@@ -79,7 +79,7 @@ func TestPostgresConnections(t *testing.T) {
 		return providerIdentity{Label: "account"}, nil
 	}}
 	h := NewHandler(deps)
-	call := func(uid, path, body string, want int) map[string]any {
+	callWithCookie := func(uid, path, body string, cookie *http.Cookie, want int) (map[string]any, *http.Response) {
 		t.Helper()
 		method := "GET"
 		if body != "" {
@@ -89,6 +89,9 @@ func TestPostgresConnections(t *testing.T) {
 		if uid != "" {
 			req.Header.Set("Authorization", "Bearer "+uid)
 		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		if w.Code != want {
@@ -97,11 +100,17 @@ func TestPostgresConnections(t *testing.T) {
 		if strings.Contains(w.Body.String(), "-only") {
 			t.Fatal("connection material in public response")
 		}
+		resp := w.Result()
 		if w.Code == 302 {
-			return map[string]any{"location": w.Header().Get("Location")}
+			return map[string]any{"location": w.Header().Get("Location")}, resp
 		}
 		var v map[string]any
 		check(json.Unmarshal(w.Body.Bytes(), &v))
+		return v, resp
+	}
+	call := func(uid, path, body string, want int) map[string]any {
+		t.Helper()
+		v, _ := callWithCookie(uid, path, body, nil, want)
 		return v
 	}
 	call("", "status", "", 401)
@@ -110,24 +119,49 @@ func TestPostgresConnections(t *testing.T) {
 	config := map[string]any{"googleAllowlistUids": []string{"fixture"}, "googleStages": map[string]any{"drive": "allowlist", "drive-full": "off", "calendar": "off", "contacts": "off", "gmail": "off", "tasks": "off"}}
 	check(db.Config.PutPlatformConfig(ctx, "connect", config, "fixture", now.UnixMilli()))
 	call("other", "google/auth-url?capability=drive", "", 403)
-	auth := func() string {
-		response := call("fixture", "google/auth-url?capability=drive,gmail&returnUrl=/settings%23files", "", 200)
+	auth := func() (string, *http.Cookie) {
+		response, resp := callWithCookie("fixture", "google/auth-url?capability=drive,gmail&returnUrl=/settings%23files", "", nil, 200)
 		uri, err := url.Parse(str(response["url"]))
 		check(err)
 		q := uri.Query()
 		if q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "drive.file") || strings.Contains(q.Get("scope"), "gmail") || len(stringList(response["excluded"])) != 1 {
 			t.Fatal("wrong scope or challenge")
 		}
-		return "google/callback?code=fixture&state=" + url.QueryEscape(q.Get("state"))
+		var csrfCookie *http.Cookie
+		for _, c := range resp.Cookies() {
+			if c.Name == connectCSRFCookieSecure {
+				csrfCookie = c
+			}
+		}
+		if csrfCookie == nil || !csrfCookie.HttpOnly || !csrfCookie.Secure || csrfCookie.SameSite != http.SameSiteLaxMode || csrfCookie.Path != "/" || csrfCookie.MaxAge != connectCSRFMaxAgeSeconds {
+			t.Fatalf("unexpected CSRF cookie: %+v", csrfCookie)
+		}
+		return "google/callback?code=fixture&state=" + url.QueryEscape(q.Get("state")), csrfCookie
 	}
-	path := auth()
+	path, csrfCookie := auth()
 	if !strings.Contains(str(call("", path+"x", "", 302)["location"]), "invalid_state") {
 		t.Fatal("invalid state accepted")
 	}
-	if dest := call("", path, "", 302)["location"]; dest != "https://app.example.org/settings?google_connected=true#files" {
+	callWithCookie("", path, "", nil, 403)
+	callWithCookie("", path, "", &http.Cookie{Name: connectCSRFCookieSecure, Value: "wrong-nonce"}, 403)
+	if exchanges != 0 {
+		t.Fatal("code exchanged without valid CSRF cookie")
+	}
+	res, cbResp := callWithCookie("", path, "", csrfCookie, 302)
+	if dest := res["location"]; dest != "https://app.example.org/settings?google_connected=true#files" {
 		t.Fatal(dest)
 	}
-	if !strings.Contains(str(call("", path, "", 302)["location"]), "invalid_state") || exchanges != 1 {
+	cleared := false
+	for _, c := range cbResp.Cookies() {
+		if c.Name == connectCSRFCookieSecure && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("CSRF cookie not cleared on completion")
+	}
+	replayRes, _ := callWithCookie("", path, "", csrfCookie, 302)
+	if !strings.Contains(str(replayRes["location"]), "invalid_state") || exchanges != 1 {
 		t.Fatal("replayed state")
 	}
 	call("fixture", "google/picker-token", "", 200)
@@ -158,9 +192,10 @@ func TestPostgresConnections(t *testing.T) {
 	call("other", "github/device/poll", poll, 404)
 	call("fixture", "github/device/poll", poll, 200)
 	call("fixture", "github/device/poll", poll, 404)
-	path = auth()
+	path, csrfCookie = auth()
 	now = now.Add(11 * time.Minute)
-	if !strings.Contains(str(call("", path, "", 302)["location"]), "invalid_state") {
+	expiredRes, _ := callWithCookie("", path, "", csrfCookie, 302)
+	if !strings.Contains(str(expiredRes["location"]), "invalid_state") {
 		t.Fatal("expired callback")
 	}
 	deps.ProductEvents = nil

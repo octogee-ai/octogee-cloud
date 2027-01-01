@@ -30,7 +30,7 @@ func checkGatewayReleaseChangeRefusedDuringMove(t *testing.T, serve func(*testin
 		}
 	}
 	build := fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}
-	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }})
+	request := serve(t, ServerDeps{Store: db, ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }})
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		code, out := request(method, path, body)

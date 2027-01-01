@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
-
-var vmAddressPattern = regexp.MustCompile(`^[0-9a-fA-F.:]+$`)
 
 func ParseVmRoutes(data []byte) (map[string]string, error) {
 	trimmed := bytes.TrimSpace(data)
@@ -29,10 +27,14 @@ func ParseVmRoutes(data []byte) (map[string]string, error) {
 			return nil, fmt.Errorf("vm routes: invalid gateway id %s", gatewayID)
 		}
 		ip, ok := value.(string)
-		if !ok || !vmAddressPattern.MatchString(ip) {
+		if !ok {
 			return nil, fmt.Errorf("vm routes: invalid address for %s", gatewayID)
 		}
-		routes[gatewayID] = ip
+		addr, err := netip.ParseAddr(ip)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("vm routes: invalid address for %s", gatewayID)
+		}
+		routes[gatewayID] = addr.String()
 	}
 	return routes, nil
 }

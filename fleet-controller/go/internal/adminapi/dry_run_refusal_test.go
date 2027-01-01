@@ -19,9 +19,12 @@ func TestPostgresChangingRoutesWithoutAPlanRefuseADryRun(t *testing.T) {
 	f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": "shared-b", "runtime": "cluster", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready()}))
 	f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": "gw-owned", "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(), "vmSpec": placementRow{"desktop": "omarchy"}}))
 	server := NewServer(ServerDeps{
-		Store: f.db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(f.now) },
+		Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) },
 		ReviewBuilderOwnerOpenShell: func(context.Context, string) (bool, error) { return true, nil },
 		Identity: IdentityProviderFunc{Fn: func(_ context.Context, token string) (VerifiedIdentity, error) {
+			if token == "fixture" {
+				return VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil
+			}
 			return VerifiedIdentity{OwnerID: token}, nil
 		}},
 	})
@@ -54,7 +57,7 @@ func TestPostgresChangingRoutesWithoutAPlanRefuseADryRun(t *testing.T) {
 				r.Header.Set("X-Octogee-Owner-OpenShell-Service", "service")
 				r.Header.Set("Authorization", "Bearer u1")
 			} else {
-				r.Header.Set("X-Internal-Service-Key", "fixture")
+				r.Header.Set("Authorization", "Bearer fixture")
 			}
 			w := httptest.NewRecorder()
 			server.Handler().ServeHTTP(w, r)

@@ -97,12 +97,12 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	check(db.Journal.CreateOperation(ctx, rec{"id": op, "kind": "migrate-user", "origin": "automatic", "status": "failed", "createdAt": now - 40, "startedAt": now - 30, "completedAt": now - 6, "rolledBack": true, "schedulerHandoff": handoff, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": now - 6, "createdBy": "glm-controller-placement-policy", "gatewayId": id, "inputUid": uid, "attempts": 7, "input": rec{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": source, "toGatewayId": id}, "output": rec{"sharedMoveVersion": "1", "targetPodUid": pod, "priorSchedulerDigest": fmt.Sprintf("%x", sha256.Sum256(raw))}, "steps": steps}))
 	failed, err := db.Journal.GetOperation(ctx, op)
 	check(err)
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	post := func(suffix string) bool {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/activation-lease/fail-and-park"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"targetGatewayId":"gw-alice","operationId":"builder-activate-gw-alice-g4","message":"pre-copy failed"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		var reply map[string]any
@@ -112,7 +112,7 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/activation-lease/fail-and-park"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"targetGatewayId":"gw-alice","operationId":"builder-activate-gw-alice-g4","message":"pre-copy failed"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		if w.Code != 200 {
@@ -141,7 +141,7 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/retire-owned", strings.NewReader(`{"ownerUid":"u-alice","generation":4,"leaseId":"wake","reason":"activation-failed","telemetryFenceStatus":"terminal-failure","telemetryFenceOperationId":"builder-activate-gw-alice-g4"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		if w.Code != 409 || !strings.Contains(w.Body.String(), want) {

@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -382,11 +383,16 @@ func TestPostgresDirectInitialIsolatedBuilderAllocation(t *testing.T) {
 		},
 	}
 	srv := NewServer(ServerDeps{
-		Store:              db,
-		PlatformArtifact:   payload,
-		SleepDriver:        drv,
-		InternalServiceKey: "k-int",
-		Namespace:          "gw-ns",
+		Store:            db,
+		PlatformArtifact: payload,
+		SleepDriver:      drv,
+		Identity: IdentityProviderFunc{Fn: func(_ context.Context, token string) (VerifiedIdentity, error) {
+			if token == "k-int" {
+				return VerifiedIdentity{OwnerID: "operator", Email: "operator@example.com", Operator: true, OperatorOnly: true}, nil
+			}
+			return VerifiedIdentity{}, errors.New("unauthorized")
+		}},
+		Namespace: "gw-ns",
 		ReadSizingKey: func(context.Context, string) (string, error) {
 			return "builder-s", nil
 		},
@@ -398,7 +404,7 @@ func TestPostgresDirectInitialIsolatedBuilderAllocation(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"lease-direct-1","generation":1,"sizingKey":"builder-s","sizingTier":"s"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Service-Key", "k-int")
+	req.Header.Set("Authorization", "Bearer k-int")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

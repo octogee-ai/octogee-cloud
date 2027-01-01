@@ -307,12 +307,12 @@ func testDetachedAdmission(t *testing.T, d *deploymentReconciler, payload map[st
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, row{"gateway": row{"gatewayId": source, "gatewayAssignedAt": 1}, "home": row{"homeDisk": home, "computer": parked}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, row{"leaseId": "renew", "generation": 2, "sourceGatewayId": source, "sourceAssignmentEpoch": 1, "status": "requested", "entitlementTier": "ten", "sizingTier": "m"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "ten", nil }, VerifyHome: d.verifyHome}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "ten", nil }, VerifyHome: d.verifyHome}).Handler()
 	post := func(path string, status int) {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/admin/users/"+uid+path, strings.NewReader(`{"leaseId":"renew","generation":2,"sourceGatewayId":"shared-ten","sourceAssignmentEpoch":1,"sizingKey":"ten","sizingTier":"m"}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != status {

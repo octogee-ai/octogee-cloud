@@ -20,7 +20,7 @@ func TestPostgresHomePreparationProvesTheHomeForOneLease(t *testing.T) {
 		body := placementRow{"leaseId": "lease-one", "generation": 1, "sourceGatewayId": "shared-blue", "sourceAssignmentEpoch": 4, "sizingKey": "default", "sizingTier": "s"}
 		maps.Copy(body, change)
 		raw, _ := json.Marshal(body)
-		return adminCall(t, ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
+		return adminCall(t, ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) },
 			VerifyHome: func(context.Context, platformstate.PlatformUserRecord, map[string]any) error {
 				checks++
 				return homeErr

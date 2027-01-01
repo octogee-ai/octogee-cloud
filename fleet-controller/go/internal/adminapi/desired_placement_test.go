@@ -11,7 +11,7 @@ func TestPostgresDesiredPlacementGeneration(t *testing.T) {
 
 func checkDesiredPlacementGeneration(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
-	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }})
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(900000) }})
 	for _, step := range []struct {
 		name, uid, body string
 		want            int

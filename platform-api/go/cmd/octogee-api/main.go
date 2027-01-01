@@ -725,7 +725,7 @@ func main() {
 
 	mountImportReaper(routesMux, internalroutes.AgentImportReaperDeps{
 		Store: &reaperStoreAdapter{store: store}, Blobs: blobs, Logger: logger,
-		BearerToken: firstNonEmptyEnv("AGENT_IMPORT_REAPER_BEARER_TOKEN", "SOCIAL_NOTIFICATION_BEARER_TOKEN"),
+		BearerToken: strings.TrimSpace(os.Getenv("AGENT_IMPORT_REAPER_BEARER_TOKEN")),
 	})
 
 	routesMux.Handle("/internal/model-keys/", stripMount("/internal/model-keys", brokers.NewModelKeyIssuerHandler(brokers.ModelKeyIssuerDeps{

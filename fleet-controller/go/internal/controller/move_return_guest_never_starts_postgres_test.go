@@ -61,10 +61,10 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 				t.Fatalf("operations still hold the user: %v %v", active, err)
 			}
 			req := httptest.NewRequest("POST", "/api/admin/users/"+c.uid+"/unassign?dryRun=true", strings.NewReader(`{}`))
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
-			adminapi.NewServer(adminapi.ServerDeps{Store: c.db, InternalServiceKey: "fixture", Now: func() time.Time { return *c.clock }}).Handler().ServeHTTP(rec, req)
+			adminapi.NewServer(adminapi.ServerDeps{Store: c.db, Identity: fixtureAdminIdentity(), Now: func() time.Time { return *c.clock }}).Handler().ServeHTTP(rec, req)
 			if rec.Code != 409 || !strings.Contains(rec.Body.String(), "placement-required") {
 				t.Fatalf("unassign must keep the completed return on Shared: %d %s", rec.Code, rec.Body.String())
 			}

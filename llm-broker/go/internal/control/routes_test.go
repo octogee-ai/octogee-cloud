@@ -537,3 +537,222 @@ func TestControlRoutesGrantsBudgetsBalanceAndUsage(t *testing.T) {
 		t.Fatalf("expected 404 after delete grant, got %d", getMissing.Code)
 	}
 }
+
+type controlLogEntry struct {
+	level  string
+	msg    string
+	fields map[string]any
+}
+
+type recordingControlLogger struct {
+	entries []controlLogEntry
+}
+
+func (l *recordingControlLogger) Info(msg string, fields map[string]any) {
+	cp := make(map[string]any, len(fields))
+	for k, v := range fields {
+		cp[k] = v
+	}
+	l.entries = append(l.entries, controlLogEntry{level: "info", msg: msg, fields: cp})
+}
+
+func (l *recordingControlLogger) Error(msg string, fields map[string]any) {
+	cp := make(map[string]any, len(fields))
+	for k, v := range fields {
+		cp[k] = v
+	}
+	l.entries = append(l.entries, controlLogEntry{level: "error", msg: msg, fields: cp})
+}
+
+func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	spki, _ := x509.MarshalPKIXPublicKey(pub)
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki}))
+
+	nowMs := int64(1700000000000)
+	ledger := pgstore.NewInMemoryUsageLedger()
+	logger := &recordingControlLogger{}
+
+	saTokens := map[string]string{
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_cron_00000000001"): "octogee-cron",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_readonly_0000001"): "octogee-readonly",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_api_000000000001"): "octogee-api",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_api_0001"): "octogee-product-api",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_product_ctrl_001"): "octogee-product-controller",
+		fakeJWT("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJrdWJlcm5ldGVzIn0", "sig_glm_ctrl_0000001"): "octogee-glm-controller",
+	}
+	tokenForSA := func(sa string) string {
+		for tok, name := range saTokens {
+			if name == sa {
+				return tok
+			}
+		}
+		t.Fatalf("missing token for SA %q", sa)
+		return ""
+	}
+
+	env := map[string]string{
+		"K8S_NAMESPACE":                   "octogee",
+		"LLM_BROKER_CONTROL_ALLOWED_SAS":  "octogee-api,octogee-product-api,octogee-product-controller,octogee-glm-controller,octogee-cron,octogee-readonly",
+		"LLM_BROKER_OPERATOR_PUBLIC_KEY":  pubPEM,
+		"FLEET_OPERATOR_TOKEN_AUDIENCE":   "octogee-control",
+		"LLM_BROKER_CONTROL_BEARER_TOKEN": "static-control-secret",
+	}
+	h := NewHandler(RouterDeps{
+		Ledger: ledger,
+		Rails:  broker.PlatformRailRegistry(),
+		Getenv: func(k string) string { return env[k] },
+		Now:    func() int64 { return nowMs },
+		Logger: logger,
+		Reviewer: func(_ context.Context, tok string) (ServiceAccountReview, error) {
+			if sa, ok := saTokens[tok]; ok {
+				return ServiceAccountReview{
+					Authenticated: true,
+					Namespace:     "octogee",
+					SAName:        sa,
+					Audiences:     []string{"octogee-api"},
+				}, nil
+			}
+			return ServiceAccountReview{Authenticated: false}, nil
+		},
+	})
+
+	doSAReq := func(sa, method, path string, body any) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rBody = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.Header.Set(K8sSATokenHeader, tokenForSA(sa))
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	doBearerReq := func(bearer, method, path string, body any) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rBody = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Read-only SAs including octogee-cron keep read access but are denied all financial mutations.
+	for _, sa := range []string{"octogee-cron", "octogee-readonly"} {
+		for _, path := range []string{"/v1/usage/events", "/v1/owners/u1/usage/summary", "/v1/owners/u1/balance"} {
+			if rec := doSAReq(sa, http.MethodGet, path, nil); rec.Code != http.StatusOK {
+				t.Fatalf("%s GET %s: got %d (%s), want 200", sa, path, rec.Code, rec.Body.String())
+			}
+		}
+		mutations := []struct {
+			method string
+			path   string
+			body   any
+		}{
+			{http.MethodPost, "/v1/owners/u1/balance/adjust", map[string]any{"idempotencyKey": "k-" + sa, "deltaUsd": 100.0}},
+			{http.MethodPut, "/v1/owners/u1/grant", map[string]any{"rail": "operator", "limits": map[string]any{}, "policy": map[string]any{}}},
+			{http.MethodDelete, "/v1/owners/u1/grant", nil},
+			{http.MethodPut, "/v1/owners/u1/funded-budgets/fb-" + sa, map[string]any{"binding": map[string]any{"grantId": "g-1"}, "expiresAtMs": nowMs + 60000}},
+		}
+		for _, m := range mutations {
+			rec := doSAReq(sa, m.method, m.path, m.body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s %s: got %d (%s), want 403", sa, m.method, m.path, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if len(logger.entries) != 0 {
+		t.Fatalf("expected no audit log entries for rejected mutations, got %+v", logger.entries)
+	}
+
+	// Legitimate writer SAs can mutate and produce structured audit logs.
+	wantLogs := []struct {
+		actor  string
+		owner  string
+		action string
+	}{}
+	for i, sa := range []string{"octogee-api", "octogee-product-api", "octogee-product-controller", "octogee-glm-controller"} {
+		rec := doSAReq(sa, http.MethodPost, "/v1/owners/u1/balance/adjust", map[string]any{
+			"idempotencyKey": sa + "-k1",
+			"deltaUsd":       float64(i + 1),
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s balance adjust: got %d (%s), want 200", sa, rec.Code, rec.Body.String())
+		}
+		wantLogs = append(wantLogs, struct {
+			actor  string
+			owner  string
+			action string
+		}{actor: "system:serviceaccount:octogee:" + sa, owner: "u1", action: "adjust_balance"})
+	}
+
+	// Operator JWT records sub as actor on grant, funded-budget, and delete mutations.
+	iat := nowMs / 1000
+	opTok := signOperatorJWT(t, priv, map[string]any{
+		"iss": operatorKeyIssuer,
+		"sub": "operator:chris",
+		"aud": "octogee-control",
+		"iat": iat,
+		"exp": iat + 300,
+	})
+	if rec := doBearerReq(opTok, http.MethodPut, "/v1/owners/u2/grant", map[string]any{"rail": "operator", "limits": map[string]any{}, "policy": map[string]any{}}); rec.Code != http.StatusOK {
+		t.Fatalf("operator PUT grant: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	wantLogs = append(wantLogs, struct {
+		actor  string
+		owner  string
+		action string
+	}{actor: "operator:chris", owner: "u2", action: "put_grant"})
+
+	if rec := doBearerReq(opTok, http.MethodPut, "/v1/owners/u2/funded-budgets/fb-op", map[string]any{"binding": map[string]any{"grantId": "g-op"}, "expiresAtMs": nowMs + 60000}); rec.Code != http.StatusOK {
+		t.Fatalf("operator PUT funded-budget: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	wantLogs = append(wantLogs, struct {
+		actor  string
+		owner  string
+		action string
+	}{actor: "operator:chris", owner: "u2", action: "put_funded_budget"})
+
+	if rec := doBearerReq(opTok, http.MethodDelete, "/v1/owners/u2/grant", nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("operator DELETE grant: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	wantLogs = append(wantLogs, struct {
+		actor  string
+		owner  string
+		action string
+	}{actor: "operator:chris", owner: "u2", action: "delete_grant"})
+
+	if rec := doBearerReq("static-control-secret", http.MethodPost, "/v1/owners/u3/balance/adjust", map[string]any{"idempotencyKey": "static-k1", "deltaUsd": 2.0}); rec.Code != http.StatusOK {
+		t.Fatalf("static bearer adjust: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	wantLogs = append(wantLogs, struct {
+		actor  string
+		owner  string
+		action string
+	}{actor: "static-bearer", owner: "u3", action: "adjust_balance"})
+
+	if len(logger.entries) != len(wantLogs) {
+		t.Fatalf("got %d audit log entries, want %d: %+v", len(logger.entries), len(wantLogs), logger.entries)
+	}
+	for i, want := range wantLogs {
+		entry := logger.entries[i]
+		if entry.level != "info" || entry.fields["actorDigest"] != auditDigest(want.actor) || entry.fields["ownerDigest"] != auditDigest(want.owner) || entry.fields["action"] != want.action {
+			t.Errorf("audit log[%d]: got %+v, want actorDigest=%q ownerDigest=%q action=%q", i, entry, auditDigest(want.actor), auditDigest(want.owner), want.action)
+		}
+	}
+}

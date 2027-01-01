@@ -33,15 +33,17 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 		},
 	}
 
+	validCSRFHash := hashConnectCSRF("csrf-nonce-fixture")
 	valid := signConnectState("test-connect-state-secret-for-hmac", connectState{
 		UID:       "u-alice",
 		Connector: "github",
 		ReturnURL: "/settings/account#connections",
 		Nonce:     "nonce-1234567890abcdef",
+		CSRFHash:  validCSRFHash,
 		ExpiresAt: now.Add(10 * time.Minute).Unix(),
 	})
 	got, ok := d.readState("github", valid)
-	if !ok || got.UID != "u-alice" || got.Connector != "github" || got.ReturnURL != "/settings/account#connections" || got.Nonce != "nonce-1234567890abcdef" {
+	if !ok || got.UID != "u-alice" || got.Connector != "github" || got.ReturnURL != "/settings/account#connections" || got.Nonce != "nonce-1234567890abcdef" || got.CSRFHash != validCSRFHash {
 		t.Fatalf("readState roundtrip = (%+v, %v)", got, ok)
 	}
 
@@ -51,6 +53,7 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 		Connector: "github",
 		ReturnURL: "/settings/account#connections",
 		Nonce:     "nonce-1234567890abcdef",
+		CSRFHash:  validCSRFHash,
 		ExpiresAt: now.Add(10 * time.Minute).Unix(),
 	})
 	tampered := base64.RawURLEncoding.EncodeToString(tamperedRaw) + "." + parts[1]
@@ -70,11 +73,23 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 		t.Fatal("accepted connector mismatch")
 	}
 
+	missingCSRF := signConnectState("test-connect-state-secret-for-hmac", connectState{
+		UID:       "u-alice",
+		Connector: "github",
+		ReturnURL: "/d",
+		Nonce:     "n-1",
+		ExpiresAt: now.Add(10 * time.Minute).Unix(),
+	})
+	if _, ok := d.readState("github", missingCSRF); ok {
+		t.Fatal("accepted state without csrfHash")
+	}
+
 	expired := signConnectState("test-connect-state-secret-for-hmac", connectState{
 		UID:       "u-alice",
 		Connector: "github",
 		ReturnURL: "/d",
 		Nonce:     "n-1",
+		CSRFHash:  validCSRFHash,
 		ExpiresAt: now.Add(-time.Minute).Unix(),
 	})
 	if _, ok := d.readState("github", expired); ok {
@@ -86,6 +101,7 @@ func TestConnectStateRoundTripAndRejections(t *testing.T) {
 		Connector: "github",
 		ReturnURL: "/d",
 		Nonce:     "n-1",
+		CSRFHash:  validCSRFHash,
 		ExpiresAt: now.Add(10 * time.Minute).Unix(),
 	})
 	if _, ok := d.readState("github", wrongSecret); ok {

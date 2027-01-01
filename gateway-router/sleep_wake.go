@@ -106,6 +106,8 @@ type WakeAuthConfig struct {
 	HMACSecrets       [][]byte
 	Ed25519PublicKeys []ed25519.PublicKey
 	CookieNames       []string
+	AllowedIssuers    []string
+	AllowedAudiences  []string
 	Now               func() time.Time
 }
 
@@ -350,16 +352,106 @@ func parseHMACSecrets(raw string) [][]byte {
 }
 
 type wakeTokenHeader struct {
-	Alg string `json:"alg"`
+	Alg string          `json:"alg"`
+	Typ json.RawMessage `json:"typ,omitempty"`
 }
 
 type wakeTokenClaims struct {
-	GID       string `json:"gid"`
-	GatewayID string `json:"gatewayId"`
-	GW        string `json:"gw"`
-	AbsMs     int64  `json:"abs"`
-	Exp       int64  `json:"exp"`
-	Nbf       int64  `json:"nbf"`
+	GID       string          `json:"gid"`
+	GatewayID string          `json:"gatewayId"`
+	GW        string          `json:"gw"`
+	AbsMs     int64           `json:"abs"`
+	Exp       int64           `json:"exp"`
+	Nbf       int64           `json:"nbf"`
+	Iss       json.RawMessage `json:"iss,omitempty"`
+	Aud       json.RawMessage `json:"aud,omitempty"`
+}
+
+type wakeClaimPolicy struct {
+	allowedIssuers   []string
+	allowedAudiences []string
+}
+
+func normalizeClaimAllowlist(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func verifyTokenTyp(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var typ string
+	if err := json.Unmarshal(raw, &typ); err != nil {
+		return false
+	}
+	return strings.EqualFold(typ, "JWT")
+}
+
+func verifyIssuerClaim(raw json.RawMessage, allowed []string) bool {
+	if len(raw) == 0 {
+		return len(allowed) == 0
+	}
+	var iss string
+	if err := json.Unmarshal(raw, &iss); err != nil || strings.TrimSpace(iss) == "" {
+		return false
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	for _, candidate := range allowed {
+		if iss == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAudienceClaim(raw json.RawMessage) ([]string, bool) {
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if strings.TrimSpace(single) == "" {
+			return nil, false
+		}
+		return []string{single}, true
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
+		return nil, false
+	}
+	for _, entry := range list {
+		if strings.TrimSpace(entry) == "" {
+			return nil, false
+		}
+	}
+	return list, true
+}
+
+func verifyAudienceClaim(raw json.RawMessage, gatewayID string, allowed []string) bool {
+	if len(raw) == 0 {
+		return len(allowed) == 0
+	}
+	auds, ok := parseAudienceClaim(raw)
+	if !ok {
+		return false
+	}
+	targets := allowed
+	if len(targets) == 0 {
+		targets = []string{gatewayID}
+	}
+	for _, aud := range auds {
+		for _, target := range targets {
+			if aud == target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func timestampFromClaim(raw int64) time.Time {
@@ -371,6 +463,10 @@ func timestampFromClaim(raw int64) time.Time {
 }
 
 func verifyWakeClaims(rawPayload []byte, gatewayID string, now time.Time) bool {
+	return verifyWakeClaimsWithPolicy(rawPayload, gatewayID, now, wakeClaimPolicy{})
+}
+
+func verifyWakeClaimsWithPolicy(rawPayload []byte, gatewayID string, now time.Time, policy wakeClaimPolicy) bool {
 	var claims wakeTokenClaims
 	if err := json.Unmarshal(rawPayload, &claims); err != nil {
 		return false
@@ -383,6 +479,12 @@ func verifyWakeClaims(rawPayload []byte, gatewayID string, now time.Time) bool {
 		claimGW = claims.GW
 	}
 	if claimGW == "" || claimGW != gatewayID {
+		return false
+	}
+	if !verifyIssuerClaim(claims.Iss, policy.allowedIssuers) {
+		return false
+	}
+	if !verifyAudienceClaim(claims.Aud, gatewayID, policy.allowedAudiences) {
 		return false
 	}
 	var expiresAt time.Time
@@ -439,6 +541,10 @@ func verifyEd25519Signature(signingInput, providedSig []byte, pubKeys []ed25519.
 }
 
 func verifySignedCredential(token, gatewayID string, hmacSecrets [][]byte, ed25519Keys []ed25519.PublicKey, now time.Time) bool {
+	return verifySignedCredentialWithPolicy(token, gatewayID, hmacSecrets, ed25519Keys, now, wakeClaimPolicy{})
+}
+
+func verifySignedCredentialWithPolicy(token, gatewayID string, hmacSecrets [][]byte, ed25519Keys []ed25519.PublicKey, now time.Time, policy wakeClaimPolicy) bool {
 	token = strings.TrimSpace(token)
 	if token == "" || gatewayID == "" {
 		return false
@@ -465,7 +571,7 @@ func verifySignedCredential(token, gatewayID string, hmacSecrets [][]byte, ed255
 		if err != nil {
 			return false
 		}
-		return verifyWakeClaims(payload, gatewayID, now)
+		return verifyWakeClaimsWithPolicy(payload, gatewayID, now, policy)
 
 	case 3:
 		// Standard three-part JWS/JWT: <header>.<payload>.<sig> (HS256 or EdDSA).
@@ -478,6 +584,9 @@ func verifySignedCredential(token, gatewayID string, hmacSecrets [][]byte, ed255
 		}
 		var hdr wakeTokenHeader
 		if err := json.Unmarshal(rawHdr, &hdr); err != nil {
+			return false
+		}
+		if !verifyTokenTyp(hdr.Typ) {
 			return false
 		}
 		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -501,7 +610,7 @@ func verifySignedCredential(token, gatewayID string, hmacSecrets [][]byte, ed255
 		if err != nil {
 			return false
 		}
-		return verifyWakeClaims(payload, gatewayID, now)
+		return verifyWakeClaimsWithPolicy(payload, gatewayID, now, policy)
 
 	default:
 		return false
@@ -630,6 +739,11 @@ func NewSignedWakeAuthenticator(cfg WakeAuthConfig) WakeAuthenticator {
 		nowFn = time.Now
 	}
 
+	policy := wakeClaimPolicy{
+		allowedIssuers:   normalizeClaimAllowlist(cfg.AllowedIssuers),
+		allowedAudiences: normalizeClaimAllowlist(cfg.AllowedAudiences),
+	}
+
 	return func(r *http.Request, gatewayID string) bool {
 		if r == nil || gatewayID == "" {
 			return false
@@ -639,7 +753,7 @@ func NewSignedWakeAuthenticator(cfg WakeAuthConfig) WakeAuthenticator {
 		// 1. Signed edge session cookies (octogee_gw_session / __Secure-octogee-openclaw).
 		for _, cookieName := range cookieNames {
 			for _, c := range r.Cookies() {
-				if c.Name == cookieName && verifySignedCredential(c.Value, gatewayID, hmacSecrets, edKeys, now) {
+				if c.Name == cookieName && verifySignedCredentialWithPolicy(c.Value, gatewayID, hmacSecrets, edKeys, now, policy) {
 					return true
 				}
 			}
@@ -647,14 +761,14 @@ func NewSignedWakeAuthenticator(cfg WakeAuthConfig) WakeAuthenticator {
 
 		// 2. Authorization: Bearer <token>.
 		if bearer := extractBearerToken(r); bearer != "" {
-			if verifySignedCredential(bearer, gatewayID, hmacSecrets, edKeys, now) {
+			if verifySignedCredentialWithPolicy(bearer, gatewayID, hmacSecrets, edKeys, now, policy) {
 				return true
 			}
 		}
 
 		// 3. Signed gateway launch ticket in path (/g/<gwId>/openclaw/launch/<ticket>).
 		if launchTicket := extractLaunchTicketFromRequest(r, gatewayID); launchTicket != "" {
-			if verifySignedCredential(launchTicket, gatewayID, hmacSecrets, edKeys, now) {
+			if verifySignedCredentialWithPolicy(launchTicket, gatewayID, hmacSecrets, edKeys, now, policy) {
 				return true
 			}
 		}
@@ -664,7 +778,7 @@ func NewSignedWakeAuthenticator(cfg WakeAuthConfig) WakeAuthenticator {
 			q := r.URL.Query()
 			for _, param := range []string{"ticket", "ws_ticket", "launch_ticket"} {
 				for _, val := range q[param] {
-					if verifySignedCredential(val, gatewayID, hmacSecrets, edKeys, now) {
+					if verifySignedCredentialWithPolicy(val, gatewayID, hmacSecrets, edKeys, now, policy) {
 						return true
 					}
 				}
@@ -672,7 +786,7 @@ func NewSignedWakeAuthenticator(cfg WakeAuthConfig) WakeAuthenticator {
 		}
 		for _, hdr := range []string{"X-Octogee-Wake-Ticket", "X-Gateway-Ticket"} {
 			if val := strings.TrimSpace(r.Header.Get(hdr)); val != "" {
-				if verifySignedCredential(val, gatewayID, hmacSecrets, edKeys, now) {
+				if verifySignedCredentialWithPolicy(val, gatewayID, hmacSecrets, edKeys, now, policy) {
 					return true
 				}
 			}

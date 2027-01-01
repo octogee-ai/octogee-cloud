@@ -1077,9 +1077,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			body := fmt.Sprintf(`{"ownerUid":%q,"generation":1,"leaseId":"lease","reason":"builder-returned","authoritativeGatewayId":%q,"telemetryFenceOperationId":%q,"telemetryFenceStatus":"succeeded"}`, uid, to, id)
 			req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+from+"/retire-owned", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			rec := httptest.NewRecorder()
-			adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+			adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: time.Now}).Handler().ServeHTTP(rec, req)
 			if rec.Code != 200 {
 				t.Fatal("real return proof rejected", rec.Code, rec.Body.String())
 			}
@@ -1099,9 +1099,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": from, "release": 1, "lastError": map[string]any{}, "runtime": "gce-vm", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}, "vm": vm, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
 			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/migrate?dryRun=true", strings.NewReader(`{"to":"shared-b"}`))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			rec := httptest.NewRecorder()
-			adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+			adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: time.Now}).Handler().ServeHTTP(rec, req)
 			if rec.Code != 409 {
 				t.Fatal("operator bypassed active lease", rec.Code, rec.Body.String())
 			}
@@ -1375,7 +1375,7 @@ func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platforms
 	now := time.Now()
 	check(db.FleetRegistry.Patch(ctx, target, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now.UnixMilli(), "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now.UnixMilli(), "totalPods": 1, "readyPods": 1}}, nil))
 	check(db.Users.SetActivationLease(ctx, row.UID, map[string]any{"targetGatewayId": "gw-parked", "status": "parked", "leaseId": "parked", "generation": 9}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return now }}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: func() time.Time { return now }}).Handler()
 	move := adminapi.SharedDrainMove(row, target, 7)
 	api := func(id string, pair any, dry bool, status int) string {
 		t.Helper()
@@ -1386,7 +1386,7 @@ func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platforms
 			url += "?dryRun=true"
 		}
 		req := httptest.NewRequest("POST", url, strings.NewReader(string(body)))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -1601,10 +1601,10 @@ func testQueueActivation(t *testing.T, db *platformstate.Store, uid, slug, from,
 func testPlacementVerb(t *testing.T, db *platformstate.Store, uid, path, body string) {
 	t.Helper()
 	req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/"+path, strings.NewReader(body))
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+	adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: time.Now}).Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("%s %d: %s", path, rec.Code, rec.Body.String())
 	}

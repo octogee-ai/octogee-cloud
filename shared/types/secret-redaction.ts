@@ -43,14 +43,19 @@ const LABELED_SECRET_PATTERNS = [
   /\b((?:password|credential)\s*[:=]\s*)[^\s,;&}]+/gi,
 ];
 
+const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g;
+
 export function redactSecrets(value: string, options: RedactionOptions = {}): string {
   const labeled = LABELED_SECRET_PATTERNS.reduce(
     (redacted, pattern) => redacted.replace(pattern, `$1${REDACTED}`),
     value,
   );
   const named = applyPatterns(labeled, SECRET_PATTERNS);
-  if (options.keepLongTokens) return applyPatterns(named, LONG_CREDENTIAL_PATTERNS);
-  return LONG_TOKEN_CATCHALLS.reduce((redacted, pattern) => redacted.replace(pattern, REDACTED), named);
+  if (options.keepLongTokens) {
+    return applyPatterns(named, LONG_CREDENTIAL_PATTERNS).replace(EMAIL_PATTERN, REDACTED);
+  }
+  const withoutEmails = named.replace(EMAIL_PATTERN, REDACTED);
+  return LONG_TOKEN_CATCHALLS.reduce((redacted, pattern) => redacted.replace(pattern, REDACTED), withoutEmails);
 }
 
 function applyPatterns(value: string, patterns: ReadonlyArray<readonly [RegExp, string]>): string {
@@ -59,7 +64,7 @@ function applyPatterns(value: string, patterns: ReadonlyArray<readonly [RegExp, 
 
 function credentialField(key: string): boolean {
   const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return [
+  return normalized.includes("email") || [
     "authorization", "cookie", "credential", "password",
     "privatekey", "secret", "token",
   ].some((suffix) => normalized === suffix || normalized.endsWith(suffix)) || normalized.endsWith("apikey");

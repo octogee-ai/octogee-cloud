@@ -183,7 +183,12 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 			capturedHeader = r.Header.Get(VerifiedTenantHeader)
 			capturedSig = r.Header.Get(VerifiedTenantSigHeader)
 			capturedPath = r.URL.Path
-			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == "" && r.Header.Get("x-octogee-vm-home-token") == "" && r.Header.Get("x-octogee-vm-user-identity-token") == ""
+			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" &&
+				r.Header.Get(k8sauth.K8sSATokenHeader) == "" &&
+				r.Header.Get(k8sauth.GatewayCredentialTokenHeader) == "" &&
+				r.Header.Get(k8sauth.SidecarBrokerTokenHeader) == "" &&
+				r.Header.Get("x-octogee-vm-home-token") == "" &&
+				r.Header.Get("x-octogee-vm-user-identity-token") == ""
 			return &http.Response{
 				StatusCode: http.StatusCreated,
 				Header: http.Header{
@@ -206,6 +211,8 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	req.Header.Set(VerifiedTenantHeader, "spoofed")
 	req.Header.Set("x-octogee-verified-tenant-spoof", "bad")
 	req.Header.Set(k8sauth.K8sSATokenHeader, "secret-jwt")
+	req.Header.Set(k8sauth.GatewayCredentialTokenHeader, "secret-gw-cred-jwt")
+	req.Header.Set(k8sauth.SidecarBrokerTokenHeader, "secret-sidecar-jwt")
 	req.Header.Set("x-octogee-vm-home-token", "fixture")
 	req.Header.Set("x-octogee-vm-user-identity-token", "fixture")
 	ctx := WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
@@ -538,7 +545,7 @@ func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
 		}
 	}
 
-	check("", false, http.StatusOK)
+	check("", false, http.StatusForbidden)
 	check("serving", true, http.StatusOK)
 	check("quiescing", true, http.StatusForbidden)
 	check("migrating", true, http.StatusForbidden)
@@ -571,6 +578,33 @@ func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestTenantEnforcementNormalizesSelfScopedAndFinalCheckpointRoutes(t *testing.T) {
+	h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: &mockTenantStore{}}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, tc := range []struct {
+		name   string
+		tenant BoundTenant
+		path   string
+		want   int
+	}{
+		{"self-scoped uppercase and trailing slash", BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u1"}, "/internal/BYOK/agent-usage-status/", http.StatusOK},
+		{"agent-imports uppercase prefix", BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u1"}, "/internal/Agent-Imports/records/abc", http.StatusOK},
+		{"final-checkpoint uppercase and trailing slash", BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u1", FinalHomeCheckpoint: true}, "/internal/fleet/computer-home/COMMIT/", http.StatusOK},
+		{"retired binding still denies non-final route", BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u1", FinalHomeCheckpoint: true}, "/internal/fleet/computer-home/DOWNLOAD-URL/", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`)).WithContext(WithBoundTenant(context.Background(), tc.tenant))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("%s = %d, want %d: %s", tc.path, rec.Code, tc.want, rec.Body.String())
+			}
+		})
 	}
 }
 

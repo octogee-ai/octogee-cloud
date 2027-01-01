@@ -9,12 +9,15 @@ import (
 )
 
 func TestParseVmRoutesAcceptsObjectAndRejectsInvalid(t *testing.T) {
-	routes, err := ParseVmRoutes([]byte(`{"b-x":"172.20.0.9"}`))
+	routes, err := ParseVmRoutes([]byte(`{"b-x":"172.20.0.9","b-v6":"fd00:0000::9"}`))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if routes["b-x"] != "172.20.0.9" {
 		t.Fatalf("expected 172.20.0.9, got %q", routes["b-x"])
+	}
+	if routes["b-v6"] != "fd00::9" {
+		t.Fatalf("expected canonical fd00::9, got %q", routes["b-v6"])
 	}
 
 	cases := []struct {
@@ -24,6 +27,15 @@ func TestParseVmRoutesAcceptsObjectAndRejectsInvalid(t *testing.T) {
 		{`[]`, "JSON object"},
 		{`{"not a gateway id!":"1.2.3.4"}`, "invalid gateway id"},
 		{`{"b-x":"evil.example"}`, "invalid address"},
+		{`{"b-x":""}`, "invalid address"},
+		{`{"b-x":"999.999.999.999"}`, "invalid address"},
+		{`{"b-x":"1.2.3"}`, "invalid address"},
+		{`{"b-x":"1.2.3.4.5"}`, "invalid address"},
+		{`{"b-x":"01.02.03.04"}`, "invalid address"},
+		{`{"b-x":":::"}`, "invalid address"},
+		{`{"b-x":"1::2::3"}`, "invalid address"},
+		{`{"b-x":"..."}`, "invalid address"},
+		{`{"b-x":"fe80::1%eth0"}`, "invalid address"},
 		{`{"b-x":123}`, "invalid address"},
 	}
 	for _, tc := range cases {

@@ -85,7 +85,11 @@ func TestConnectorGrantsBindTheirOwnerAndColumnOnlyWhenEnabled(t *testing.T) {
 	}
 	tokens := grant{Access: "gh-acc", Refresh: "gh-ref"}
 
-	unbound := encode("", "github", tokens, nil)
+	defaultBound := encode("", "github", tokens, nil)
+	wantOpens(*defaultBound.EncryptedAccessToken, "v2", "connector:github:access_token", "gh-acc")
+	wantOpens(*defaultBound.EncryptedRefreshToken, "v2", "connector:github:refresh_token", "gh-ref")
+
+	unbound := encode("false", "github", tokens, nil)
 	wantOpens(*unbound.EncryptedAccessToken, "v1", "", "gh-acc")
 	wantOpens(*unbound.EncryptedRefreshToken, "v1", "", "gh-ref")
 

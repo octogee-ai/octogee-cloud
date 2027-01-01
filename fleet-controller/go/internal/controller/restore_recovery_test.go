@@ -50,11 +50,11 @@ func testRestoreRecovery(t *testing.T, db *platformstate.Store) {
 	m := recoveryMap{"uid": uid, "slug": slug, "fromGatewayId": "return-builder", "toGatewayId": gw}
 	intent := recoveryMap{"phase": "dispatched", "uid": uid, "slug": slug, "operationId": move, "fromGatewayId": "return-builder", "gatewayId": gw, "assignmentEpoch": 8, "attemptId": "a1", "claimStartedAt": 2, "dispatchedAt": 3}
 	check(db.Journal.CreateOperation(ctx, recoveryMap{"id": move, "kind": "migrate-user", "createdAt": 1, "status": "pending", "inputUid": uid, "input": m, "steps": []any{}, "cutoverCommittedAt": 2, "schedulerHandoff": m, "restoreAttempt": intent}))
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: auth})
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), ReleaseAuthority: auth})
 	defer srv.Shutdown(ctx)
 	request := func(attempt, query string, want int) string {
 		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-restore"+query, strings.NewReader(`{"sourceSha":"`+sha+`","operationId":"`+move+`","reauthorizeAttemptId":"`+attempt+`"}`))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)

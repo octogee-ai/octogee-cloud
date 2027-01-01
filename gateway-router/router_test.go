@@ -1538,3 +1538,294 @@ func TestRouterCORSPreflightMergesValidatedRequestedHeaders(t *testing.T) {
 		t.Fatalf("Vary = %v, want Origin and Access-Control-Request-Headers", res.Header.Values("Vary"))
 	}
 }
+
+func TestRouterStripsInternalAuthHeadersAcrossHTTPAndWebSocket(t *testing.T) {
+	sensitive := map[string]string{
+		"X-Internal-Service-Key":             "secret-key",
+		"X-K8s-Sa-Token":                     "sa-jwt",
+		"X-Octogee-Gateway-Credential-Token": "cred-tok",
+		"X-Octogee-Sidecar-Broker-Token":     "broker-tok",
+		"X-Octogee-Control-Secret":           "ctrl-secret",
+		"X-Byot-Sync-Token":                  "byot-tok",
+		"X-Byot-Sync-Version":                "42",
+		"X-Octogee-Agent-Proof-Signature":    "proof-sig",
+		"X-Octogee-Agent-Proof-Nonce":        "proof-nonce",
+	}
+
+	netSim := newPipeNetwork(t)
+	var httpSeen, wsSeen http.Header
+	upstreamAddr := netSim.serve("upstream:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			wsSeen = r.Header.Clone()
+			for k, v := range sensitive {
+				w.Header().Set(k, v)
+			}
+			w.Header().Set("X-Octogee-Wake-Ticket", "wake-resp")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		httpSeen = r.Header.Clone()
+		for k, v := range sensitive {
+			w.Header().Set(k, v)
+		}
+		w.Header().Set("X-Octogee-Wake-Ticket", "wake-resp")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		TargetOriginForGateway: func(string, string) string { return "http://" + upstreamAddr },
+		DialContext:            netSim.dialContext,
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+routerAddr+"/g/default/rpc", nil)
+	for k, v := range sensitive {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("X-Octogee-Wake-Ticket", "wake-req")
+	req.Header.Set("X-Router-Test", "kept")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("http status = %d, want 200", res.StatusCode)
+	}
+	for k := range sensitive {
+		if got := httpSeen.Get(k); got != "" {
+			t.Fatalf("HTTP request leaked %s=%q to upstream", k, got)
+		}
+		if got := res.Header.Get(k); got != "" {
+			t.Fatalf("HTTP response leaked %s=%q to client", k, got)
+		}
+	}
+	if httpSeen.Get("X-Octogee-Wake-Ticket") != "wake-req" || httpSeen.Get("X-Router-Test") != "kept" || res.Header.Get("X-Octogee-Wake-Ticket") != "wake-resp" {
+		t.Fatalf("expected non-stripped headers preserved: req=%v resp=%v", httpSeen, res.Header)
+	}
+
+	wsConn, err := netSim.dialContext(t.Context(), "tcp", routerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+	var raw strings.Builder
+	raw.WriteString("GET /g/default/ws HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Octogee-Wake-Ticket: wake-ws\r\n")
+	for k, v := range sensitive {
+		fmt.Fprintf(&raw, "%s: %s\r\n", k, v)
+	}
+	raw.WriteString("\r\n")
+	if _, err := io.WriteString(wsConn, raw.String()); err != nil {
+		t.Fatal(err)
+	}
+	wsResp, err := http.ReadResponse(bufio.NewReader(wsConn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsResp.Body.Close()
+	if wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ws status = %d, want 403", wsResp.StatusCode)
+	}
+	for k := range sensitive {
+		if got := wsSeen.Get(k); got != "" {
+			t.Fatalf("WS upgrade request leaked %s=%q to upstream", k, got)
+		}
+		if got := wsResp.Header.Get(k); got != "" {
+			t.Fatalf("WS non-101 response leaked %s=%q to client", k, got)
+		}
+	}
+	if wsSeen.Get("X-Octogee-Wake-Ticket") != "wake-ws" || wsResp.Header.Get("X-Octogee-Wake-Ticket") != "wake-resp" {
+		t.Fatalf("expected WS non-stripped headers preserved: req=%v resp=%v", wsSeen, wsResp.Header)
+	}
+}
+
+func TestRouterCORSExcludesInternalServiceKeyAndStrippedHeaders(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	router := NewRouter(RouterOptions{
+		Namespace:      "octogee",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("preflight must not dial upstream")
+			return nil, nil
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	for _, reqHeaders := range []string{"", "X-Internal-Service-Key, X-K8s-Sa-Token, X-Octogee-Control-Secret, X-Byot-Sync-Token, X-Octogee-Agent-Proof-Sig, X-Request-Id"} {
+		req, _ := http.NewRequest(http.MethodOptions, "http://"+routerAddr+"/g/shared-retired/chat-model", nil)
+		req.Header.Set("Origin", "https://app.example.com")
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		if reqHeaders != "" {
+			req.Header.Set("Access-Control-Request-Headers", reqHeaders)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		got := strings.ToLower(res.Header.Get("Access-Control-Allow-Headers"))
+		for _, forbidden := range []string{"x-internal-service-key", "x-k8s-sa-token", "x-octogee-control-secret", "x-byot-sync-token", "x-octogee-agent-proof-sig"} {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("Access-Control-Allow-Headers=%q must not include %q", res.Header.Get("Access-Control-Allow-Headers"), forbidden)
+			}
+		}
+		if reqHeaders != "" && !headerContainsToken(res.Header, "Access-Control-Allow-Headers", "X-Request-Id") {
+			t.Fatalf("Access-Control-Allow-Headers=%q missing X-Request-Id", res.Header.Get("Access-Control-Allow-Headers"))
+		}
+	}
+}
+
+func TestRouterWebSocketPreUpgradeBufferLimit(t *testing.T) {
+	t.Run("exact 64 KiB forwards intact", func(t *testing.T) {
+		netSim := newPipeNetwork(t)
+		ln := netSim.listen("upstream:3001")
+		clientSentAll := make(chan struct{})
+		upstreamGot := make(chan []byte, 1)
+		upstreamErr := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				upstreamErr <- err
+				return
+			}
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			if _, err := http.ReadRequest(br); err != nil {
+				upstreamErr <- err
+				return
+			}
+			<-clientSentAll
+			if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+				upstreamErr <- err
+				return
+			}
+			got := make([]byte, maxEarlyClientBytes)
+			if _, err := io.ReadFull(br, got); err != nil {
+				upstreamErr <- err
+				return
+			}
+			upstreamGot <- got
+		}()
+
+		router := NewRouter(RouterOptions{
+			Namespace:              "octogee",
+			TargetOriginForGateway: func(string, string) string { return "http://upstream:3001" },
+			DialContext:            netSim.dialContext,
+		})
+		routerAddr := netSim.serve("router:3001", router)
+
+		conn, err := netSim.dialContext(t.Context(), "tcp", routerAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		payload := make([]byte, maxEarlyClientBytes)
+		for i := range payload {
+			payload[i] = byte(i % 251)
+		}
+		_, err = io.WriteString(conn, "GET /g/walter-blue/ws HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer close(clientSentAll)
+			_, _ = conn.Write(payload)
+		}()
+
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		select {
+		case err := <-upstreamErr:
+			t.Fatalf("upstream error: %v", err)
+		case got := <-upstreamGot:
+			if string(got) != string(payload) {
+				t.Fatalf("forwarded pre-upgrade payload mismatch (len=%d)", len(got))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for upstream payload")
+		}
+	})
+
+	t.Run("overflow aborts cleanly with 413", func(t *testing.T) {
+		netSim := newPipeNetwork(t)
+		ln := netSim.listen("upstream:3001")
+		upstreamClosed := make(chan struct{})
+		go func() {
+			defer close(upstreamClosed)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = http.ReadRequest(bufio.NewReader(conn))
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+
+		var logMu sync.Mutex
+		var loggedOverflow bool
+		router := NewRouter(RouterOptions{
+			Namespace:              "octogee",
+			TargetOriginForGateway: func(string, string) string { return "http://upstream:3001" },
+			DialContext:            netSim.dialContext,
+			Log: func(_ string, meta map[string]any) {
+				if msg, _ := meta["error"].(string); strings.Contains(msg, errEarlyClientOverflow.Error()) {
+					logMu.Lock()
+					loggedOverflow = true
+					logMu.Unlock()
+				}
+			},
+		})
+		routerAddr := netSim.serve("router:3001", router)
+
+		conn, err := netSim.dialContext(t.Context(), "tcp", routerAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		if _, err := io.WriteString(conn, "GET /g/walter-blue/ws HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			overflow := make([]byte, maxEarlyClientBytes+1)
+			_, _ = conn.Write(overflow)
+		}()
+
+		raw, err := io.ReadAll(conn)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if string(raw) != "HTTP/1.1 413 Request Entity Too Large\r\nConnection: close\r\n\r\n" {
+			t.Fatalf("expected 413 response, got %q", string(raw))
+		}
+		select {
+		case <-upstreamClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream connection was not closed after pre-upgrade overflow")
+		}
+		logMu.Lock()
+		gotLog := loggedOverflow
+		logMu.Unlock()
+		if !gotLog {
+			t.Fatal("expected overflow error to be logged")
+		}
+
+		health, err := netSim.httpClient().Get("http://" + routerAddr + "/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		health.Body.Close()
+		if health.StatusCode != http.StatusOK {
+			t.Fatalf("expected router healthy after overflow, got %d", health.StatusCode)
+		}
+	})
+}

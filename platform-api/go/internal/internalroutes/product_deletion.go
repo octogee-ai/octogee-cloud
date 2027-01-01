@@ -49,13 +49,79 @@ func (d PlatformStateAPIDeps) scheduleSelfDeletion(w http.ResponseWriter, r *htt
 		return
 	}
 	if d.RevokeConnectorGrants != nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-		defer cancel()
-		if err := d.RevokeConnectorGrants(ctx, uid); err != nil {
+		revokeCtx, revokeCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer revokeCancel()
+		if err := d.RevokeConnectorGrants(revokeCtx, uid); err != nil {
 			slog.Warn("connector provider revocation failed during self deletion", "deletionId", result.id)
 		}
 	}
+	deleteCtx, deleteCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer deleteCancel()
+	d.deleteConnectorTokens(deleteCtx, uid, result.id)
 	server.WriteJSON(w, 200, map[string]any{"status": "scheduled", "uid": uid, "deletionId": result.id, "scheduledAt": now, "eraseAfter": result.eraseAfter, "executeAfter": result.eraseAfter, "incompleteStep": nil})
+}
+
+type connectorSecretLister interface {
+	ListConnectorSecretIDs(ctx context.Context, uid string) ([]string, error)
+}
+
+func (a *FullPlatformStateAdapter) ListConnectorSecretIDs(ctx context.Context, uid string) ([]string, error) {
+	secrets, err := a.Store.Secrets.List(ctx, uid, "connector")
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if s.SecretID != "" {
+			ids = append(ids, s.SecretID)
+		}
+	}
+	return ids, nil
+}
+
+func (d PlatformStateAPIDeps) deleteConnectorTokens(ctx context.Context, uid, deletionID string) {
+	seen := make(map[string]struct{})
+	ids := make([]string, 0, 4)
+	add := func(id string) {
+		if id == "" || platformstate.SecretKindOf(id) != "connector" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	listedFromSecrets := false
+	if lister, ok := d.Store.(connectorSecretLister); ok {
+		secretIDs, err := lister.ListConnectorSecretIDs(ctx, uid)
+		if err != nil {
+			slog.Warn("connector secret listing failed during self deletion", "deletionId", deletionID)
+		} else {
+			listedFromSecrets = true
+			for _, id := range secretIDs {
+				add(id)
+			}
+		}
+	}
+	if !listedFromSecrets {
+		rows, err := d.Store.ListUserConnectors(ctx, uid, "")
+		if err != nil {
+			slog.Warn("connector listing failed during self deletion", "deletionId", deletionID)
+		}
+		for _, row := range rows {
+			if id, ok := row["connectorId"].(string); ok {
+				add(id)
+			}
+		}
+		add("google")
+	}
+	var missing *platformstate.MissingRecordError
+	for _, id := range ids {
+		if err := d.Store.DeleteUserSecret(ctx, uid, id); err != nil && !errors.As(err, &missing) {
+			slog.Warn("connector token deletion failed during self deletion", "deletionId", deletionID)
+		}
+	}
 }
 
 func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid string, product map[string]any, now int64) (deletionResult, error) {

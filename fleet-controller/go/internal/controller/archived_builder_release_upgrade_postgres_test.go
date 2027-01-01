@@ -320,10 +320,10 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		d.beforeWrite = d.checkWrite
 
 		srv := adminapi.NewServer(adminapi.ServerDeps{
-			Store:              db,
-			InternalServiceKey: "fixture",
-			Now:                func() time.Time { return time.UnixMilli(now) },
-			ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
+			Store:         db,
+			Identity:      fixtureAdminIdentity(),
+			Now:           func() time.Time { return time.UnixMilli(now) },
+			ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
 		})
 		defer srv.Shutdown(context.Background())
 
@@ -332,7 +332,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			`{"leaseId":"lease-2","generation":2,"sourceGatewayId":%q,"sourceAssignmentEpoch":1,"sizingKey":"small","sizingTier":"s"}`, from,
 		)))
 		allocReq.Header.Set("Content-Type", "application/json")
-		allocReq.Header.Set("X-Internal-Service-Key", "fixture")
+		allocReq.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(w, allocReq)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), `"outcome":"resumed"`) {
@@ -577,10 +577,10 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		d.beforeWrite = d.checkWrite
 
 		srv := adminapi.NewServer(adminapi.ServerDeps{
-			Store:              db,
-			InternalServiceKey: "fixture",
-			Now:                func() time.Time { return time.UnixMilli(now) },
-			ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
+			Store:         db,
+			Identity:      fixtureAdminIdentity(),
+			Now:           func() time.Time { return time.UnixMilli(now) },
+			ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
 		})
 		defer srv.Shutdown(context.Background())
 
@@ -590,7 +590,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 				`{"leaseId":%q,"generation":%d,"sourceGatewayId":%q,"sourceAssignmentEpoch":1,"sizingKey":"small","sizingTier":"s"}`, lease, gen, from,
 			)))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			w := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(w, req)
 			if w.Code != 200 || !strings.Contains(w.Body.String(), `"outcome":"resumed"`) {
@@ -679,7 +679,7 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 			`{"ownerUid":%q,"leaseId":"lease-2","generation":2,"reason":"provisioning-timeout"}`, uid,
 		)))
 		retireReq.Header.Set("Content-Type", "application/json")
-		retireReq.Header.Set("X-Internal-Service-Key", "fixture")
+		retireReq.Header.Set("Authorization", "Bearer fixture")
 		retireW := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(retireW, retireReq)
 		if retireW.Code != 200 {

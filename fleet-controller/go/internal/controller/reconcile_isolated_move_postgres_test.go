@@ -49,10 +49,10 @@ func TestPostgresIsolatedPodReleaseWaitsForRunningMove(t *testing.T) {
 		tag := tags[build]
 		return map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag}}
 	}
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	setRelease := func(id string, release int) int {
 		req := httptest.NewRequest("PATCH", "/api/admin/gateways/"+id, strings.NewReader(fmt.Sprintf(`{"desiredRelease":%d}`, release)))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

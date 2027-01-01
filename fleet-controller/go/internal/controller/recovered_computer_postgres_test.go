@@ -48,7 +48,7 @@ func newRecoveredFixture(t *testing.T) *recoveredFixture {
 	f.now = resumed + int64(time.Hour/time.Millisecond)
 
 	f.api = adminapi.NewServer(adminapi.ServerDeps{
-		Store: f.db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(f.now) },
+		Store: f.db, Identity: fixtureAdminIdentity(), Now: func() time.Time { return time.UnixMilli(f.now) },
 		ReadSizingKey: func(context.Context, string) (string, error) { return "pro", nil },
 		VerifyHome: func(ctx context.Context, u platformstate.PlatformUserRecord, computer map[string]any) error {
 			return f.d.verifyHome(ctx, u, computer)
@@ -78,7 +78,7 @@ func (f *recoveredFixture) request(method, path string, body closingRow, want in
 	f.check(err)
 	r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(string(raw)))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
 	f.api.ServeHTTP(w, r)
 	var out closingRow

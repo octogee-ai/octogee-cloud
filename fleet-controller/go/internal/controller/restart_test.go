@@ -42,7 +42,7 @@ func testProcessRestart(t *testing.T, db *platformstate.Store, id string) {
 	p := &restartPod{id: id, uid: "bound-pod"}
 	now := time.Now()
 	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", p), namespace: "fixture", now: func() time.Time { return now }}
-	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	// Restrict the entire test subprocess path to the fixture. Lose the
 	// dispatch reply even though the gateway accepted the command.
 	dir := t.TempDir()
@@ -64,7 +64,7 @@ else
 fi
 `), 0700))
 	request := httptest.NewRequest("POST", "/api/admin/gateways/"+id+"/restart", nil)
-	request.Header.Set("X-Internal-Service-Key", "fixture")
+	request.Header.Set("Authorization", "Bearer fixture")
 	request.Header.Set("Idempotency-Key", "restart-fixture")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, request)
@@ -198,9 +198,9 @@ else
 fi
 `), 0700))
 
-		h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+		h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/restart", nil)
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Idempotency-Key", "restart-"+gw)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)

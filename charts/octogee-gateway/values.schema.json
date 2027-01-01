@@ -181,7 +181,34 @@
       "additionalProperties": false
     },
     "gatewayContainerSecurityContext": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "allowPrivilegeEscalation": { "const": false },
+        "privileged": { "const": false },
+        "readOnlyRootFilesystem": { "type": "boolean" },
+        "runAsNonRoot": { "const": true },
+        "runAsUser": { "type": "integer", "minimum": 1 },
+        "runAsGroup": { "type": "integer", "minimum": 1 },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "drop": {
+              "type": "array",
+              "contains": { "const": "ALL" }
+            }
+          },
+          "additionalProperties": false
+        },
+        "seccompProfile": {
+          "type": "object",
+          "properties": {
+            "type": { "enum": ["RuntimeDefault", "Localhost"] },
+            "localhostProfile": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     },
     "env": {
       "type": "object",

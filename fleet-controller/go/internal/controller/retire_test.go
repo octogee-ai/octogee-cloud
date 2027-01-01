@@ -111,11 +111,11 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	replicas := 1
 	opts := helm.UpsertInstanceOpts{GatewayID: id, ImageTag: "build", ImageRepository: "reg/gateway", Replicas: &replicas}
 	check(d.recordDeployment(ctx, *root, opts, true))
-	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	retire := func(want int) string {
 		t.Helper()
 		req := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id, nil)
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != want {
@@ -225,7 +225,7 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	retire(202)
 	advance("failed")
 	preview := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id+"?dryRun=true", nil)
-	preview.Header.Set("X-Internal-Service-Key", "fixture")
+	preview.Header.Set("Authorization", "Bearer fixture")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, preview)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), opID) {
@@ -383,9 +383,9 @@ func testRetireAfterReturn(t *testing.T, db *platformstate.Store, id string) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	d := &deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: k, k8s: kube.NewClient("fixture", k), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
 	check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": "build", "openclawVersion": "1", "startedAt": 123, "mountedCustomers": []string{}, "migratingIn": []string{}}))
-	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 	req := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id, nil)
-	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Authorization", "Bearer fixture")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 202 {
@@ -668,9 +668,9 @@ func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
 					"GKE_WORKLOAD_IDENTITY_PROJECT":  "none",
 				},
 			}
-			h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+			h := adminapi.NewServer(adminapi.ServerDeps{Store: db, Identity: fixtureAdminIdentity(), Now: d.now}).Handler()
 			req := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id, nil)
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != 202 {

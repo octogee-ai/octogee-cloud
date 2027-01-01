@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,12 +31,68 @@ var connectorOAuth = map[string]provider{
 	"microsoft": {"Microsoft", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "https://login.microsoftonline.com/common/oauth2/v2.0/token", []string{"Files.Read.All", "Mail.Read", "Mail.Send", "Calendars.Read", "Calendars.ReadWrite", "User.Read", "offline_access"}},
 }
 
+const (
+	connectCSRFCookieSecure   = "__Host-octogee_connect_csrf"
+	connectCSRFCookieLoopback = "octogee_connect_csrf"
+	connectCSRFMaxAgeSeconds  = 600
+	connectCSRFMaxValueLen    = 256
+)
+
 type connectState struct {
 	UID       string `json:"uid"`
 	Connector string `json:"connector"`
 	ReturnURL string `json:"returnUrl"`
 	Nonce     string `json:"nonce"`
+	CSRFHash  string `json:"csrfHash"`
 	ExpiresAt int64  `json:"expiresAt"`
+}
+
+func hashConnectCSRF(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func isPlainHTTPLoopback(r *http.Request) bool {
+	if r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https") {
+		return false
+	}
+	if proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ","); strings.EqualFold(strings.TrimSpace(proto), "https") {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func connectCSRFCookieAttrs(r *http.Request) (name string, secure bool) {
+	if isPlainHTTPLoopback(r) {
+		return connectCSRFCookieLoopback, true
+	}
+	return connectCSRFCookieSecure, true
+}
+
+func setConnectCSRFCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	name, _ := connectCSRFCookieAttrs(r)
+	cookie := &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	}
+	if maxAge < 0 {
+		cookie.Expires = time.Unix(0, 0)
+	}
+	http.SetCookie(w, cookie)
 }
 
 func connectMAC(key, body string) string {
@@ -54,7 +111,7 @@ func (d Deps) readState(id, raw string) (connectState, bool) {
 	if err != nil || json.Unmarshal(b, &s) != nil {
 		return s, false
 	}
-	return s, s.UID != "" && s.Nonce != "" && s.Connector == id && s.ExpiresAt > d.Now().Unix()
+	return s, s.UID != "" && s.Nonce != "" && s.CSRFHash != "" && s.Connector == id && s.ExpiresAt > d.Now().Unix()
 }
 func (d Deps) callbackURL(id string) string {
 	if override := d.config(strings.ToUpper(id) + "_OAUTH_REDIRECT_URI"); override != "" {
@@ -158,8 +215,21 @@ func (d Deps) authURL(w http.ResponseWriter, r *http.Request, u *platformstate.P
 		problem(w, 503, p.name+" connection is not configured")
 		return
 	}
+	var csrfBuf [32]byte
+	if _, err := rand.Read(csrfBuf[:]); err != nil {
+		problem(w, 503, "Cannot create connection")
+		return
+	}
+	csrfNonce := base64.RawURLEncoding.EncodeToString(csrfBuf[:])
 	now := d.Now()
-	state := connectState{u.UID, id, d.returnURL(query.Get("returnUrl")).String(), rand.Text(), now.Add(10 * time.Minute).Unix()}
+	state := connectState{
+		UID:       u.UID,
+		Connector: id,
+		ReturnURL: d.returnURL(query.Get("returnUrl")).String(),
+		Nonce:     rand.Text(),
+		CSRFHash:  hashConnectCSRF(csrfNonce),
+		ExpiresAt: now.Add(10 * time.Minute).Unix(),
+	}
 	b, _ := json.Marshal(state)
 	payload := base64.RawURLEncoding.EncodeToString(b)
 	if len(payload) > 8000 {
@@ -174,6 +244,7 @@ func (d Deps) authURL(w http.ResponseWriter, r *http.Request, u *platformstate.P
 		problem(w, 503, "Cannot create connection")
 		return
 	}
+	setConnectCSRFCookie(w, r, csrfNonce, connectCSRFMaxAgeSeconds)
 	w.Header().Set("Pragma", "no-cache")
 	jsonReply(w, 200, map[string]any{"url": p.authorize + "?" + params.Encode(), "excluded": excluded})
 }
@@ -222,12 +293,21 @@ func (d Deps) callback() http.Handler {
 			redirect("", "connect_error", "invalid_state")
 			return
 		}
+		cookieName, _ := connectCSRFCookieAttrs(r)
+		csrfCookie, err := r.Cookie(cookieName)
+		if err != nil || csrfCookie.Value == "" || len(csrfCookie.Value) > connectCSRFMaxValueLen || !hmac.Equal([]byte(hashConnectCSRF(csrfCookie.Value)), []byte(s.CSRFHash)) {
+			problem(w, http.StatusForbidden, "invalid_csrf")
+			return
+		}
 		if ok, _, _, _ := users.Allow(s.UID); !ok {
 			problem(w, 429, "Too many connector callbacks")
 			return
 		}
+		clearCSRFCookie := func() {
+			setConnectCSRFCookie(w, r, "", -1)
+		}
 		var flow map[string]any
-		err := d.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "connect.oauth.consume"}, func(tx *platformstate.Store) error {
+		err = d.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "connect.oauth.consume"}, func(tx *platformstate.Store) error {
 			owner, err := tx.Users.Get(ctx, s.UID)
 			if err != nil {
 				return err
@@ -239,11 +319,13 @@ func (d Deps) callback() http.Handler {
 			return err
 		})
 		if err != nil {
+			clearCSRFCookie()
 			redirect("", "connect_error", "invalid_state")
 			return
 		}
 		finish := func(outcome, reason string) {
 			_ = d.Store.Users.PatchConnectFlow(ctx, s.Nonce, map[string]any{"outcome": outcome})
+			clearCSRFCookie()
 			if reason != "" {
 				redirect(s.ReturnURL, "connect_error", reason)
 			} else {

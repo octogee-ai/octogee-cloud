@@ -8,7 +8,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -705,7 +704,7 @@ func CORSMiddleware(allowedOrigins []string, allowLocal bool, next http.Handler)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Service-Key, Idempotency-Key, X-Firebase-AppCheck")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key, X-Firebase-AppCheck")
 			if r.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
 			}
@@ -864,27 +863,6 @@ func NewRequireAdminMiddleware(deps AuthMiddlewareDeps, preAuthLimiter, actorLim
 						"error":   "rate_limit_exceeded",
 						"message": "Too many admin requests; retry later",
 					})
-					return
-				}
-			}
-
-			if deps.InternalServiceKey != "" {
-				if provided := r.Header.Get("X-Internal-Service-Key"); provided != "" &&
-					subtle.ConstantTimeCompare([]byte(provided), []byte(deps.InternalServiceKey)) == 1 {
-					if preAuthLimiter != nil {
-						preAuthLimiter.Refund(ip)
-					}
-					actor := ActorInfo{UID: "internal-service", IsAdmin: true}
-					if actorLimiter != nil {
-						if allowed, _, _ := actorLimiter.Take(actor.UID); !allowed {
-							writeJSON(w, http.StatusTooManyRequests, map[string]any{
-								"error":   "rate_limit_exceeded",
-								"message": "Too many admin requests; retry later",
-							})
-							return
-						}
-					}
-					next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 					return
 				}
 			}

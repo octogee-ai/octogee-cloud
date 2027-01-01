@@ -211,8 +211,15 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			return map[string]any{"configRevision": rev, "skippedSettings": []any{}}, nil
 		}
 		return map[string]any{"configRevision": rev, "skippedSettings": []any{map[string]any{"path": "agents.defaults.thinkingDefault", "reason": "target_rejected"}}}, nil
-	}, Now: func() time.Time { return at }, InternalServiceKey: "fixture", ReleaseAuthority: fixtureAuthority{target}, ReviewBuilderOwnerProduct: func(context.Context, string) (bool, error) { return true, nil }, Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
-		return adminapi.VerifiedIdentity{OwnerID: uid}, nil
+	}, Now: func() time.Time { return at }, ReleaseAuthority: fixtureAuthority{target}, ReviewBuilderOwnerProduct: func(context.Context, string) (bool, error) { return true, nil }, Identity: adminapi.IdentityProviderFunc{Fn: func(_ context.Context, token string) (adminapi.VerifiedIdentity, error) {
+		switch token {
+		case "fixture":
+			return adminapi.VerifiedIdentity{OwnerID: uid}, nil
+		case "fixture-admin":
+			return adminapi.VerifiedIdentity{OwnerID: "operator", Email: "operator@example.com", Operator: true, OperatorOnly: true}, nil
+		default:
+			return adminapi.VerifiedIdentity{}, errors.New("unauthorized")
+		}
 	}}}).Handler()
 	api := func(method, suffix string, body map[string]any, want int) map[string]any {
 		t.Helper()
@@ -225,7 +232,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if shared {
 			req = httptest.NewRequest(method, "/api/admin/users/"+uid+"/durable-rebuild/"+suffix, strings.NewReader(string(raw)))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture-admin")
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -260,7 +267,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			data, e := json.Marshal(body)
 			check(e)
 			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/durable-rebuild/environment", strings.NewReader(string(data)))
-			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Authorization", "Bearer fixture-admin")
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)

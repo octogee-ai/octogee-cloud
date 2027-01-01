@@ -21,7 +21,7 @@ func checkOnlyAParkedOperationIsResumedAndTheJournalSaysWhy(t *testing.T, serve 
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	const now = int64(2_000_000)
-	call := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(now) }})
+	call := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(now) }})
 	park := map[string]any{"parkedAt": int64(1_000_000), "reason": "repeated-failure", "repeatedError": "import failed", "auditId": "park"}
 	resumed := maps.Clone(park)
 	resumed["resumedAt"] = int64(1_500_000)
@@ -113,11 +113,11 @@ func TestPostgresOperationLookupNamesWhatItDidNotFindUpToItsBound(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture"}).Handler()
+	handler := NewServer(ServerDeps{Store: db, Identity: stubIdentity(VerifiedIdentity{OwnerID: "operator:fixture", Operator: true, OperatorOnly: true}, nil)}).Handler()
 	lookup := func(ids string) (int, []string, []string) {
 		t.Helper()
 		r := httptest.NewRequest("GET", "/api/admin/operations/lookup?ids="+ids, nil)
-		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Authorization", "Bearer fixture")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		var out struct {

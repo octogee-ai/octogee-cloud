@@ -44,6 +44,12 @@ var (
 		"octogee-glm-controller",
 		"octogee-cron",
 	}
+	financialMutationServiceAccounts = map[string]struct{}{
+		"octogee-api":                {},
+		"octogee-product-api":        {},
+		"octogee-product-controller": {},
+		"octogee-glm-controller":     {},
+	}
 	saJWTSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
@@ -57,7 +63,7 @@ type ServiceAccountReview struct {
 type ServiceAccountTokenReviewer func(ctx context.Context, token string) (ServiceAccountReview, error)
 
 type OperatorIdentityVerifier interface {
-	VerifyBearer(token string, nowMs int64) (operator bool, err error)
+	VerifyBearer(token string, nowMs int64) (actor string, operator bool, err error)
 }
 
 func IsWellFormedServiceAccountJWT(token string) bool {
@@ -283,71 +289,72 @@ func NewEd25519OperatorVerifier(publicKeyPEM string, expectedAudience string) (*
 	}, nil
 }
 
-func (v *Ed25519OperatorVerifier) VerifyBearer(token string, nowMs int64) (bool, error) {
+func (v *Ed25519OperatorVerifier) VerifyBearer(token string, nowMs int64) (string, bool, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return false, errors.New("the bearer is not a JWT")
+		return "", false, errors.New("the bearer is not a JWT")
 	}
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	var header map[string]any
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if alg, _ := header["alg"].(string); alg != "EdDSA" {
-		return false, errors.New("the operator token is not signed with EdDSA")
+		return "", false, errors.New("the operator token is not signed with EdDSA")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if !ed25519.Verify(v.pubKey, []byte(parts[0]+"."+parts[1]), sig) {
-		return false, errors.New("the operator token signature does not match the operator key")
+		return "", false, errors.New("the operator token signature does not match the operator key")
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	var claims map[string]any
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if iss, _ := claims["iss"].(string); iss != operatorKeyIssuer {
-		return false, errors.New("the operator token has the wrong issuer")
+		return "", false, errors.New("the operator token has the wrong issuer")
 	}
 	sub, _ := claims["sub"].(string)
-	if strings.TrimSpace(sub) == "" {
-		return false, errors.New("the operator token names no operator")
+	sub = strings.TrimSpace(sub)
+	if sub == "" {
+		return "", false, errors.New("the operator token names no operator")
 	}
 	if audRaw, hasAud := claims["aud"]; hasAud {
 		audStr, ok := audRaw.(string)
 		if !ok || strings.TrimSpace(audStr) == "" {
-			return false, errors.New("the operator token has an invalid audience")
+			return "", false, errors.New("the operator token has an invalid audience")
 		}
 		if v.expectedAudience == "" || audStr != v.expectedAudience {
-			return false, errors.New("the operator token audience does not match")
+			return "", false, errors.New("the operator token audience does not match")
 		}
 	} else {
 		if v.expectedAudience != "" {
-			return false, errors.New("the operator token has no audience")
+			return "", false, errors.New("the operator token has no audience")
 		}
-		return false, errors.New("operator token audience is not configured")
+		return "", false, errors.New("operator token audience is not configured")
 	}
 	iat, okIat := claims["iat"].(float64)
 	exp, okExp := claims["exp"].(float64)
 	if !okIat || !okExp || math.IsNaN(iat) || math.IsNaN(exp) {
-		return false, errors.New("the operator token has no lifetime")
+		return "", false, errors.New("the operator token has no lifetime")
 	}
 	if exp-iat > operatorTokenMaxSeconds {
-		return false, errors.New("the operator token lives longer than an hour")
+		return "", false, errors.New("the operator token lives longer than an hour")
 	}
 	if iat*1000.0 > float64(nowMs)+operatorTokenClockSkewMs {
-		return false, errors.New("the operator token was issued in the future")
+		return "", false, errors.New("the operator token was issued in the future")
 	}
 	if exp*1000.0 <= float64(nowMs) {
-		return false, errors.New("the operator token has expired")
+		return "", false, errors.New("the operator token has expired")
 	}
-	return true, nil
+	return sub, true, nil
 }

@@ -83,15 +83,21 @@ ensure_cluster() {
     node_email="$(ensure_nodes_account)"
     g container clusters create "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
       --network "${NETWORK_NAME}" --subnetwork "${NETWORK_NAME}" \
-      --enable-ip-alias --enable-private-nodes --release-channel regular \
+      --enable-ip-alias --enable-private-nodes --enable-dataplane-v2 --release-channel regular \
       --enable-dns-access --no-enable-ip-access \
       --machine-type "${MACHINE_TYPE}" --num-nodes 1 \
       --enable-autoscaling --min-nodes 1 --max-nodes 3 \
       --service-account "${node_email}" \
-      --workload-pool "${GCP_PROJECT}.svc.id.goog" \
+      --workload-pool "${GCP_PROJECT}.svc.id.goog" --workload-metadata=GKE_METADATA \
       --enable-shielded-nodes --shielded-secure-boot --shielded-integrity-monitoring \
-      --enable-dataplane-v2 \
       --security-posture=standard --workload-vulnerability-scanning=standard >/dev/null
+    step "GKE gVisor sandbox node pool"
+    g container node-pools create "gvisor-pool" --cluster "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
+      --machine-type "${MACHINE_TYPE}" --image-type COS_CONTAINERD --sandbox type=gvisor \
+      --num-nodes 1 --enable-autoscaling --min-nodes 0 --max-nodes 4 \
+      --service-account "${node_email}" \
+      --workload-metadata=GKE_METADATA \
+      --enable-shielded-nodes --shielded-secure-boot --shielded-integrity-monitoring >/dev/null
   elif [ "$(g container clusters describe "${CLUSTER_NAME}" "${CLUSTER_LOCATION[@]}" \
     --format='value(controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic)')" != True ]; then
     step "DNS access to the GKE control plane"

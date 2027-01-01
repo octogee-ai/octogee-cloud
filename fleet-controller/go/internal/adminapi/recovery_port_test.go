@@ -3,7 +3,6 @@ package adminapi
 import (
 	"context"
 	"maps"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -36,13 +35,11 @@ func newRecoveryPort(t *testing.T) *recoveryPort {
 
 func (p *recoveryPort) recover(gateway, kind, body string) (int, string, []platformstate.OperationRecord) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReleaseAuthority: p.build, Now: func() time.Time { return time.UnixMilli(p.now) }})
-	defer server.Shutdown(context.Background())
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/gateways/"+gateway+"/recover-"+kind, strings.NewReader(body))
-	req.Header.Set("X-Internal-Service-Key", "fixture")
-	req.Header.Set("Content-Type", "application/json")
-	server.Handler().ServeHTTP(w, req)
+	w := adminRecorder(p.t, ServerDeps{
+		Store:            p.db,
+		ReleaseAuthority: p.build,
+		Now:              func() time.Time { return time.UnixMilli(p.now) },
+	})("POST", "/gateways/"+gateway+"/recover-"+kind, body)
 	ops, err := p.db.Journal.ListOperationsByStatus(p.t.Context(), []string{"pending"})
 	p.check(err)
 	return w.Code, w.Body.String(), slices.DeleteFunc(ops, func(op platformstate.OperationRecord) bool { return op.Kind != "restart-gateway" })

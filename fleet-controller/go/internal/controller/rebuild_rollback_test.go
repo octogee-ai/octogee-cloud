@@ -28,7 +28,7 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		data, e := json.Marshal(body)
 		check(e)
 		req := httptest.NewRequest(method, "/api/admin/operations/"+op.ID+"/rollback-durable-rebuild", strings.NewReader(string(data)))
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture-admin")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

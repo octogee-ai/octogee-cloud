@@ -61,7 +61,7 @@ func (p allocationPort) allocate(query string, change placementRow) (int, map[st
 	body := placementRow{"leaseId": "lease-one", "generation": 2, "sourceGatewayId": "shared-one", "sourceAssignmentEpoch": 4, "sizingKey": "starter", "sizingTier": "s"}
 	maps.Copy(body, change)
 	raw, _ := json.Marshal(body)
-	return adminCall(p.t, ServerDeps{Store: p.db, InternalServiceKey: "fixture", ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", "/users/u2/isolated-gateway/allocate"+query, string(raw))
+	return adminCall(p.t, ServerDeps{Store: p.db, ReadSizingKey: p.sizing, Now: func() time.Time { return time.UnixMilli(p.now) }}, "POST", "/users/u2/isolated-gateway/allocate"+query, string(raw))
 }
 
 func moveTo(gateway string, epoch int) func(allocationPort) {

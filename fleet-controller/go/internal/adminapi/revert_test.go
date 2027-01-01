@@ -22,7 +22,7 @@ func checkRevertToShared(t *testing.T, serve func(*testing.T, ServerDeps) adminS
 		}
 	}
 	const at = int64(900000)
-	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(at) }})
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(at) }})
 	apply := func(want int) rec {
 		t.Helper()
 		code, response := request("POST", "/users/u1/revert-to-shared", `{"reason":"fixture recovery"}`)

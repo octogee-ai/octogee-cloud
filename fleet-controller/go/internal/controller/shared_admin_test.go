@@ -33,7 +33,7 @@ func testSharedAdmin(t *testing.T, db *platformstate.Store) {
 			return kube.GatewayPodDiagnostics{Status: "missing"}, nil
 		}
 		return kube.GatewayPodDiagnostics{Status: "not-ready", TotalPods: 1}, nil
-	}, InternalServiceKey: "fixture", Now: func() time.Time { return now }})
+	}, Identity: fixtureAdminIdentity(), Now: func() time.Time { return now }})
 	defer srv.Shutdown(ctx)
 	request := sharedAdminRequest(t, srv, check)
 	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -123,7 +123,7 @@ func sharedAdminRequest(t *testing.T, srv *adminapi.Server, check func(error)) f
 		check(e)
 		req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(string(data)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Authorization", "Bearer fixture")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != want {
@@ -152,7 +152,7 @@ func testSharedRoll(t *testing.T, db *platformstate.Store) {
 			t.Fatalf("wrong gateway %s", id)
 		}
 		return diag, nil
-	}, InternalServiceKey: "fixture", Now: func() time.Time { return now }})
+	}, Identity: fixtureAdminIdentity(), Now: func() time.Time { return now }})
 	defer srv.Shutdown(ctx)
 	request := sharedAdminRequest(t, srv, check)
 	for _, gw := range []string{from, to} {
