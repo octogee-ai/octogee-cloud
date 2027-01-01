@@ -810,6 +810,8 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 	return d.FreezeWithGuard(ctx, target, nil)
 }
 
+var ErrSleepInspection = errors.New("cannot inspect sleep workload")
+
 // PinSleepDeployment directs prepare, archive and compensation to one Pod.
 // A migrated S home initially runs under a Deployment instead of a claimed slot.
 func PinSleepDeployment(ctx context.Context, driver SandboxSleepDriver, target *GatewaySleepTarget, root *platformstate.GatewayRoot) error {
@@ -850,7 +852,7 @@ func (d *WarmPoolGCSDriver) VerifySleepDeployment(ctx context.Context, target Ga
 func (d *WarmPoolGCSDriver) sleepDeployment(ctx context.Context, target GatewaySleepTarget) (GatewayWorkloadStatus, error) {
 	st, err := InspectGatewayWorkload(ctx, d.client, defaultNamespace(target.Namespace), target.GatewayID, d.edgePort)
 	if err != nil {
-		return st, err
+		return st, fmt.Errorf("%w: %w", ErrSleepInspection, err)
 	}
 	pod := st.ActivePod
 	if !st.DeploymentExists || st.DeploymentTerminating || st.DeploymentUID == "" || st.DeploymentResourceVersion == "" || st.Replicas != 1 || st.AmbiguousRollout ||
@@ -995,6 +997,17 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 			st, err := d.sleepDeployment(ctx, target)
 			if err != nil {
 				return err
+			}
+			// InspectGatewayWorkload ends with a Deployment read. Recheck
+			// the Pod afterwards too, since a ReplicaSet can replace a Pod
+			// without a change to the Deployment resourceVersion.
+			var current kube.K8sObject
+			found, err := d.client.Get(ctx, podPath(ns, target.PodName), &current)
+			if err != nil {
+				return err
+			}
+			if !found || current.Metadata.UID != target.PodUID || current.Metadata.DeletionTimestamp != "" {
+				return errors.New("sleep pod changed before retirement")
 			}
 			deleted, err := d.client.DeleteWithOptions(ctx, deploymentPath(ns, target.GatewayID), nil, map[string]any{
 				"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground",

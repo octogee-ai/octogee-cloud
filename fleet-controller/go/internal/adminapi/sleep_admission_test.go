@@ -815,7 +815,7 @@ func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
 }
 
 func TestPostgresFirstDeploymentSleep(t *testing.T) {
-	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired", "expired changed IP", "expired unready replacement", "expired new deployment", "expired release", "release", "leader"} {
+	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired", "expired changed IP", "expired unready replacement", "expired new deployment", "expired release", "release", "leader", "inspection", "foreign replicaset", "last pod check", "expired after delete"} {
 		t.Run(change, func(t *testing.T) {
 			p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2})
 			ctx := t.Context()
@@ -854,10 +854,21 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 					}
 					fmt.Fprintf(rec, `{"items":[%s]}`, pod)
 				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/gateway-pod"):
+					if uploaded && change == "last pod check" {
+						pod = strings.Replace(pod, "pod1", "replacement", 1)
+					}
 					rec.WriteString(pod)
 				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/replicasets/rs"):
-					fmt.Fprintf(rec, `{"metadata":{"uid":"rs1","ownerReferences":[{"controller":true,"kind":"Deployment","name":"octogee-gateway-builder-sleeptest","uid":"%s"}]}}`, depUID)
+					owner := depUID
+					if uploaded && change == "foreign replicaset" {
+						owner = "other"
+					}
+					fmt.Fprintf(rec, `{"metadata":{"uid":"rs1","ownerReferences":[{"controller":true,"kind":"Deployment","name":"octogee-gateway-builder-sleeptest","uid":"%s"}]}}`, owner)
 				case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/deployments/octogee-gateway-builder-sleeptest"):
+					if change == "inspection" {
+						rec.WriteHeader(503)
+						break
+					}
 					if deleted {
 						drainReads++
 						switch drainReads {
@@ -871,6 +882,8 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 						break
 					}
 					fmt.Fprintf(rec, `{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":{"replicas":1}}`, depUID, version)
+				case req.Method == "HEAD" && change == "expired after delete":
+					rec.Header().Set("Content-Length", "640")
 				case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 					uploaded = true
 					version += "a"
@@ -912,27 +925,6 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			target := sleepdriver.GatewaySleepTarget{GatewayID: id, Namespace: "test", SleepEpoch: epoch, Release: 1}
 			root, err := p.db.Gateways.GetRoot(ctx, id)
 			p.check(err)
-			p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
-			if target.PodUID != "pod1" || target.PreviousOrigin != "http://"+ip+":3001" {
-				t.Fatalf("prepare target: %+v", target)
-			}
-			target.Preparation.Leader = "owner"
-			epoch, err = s.BeginSleepPrep(ctx, id, target.Preparation.Identity(), now, deadline)
-			p.check(err)
-			target.SleepEpoch = epoch
-			if change == "release" || change == "expired release" {
-				p.release(id, 2, "next")
-				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
-			}
-			if change == "leader" {
-				stale := target
-				stale.Preparation.Leader = "different"
-				if _, err := sleepdriver.FreezePrepared(ctx, driver, p.db, stale); err == nil || deleted {
-					t.Fatal("accepted stale leader")
-				}
-				change = "none"
-			}
-			quiesced = true
 			resumes := 0
 			sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, origin string, pinned sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 				if origin != "http://"+ip+":3001" || pinned.PodUID != podUID || pinned.Preparation.DeploymentUID != "dep1" || req.Epoch != epoch {
@@ -942,39 +934,92 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 				quiesced = false
 				return sleepdriver.PostWakeResponse{Ready: true, PodUID: pinned.PodUID, Epoch: req.Epoch}, nil
 			}}
-			if strings.HasPrefix(change, "expired") {
-				switch change {
-				case "expired changed IP":
-					podUID, ip, quiesced = "replacement", "10.1.0.4", false
-				case "expired unready replacement":
-					podUID = "replacement"
-				case "expired new deployment":
-					depUID = "replacement"
+			if change == "inspection" || change == "delete conflict" {
+				sup.prepareSleepFn = func(_ context.Context, pinned sleepdriver.GatewaySleepTarget, req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+					epoch = req.Epoch
+					quiesced = true
+					return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: epoch}, nil
 				}
-				reaper := loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Supervisor: sup})
-				_, err = reaper.RunExpiredTransitionReaperTick(ctx)
-				if change == "expired unready replacement" || change == "expired new deployment" {
-					row, readErr := s.Get(ctx, id)
-					p.check(readErr)
-					if resumes != 0 || deleted || row.SleepState != platformstate.SleepStateSleepingPrep {
-						t.Fatal("resumed unverified replacement")
+				o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: &PlatformSleepWakeStore{Store: p.db}, Driver: driver, Namespace: "test", OwnerIdentity: "owner", Supervisor: sup})
+				_, status, triggerErr := o.TriggerSleep(ctx, id, "test", true)
+				if change == "inspection" {
+					if status != 503 || triggerErr == nil || uploaded || quiesced {
+						t.Fatalf("inspection status=%d err=%v", status, triggerErr)
 					}
 					return
 				}
-				p.check(err)
-			} else {
-				_, err = sleepdriver.FreezePrepared(ctx, driver, p.db, target)
-				want := change == "none"
-				if !uploaded || drained != want || deleted != want || (err == nil) != want {
-					t.Fatalf("upload=%v drain=%v delete=%v err=%v", uploaded, drained, deleted, err)
+				if status != 502 || triggerErr == nil || !uploaded || deleted {
+					t.Fatalf("conflict status=%d err=%v", status, triggerErr)
 				}
-				if change != "delete conflict" {
+			} else {
+				p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
+				if target.PodUID != "pod1" || target.PreviousOrigin != "http://"+ip+":3001" {
+					t.Fatalf("prepare target: %+v", target)
+				}
+				target.Preparation.Leader = "owner"
+				epoch, err = s.BeginSleepPrep(ctx, id, target.Preparation.Identity(), now, deadline)
+				p.check(err)
+				target.SleepEpoch = epoch
+				if change == "release" || change == "expired release" {
+					p.release(id, 2, "next")
+					p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+				}
+				if change == "leader" {
+					stale := target
+					stale.Preparation.Leader = "different"
+					if _, err := sleepdriver.FreezePrepared(ctx, driver, p.db, stale); err == nil || deleted {
+						t.Fatal("accepted stale leader")
+					}
+					change = "none"
+				}
+				quiesced = true
+				if strings.HasPrefix(change, "expired") {
+					switch change {
+					case "expired after delete":
+						deleted = true
+						drainReads = 1
+					case "expired changed IP":
+						podUID, ip, quiesced = "replacement", "10.1.0.4", false
+					case "expired unready replacement":
+						podUID = "replacement"
+					case "expired new deployment":
+						depUID = "replacement"
+					}
+					reaper := loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: &loops.PlatformSleepReaperStore{Store: p.db}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Supervisor: sup})
+					_, err = reaper.RunExpiredTransitionReaperTick(ctx)
+					if change == "expired after delete" {
+						p.check(err)
+						row, readErr := s.Get(ctx, id)
+						p.check(readErr)
+						if row.SleepState != platformstate.SleepStateSleepingPrep {
+							t.Fatal("committed while terminating")
+						}
+						_, err = reaper.RunExpiredTransitionReaperTick(ctx)
+						p.check(err)
+						row, readErr = s.Get(ctx, id)
+						p.check(readErr)
+						if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch) {
+							t.Fatalf("lost interrupted upload %+v", row)
+						}
+						return
+					}
+					if change == "expired unready replacement" || change == "expired new deployment" {
+						row, readErr := s.Get(ctx, id)
+						p.check(readErr)
+						if resumes != 0 || deleted || row.SleepState != platformstate.SleepStateSleepingPrep {
+							t.Fatal("resumed unverified replacement")
+						}
+						return
+					}
+					p.check(err)
+				} else {
+					_, err = sleepdriver.FreezePrepared(ctx, driver, p.db, target)
+					want := change == "none"
+					if !uploaded || drained != want || deleted != want || (err == nil) != want {
+						t.Fatalf("upload=%v drain=%v delete=%v err=%v", uploaded, drained, deleted, err)
+					}
 					return
 				}
-				p.check((&PlatformSleepWakeStore{Store: p.db}).ResumePreparation(ctx, id, epoch, "delete conflict", target.ResumeOrigin(), func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
-					lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: target.Preparation.Identity(), GatewayOwner: "uid-sleeptest", ReplayThroughMs: through}
-					return sleepdriver.ResumeAfterFailedSleep(ctx, driver, sup, target, lease, through, nil)
-				}))
 			}
 			row, err := s.Get(ctx, id)
 			p.check(err)

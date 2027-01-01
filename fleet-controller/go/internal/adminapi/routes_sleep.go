@@ -1240,6 +1240,9 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	}
 
 	if err := sleepdriver.PinSleepDeployment(ctx, o.driver, &target, &pre.Root); err != nil {
+		if errors.Is(err, sleepdriver.ErrSleepInspection) {
+			return SleepResponse{}, http.StatusServiceUnavailable, &SleepHTTPError{Status: http.StatusServiceUnavailable, Code: "sleep_unavailable", Message: "cannot inspect gateway workload"}
+		}
 		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "gateway_not_sleepable", Message: err.Error()}
 	}
 	target.Preparation.Leader = o.ownerIdentity
