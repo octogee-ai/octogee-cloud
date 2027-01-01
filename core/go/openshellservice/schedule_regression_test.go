@@ -417,7 +417,7 @@ func TestScheduledMidnightCommit(t *testing.T) {
 	requireOK(t, (UsageArchive{DB: s.db}).Install(t.Context()))
 	cfg := s.db.Config()
 	cfg.ConnConfig.Tracer = delayedCommit{}
-	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+	useTestClock(cfg)
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(24*time.Hour - time.Second)
 		ctx := t.Context()

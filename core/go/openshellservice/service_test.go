@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,16 +52,79 @@ func TestMain(m *testing.M) {
 }
 
 // Production SQL names the schema openshell_test and takes advisory locks that
-// span the database. fixtureWriter sends both to one test's own schema. Each
-// replacement keeps its length, so protocol messages keep their framing.
+// span the database. fixtureWriter sends both to one test's own schema, in the
+// two messages that carry SQL. Each replacement keeps its length, so messages
+// keep their framing. An incomplete message waits for the rest of it.
 type fixtureWriter struct {
 	io.Writer
-	schema string
+	schema  string
+	pending []byte
 }
 
-func (w fixtureWriter) Write(b []byte) (int, error) {
-	b = bytes.ReplaceAll(b, []byte("openshell_test"), []byte(w.schema))
-	return w.Writer.Write(bytes.ReplaceAll(b, []byte("hashtextextended("), []byte(w.schema+".h(")))
+func (w *fixtureWriter) Write(b []byte) (int, error) {
+	w.pending = append(w.pending, b...)
+	var ready []byte
+	for {
+		// Startup messages have no type byte. They begin with their length,
+		// whose first byte is zero.
+		header := 1
+		if len(w.pending) > 0 && w.pending[0] == 0 {
+			header = 0
+		}
+		if len(w.pending) < header+4 {
+			break
+		}
+		size := header + int(binary.BigEndian.Uint32(w.pending[header:]))
+		if len(w.pending) < size {
+			break
+		}
+		message := w.pending[:size]
+		if kind := message[0]; kind == 'Q' || kind == 'P' {
+			message = bytes.ReplaceAll(message, []byte("openshell_test"), []byte(w.schema))
+			message = bytes.ReplaceAll(message, []byte("hashtextextended("), []byte(w.schema+".h("))
+		}
+		ready = append(ready, message...)
+		w.pending = w.pending[size:]
+	}
+	if len(ready) > 0 {
+		if _, err := w.Writer.Write(ready); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
+
+func TestFixtureWriterRewritesOnlySQL(t *testing.T) {
+	const schema, text = "os_abcdefghijk", "hashtextextended('openshell_test')"
+	const rewritten = schema + ".h('" + schema + "')"
+	messages := func(sql string) []byte {
+		var out []byte
+		for _, m := range []pgproto3.FrontendMessage{
+			&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersion30, Parameters: map[string]string{"database": text}},
+			&pgproto3.Query{String: sql},
+			&pgproto3.Parse{Name: "s", Query: sql},
+			&pgproto3.Bind{PreparedStatement: "s", Parameters: [][]byte{[]byte(text)}},
+			&pgproto3.Sync{},
+		} {
+			var err error
+			out, err = m.Encode(out)
+			requireOK(t, err)
+		}
+		return out
+	}
+	sent, want := messages(text), messages(rewritten)
+	for _, size := range []int{1, 7, len(sent)} {
+		var got bytes.Buffer
+		w := &fixtureWriter{Writer: &got, schema: schema}
+		for part := range slices.Chunk(sent, size) {
+			if n, err := w.Write(part); n != len(part) || err != nil {
+				t.Fatal(n, err)
+			}
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("writes of %d bytes sent %q, want %q", size, got.Bytes(), want)
+		}
+	}
 }
 
 // fixture gives a test its own schema on a disposable database. Core CI uses
@@ -77,7 +142,7 @@ func fixture(t testing.TB) *Service {
 	cfg.MaxConns = 4
 	schema := "os_" + strings.ToLower(rand.Text()[:11])
 	cfg.ConnConfig.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
-		return pgproto3.NewFrontend(r, fixtureWriter{w, schema})
+		return pgproto3.NewFrontend(r, &fixtureWriter{Writer: w, schema: schema})
 	}
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	requireOK(t, err)
@@ -494,6 +559,15 @@ func TestFenceWaitsForCollector(t *testing.T) {
 	}
 }
 
+// useTestClock makes clock functions in the test's schema win over PostgreSQL's.
+// It sends SQL because fixtureWriter leaves connection parameters alone.
+func useTestClock(cfg *pgxpool.Config) {
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET search_path = openshell_test, pg_catalog")
+		return err
+	}
+}
+
 // Only this controller sees the shifted database clock. No host clock or
 // global PostgreSQL setting is modified.
 func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
@@ -502,7 +576,7 @@ func shiftedClock(t *testing.T, s *Service, sample time.Time) *Service {
 	s.mustExec(t, ctx, fmt.Sprintf(`CREATE FUNCTION openshell_test.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
  AS $$ SELECT '%s'::timestamptz $$`, sample.UTC().Format(time.RFC3339Nano)))
 	cfg := s.db.Config()
-	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+	useTestClock(cfg)
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	requireOK(t, err)
 	t.Cleanup(db.Close)
