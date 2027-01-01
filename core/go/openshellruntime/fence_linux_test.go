@@ -147,3 +147,18 @@ func TestDelayedSessionDispatchClock(t *testing.T) {
 		t.Fatal("session includes final admission", delay)
 	}
 }
+
+func TestFenceAfterAcceptedStart(t *testing.T) {
+	t.Parallel()
+	cfg, h, q := setupRuntime(t)
+	leases := inventory{q.PlacementID: h.lease}
+	history := fencedHistory{dispatchHistory{leases, func(ctx context.Context, _ string) error { return ctx.Err() }}, q.PlacementID}
+	err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
+		return r.Do(ctx, q, func(context.Context) error { return nil })
+	})
+	// Either the callback completed first or confirmation cancelled it.
+	if err != nil && !errors.Is(err, pool.ErrStale) {
+		t.Fatal(err)
+	}
+	retained(t, cfg, 4)
+}
