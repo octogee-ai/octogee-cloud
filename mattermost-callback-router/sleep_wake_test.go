@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -26,6 +27,80 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+// sleepController reports the given gateways, each in one sleep state, and
+// answers wake requests with wake.
+func sleepController(t *testing.T, pn *pipeNetwork, states map[string]string, wake func(w http.ResponseWriter, r *http.Request, gatewayID string, req wakeRequest)) string {
+	t.Helper()
+	var gateways []gatewaySleepSummary
+	for id, state := range states {
+		gateways = append(gateways, gatewaySleepSummary{GatewayID: id, SleepState: state, SleepEpoch: 1, WakeMode: "snapshot", LastStateChangeAt: 1000})
+	}
+	snapshot, err := json.Marshal(map[string]any{"cursor": "1", "gateways": gateways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/sleep/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: snapshot\ndata: %s\n\n", snapshot)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		id, isWake := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/internal/sleep/"), "/wake")
+		if _, known := states[id]; !isWake || !known {
+			http.NotFound(w, r)
+			return
+		}
+		var req wakeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		wake(w, r, id, req)
+	})).URL
+}
+
+// startSleepRouter starts a router that has heard from the controller, and
+// returns its URL.
+func startSleepRouter(t *testing.T, pn *pipeNetwork, controllerURL, allowedCIDRs string, states map[string]string, extraEnv map[string]string, options serverOptions) string {
+	t.Helper()
+	signingKey, _ := generateTestKeyPair(t)
+	options.env = map[string]string{
+		"K8S_NAMESPACE":             "octogee",
+		"AGENT_CONTROL_ROUTER_KEY":  signingKey,
+		"SLEEP_WAKE_CONTROLLER_URL": controllerURL,
+		"SLEEP_WAKE_ALLOWED_CIDRS":  allowedCIDRs,
+	}
+	maps.Copy(options.env, extraEnv)
+	options.ctx, options.transport = t.Context(), pn.transport()
+	handler, err := newMattermostCallbackRouterHandler(options)
+	if err != nil {
+		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
+	}
+	router := handler.(*callbackRouter)
+	t.Cleanup(router.Close)
+	waitUntil(t, 2*time.Second, "sleep states synced", func() bool {
+		for id, state := range states {
+			if s, ok := router.sleepWake.lookup(id); !ok || s.SleepState != state {
+				return false
+			}
+		}
+		return true
+	})
+	return pn.serve(t, handler).URL
+}
+
+func postInteraction(t *testing.T, client *http.Client, routerURL, gatewayID, body string) (int, map[string]string) {
+	t.Helper()
+	resp, err := client.Post(routerURL+"/internal/openclaw/mattermost/"+gatewayID+"/mattermost/interactions/default", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Errorf("POST %s: %v", gatewayID, err)
+		return 0, nil
+	}
+	defer resp.Body.Close()
+	var out map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
 }
 
 func TestSleepWakeSSEStateSyncReconnectAndTokenRotation(t *testing.T) {
@@ -195,42 +270,26 @@ func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing
 	var wakeCalls atomic.Int32
 	var wakeReq wakeRequest
 	var wakeAuth string
-	sseDone := make(chan struct{})
-	controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/sleep/events":
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-sleep\",\"sleepState\":\"sleeping\",\"sleepEpoch\":42,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n")
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-sseDone:
-			}
-		case "/internal/sleep/gw-sleep/wake":
-			wakeCalls.Add(1)
-			wakeAuth = r.Header.Get("Authorization")
-			_ = json.NewDecoder(r.Body).Decode(&wakeReq)
-			// Advance clock by 45s (> 30s proof window) during wake to prove signing happens strictly AFTER wake.
-			nowMs.Store(46_000)
-			writeJSON(w, http.StatusOK, wakeResponse{
-				GatewayID:     "gw-sleep",
-				SleepState:    sleepStateAwake,
-				SleepEpoch:    43,
-				Origin:        freshEdge.URL,
-				WakeMode:      "snapshot",
-				CacheTier:     "warm",
-				WakeLatencyMs: 2450,
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer close(sseDone)
+	states := map[string]string{"gw-sleep": sleepStateSleeping}
+	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, _ string, req wakeRequest) {
+		wakeCalls.Add(1)
+		wakeAuth, wakeReq = r.Header.Get("Authorization"), req
+		// Advance clock by 45s (> 30s proof window) during wake to prove signing happens strictly AFTER wake.
+		nowMs.Store(46_000)
+		writeJSON(w, http.StatusOK, wakeResponse{
+			GatewayID:     "gw-sleep",
+			SleepState:    sleepStateAwake,
+			SleepEpoch:    43,
+			Origin:        freshEdge.URL,
+			WakeMode:      "snapshot",
+			CacheTier:     "warm",
+			WakeLatencyMs: 2450,
+		})
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sleepClient, err := newSleepWakeClient(ctx, sleepWakeConfig{
-		controllerURL:      controller.URL,
+		controllerURL:      controllerURL,
 		saTokenFile:        tokenFile,
 		wakeTimeout:        4 * time.Second,
 		allowedOriginCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
@@ -364,101 +423,37 @@ func TestWakeTimeoutAnd504ReturnEphemeralJSONAndTriggerAsyncWake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pn := newPipeNetwork()
-			httpClient := pn.client()
-			signingKey, _ := generateTestKeyPair(t)
-
 			var syncCalls atomic.Int32
 			var asyncCalls atomic.Int32
 			asyncDone := make(chan wakeRequest, 1)
 			holdCh := make(chan struct{})
 			defer close(holdCh)
-
-			sseDone := make(chan struct{})
-			defer close(sseDone)
-
-			controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/internal/sleep/events":
-					w.Header().Set("Content-Type", "text/event-stream")
-					w.WriteHeader(http.StatusOK)
-					_, _ = fmt.Fprintf(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-cold\",\"sleepState\":%q,\"sleepEpoch\":7,\"wakeMode\":\"cold_boot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n", tc.sleepState)
-					w.(http.Flusher).Flush()
-					select {
-					case <-r.Context().Done():
-					case <-sseDone:
-					}
-				case "/internal/sleep/gw-cold/wake":
-					var req wakeRequest
-					_ = json.NewDecoder(r.Body).Decode(&req)
-					if req.Async {
-						asyncCalls.Add(1)
-						select {
-						case asyncDone <- req:
-						default:
-						}
-						writeJSON(w, http.StatusAccepted, map[string]any{
-							"gatewayId":  "gw-cold",
-							"sleepState": "waking",
-							"sleepEpoch": 8,
-						})
-						return
-					}
+			states := map[string]string{"gw-cold": tc.sleepState}
+			controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, _ string, req wakeRequest) {
+				if !req.Async {
 					syncCalls.Add(1)
 					tc.controllerFn(w, r, holdCh)
-				default:
-					http.NotFound(w, r)
+					return
 				}
-			}))
-
+				asyncCalls.Add(1)
+				select {
+				case asyncDone <- req:
+				default:
+				}
+				writeJSON(w, http.StatusAccepted, map[string]any{"gatewayId": "gw-cold", "sleepState": "waking", "sleepEpoch": 8})
+			})
 			var gatewayDialed atomic.Bool
-			ctx, cancel := context.WithCancel(context.Background())
-			handler, err := newMattermostCallbackRouterHandler(serverOptions{
-				ctx: ctx,
-				env: map[string]string{
-					"K8S_NAMESPACE":             "octogee",
-					"AGENT_CONTROL_ROUTER_KEY":  signingKey,
-					"SLEEP_WAKE_CONTROLLER_URL": controller.URL,
-					"CALLBACK_WAKE_TIMEOUT_MS":  "80",
-					"SLEEP_WAKE_ALLOWED_CIDRS":  "127.0.0.0/8",
-				},
+			routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, map[string]string{"CALLBACK_WAKE_TIMEOUT_MS": "80"}, serverOptions{
 				targetOrigin: func(string) string {
 					gatewayDialed.Store(true)
 					return "http://127.0.0.1:1"
 				},
-				transport: pn.transport(),
 			})
-			if err != nil {
-				t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
-			}
-			defer func() {
-				cancel()
-				handler.(*callbackRouter).Close()
-			}()
-
-			waitUntil(t, 2*time.Second, "gw-cold state synced", func() bool {
-				s, ok := handler.(*callbackRouter).sleepWake.lookup("gw-cold")
-				return ok && s.SleepState == tc.sleepState
-			})
-
-			routerSrv := pn.serve(t, handler)
 			start := time.Now()
-			resp, err := httpClient.Post(
-				routerSrv.URL+"/internal/openclaw/mattermost/gw-cold/mattermost/interactions/default",
-				"application/json",
-				strings.NewReader(`{"context":{"action":"click"}}`),
-			)
-			if err != nil {
-				t.Fatalf("POST interaction: %v", err)
-			}
-			defer resp.Body.Close()
+			status, payload := postInteraction(t, pn.client(), routerURL, "gw-cold", `{"context":{"action":"click"}}`)
 			elapsed := time.Since(start)
-
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("status = %d, want 200", resp.StatusCode)
-			}
-			var payload map[string]string
-			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-				t.Fatalf("decode response: %v", err)
+			if status != http.StatusOK {
+				t.Fatalf("status = %d, want 200", status)
 			}
 			if payload["ephemeral_text"] != wakePendingEphemeralText {
 				t.Fatalf("ephemeral_text = %q, want %q", payload["ephemeral_text"], wakePendingEphemeralText)
@@ -532,78 +527,21 @@ func TestCIDROriginValidationBlocksUntrustedOriginsAndAllowsValidCIDRs(t *testin
 	// End-to-end proof: Wake() returning a disallowed IP (127.0.0.1 when only 10.4.0.0/16 is allowed)
 	// fails closed with 502 and NEVER dials the returned origin.
 	pn := newPipeNetwork()
-	httpClient := pn.client()
-	signingKey, _ := generateTestKeyPair(t)
-
 	var evilDialed atomic.Bool
 	evilTarget := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		evilDialed.Store(true)
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	sseDone := make(chan struct{})
-	defer close(sseDone)
-	controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/sleep/events":
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-evil\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n")
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-sseDone:
-			}
-		case "/internal/sleep/gw-evil/wake":
-			writeJSON(w, http.StatusOK, wakeResponse{
-				GatewayID:  "gw-evil",
-				SleepState: sleepStateAwake,
-				SleepEpoch: 2,
-				Origin:     evilTarget.URL, // 127.0.0.1:<port> — outside 10.4.0.0/16
-				WakeMode:   "snapshot",
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	handler, err := newMattermostCallbackRouterHandler(serverOptions{
-		ctx: ctx,
-		env: map[string]string{
-			"K8S_NAMESPACE":             "octogee",
-			"AGENT_CONTROL_ROUTER_KEY":  signingKey,
-			"SLEEP_WAKE_CONTROLLER_URL": controller.URL,
-			"SLEEP_WAKE_ALLOWED_CIDRS":  "10.4.0.0/16",
-		},
-		transport: pn.transport(),
+	states := map[string]string{"gw-evil": sleepStateSleeping}
+	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, _ *http.Request, _ string, _ wakeRequest) {
+		// 127.0.0.1 is outside 10.4.0.0/16.
+		writeJSON(w, http.StatusOK, wakeResponse{GatewayID: "gw-evil", SleepState: sleepStateAwake, SleepEpoch: 2, Origin: evilTarget.URL, WakeMode: "snapshot"})
 	})
-	if err != nil {
-		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
-	}
-	defer func() {
-		cancel()
-		handler.(*callbackRouter).Close()
-	}()
-
-	waitUntil(t, 2*time.Second, "gw-evil synced", func() bool {
-		_, ok := handler.(*callbackRouter).sleepWake.lookup("gw-evil")
-		return ok
-	})
-
-	routerSrv := pn.serve(t, handler)
-	resp, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-evil/mattermost/interactions/default",
-		"application/json",
-		strings.NewReader(`{}`),
-	)
-	if err != nil {
-		t.Fatalf("POST gw-evil: %v", err)
-	}
-	resp.Body.Close()
-
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	routerURL := startSleepRouter(t, pn, controllerURL, "10.4.0.0/16", states, nil, serverOptions{})
+	status, _ := postInteraction(t, pn.client(), routerURL, "gw-evil", `{}`)
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
 	}
 	if evilDialed.Load() {
 		t.Fatal("disallowed origin was dialed despite CIDR allowlist")
@@ -613,7 +551,6 @@ func TestCIDROriginValidationBlocksUntrustedOriginsAndAllowsValidCIDRs(t *testin
 func TestHoldQueueBoundsPerGatewayAndGlobal(t *testing.T) {
 	pn := newPipeNetwork()
 	httpClient := pn.client()
-	signingKey, _ := generateTestKeyPair(t)
 
 	edge := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "delivered"})
@@ -622,92 +559,27 @@ func TestHoldQueueBoundsPerGatewayAndGlobal(t *testing.T) {
 	releaseWakes := make(chan struct{})
 	inFlightSync := make(chan string, 10)
 	asyncTriggered := make(chan string, 10)
-	sseDone := make(chan struct{})
-	defer close(sseDone)
-
-	controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/sleep/events" {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-1\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000},{\"gatewayId\":\"gw-2\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000},{\"gatewayId\":\"gw-3\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n")
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-sseDone:
-			}
+	states := map[string]string{"gw-1": sleepStateSleeping, "gw-2": sleepStateSleeping, "gw-3": sleepStateSleeping}
+	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, gwID string, req wakeRequest) {
+		if req.Async {
+			asyncTriggered <- gwID
+			writeJSON(w, http.StatusAccepted, map[string]any{"gatewayId": gwID, "sleepState": "waking", "sleepEpoch": 2})
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/internal/sleep/") && strings.HasSuffix(r.URL.Path, "/wake") {
-			gwID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/internal/sleep/"), "/wake")
-			var req wakeRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.Async {
-				asyncTriggered <- gwID
-				writeJSON(w, http.StatusAccepted, map[string]any{"gatewayId": gwID, "sleepState": "waking", "sleepEpoch": 2})
-				return
-			}
-			inFlightSync <- gwID
-			select {
-			case <-releaseWakes:
-				writeJSON(w, http.StatusOK, wakeResponse{
-					GatewayID:  gwID,
-					SleepState: sleepStateAwake,
-					SleepEpoch: 2,
-					Origin:     edge.URL,
-					WakeMode:   "snapshot",
-				})
-			case <-r.Context().Done():
-			}
-			return
+		inFlightSync <- gwID
+		select {
+		case <-releaseWakes:
+			writeJSON(w, http.StatusOK, wakeResponse{GatewayID: gwID, SleepState: sleepStateAwake, SleepEpoch: 2, Origin: edge.URL, WakeMode: "snapshot"})
+		case <-r.Context().Done():
 		}
-		http.NotFound(w, r)
-	}))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	// Per-gateway limit = 1, global limit = 2.
-	handler, err := newMattermostCallbackRouterHandler(serverOptions{
-		ctx: ctx,
-		env: map[string]string{
-			"K8S_NAMESPACE":                            "octogee",
-			"AGENT_CONTROL_ROUTER_KEY":                 signingKey,
-			"SLEEP_WAKE_CONTROLLER_URL":                controller.URL,
-			"SLEEP_WAKE_ALLOWED_CIDRS":                 "127.0.0.0/8",
-			"CALLBACK_WAKE_TIMEOUT_MS":                 "3000",
-			"CALLBACK_WAKE_MAX_CONCURRENT_PER_GATEWAY": "1",
-			"CALLBACK_WAKE_MAX_CONCURRENT_GLOBAL":      "2",
-		},
-		transport: pn.transport(),
 	})
-	if err != nil {
-		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
-	}
-	defer func() {
-		cancel()
-		handler.(*callbackRouter).Close()
-	}()
-
-	waitUntil(t, 2*time.Second, "gw-1, gw-2, gw-3 synced", func() bool {
-		sw := handler.(*callbackRouter).sleepWake
-		_, ok1 := sw.lookup("gw-1")
-		_, ok2 := sw.lookup("gw-2")
-		_, ok3 := sw.lookup("gw-3")
-		return ok1 && ok2 && ok3
-	})
-
-	routerSrv := pn.serve(t, handler)
+	routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, map[string]string{
+		"CALLBACK_WAKE_TIMEOUT_MS":                 "3000",
+		"CALLBACK_WAKE_MAX_CONCURRENT_PER_GATEWAY": "1",
+		"CALLBACK_WAKE_MAX_CONCURRENT_GLOBAL":      "2",
+	}, serverOptions{})
 	sendPost := func(gwID string) (int, map[string]string) {
-		resp, err := httpClient.Post(
-			routerSrv.URL+"/internal/openclaw/mattermost/"+gwID+"/mattermost/interactions/default",
-			"application/json",
-			strings.NewReader(`{"action":"go"}`),
-		)
-		if err != nil {
-			t.Fatalf("POST %s: %v", gwID, err)
-		}
-		defer resp.Body.Close()
-		var out map[string]string
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
+		return postInteraction(t, httpClient, routerURL, gwID, `{"action":"go"}`)
 	}
 
 	// Start hold #1 on gw-1 (fills per-gateway limit for gw-1, global=1/2).
@@ -781,7 +653,6 @@ func TestHoldQueueBoundsPerGatewayAndGlobal(t *testing.T) {
 func TestStandby503RetriesAndUISlashCommandBypassesSleepWake(t *testing.T) {
 	pn := newPipeNetwork()
 	httpClient := pn.client()
-	signingKey, _ := generateTestKeyPair(t)
 
 	edge := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"ok": "edge"})
@@ -791,68 +662,20 @@ func TestStandby503RetriesAndUISlashCommandBypassesSleepWake(t *testing.T) {
 	}))
 
 	var wakeAttempts atomic.Int32
-	sseDone := make(chan struct{})
-	defer close(sseDone)
-
-	controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/sleep/events":
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-retry\",\"sleepState\":\"sleeping\",\"sleepEpoch\":3,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n")
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-sseDone:
-			}
-		case "/internal/sleep/gw-retry/wake":
-			if wakeAttempts.Add(1) == 1 {
-				w.Header().Set("X-Octogee-Leader-Required", "true")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			writeJSON(w, http.StatusOK, wakeResponse{
-				GatewayID:  "gw-retry",
-				SleepState: sleepStateAwake,
-				SleepEpoch: 4,
-				Origin:     edge.URL,
-				WakeMode:   "snapshot",
-			})
-		default:
-			http.NotFound(w, r)
+	states := map[string]string{"gw-retry": sleepStateSleeping}
+	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, _ *http.Request, _ string, _ wakeRequest) {
+		if wakeAttempts.Add(1) == 1 {
+			w.Header().Set("X-Octogee-Leader-Required", "true")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
-	}))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	handler, err := newMattermostCallbackRouterHandler(serverOptions{
-		ctx: ctx,
-		env: map[string]string{
-			"K8S_NAMESPACE":             "octogee",
-			"AGENT_CONTROL_ROUTER_KEY":  signingKey,
-			"SLEEP_WAKE_CONTROLLER_URL": controller.URL,
-			"SLEEP_WAKE_ALLOWED_CIDRS":  "127.0.0.0/8",
-		},
-		apiOrigin: api.URL,
-		transport: pn.transport(),
+		writeJSON(w, http.StatusOK, wakeResponse{GatewayID: "gw-retry", SleepState: sleepStateAwake, SleepEpoch: 4, Origin: edge.URL, WakeMode: "snapshot"})
 	})
-	if err != nil {
-		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
-	}
-	defer func() {
-		cancel()
-		handler.(*callbackRouter).Close()
-	}()
-
-	waitUntil(t, 2*time.Second, "gw-retry synced", func() bool {
-		_, ok := handler.(*callbackRouter).sleepWake.lookup("gw-retry")
-		return ok
-	})
-
-	routerSrv := pn.serve(t, handler)
+	routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, nil, serverOptions{apiOrigin: api.URL})
 
 	// /ui slash command MUST route cleanly to octogee-api without invoking Wake().
 	cmdResp, err := httpClient.Post(
-		routerSrv.URL+"/internal/mattermost/commands/control-ui",
+		routerURL+"/internal/mattermost/commands/control-ui",
 		"application/x-www-form-urlencoded",
 		strings.NewReader("command=%2Fui"),
 	)
@@ -868,17 +691,8 @@ func TestStandby503RetriesAndUISlashCommandBypassesSleepWake(t *testing.T) {
 	}
 
 	// Sleeping interaction retries once past 503 standby and succeeds.
-	intResp, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-retry/mattermost/interactions/default",
-		"application/json",
-		strings.NewReader(`{}`),
-	)
-	if err != nil {
-		t.Fatalf("POST interaction: %v", err)
-	}
-	defer intResp.Body.Close()
-	if intResp.StatusCode != http.StatusOK {
-		t.Fatalf("interaction status = %d, want 200", intResp.StatusCode)
+	if status, body := postInteraction(t, httpClient, routerURL, "gw-retry", `{}`); status != http.StatusOK || body["ok"] != "edge" {
+		t.Fatalf("interaction = %d %v, want the gateway's 200", status, body)
 	}
 	if wakeAttempts.Load() != 2 {
 		t.Fatalf("wakeAttempts = %d, want 2", wakeAttempts.Load())
@@ -887,96 +701,28 @@ func TestStandby503RetriesAndUISlashCommandBypassesSleepWake(t *testing.T) {
 
 func TestWakeRateLimitedReturnsEphemeralAndNonWakeableReturns502(t *testing.T) {
 	pn := newPipeNetwork()
-	httpClient := pn.client()
-	signingKey, _ := generateTestKeyPair(t)
-
 	var asyncCount atomic.Int32
-	sseDone := make(chan struct{})
-	defer close(sseDone)
-
-	controller := pn.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/sleep/events":
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "id: 1\nevent: snapshot\ndata: {\"cursor\":\"1\",\"gateways\":[{\"gatewayId\":\"gw-429\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000},{\"gatewayId\":\"gw-409\",\"sleepState\":\"sleeping\",\"sleepEpoch\":1,\"wakeMode\":\"snapshot\",\"origin\":\"\",\"lastStateChangeAt\":1000}]}\n\n")
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-sseDone:
-			}
-		case "/internal/sleep/gw-429/wake":
-			var req wakeRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.Async {
-				asyncCount.Add(1)
-			}
-			w.Header().Set("Retry-After", "2")
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limited", "code": "wake_rate_limited"})
-		case "/internal/sleep/gw-409/wake":
+	states := map[string]string{"gw-429": sleepStateSleeping, "gw-409": sleepStateSleeping}
+	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, _ *http.Request, gwID string, req wakeRequest) {
+		if gwID == "gw-409" {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "draining", "code": "gateway_not_wakeable"})
-		default:
-			http.NotFound(w, r)
+			return
 		}
-	}))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	handler, err := newMattermostCallbackRouterHandler(serverOptions{
-		ctx: ctx,
-		env: map[string]string{
-			"K8S_NAMESPACE":             "octogee",
-			"AGENT_CONTROL_ROUTER_KEY":  signingKey,
-			"SLEEP_WAKE_CONTROLLER_URL": controller.URL,
-			"SLEEP_WAKE_ALLOWED_CIDRS":  "127.0.0.0/8",
-		},
-		transport: pn.transport(),
+		if req.Async {
+			asyncCount.Add(1)
+		}
+		w.Header().Set("Retry-After", "2")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limited", "code": "wake_rate_limited"})
 	})
-	if err != nil {
-		t.Fatalf("newMattermostCallbackRouterHandler: %v", err)
-	}
-	defer func() {
-		cancel()
-		handler.(*callbackRouter).Close()
-	}()
-
-	waitUntil(t, 2*time.Second, "gw-429 and gw-409 synced", func() bool {
-		sw := handler.(*callbackRouter).sleepWake
-		_, ok1 := sw.lookup("gw-429")
-		_, ok2 := sw.lookup("gw-409")
-		return ok1 && ok2
-	})
-
-	routerSrv := pn.serve(t, handler)
-
-	resp429, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-429/mattermost/interactions/default",
-		"application/json",
-		strings.NewReader(`{}`),
-	)
-	if err != nil {
-		t.Fatalf("POST gw-429: %v", err)
-	}
-	defer resp429.Body.Close()
-	var body429 map[string]string
-	_ = json.NewDecoder(resp429.Body).Decode(&body429)
-	if resp429.StatusCode != http.StatusOK || body429["ephemeral_text"] != wakePendingEphemeralText {
-		t.Fatalf("429 response = (%d, %#v)", resp429.StatusCode, body429)
+	routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, nil, serverOptions{})
+	if status, body := postInteraction(t, pn.client(), routerURL, "gw-429", `{}`); status != http.StatusOK || body["ephemeral_text"] != wakePendingEphemeralText {
+		t.Fatalf("429 response = (%d, %#v)", status, body)
 	}
 	if asyncCount.Load() != 0 {
 		t.Fatalf("429 should not trigger async wake retry, got %d", asyncCount.Load())
 	}
-
-	resp409, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-409/mattermost/interactions/default",
-		"application/json",
-		strings.NewReader(`{}`),
-	)
-	if err != nil {
-		t.Fatalf("POST gw-409: %v", err)
-	}
-	defer resp409.Body.Close()
-	if resp409.StatusCode != http.StatusBadGateway {
-		t.Fatalf("409 status = %d, want 502", resp409.StatusCode)
+	if status, _ := postInteraction(t, pn.client(), routerURL, "gw-409", `{}`); status != http.StatusBadGateway {
+		t.Fatalf("409 status = %d, want 502", status)
 	}
 }
 
