@@ -9,6 +9,10 @@ import (
 )
 
 func TestPostgresUserDeletionConflictBody(t *testing.T) {
+	eachServerLifetime(t, checkUserDeletionConflictBody)
+}
+
+func checkUserDeletionConflictBody(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	db := postgresAdminFixture(t)
 	ctx := t.Context()
 	type row = map[string]any
@@ -18,7 +22,7 @@ func TestPostgresUserDeletionConflictBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	request := adminServer(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) }})
+	request := serve(t, ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(2_000_000) }})
 	user := func(uid string, lifecycle row) {
 		t.Helper()
 		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))

@@ -14,8 +14,25 @@ func adminCall(t *testing.T, deps ServerDeps, method, path, body string, headers
 	return adminServer(t, deps)(method, path, body, headers...)
 }
 
+type adminSender func(method, path, body string, headers ...string) (int, map[string]any)
+
+// eachServerLifetime runs a test with one server for all its requests, and again with a new server for each
+// request. The first finds state that a server wrongly keeps, the second state that is not in the store.
+func eachServerLifetime(t *testing.T, run func(t *testing.T, serve func(*testing.T, ServerDeps) adminSender)) {
+	t.Helper()
+	t.Run("one server", func(t *testing.T) { run(t, adminServer) })
+	t.Run("a server per request", func(t *testing.T) {
+		run(t, func(t *testing.T, deps ServerDeps) adminSender {
+			return func(method, path, body string, headers ...string) (int, map[string]any) {
+				t.Helper()
+				return adminCall(t, deps, method, path, body, headers...)
+			}
+		})
+	})
+}
+
 // adminServer is adminRecorder for the routes that exist, which answer every request with JSON.
-func adminServer(t *testing.T, deps ServerDeps) func(method, path, body string, headers ...string) (int, map[string]any) {
+func adminServer(t *testing.T, deps ServerDeps) adminSender {
 	t.Helper()
 	send := adminRecorder(t, deps)
 	return func(method, path, body string, headers ...string) (int, map[string]any) {

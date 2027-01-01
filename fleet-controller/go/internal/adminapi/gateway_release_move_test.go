@@ -17,6 +17,10 @@ func (b fixedBuild) ResolveBySourceSHA(_ context.Context, sha string) (*Resolved
 }
 
 func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
+	eachServerLifetime(t, checkGatewayReleaseChangeRefusedDuringMove)
+}
+
+func checkGatewayReleaseChangeRefusedDuringMove(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
 	check := func(err error) {
@@ -26,7 +30,7 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 		}
 	}
 	build := fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}
-	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }})
+	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }})
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		code, out := request(method, path, body)

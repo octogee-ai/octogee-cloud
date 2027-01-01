@@ -10,6 +10,10 @@ import (
 )
 
 func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
+	eachServerLifetime(t, checkGatewayStatusChangeRefusedDuringMove)
+}
+
+func checkGatewayStatusChangeRefusedDuringMove(t *testing.T, serve func(*testing.T, ServerDeps) adminSender) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
 	check := func(err error) {
@@ -18,7 +22,7 @@ func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	request := adminServer(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }})
+	request := serve(t, ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }})
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		code, out := request(method, path, body)
