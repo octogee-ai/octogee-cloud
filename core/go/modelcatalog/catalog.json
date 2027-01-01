@@ -324,6 +324,7 @@
   {"ref":"platform-openrouter/z-ai/glm-5.3:free","provider":"openrouter","id":"z-ai/glm-5.3:free","label":"GLM 5.3 (free)","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/z-ai/glm-5.3:tee","provider":"openrouter","id":"z-ai/glm-5.3:tee","label":"GLM 5.3 (TEE)","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/z-ai/glm-5.4","provider":"openrouter","id":"z-ai/glm-5.4","label":"GLM 5.4","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
+  {"ref":"platform-openrouter/z-ai/glm-5.4:tee","provider":"openrouter","id":"z-ai/glm-5.4:tee","label":"GLM 5.4 (TEE)","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high"]},
   {"ref":"platform-openrouter/z-ai/glm-5v-turbo","provider":"openrouter","id":"z-ai/glm-5v-turbo","label":"GLM 5V Turbo","billing":"platform","contextTokens":202752,"reasoningEfforts":[]},
   {"ref":"platform-vertex/claude-fable-5-1","provider":"vertex","id":"vertex/claude-fable-5-1","label":"Claude Fable 5.1","billing":"platform","contextTokens":1000000,"reasoningEfforts":["high"],"hidden":true},
   {"ref":"platform-vertex/claude-opus-5","provider":"vertex","id":"vertex/claude-opus-5","label":"Claude Opus 5","billing":"platform","contextTokens":1000000,"reasoningEfforts":["high"],"hidden":true},
