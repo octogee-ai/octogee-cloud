@@ -1,22 +1,22 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "212e899d749573ab0ba250226bf3e8a77aad7b74",
-  "openclawObject": "openclaw-fork-fe527a52.tgz",
-  "mattermostObject": "openclaw-mattermost-164494bf.tgz",
-  "openclawSha256": "fe527a525dd93be6f6515d27614d3d2673fcb021792879abd72ca20f020d6742",
-  "mattermostSha256": "164494bfe086e6b13edb0e4957645da620b29175eac880e9dccd7e7219ad9274",
-  "aotObject": "openclaw-aot-3689c6b1.tgz",
-  "aotSha256": "3689c6b12ac1924a22dce6dd7f9025ca8cc4ffb6a44d027496f2d28885eea2e1",
+  "sourceSha": "0dfbe4b956164693a89556fad3c8d3162e60321b",
+  "openclawObject": "openclaw-fork-e785778d.tgz",
+  "mattermostObject": "openclaw-mattermost-fb221128.tgz",
+  "openclawSha256": "e785778dc042476ea75d32817872c0ba44ac762506a51dce7d0153bf8703e0bb",
+  "mattermostSha256": "fb221128c284920cd6d45ef0107536cbc9f687586791b37043a10a1ad88cbca9",
+  "aotObject": "openclaw-aot-aca07c6c.tgz",
+  "aotSha256": "aca07c6c9122d1d74969878477877da9da8dd34b3cd485fd6dfd875c0d0e85d4",
   "aotCarryPatches": {
     "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
     "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
-    "0006-bun-worker-checkpoint-clock.patch": "88b34798a7bb1abeddfd209c12b42462a17d456a14a87ceeedbba5a111541fcb",
+    "0006-bun-worker-checkpoint-clock.patch": "a3ed500f7f60f6ee433876372517232b8e0a7bd5bf714975181be85c41530386",
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
     "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
-    "0010-confirm-mattermost-socket-after-wake.patch": "fdfcbb2993792a9f823d039be1fe15e487ff5ac1bb1d4cd5a14a98e4b08d962f",
+    "0010-confirm-mattermost-socket-after-wake.patch": "417eb612ca2d8f61bbc77b6027090eaf62b5d303cd128569bccc0ea8de0f117d",
     "0011-mattermost-run-post-context.patch": "25b6064d30cf28f8203b8d40e878811b3980db81de5a81aa62c2ee1aa3067411"
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-212e899d7495-20261231"
+  "releaseTag": "gateway-0dfbe4b95616-20270101"
 }
