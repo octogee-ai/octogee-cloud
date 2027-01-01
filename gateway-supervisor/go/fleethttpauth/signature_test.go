@@ -165,8 +165,12 @@ func TestVerifyFleetHTTPRequestAnyJobIDAcceptsOnlyAListedJob(t *testing.T) {
 		{"none", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := VerifyFleetHTTPRequestAnyJobID(key, claimRequest(), tc.jobs, header, signedAtMs); got != tc.want {
-				t.Fatalf("verified = %v, want %v", got, tc.want)
+			for _, job := range []string{"", claimRequest().JobID} {
+				req := claimRequest()
+				req.JobID = job
+				if got := VerifyFleetHTTPRequestAnyJobID(key, req, tc.jobs, header, signedAtMs); got != tc.want {
+					t.Errorf("request naming job %q: verified = %v, want %v", job, got, tc.want)
+				}
 			}
 		})
 	}
