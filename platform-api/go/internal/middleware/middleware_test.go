@@ -902,7 +902,13 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	check(connector, gceTenantTok, 403, homeHeader, homeToken)
 	check(runtime, gceTenantTok, 403, homeHeader, homeToken)
 	check(runtime, gceTenantTok, 403, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok, homeHeader, homeToken)
+	const agentIdentity = "/internal/openclaw/activity/agent-identity"
+	otherSidecar := gceClaims(k8sauth.SidecarBrokerTokenAudience)
+	otherSidecarVM := otherSidecar["google"].(map[string]any)["compute_engine"].(map[string]any)
+	otherSidecarVM["instance_id"], otherSidecarVM["instance_name"] = "1234567890123456790", "vm-1234567890123456790"
+	// Without explicit compat opt-in, OCTOGEE_REJECT_GCE_SIDECAR_BROKER=true rejects all sidecar routes.
 	check(connector, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(agentIdentity, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
 	check(runtime, gceTenantTok, 200, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
 	if k8sCalls != 0 {
 		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)
@@ -911,8 +917,20 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 	check(UserIdentityBrokerPath, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
 	check(UserIdentityBrokerPath, k8sTenantTok, 403, identityHeader, proof)
 
+	// With explicit compat opt-in, unmigrated sidecar routes admit verified GCE sidecar JWTs
+	// while routes with dedicated VM-only proofs still reject them.
+	t.Setenv("OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES", "true")
+	chain = newChain()
+	check(connector, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(agentIdentity, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(agentIdentity, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)
+	check(agentIdentity, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, sign(otherSidecar))
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(UserIdentityBrokerPath, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+
 	// During an API-first rollout, old agents still use the sidecar audience.
 	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "false")
+	t.Setenv("OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES", "false")
 	chain = newChain()
 	check(restore, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
 	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)

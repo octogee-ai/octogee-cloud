@@ -15,11 +15,12 @@ bind="${OCTO_BIND:-127.0.0.1}"
 exec 9>"$XDG_RUNTIME_DIR/octo-desktop.lock"
 flock -n 9 || { echo 'ERROR: desktop session already running' >&2; exit 1; }
 
-stamp() { printf '%s %s\n' "$(date +%s.%N)" "$*" | tee -a "$log_dir/timeline.log"; }
+stamp() { (exec 9>&-; printf '%s %s\n' "$(date +%s.%N)" "$*" | tee -a "$log_dir/timeline.log"); }
 
 children=()
 browser_pid=""
 shutdown() {
+  local status="${1:-0}"
   stamp "shutdown requested"
   if [[ -n "$browser_pid" ]]; then
     kill "$browser_pid" 2>/dev/null || true
@@ -27,7 +28,7 @@ shutdown() {
   fi
   for pid in "${children[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait || true
-  exit 0
+  exit "$status"
 }
 trap shutdown TERM INT
 
@@ -68,19 +69,19 @@ launch_browser() {
 }
 
 wayland_socket() {
-  ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' | head -n1
+  (exec 9>&-; ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' | head -n1)
 }
 
 wait_for_socket_or_exit() {
   local pid="$1" name="$2"
-  for _ in $(seq 1 600); do
+  for _ in $(seq 1 600 9>&-); do
     [[ -n "$(wayland_socket)" ]] && return 0
     if ! kill -0 "$pid" 2>/dev/null; then
       stamp "ERROR ${name} exited before creating a Wayland socket"
-      tail -20 "$log_dir/${name}.log" >&2
+      tail -20 "$log_dir/${name}.log" >&2 9>&-
       exit 1
     fi
-    sleep 0.1
+    sleep 0.1 9>&-
   done
   stamp "ERROR ${name} never created a Wayland socket"
   exit 1
@@ -91,33 +92,33 @@ start_hyprland() {
   local pid=$!
   children+=("$pid")
   local sig
-  for _ in $(seq 1 600); do
+  for _ in $(seq 1 600 9>&-); do
     for sig in "$XDG_RUNTIME_DIR"/hypr/*; do
       [[ -d "$sig" ]] && export HYPRLAND_INSTANCE_SIGNATURE="${sig##*/}"
     done
-    if hyprctl -j version >/dev/null 2>&1; then break; fi
+    if hyprctl -j version >/dev/null 2>&1 9>&-; then break; fi
     if ! kill -0 "$pid" 2>/dev/null; then
       stamp "ERROR Hyprland exited before hyprctl became available"
       local crash
-      crash="$(ls -t "$HOME"/.cache/hyprland/hyprlandCrashReport*.txt 2>/dev/null | head -n1)"
-      [[ -n "$crash" ]] && grep -h -E "aquamarine|ERR|CRIT" "$crash" | tail -20 >&2
+      crash="$( (exec 9>&-; ls -t "$HOME"/.cache/hyprland/hyprlandCrashReport*.txt 2>/dev/null | head -n1) )"
+      [[ -n "$crash" ]] && (exec 9>&-; grep -h -E "aquamarine|ERR|CRIT" "$crash" | tail -20 >&2)
       exit 1
     fi
-    sleep 0.1
+    sleep 0.1 9>&-
   done
-  hyprctl -j version >/dev/null 2>&1 || { stamp "ERROR hyprctl never became available"; tail -20 "$log_dir/hyprland.log" >&2; exit 1; }
+  hyprctl -j version >/dev/null 2>&1 9>&- || { stamp "ERROR hyprctl never became available"; tail -20 "$log_dir/hyprland.log" >&2 9>&-; exit 1; }
   stamp "hyprland ready"
   if [[ "$display" == drm ]]; then
-    output="$(hyprctl -j monitors all | jq -r '.[0].name')"
+    output="$( (exec 9>&-; hyprctl -j monitors all | jq -r '.[0].name') )"
     [[ -n "$output" && "$output" != null ]] || { stamp "ERROR no DRM output for OCTO_DISPLAY=drm"; exit 1; }
-  elif ! hyprctl -j monitors all | jq -e --arg n "$output" '.[] | select(.name == $n)' >/dev/null; then
-    hyprctl output create headless "$output"
+  elif ! (exec 9>&-; hyprctl -j monitors all | jq -e --arg n "$output" '.[] | select(.name == $n)' >/dev/null); then
+    hyprctl output create headless "$output" 9>&-
   fi
-  hyprctl eval "hl.monitor({ output = \"${output}\", mode = \"${resolution}@${refresh}\", position = \"0x0\", scale = 1 })" || true
-  hyprctl keyword decoration:blur:enabled false >/dev/null || true
-  hyprctl keyword decoration:shadow:enabled false >/dev/null || true
-  hyprctl keyword animations:enabled false >/dev/null || true
-  hyprctl keyword misc:vfr true >/dev/null || true
+  hyprctl eval "hl.monitor({ output = \"${output}\", mode = \"${resolution}@${refresh}\", position = \"0x0\", scale = 1 })" 9>&- || true
+  hyprctl keyword decoration:blur:enabled false >/dev/null 9>&- || true
+  hyprctl keyword decoration:shadow:enabled false >/dev/null 9>&- || true
+  hyprctl keyword animations:enabled false >/dev/null 9>&- || true
+  hyprctl keyword misc:vfr true >/dev/null 9>&- || true
 }
 
 start_labwc() {
@@ -128,12 +129,12 @@ start_labwc() {
   children+=("$pid")
   wait_for_socket_or_exit "$pid" labwc
   export WAYLAND_DISPLAY="$(wayland_socket)"
-  wlr-randr --output "$output" --custom-mode "$resolution" >/dev/null
+  wlr-randr --output "$output" --custom-mode "$resolution" >/dev/null 9>&-
   stamp "labwc ready"
 }
 
-mkdir -p "$HOME/.local/state/omarchy/indicators"
-touch "$HOME/.local/state/omarchy/indicators/stay-awake"
+mkdir -p "$HOME/.local/state/omarchy/indicators" 9>&-
+touch "$HOME/.local/state/omarchy/indicators/stay-awake" 9>&-
 
 stamp "session start (compositor=${compositor}, display=${display})"
 case "$compositor" in
@@ -148,12 +149,12 @@ stamp "output ${output} configured ${resolution}@${refresh}"
 /usr/local/bin/octo-seat-input >"$log_dir/seat-input.log" 2>&1 9>&- &
 input_pid=$!
 children+=("$input_pid")
-for _ in $(seq 1 100); do
-  grep -q '^ready$' "$log_dir/seat-input.log" && break
-  kill -0 "$input_pid" 2>/dev/null || { stamp "ERROR virtual input seat exited before becoming ready"; cat "$log_dir/seat-input.log" >&2; exit 1; }
-  sleep 0.1
+for _ in $(seq 1 100 9>&-); do
+  grep -q '^ready$' "$log_dir/seat-input.log" 9>&- && break
+  kill -0 "$input_pid" 2>/dev/null || { stamp "ERROR virtual input seat exited before becoming ready"; cat "$log_dir/seat-input.log" >&2 9>&-; exit 1; }
+  sleep 0.1 9>&-
 done
-grep -q '^ready$' "$log_dir/seat-input.log" || { stamp "ERROR virtual input seat never became ready"; exit 1; }
+grep -q '^ready$' "$log_dir/seat-input.log" 9>&- || { stamp "ERROR virtual input seat never became ready"; exit 1; }
 stamp "virtual input seat ready"
 
 wayvnc --render-cursor --output="$output" "$bind" "$vnc_port" >"$log_dir/wayvnc.log" 2>&1 9>&- &
@@ -175,9 +176,10 @@ stamp "control api on ${control_port}"
 
 rm -f "$HOME/.config/octogee-chromium/SingletonLock" \
   "$HOME/.config/octogee-chromium/SingletonCookie" \
-  "$HOME/.config/octogee-chromium/SingletonSocket"
+  "$HOME/.config/octogee-chromium/SingletonSocket" 9>&-
 launch_browser
 
+sleep_failures=0
 while true; do
   child_status=0
   exited_pid=""
@@ -189,7 +191,17 @@ while true; do
     fi
   done
   if [[ -z "$exited_pid" ]]; then
-    sleep 0.1 9>&-
+    if sleep 0.1 9>&-; then
+      sleep_failures=0
+    else
+      sleep_status=$?
+      sleep_failures=$((sleep_failures + 1))
+      stamp "WARNING sleep failed (status=${sleep_status}, attempt=${sleep_failures}/5)"
+      if (( sleep_failures >= 5 )); then
+        stamp "ERROR sleep failed repeatedly; shutting down"
+        shutdown "$sleep_status"
+      fi
+    fi
     continue
   fi
   if [[ "$exited_pid" == "$browser_pid" ]]; then

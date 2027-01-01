@@ -85,6 +85,18 @@ func RejectGCESidecarBrokerFromEnv(getenv func(string) string) bool {
 	return v == "true" || v == "1"
 }
 
+// AllowGCEUnmigratedSidecarRoutesFromEnv reports whether
+// OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES explicitly allows verified GCE
+// instance-identity JWTs on SidecarBroker routes that do not yet have a
+// dedicated VM-only proof when OCTOGEE_REJECT_GCE_SIDECAR_BROKER is enabled.
+func AllowGCEUnmigratedSidecarRoutesFromEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	v := strings.ToLower(strings.TrimSpace(getenv("OCTOGEE_ALLOW_GCE_UNMIGRATED_SIDECAR_ROUTES")))
+	return v == "true" || v == "1"
+}
+
 func JWTIssuer(token string) string {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -508,15 +520,17 @@ func NewRejectGoogleIssuerReviewer(k8sReviewer Reviewer, rejectionReason string)
 	}
 }
 
-// Use the same issuer policy on every gateway audience unless GCE metadata
-// tokens are explicitly disabled for SidecarBroker materialization routes.
+// Use the same issuer policy on every gateway audience except where GCE metadata
+// tokens are explicitly disabled for SidecarBroker routes that have a dedicated
+// VM-only proof header (computer-home and user-identity/verify).
 // Each verifier and its cache belong to one audience, even when the VM identity is the same.
 type GatewayIdentityReviewers struct {
-	Tenant, Gateway, Sidecar, VMHome, VMUserIdentity Reviewer
+	Tenant, Gateway, Sidecar, SidecarCompat, VMHome, VMUserIdentity Reviewer
 }
 
 func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
 	rejectGCESidecar := RejectGCESidecarBrokerFromEnv(os.Getenv) || (vm != nil && vm.DisableSidecarBroker)
+	allowUnmigratedGCE := AllowGCEUnmigratedSidecarRoutesFromEnv(os.Getenv)
 	forAudience := func(audience string, disallowGCE bool) Reviewer {
 		settings := kube
 		settings.Audience = audience
@@ -540,11 +554,17 @@ func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm
 		opts.Audience = audience
 		return NewGCEIdentityReviewer(opts)
 	}
+	sidecar := forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar)
+	sidecarCompat := sidecar
+	if rejectGCESidecar && allowUnmigratedGCE {
+		sidecarCompat = forAudience(k8sauth.SidecarBrokerTokenAudience, false)
+	}
 	return GatewayIdentityReviewers{
 		VMHome:         vmOnly(vmHomeAudience),
 		VMUserIdentity: vmOnly(vmUserIdentityAudience),
 		Tenant:         forAudience(k8sauth.TenantBindingAudience, false),
 		Gateway:        forAudience(k8sauth.GatewayCredentialTokenAudience, false),
-		Sidecar:        forAudience(k8sauth.SidecarBrokerTokenAudience, rejectGCESidecar),
+		Sidecar:        sidecar,
+		SidecarCompat:  sidecarCompat,
 	}
 }

@@ -39,6 +39,12 @@ import time
 root = Path(os.environ['HOME'])
 name = Path(sys.argv[0]).name
 if name == 'wlr-randr':
+    try:
+        os.fstat(9)
+    except OSError:
+        (root / 'wlr-randr-fd9').write_text('closed')
+    else:
+        (root / 'wlr-randr-fd9').write_text('open')
     sys.exit(0)
 if name == 'labwc':
     (root / 'wayland-0').touch()
@@ -217,6 +223,9 @@ class SupervisionTests(SessionHarness, unittest.TestCase):
                 os.killpg(self.process.pid, signal.SIGKILL)
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    def test_synchronous_helper_does_not_inherit_session_lock_fd(self):
+        self.assertEqual((self.root / 'wlr-randr-fd9').read_text(), 'closed')
+
 
 
 class EarlyRestartSignalTest(SessionHarness, unittest.TestCase):
@@ -252,6 +261,115 @@ class RestartAfterExitTest(SessionHarness, unittest.TestCase):
         self.exit_child(BROWSER)
         self.wait_for(lambda: self.browser_pid() != first and self.alive(self.browser_pid()))
         self.assert_services_running()
+
+
+class SleepFailureTest(SessionHarness, unittest.TestCase):
+    def test_transient_sleep_failure_keeps_desktop_running(self):
+        # Stop the first session and start with the sleep stub active from the beginning.
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        binary = self.root / 'bin'
+        binary.mkdir()
+        (self.root / '.local/state/octo-desktop').mkdir(parents=True)
+        (self.root / 'pids').mkdir()
+        (self.root / 'supervisors').mkdir()
+        (self.root / '.config/octogee-chromium').mkdir(parents=True)
+        real_sleep = shutil.which('sleep')
+        remaining = self.root / 'sleep-fail-remaining'
+        recovered = self.root / 'sleep-recovered'
+        sleep_stub = binary / 'sleep'
+        sleep_stub.write_text(
+            f'#!{sys.executable}\n'
+            'from pathlib import Path\n'
+            'import os, sys\n'
+            f'remaining = Path({str(remaining)!r})\n'
+            f'recovered = Path({str(recovered)!r})\n'
+            'if sys.argv[1:] == ["0.1"] and remaining.exists():\n'
+            '    count = int(remaining.read_text())\n'
+            '    if count > 0:\n'
+            '        remaining.write_text(str(count - 1))\n'
+            '        sys.exit(127)\n'
+            '    remaining.unlink(missing_ok=True)\n'
+            '    recovered.write_text(str((int(recovered.read_text()) if recovered.exists() else 0) + 1))\n'
+            f'os.execv({real_sleep!r}, [{real_sleep!r}, *sys.argv[1:]])\n'
+        )
+        sleep_stub.chmod(0o755)
+        self._launch_stubbed_session(binary)
+        remaining.write_text('2')
+        self.wait_for(lambda: recovered.exists() and int(recovered.read_text()) >= 1)
+        self.wait_for(lambda: 'WARNING sleep failed (status=127, attempt=2/5)' in self.output())
+        remaining.write_text('3')
+        self.wait_for(lambda: recovered.exists() and int(recovered.read_text()) >= 2)
+        self.wait_for(lambda: self.output().count('WARNING sleep failed (status=127, attempt=1/5)') == 2)
+        self.wait_for(lambda: 'WARNING sleep failed (status=127, attempt=3/5)' in self.output())
+        self.assert_services_running()
+
+    def test_repeated_sleep_failures_shut_down_cleanly_with_status_127(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        binary = self.root / 'bin'
+        binary.mkdir()
+        (self.root / '.local/state/octo-desktop').mkdir(parents=True)
+        (self.root / 'pids').mkdir()
+        (self.root / 'supervisors').mkdir()
+        (self.root / '.config/octogee-chromium').mkdir(parents=True)
+        real_sleep = shutil.which('sleep')
+        sleep_stub = binary / 'sleep'
+        sleep_stub.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'if (Path := __import__("pathlib").Path)(os.environ["HOME"]).joinpath("fail-sleep").exists() and sys.argv[1:] == ["0.1"]:\n'
+            '    sys.exit(127)\n'
+            f'os.execv({real_sleep!r}, [{real_sleep!r}, *sys.argv[1:]])\n'
+        )
+        sleep_stub.chmod(0o755)
+        self._launch_stubbed_session(binary)
+        (self.root / 'fail-sleep').touch()
+        self.assert_stopped()
+        self.assertEqual(self.process.returncode, 127)
+        self.assertIn('ERROR sleep failed repeatedly; shutting down', self.output())
+
+    def _launch_stubbed_session(self, binary):
+        stub = '''
+import os
+from pathlib import Path
+import sys
+import time
+root = Path(os.environ['HOME'])
+name = Path(sys.argv[0]).name
+if name == 'wlr-randr':
+    sys.exit(0)
+if name == 'labwc':
+    (root / 'wayland-0').touch()
+if name == 'octo-seat-input':
+    print('ready', flush=True)
+pid_file = root / 'pids' / name
+(root / 'supervisors' / name).write_text(os.environ.get('OCTO_SUPERVISOR_PID', ''))
+pid_file.with_suffix('.pending').write_text(str(os.getpid()))
+pid_file.with_suffix('.pending').replace(pid_file)
+while not (root / ('exit-' + name)).exists():
+    time.sleep(0.01)
+sys.exit(int((root / ('exit-' + name)).read_text()))
+'''
+        for name in (*SERVICES, BROWSER, 'wlr-randr'):
+            executable = binary / name
+            executable.write_text(f'#!{sys.executable}\n' + stub)
+            executable.chmod(0o755)
+        script = self.root / 'run'
+        script.write_text(RUN.read_text().replace('/usr/local/bin/', str(binary) + '/'))
+        self.log = (self.root / 'output').open('w+')
+        self.addCleanup(self.log.close)
+        self.process = subprocess.Popen(
+            [os.environ.get('OCTOGEE_TEST_BASH', shutil.which('bash')), str(script)],
+            env={**os.environ, 'HOME': str(self.root), 'XDG_RUNTIME_DIR': str(self.root),
+                 'OCTO_COMPOSITOR': 'labwc', 'PATH': f'{binary}:{os.environ["PATH"]}'},
+            stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        self.addCleanup(self.stop)
+        self.wait_for(lambda: all((self.root / 'pids' / name).exists()
+                                  for name in (*SERVICES, BROWSER)))
 
 
 if __name__ == '__main__':
