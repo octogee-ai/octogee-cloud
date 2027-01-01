@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { itEscalatesTurnTaint } from "../../octogee-chat-tools/__tests__/turn-taint-cases.js";
+import { escalateTurnCapabilityTaint } from "../turn-taint.js";
+import { validateOutboundWebUrl } from "../url-guard.js";
+
 vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (definition: unknown) => definition,
 }));
@@ -214,5 +218,116 @@ describe("octogee-web-tools SAIF live turn-taint escalation & SSRF guard", () =>
         taintClass: "untrusted_external",
       });
     }
+  });
+
+  it.each([
+    ["web_fetch", { url: "https://example.com/" }],
+    ["web_search", { query: "release notes" }],
+  ])("blocks built-in %s when the edge does not record the taint", async (toolName, params) => {
+    process.env.OPENCLAW_GATEWAY_TOKEN = "gw";
+    const { default: plugin } = await import("../index.js");
+    const { api, hooks } = createHarness();
+    plugin.register(api as any);
+    const beforeToolHook = hooks.find((h) => h.name === "before_tool_call")!;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    for (const [edge, blockReason] of [
+      [async () => new Response(JSON.stringify({ error: "forbidden" }), { status: 403 }), "denied (403)"],
+      [async () => { throw new Error("connection reset"); }, "connection reset"],
+    ] as const) {
+      fetchSpy.mockImplementation(edge);
+      await expect(beforeToolHook.handler({ toolName, params }, { agentId: "octogee-alice-coach", runId: "run-1" }))
+        .resolves.toEqual({ block: true, blockReason: expect.stringContaining(blockReason) });
+    }
+  });
+
+  it("leaves other tools alone", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const { default: plugin } = await import("../index.js");
+    const { api, hooks } = createHarness();
+    plugin.register(api as any);
+    await expect(hooks.find((h) => h.name === "before_tool_call")!.handler(
+      { toolName: "read", params: { url: "http://127.0.0.1/" } },
+      { agentId: "octogee-alice-coach", runId: "run-1" },
+    )).resolves.toBeUndefined();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("web turn-taint request", () => {
+  itEscalatesTurnTaint(escalateTurnCapabilityTaint, "control-error");
+});
+
+describe("validateOutboundWebUrl", () => {
+  const ipv4 = /IPv4 target/;
+  const ipv6 = /IPv6 target/;
+  const internal = /Internal or control-plane host/;
+  it.each<[string, RegExp | null]>([
+    ["http://0.0.0.0/", ipv4],
+    ["http://0.255.255.255/", ipv4],
+    ["http://1.0.0.0/", null],
+    ["http://9.255.255.255/", null],
+    ["http://10.0.0.0/", ipv4],
+    ["http://10.255.255.255/", ipv4],
+    ["http://11.0.0.0/", null],
+    ["http://100.63.255.255/", null],
+    ["http://100.64.0.0/", ipv4],
+    ["http://100.127.255.255/", ipv4],
+    ["http://100.128.0.0/", null],
+    ["http://99.64.0.1/", null],
+    ["http://126.255.255.255/", null],
+    ["http://127.255.255.255/", ipv4],
+    ["http://128.0.0.0/", null],
+    ["http://169.253.255.255/", null],
+    ["http://169.254.0.0/", ipv4],
+    ["http://169.255.0.0/", null],
+    ["http://168.254.0.1/", null],
+    ["http://172.15.255.255/", null],
+    ["http://172.16.0.0/", ipv4],
+    ["http://172.31.255.255/", ipv4],
+    ["http://172.32.0.0/", null],
+    ["http://171.16.0.1/", null],
+    ["http://192.167.255.255/", null],
+    ["http://192.168.0.0/", ipv4],
+    ["http://192.169.0.0/", null],
+    ["http://191.168.0.1/", null],
+    ["http://223.255.255.255/", null],
+    ["http://224.0.0.0/", ipv4],
+    ["http://255.255.255.255/", ipv4],
+    ["http://2130706433/", ipv4],
+    ["http://0177.0.0.1/", ipv4],
+    ["http://127.0.0.1./", ipv4],
+    ["http://[::]/", ipv6],
+    ["http://[::1]/", ipv6],
+    ["http://[::ffff:10.0.0.1]/", ipv6],
+    ["http://[::ffff:192.168.1.1]/", ipv6],
+    ["http://[::ffff:8.8.8.8]/", null],
+    ["http://[fc00::1]/", ipv6],
+    ["http://[fdff:ffff::1]/", ipv6],
+    ["http://[fe80::1]/", ipv6],
+    ["http://[febf::1]/", ipv6],
+    ["http://[ff00::1]/", ipv6],
+    ["http://[ffff::1]/", ipv6],
+    ["http://[2606:4700:4700::1111]/", null],
+    ["https://example.com/docs", null],
+    ["  https://example.com/docs  ", null],
+    ["http://LOCALHOST./", internal],
+    ["http://app.localhost/", internal],
+    ["http://metadata.google.internal./", internal],
+    ["http://api.octogee.svc/", internal],
+    ["http://db.octogee.svc.cluster.local/", internal],
+    ["http://10-0-0-1.octogee.pod/", internal],
+    ["http://mattermost/", internal],
+    ["http://edge.example.com:3001/", internal],
+    ["http://user@example.com/", /credentials/],
+    ["http://:secret@example.com/", /credentials/],
+    ["ftp://example.com/", /scheme/],
+    ["", /must not be empty/],
+    ["   ", /must not be empty/],
+    ["http://", /Malformed/],
+    ["example.com", /Malformed/],
+  ])("decides %j", (url, refusal) => {
+    const reason = validateOutboundWebUrl(url, [undefined, "not a url", "http://Edge.example.com:3001/"]);
+    if (refusal) expect(reason).toMatch(refusal);
+    else expect(reason).toBeNull();
   });
 });
