@@ -90,7 +90,7 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 		refusal    string
 	}{
 		{"idle", "keys", 200, ""}, {"finishing", "keys", 200, ""},
-		{"timeout", "keys", 409, "busy"}, {"cancel", "keys", 409, "busy"},
+		{"timeout", "keys", 409, "busy"}, {"timeout after more polls", "keys", 409, "busy"}, {"cancel", "keys", 409, "busy"},
 		{"reassigned", "keys", 409, "refused"}, {"replaced", "keys", 409, "refused"}, {"pre", "pre", 409, "refused"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
@@ -106,7 +106,7 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			expiry := &deadlineNow{Context: ctx, passed: make(chan struct{})}
-			if tc.kind == "timeout" {
+			if strings.HasPrefix(tc.kind, "timeout") {
 				ctx = expiry
 			}
 			waited, refusal := false, ""
@@ -135,6 +135,9 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 					epoch.Store(2)
 				case "timeout":
 					close(expiry.passed)
+					return
+				case "timeout after more polls":
+					time.AfterFunc(150*time.Millisecond, func() { close(expiry.passed) })
 					return
 				case "cancel":
 					cancel()
