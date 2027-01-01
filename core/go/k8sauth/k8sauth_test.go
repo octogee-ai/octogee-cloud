@@ -356,7 +356,8 @@ func TestKubernetesTokenReviewerRefusalIsNeverCached(t *testing.T) {
 				t.Fatalf("accepted review: %+v %v", res, err)
 			}
 			reply = tc.reply
-			// A fresh refusal replaces the accepted entry, and the next cached review asks again.
+			// A fresh review drops the accepted entry before it asks, so a refusal or
+			// an HTTP error leaves nothing cached and every later review asks again.
 			for i, opts := range []ReviewOptions{{Fresh: true}, {}, {}} {
 				res, err := reviewer.Review(t.Context(), "jwt", opts)
 				if tc.err == "" && err != nil || tc.err != "" && (err == nil || err.Error() != tc.err) {
@@ -393,12 +394,12 @@ func TestKubernetesTokenReviewerEvictsOldestEntry(t *testing.T) {
 func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T) {
 	tokenPath, caPath := reviewerFiles(t, nil)
 	synctest.Test(t, func(t *testing.T) {
-		calls := 0
+		var calls atomic.Int32
 		release := make(chan struct{})
 		reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
 			ReviewerTokenPath: tokenPath, CAPath: caPath,
 			Transport: func(context.Context, TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
-				calls++
+				calls.Add(1)
 				<-release
 				return TokenReviewHTTPResponse{Status: http.StatusOK, Body: map[string]any{"status": acceptedReview()}}, nil
 			},
@@ -414,12 +415,15 @@ func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T)
 			}()
 		}
 		synctest.Wait()
-		if calls != 1 || len(finished) != 0 {
-			t.Errorf("20 waiting callers made %d requests and %d returned before the reply", calls, len(finished))
+		if calls.Load() != 1 || len(finished) != 0 {
+			t.Errorf("20 waiting callers made %d requests and %d returned before the reply", calls.Load(), len(finished))
 		}
 		close(release)
 		for range cap(finished) {
 			<-finished
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("20 joined callers made %d requests in all", got)
 		}
 	})
 }
