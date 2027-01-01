@@ -40,9 +40,9 @@ func TestControlReadinessDuringRoll(t *testing.T) {
 	check(false)
 	root.DesiredRelease = 1
 	check(true)
-	for _, age := range []int64{15001, -5001} {
+	for age, ready := range map[int64]bool{15000: true, 15001: false, -5000: true, -5001: false} {
 		s.registry["gw1"] = controlTestRegistry("gw1", now.UnixMilli()-age)
-		check(false)
+		check(ready)
 	}
 	s.registry["gw1"] = controlTestRegistry("gw1", now.UnixMilli())
 	delete(s.registry["gw1"].Heartbeat, "configStatus")

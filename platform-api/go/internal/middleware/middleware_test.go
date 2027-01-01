@@ -623,7 +623,7 @@ func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
 
 	// Within the 15-second negative-lookup cooldown, another unknown kid triggers 0 additional fetches,
 	// while a cached valid kid authenticates immediately.
-	advance(5 * time.Second)
+	advance(15*time.Second - time.Nanosecond)
 	resMiss, err := reviewer(context.Background(), signWith("unknown-during-cooldown", key2))
 	if err != nil || resMiss.Authenticated {
 		t.Fatalf("expected rejection for unknown kid during cooldown: %+v %v", resMiss, err)
@@ -638,7 +638,7 @@ func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
 
 	// After the 15-second negative-lookup cooldown elapses, a newly rotated kid triggers 1 refresh and succeeds.
 	serveKey2.Store(true)
-	advance(11 * time.Second)
+	advance(time.Nanosecond)
 	resRotated, err := reviewer(context.Background(), signWith("rotated-k", key2))
 	if err != nil || !resRotated.Authenticated {
 		t.Fatalf("expected rotated-k to authenticate after 15s cooldown, got res=%+v err=%v", resRotated, err)

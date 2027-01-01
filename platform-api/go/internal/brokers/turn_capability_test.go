@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -1771,4 +1772,99 @@ func TestTurnCapabilitySlowFetchRejectsExpiredCachePublishAndPreservesErrors(t *
 			t.Fatalf("expected refresh registry error %v, got %v", refreshErr, err)
 		}
 	})
+}
+
+// turnKeyRegistry counts how often the verifier asks for a gateway's keys.
+type turnKeyRegistry struct {
+	verifier *TurnVerifier
+	now      time.Time
+	pem      string
+	err      error
+	lookups  map[string]int
+}
+
+func newTurnKeyRegistry(t *testing.T) (*turnKeyRegistry, string) {
+	t.Helper()
+	pub, priv := generateTestTurnKeyPair(t)
+	r := &turnKeyRegistry{now: time.UnixMilli(1_800_000_000_000), pem: pub, lookups: map[string]int{}}
+	v, err := TurnVerifierFromEnvWithLookup(func(string) string { return "" }, func(_ context.Context, gatewayID string) (string, error) {
+		r.lookups[gatewayID]++
+		return r.pem, r.err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.verifier = v.WithClock(func() time.Time { return r.now })
+	return r, priv
+}
+
+func TestTurnKeyCacheWindowsToTheNanosecond(t *testing.T) {
+	outage := errors.New("registry unavailable")
+	registry, priv := newTurnKeyRegistry(t)
+	start := registry.now
+	check := func(after time.Duration, lookups int, want error) {
+		t.Helper()
+		registry.now = start.Add(after)
+		token := mintTestPerGatewayToken(t, priv, "gw-1", func() time.Time { return registry.now })
+		if _, err := registry.verifier.VerifyRequest(nil, map[string]any{"turnToken": token}, "gw-1"); !errors.Is(err, want) {
+			t.Fatalf("after %s: %v, want %v", after, err, want)
+		}
+		if got := registry.lookups["gw-1"]; got != lookups {
+			t.Fatalf("after %s: %d lookups, want %d", after, got, lookups)
+		}
+	}
+	const tick = time.Nanosecond
+	check(0, 1, nil)
+	check(60*time.Second-tick, 1, nil)
+	registry.err = outage
+	check(60*time.Second, 2, nil)
+	check(65*time.Second-tick, 2, nil)
+	check(65*time.Second, 3, nil)
+	check(90*time.Second-tick, 4, nil)
+	check(90*time.Second+tick, 5, outage)
+	check(95*time.Second, 5, outage)
+	registry.err = nil
+	check(95*time.Second+tick, 6, nil)
+}
+
+func TestTurnKeyCacheDropsItsOldestGatewayAtCapacity(t *testing.T) {
+	for name, outage := range map[string]error{"keys": nil, "failures": errors.New("registry unavailable")} {
+		t.Run(name, func(t *testing.T) {
+			registry, _ := newTurnKeyRegistry(t)
+			registry.err = outage
+			look := func(gateway string, lookups int) {
+				t.Helper()
+				if _, err := registry.verifier.verifierForGateway(t.Context(), gateway, ""); !errors.Is(err, outage) {
+					t.Fatalf("%s: %v, want %v", gateway, err, outage)
+				}
+				if got := registry.lookups[gateway]; got != lookups {
+					t.Fatalf("%s was looked up %d times, want %d", gateway, got, lookups)
+				}
+			}
+			for i := range 2048 {
+				look(fmt.Sprintf("gw-%d", i), 1)
+			}
+			look("gw-0", 1)
+			look("gw-2048", 1)
+			look("gw-1", 1)
+			look("gw-0", 2)
+		})
+	}
+}
+
+// A token of the wrong type is still a token: it must neither verify nor open the legacy path.
+func TestTurnTokenThatIsNotAStringIsRefused(t *testing.T) {
+	registry, _ := newTurnKeyRegistry(t)
+	for _, token := range []any{1.0, true, []any{"token"}, map[string]any{"token": "value"}} {
+		body := map[string]any{"turnToken": token}
+		if registry.verifier.AllowLegacyFallback(nil, body) {
+			t.Errorf("turnToken %v opened the legacy path", token)
+		}
+		if _, err := registry.verifier.VerifyRequest(nil, body, "gw-1"); !errors.Is(err, turncap.ErrInvalidToken) {
+			t.Errorf("turnToken %v: %v, want %v", token, err, turncap.ErrInvalidToken)
+		}
+	}
+	if !registry.verifier.AllowLegacyFallback(nil, map[string]any{"turnToken": nil}) {
+		t.Error("a null turnToken closed the legacy path before enforcement")
+	}
 }

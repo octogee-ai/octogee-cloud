@@ -318,6 +318,39 @@ func TestAgentUsageStatusSpendWindowRailAndGatewayOverride(t *testing.T) {
 	}
 }
 
+func TestAgentUsageStatusThrottlesFromTheExactLimit(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		window, week float64
+		reason       any
+	}{
+		{1.99, 19.99, nil},
+		{2, 19.99, "window_exhausted"},
+		{1.99, 20, "week_exhausted"},
+		{2, 20, "week_exhausted"},
+	} {
+		store, ctx := usageTestFixture("shared", "u1")
+		store.usageSummary = &usageledger.OwnerUsageSummary{
+			Window: usageledger.WindowedSpendSummary{ChargeUsd: tc.window},
+			Week:   usageledger.WindowedSpendSummary{ChargeUsd: tc.week},
+		}
+		grants := &stubGrantResolver{grant: OwnerModelBrokerGrant{
+			Rail:   "spend_window",
+			Limits: ModelBrokerTokenLimits{SpendWindowUSD: floatPtr(2), SpendWeekUSD: floatPtr(20)},
+			Policy: ModelBrokerTokenPolicy{HouseFallback: true},
+		}}
+		h := NewByokBrokerHandler(ByokBrokerDeps{Store: store, GrantMint: grants, Now: func() time.Time { return now }})
+		code, _, body := postJSONMap(t, h, ctx, "/agent-usage-status", `{"agentId":"octogee-alice-coach"}`)
+		if code != http.StatusOK {
+			t.Fatalf("status %d %v", code, body)
+		}
+		throttle := body["spend"].(map[string]any)["throttle"].(map[string]any)
+		if throttle["reason"] != tc.reason || throttle["degraded"] != (tc.reason != nil) || throttle["blocked"] != false {
+			t.Errorf("$%v of $2 in the window and $%v of $20 in the week: %v, want reason %v", tc.window, tc.week, throttle, tc.reason)
+		}
+	}
+}
+
 func TestAgentUsageStatusFundedBudgetRail(t *testing.T) {
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()

@@ -718,14 +718,14 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 
 	// 5. Replay window (±5m), bad signature, tampered body, unknown fields, bad event, oversized body.
 	validBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
-	tsExpired := strconv.FormatInt(now.Add(-5*time.Minute-time.Second).UnixMilli(), 10)
-	tsFuture := strconv.FormatInt(now.Add(5*time.Minute+time.Second).UnixMilli(), 10)
-
-	if rec := sendSigned(validBody, tsExpired, signMattermostWakeTest(secret, tsExpired, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expired ts status=%d, want 401", rec.Code)
-	}
-	if rec := sendSigned(validBody, tsFuture, signMattermostWakeTest(secret, tsFuture, validBody)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("future ts status=%d, want 401", rec.Code)
+	for skewMs, want := range map[int64]int{
+		-300_001: http.StatusUnauthorized, -300_000: http.StatusAccepted,
+		300_000: http.StatusAccepted, 300_001: http.StatusUnauthorized,
+	} {
+		ts := strconv.FormatInt(now.UnixMilli()+skewMs, 10)
+		if rec := sendSigned(bodyUnknownCh, ts, signMattermostWakeTest(secret, ts, bodyUnknownCh)); rec.Code != want {
+			t.Fatalf("timestamp off by %d ms: status=%d, want %d", skewMs, rec.Code, want)
+		}
 	}
 	if rec := sendSigned(validBody, tsNow, signMattermostWakeTest("wrong-secret", tsNow, validBody)); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong secret status=%d, want 401", rec.Code)
