@@ -129,8 +129,8 @@ func TestFlushWhileAppendingAndClosing(t *testing.T) {
 func TestHandshakeStallDoesNotConsumeOnlyConnection(t *testing.T) {
 	t.Parallel()
 	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-	if limit := sender.transport.TLSHandshakeTimeout; limit <= 0 || limit > 5*time.Second {
-		t.Fatal("a stalled handshake can hold the connection for", limit)
+	if limit := sender.transport.TLSHandshakeTimeout; limit < 100*time.Millisecond || limit > 5*time.Second {
+		t.Fatal("a handshake may take", limit)
 	}
 	sender.transport.TLSHandshakeTimeout = 500 * time.Millisecond
 	healthy := sender.transport.DialContext
