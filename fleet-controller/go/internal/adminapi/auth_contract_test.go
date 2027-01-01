@@ -62,10 +62,11 @@ func TestAdminAuthRefusals(t *testing.T) {
 }
 
 func TestAdminAuthRejectsInternalServiceKey(t *testing.T) {
+	fixtureKey := t.Name()
 	lookup := &recordingUserLookup{}
 	reached := false
 	mw := NewRequireAdminMiddleware(AuthMiddlewareDeps{
-		InternalServiceKey: "secret-internal-key",
+		InternalServiceKey: fixtureKey,
 		Identity:           stubIdentity(VerifiedIdentity{}, errors.New("bad token")),
 		UserLookup:         lookup,
 	}, nil, nil)
@@ -80,7 +81,7 @@ func TestAdminAuthRejectsInternalServiceKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/gateways", nil)
-			req.Header.Set("X-Internal-Service-Key", "secret-internal-key")
+			req.Header.Set("X-Internal-Service-Key", fixtureKey)
 			if tc.auth != "" {
 				req.Header.Set("Authorization", tc.auth)
 			}

@@ -158,6 +158,7 @@ func signTestRS256JWT(t *testing.T, priv *rsa.PrivateKey, kid string, claims map
 }
 
 func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
+	fixtureKey := t.Name()
 	privPEM, pubPEM := generateTestOperatorKeys(t)
 	pubKey, err := k8sauth.ParseOperatorPublicKey(pubPEM)
 	if err != nil {
@@ -216,7 +217,7 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 
 	srv := NewServer(ServerDeps{
 		Identity:           combined,
-		InternalServiceKey: "secret-internal-key",
+		InternalServiceKey: fixtureKey,
 		UserAuthLookup: fakeUserLookup{users: map[string]*platformstate.PlatformUserRecord{
 			"admin-uid":     {UID: "admin-uid", Role: &adminRole},
 			"normal-uid":    {UID: "normal-uid", Role: &userRole},
@@ -314,7 +315,7 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/admin/users/u1/provisioning/retry?dryRun=true", nil)
-	req.Header.Set("X-Internal-Service-Key", "secret-internal-key")
+	req.Header.Set("X-Internal-Service-Key", fixtureKey)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
