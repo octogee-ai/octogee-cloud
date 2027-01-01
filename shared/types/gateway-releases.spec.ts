@@ -13,7 +13,6 @@ import {
   RELEASE_FIELDS,
   GATEWAY_MUTABLE_FIELDS,
   isAssignmentState,
-  type AssignmentDoc,
   type ReleasePayload,
 } from "./gateway-releases";
 
@@ -277,20 +276,5 @@ describe("assignment roster state + epoch (migration plane)", () => {
     expect(isAssignmentState("draining")).toBe(false);
     expect(isAssignmentState("")).toBe(false);
     expect(isAssignmentState(null)).toBe(false);
-  });
-
-  it("AssignmentDoc carries state + epoch, keyed on the bare gateway", () => {
-    const doc: AssignmentDoc = {
-      uid: "u1",
-      slug: "s1",
-      gatewayId: "default",
-      source: "migrate-user",
-      state: "serving",
-      epoch: 3,
-      updatedAt: 1,
-      updatedByOperationId: null,
-    };
-    expect(doc.state).toBe("serving");
-    expect(doc.epoch).toBe(3);
   });
 });

@@ -35,11 +35,6 @@ describe("userEntitlements", () => {
     expect(userEntitlements()).toBe(product);
   });
 
-  it("returns the installed resolver", () => {
-    installUserEntitlements(staticUserEntitlements);
-    expect(userEntitlements()).toBe(staticUserEntitlements);
-  });
-
   it("shares the installed resolver across separate copies of the module", async () => {
     installUserEntitlements(staticUserEntitlements);
     vi.resetModules();

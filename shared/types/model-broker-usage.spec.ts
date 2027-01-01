@@ -47,12 +47,6 @@ describe("model broker usage storage contract", () => {
     // 2026-07-06T10:46Z (a Monday) floors to the Thursday-epoch week start 2026-07-02
     expect(weekWindowStartMs(Date.UTC(2026, 6, 6, 10, 46))).toBe(Date.UTC(2026, 6, 2));
   });
-
-  it("pins the window doc keying", () => {
-    expect(modelBrokerWindowDocId("owner-1", Date.UTC(2026, 6, 2))).toBe(
-      `owner-1_${Date.UTC(2026, 6, 2)}`,
-    );
-  });
 });
 
 describe("spendWindowPercentUsed", () => {

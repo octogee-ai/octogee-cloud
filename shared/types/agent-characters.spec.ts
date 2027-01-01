@@ -37,12 +37,12 @@ describe("agent characters", () => {
     expect(back).not.toContain("data-mouth");
   });
 
-  it("gives every armed character a left and a right arm", () => {
-    for (const style of CHARACTER_STYLES) {
+  it.each([["octo", 0], ["blob", 1], ["droplet", 1], ["ghost", 1], ["star", 0], ["kit", 1]] as const)(
+    "draws %s with %i arm on each side", (style, arms) => {
       const svg = characterSvg({ style, color: "#0ea5e9" });
-      expect(count(svg, 'data-part="arm-l"'), style).toBe(count(svg, 'data-part="arm-r"'));
-    }
-  });
+      expect([count(svg, 'data-part="arm-l"'), count(svg, 'data-part="arm-r"')]).toEqual([arms, arms]);
+    },
+  );
 
   it("draws Octo from the mascot body and its two three-circle eyes in every offered colour", () => {
     expect(OCTO_MASCOT.eyeCircles).toHaveLength(6);

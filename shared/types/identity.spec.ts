@@ -282,104 +282,33 @@ describe('identity: recognizers', () => {
 });
 
 describe('identity: parseChannelName', () => {
-  it('parses workspace reserved: {u}-general', () => {
-    expect(parseChannelName('kyle-general', 'kyle')).toEqual({
-      kind: 'workspace',
-      username: 'kyle',
-      channel: 'general',
-      reserved: true,
-    });
-  });
+  const workspace = (username: string, channel: string, reserved: boolean) => ({ kind: 'workspace', username, channel, reserved });
+  const project = (username: string, id: string, channel: string) => ({ kind: 'project', username, project: id, channel });
 
-  it('parses workspace reserved: {u}-coach', () => {
-    expect(parseChannelName('kyle-coach', 'kyle')).toEqual({
-      kind: 'workspace',
-      username: 'kyle',
-      channel: 'coach',
-      reserved: true,
-    });
-  });
-
-  it('parses workspace reserved: {u}-admin', () => {
-    expect(parseChannelName('kyle-admin', 'kyle')).toEqual({
-      kind: 'workspace',
-      username: 'kyle',
-      channel: 'admin',
-      reserved: true,
-    });
-  });
-
-  it('parses workspace custom: {u}-{custom}', () => {
-    expect(parseChannelName('kyle-standups', 'kyle')).toEqual({
-      kind: 'workspace',
-      username: 'kyle',
-      channel: 'standups',
-      reserved: false,
-    });
-  });
-
-  it('parses project general: {u}-proj-{p}-general', () => {
-    expect(parseChannelName('kyle-proj-dragonfly-general', 'kyle')).toEqual({
-      kind: 'project',
-      username: 'kyle',
-      project: 'dragonfly',
-      channel: 'general',
-    });
-  });
-
-  it('parses project custom: {u}-proj-{p}-{c}', () => {
-    expect(parseChannelName('kyle-proj-dragonfly-retro', 'kyle')).toEqual({
-      kind: 'project',
-      username: 'kyle',
-      project: 'dragonfly',
-      channel: 'retro',
-    });
-  });
-
-  it('handles hyphenated usernames cleanly (no ambiguity)', () => {
-    expect(parseChannelName('christopher-eckert-standups', 'christopher-eckert')).toEqual({
-      kind: 'workspace',
-      username: 'christopher-eckert',
-      channel: 'standups',
-      reserved: false,
-    });
-  });
-
-  it('handles hyphenated usernames with project channels', () => {
-    expect(parseChannelName('christopher-eckert-proj-ai-retro', 'christopher-eckert')).toEqual({
-      kind: 'project',
-      username: 'christopher-eckert',
-      project: 'ai',
-      channel: 'retro',
-    });
-  });
-
-  it('returns kind:system for MM system channels regardless of username', () => {
-    expect(parseChannelName('town-square', 'kyle')).toEqual({ kind: 'system', name: 'town-square' });
-    expect(parseChannelName('off-topic', 'kyle')).toEqual({ kind: 'system', name: 'off-topic' });
-  });
-
-  it('returns kind:community for community-* channels', () => {
-    expect(parseChannelName('community-general', 'kyle')).toEqual({
-      kind: 'community',
-      name: 'community-general',
-    });
-  });
-
-  it('returns kind:foreign when the prefix does not match the username', () => {
-    expect(parseChannelName('christopher-eckert-general', 'kyle')).toEqual({
-      kind: 'foreign',
-      name: 'christopher-eckert-general',
-    });
-  });
-
-  it('returns kind:unknown for channels that fit no rule', () => {
-    expect(parseChannelName('kyle-proj-dragonfly-with-dash', 'kyle').kind).toBe('unknown');
-    expect(parseChannelName('kyle-', 'kyle').kind).toBe('unknown');
-  });
-
-  it('returns kind:unknown for empty input', () => {
-    expect(parseChannelName('', 'kyle').kind).toBe('unknown');
+  it.each([
+    ['kyle-general', 'kyle', workspace('kyle', 'general', true)],
+    ['kyle-coach', 'kyle', workspace('kyle', 'coach', true)],
+    ['kyle-admin', 'kyle', workspace('kyle', 'admin', true)],
+    ['kyle-standups', 'kyle', workspace('kyle', 'standups', false)],
+    ['christopher-eckert-standups', 'christopher-eckert', workspace('christopher-eckert', 'standups', false)],
+    ['kyle-proj-dragonfly-general', 'kyle', project('kyle', 'dragonfly', 'general')],
+    ['kyle-proj-dragonfly-retro', 'kyle', project('kyle', 'dragonfly', 'retro')],
+    ['christopher-eckert-proj-ai-retro', 'christopher-eckert', project('christopher-eckert', 'ai', 'retro')],
+    ['town-square', 'kyle', { kind: 'system', name: 'town-square' }],
+    ['off-topic', 'kyle', { kind: 'system', name: 'off-topic' }],
+    ['community-general', 'kyle', { kind: 'community', name: 'community-general' }],
+    ['christopher-eckert-general', 'kyle', { kind: 'foreign', name: 'christopher-eckert-general' }],
+    ['kylegeneral', 'kyle', { kind: 'foreign', name: 'kylegeneral' }],
+    ['kyle-proj-dragonfly-with-dash', 'kyle', { kind: 'unknown', name: 'kyle-proj-dragonfly-with-dash' }],
+    ['kyle-proj-dragonfly', 'kyle', { kind: 'unknown', name: 'kyle-proj-dragonfly' }],
+    ['kyle-proj-DRAGON-retro', 'kyle', { kind: 'unknown', name: 'kyle-proj-DRAGON-retro' }],
+    ['kyle-proj-dragonfly-RETRO', 'kyle', { kind: 'unknown', name: 'kyle-proj-dragonfly-RETRO' }],
+    ['kyle-team-dragonfly-retro', 'kyle', { kind: 'unknown', name: 'kyle-team-dragonfly-retro' }],
+    ['kyle-Standups', 'kyle', { kind: 'unknown', name: 'kyle-Standups' }],
+    ['kyle-', 'kyle', { kind: 'unknown', name: 'kyle-' }],
+    ['', 'kyle', { kind: 'unknown', name: '' }],
+  ])('reads %j for %s as %j', (name, username, parsed) => {
+    expect(parseChannelName(name, username)).toEqual(parsed);
   });
 });
 
