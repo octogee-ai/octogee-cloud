@@ -299,8 +299,8 @@ func TestPostgresModelRoutes(t *testing.T) {
 
 	probed = "grok"
 	for key, want := range map[string]string{
-		"abc": "••••", "elevenchars": "••••", "twelve-chars": "••••hars",
-		"nineteen-characters": "••••ters", "twenty-characters-ok": "twenty…s-ok",
+		"abc": "••••", "shortkey88": "••••", "elevenchars": "••••", "twelve-chars": "••••hars", "xai-short-1234": "••••1234",
+		"nineteen-characters": "••••ters", "twenty-characters-ok": "twenty…s-ok", "xai-12345678901234567890": "xai-12…7890",
 	} {
 		if out := request("POST", modelCredentials, "", obj{"provider": "grok", "apiKey": key}, 200); out["fingerprint"] != want {
 			t.Errorf("a %d-character key is shown as %q, want %q", len(key), out["fingerprint"], want)

@@ -127,6 +127,11 @@ func postgresStore(t *testing.T) *platformstate.Store {
 	return serialPostgresStore(t)
 }
 
+// withoutEncryptor is the same database through a store that holds no key.
+func withoutEncryptor(db *platformstate.Store) *platformstate.Store {
+	return platformstate.NewStore(platformstate.StoreOptions{Pool: db.Pool(), Schema: db.Schema()})
+}
+
 func requirePostgres(t *testing.T) {
 	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {

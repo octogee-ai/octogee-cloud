@@ -50,6 +50,8 @@ func TestPlatformGatewayRead(t *testing.T) {
 		maps.Copy(out, extra)
 		return out
 	}
+	later := *assignment
+	later.Epoch = 5
 	assigned, unassigned := map[string]any{"assignment": fields(assignment)}, map[string]any{"assignment": nil}
 	if epoch, present := fields(assignment)["epoch"]; !present || epoch != float64(0) {
 		t.Fatalf("a first assignment's epoch reads %v, want an explicit 0", epoch)
@@ -66,6 +68,7 @@ func TestPlatformGatewayRead(t *testing.T) {
 	}{
 		{"assigned user", "?uid=u-alice", nil, 200, reply(root, fleet, assigned), 1},
 		{"assigned user with surrounding space", "?uid=%20u-alice%20", nil, 200, reply(root, fleet, assigned), 1},
+		{"user assigned again", "?uid=u-alice", func(s *store) { s.assignments["gw-1/u-alice"] = &later }, 200, reply(root, fleet, map[string]any{"assignment": fields(&later)}), 1},
 		{"user without an assignment", "?uid=u-missing", nil, 200, reply(root, fleet, unassigned), 1},
 		{"no user", "", nil, 200, reply(root, fleet, nil), 0},
 		{"empty user", "?uid=", nil, 200, reply(root, fleet, nil), 0},
@@ -212,12 +215,13 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 		{name: "boolean generation", body: body(true, "true"), want: 400, code: invalid},
 		{name: "generation beyond exact JSON integers", body: body(true, "9007199254740992"), want: 400, code: invalid},
 		{name: "value that is not a boolean", body: `{"ownerUid":"u-alice","allowPasswordlessSudo":"yes","generation":1}`, want: 400, code: invalid},
+		{name: "value that is not a boolean, without a generation", body: `{"ownerUid":"u-alice","allowPasswordlessSudo":"yes"}`, want: 400, code: invalid},
 		{name: "another owner", body: `{"ownerUid":"u-bob","allowPasswordlessSudo":true,"generation":1}`, want: 403, code: "forbidden"},
 		{name: "missing gateway", gateway: "gw-missing", body: body(true, "1"), want: 404, code: "not_found"},
 
-		{name: "no revision", revision: "none", body: body(true, "1"), want: 409, code: "revision_required"},
-		{name: "blank revision", revision: "   ", body: body(true, "1"), want: 409, code: "revision_required"},
-		{name: "ownership moves during the write", body: body(true, "1"), beforePatch: func(root *platformstate.GatewayRoot, _ int) {
+		{name: "no revision", stored: access{"allowPasswordlessSudo": false}, revision: "none", body: body(true, "1"), want: 409, code: "revision_required"},
+		{name: "blank revision", stored: access{"allowPasswordlessSudo": false}, revision: "   ", body: body(true, "1"), want: 409, code: "revision_required"},
+		{name: "ownership moves during the write", stored: access{"allowPasswordlessSudo": false}, body: body(true, "1"), beforePatch: func(root *platformstate.GatewayRoot, _ int) {
 			root.OwnerUID, root.Revision = new("u-bob"), "rev-2"
 		}, want: 403, code: "forbidden", fences: []string{"rev-1"}},
 		{name: "an unrelated write lands first", stored: at(false, 0), body: body(true, "10"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
@@ -225,7 +229,7 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 				root.Revision = "rev-2"
 			}
 		}, want: 200, after: written(true, 10), generation: 10, fences: []string{"rev-1", "rev-2"}},
-		{name: "other writes keep landing first", body: body(true, "20"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
+		{name: "other writes keep landing first", stored: access{"allowPasswordlessSudo": false}, body: body(true, "20"), beforePatch: func(root *platformstate.GatewayRoot, attempt int) {
 			root.Revision = fmt.Sprintf("rev-%d", attempt+1)
 		}, want: 409, code: "conflict", fences: []string{"rev-1", "rev-2", "rev-3", "rev-4"}},
 	} {
@@ -262,11 +266,27 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 			if !reflect.DeepEqual(root.BuilderAccess, after) {
 				t.Errorf("stored %v, want %v", root.BuilderAccess, after)
 			}
+			if store.turnKeyCalls != 0 {
+				t.Errorf("%d turn key lookups, want none", store.turnKeyCalls)
+			}
 			if !slices.Equal(store.fences, fences) {
 				t.Errorf("writes fenced on %v, want %v", store.fences, fences)
 			}
 		})
 	}
+	t.Run("disable without a generation, by the system clock", func(t *testing.T) {
+		root := &platformstate.GatewayRoot{GatewayID: "gw-1", OwnerUID: new("u-alice"), BuilderAccess: at(true, 0), Revision: "rev-1"}
+		store := &sudoStore{mockPlatformStore: &mockPlatformStore{gateways: map[string]*platformstate.GatewayRoot{"gw-1": root}}}
+		before := time.Now().UnixMilli()
+		rec := productCall(NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store}), http.MethodPatch, "/gateways/gw-1/builder-sudo", body(false, ""))
+		generation, _ := root.BuilderAccess["verifiedAt"].(int64)
+		if rec.Code != http.StatusOK || generation < before || generation > time.Now().UnixMilli() {
+			t.Errorf("%d %s, stored generation %d, want the time of the request", rec.Code, rec.Body.String(), generation)
+		}
+		if allowed, stored := root.BuilderAccess["allowPasswordlessSudo"].(bool); !stored || allowed {
+			t.Errorf("stored %v, want passwordless sudo off", root.BuilderAccess)
+		}
+	})
 }
 
 func TestLoadGatewayRootWithTurnKeyPropagatesDBErrors(t *testing.T) {

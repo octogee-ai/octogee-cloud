@@ -142,6 +142,14 @@ func TestPostgresConnections(t *testing.T) {
 	if want := []map[string]any{{"connector.disconnected": map[string]any{"uid": "fixture", "connectorId": "google"}}}; !reflect.DeepEqual(events, want) {
 		t.Fatalf("events after disconnecting %v, want %v", events, want)
 	}
+	events = nil
+	call("fixture", "disconnect", `{"connector":"github"}`, 200)
+	if want := []map[string]any{{"connector.disconnected": map[string]any{"uid": "fixture", "connectorId": "github"}}}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("events after disconnecting a connector that was never connected %v, want %v", events, want)
+	}
+	deps.ProductEvents = nil
+	h = NewHandler(deps)
+	call("fixture", "disconnect", `{"connector":"google"}`, 200)
 	call("fixture", "google/verify", "{}", 422)
 	call("fixture", "docker/fields", `{"fields":{"username":"name"}}`, 400)
 	call("fixture", "docker/fields", `{"fields":{"username":"name","token":"fixture-only"}}`, 200)

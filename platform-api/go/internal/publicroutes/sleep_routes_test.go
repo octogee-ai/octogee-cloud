@@ -457,6 +457,31 @@ func TestSleepMattermostWebhookRetriesKeepTheirFirstObservation(t *testing.T) {
 	}
 }
 
+func TestSleepMattermostWebhookWakesForAnotherEventAfterARepeatedOne(t *testing.T) {
+	for name, change := range map[string]func(*mattermostWakeWebhookPayload){
+		"edit of the same post": func(e *mattermostWakeWebhookPayload) { e.Event = "post_edited" },
+		"another post":          func(e *mattermostWakeWebhookPayload) { e.PostID = "post1234567890123456789013" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newWebhookFixture()
+			h, initial, event := f.replica(nil), f.now, f.event()
+			send := func(wakes int) {
+				t.Helper()
+				if rec := sendWebhook(h, webhookBody(t, event), initial); rec.Code != http.StatusAccepted || f.waker.count() != wakes {
+					t.Fatalf("%s: %d with %d wakes, want 202 with %d", event.Event, rec.Code, f.waker.count(), wakes)
+				}
+			}
+			f.setState(platformstate.SleepStateAwake, time.Time{})
+			send(0)
+			f.now = initial.Add(2 * time.Second)
+			f.setState(platformstate.SleepStateSleeping, initial.Add(time.Second))
+			send(0)
+			change(&event)
+			send(1)
+		})
+	}
+}
+
 func TestSleepMattermostWebhookOverlappingDeliveriesShareTheEarliestObservation(t *testing.T) {
 	// start sends a delivery that stops in the channel lookup until release is closed.
 	start := func(t *testing.T, f *webhookFixture, h http.Handler, blocked *blockedChannelStore, body []byte) <-chan int {
@@ -478,7 +503,7 @@ func TestSleepMattermostWebhookOverlappingDeliveriesShareTheEarliestObservation(
 	t.Run("neither is saved", func(t *testing.T) {
 		f := newWebhookFixture()
 		blocked := &overlappingWebhookStore{f.store, make(chan time.Time, 2), make(chan struct{})}
-		h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store = blocked })
+		h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.SleepWaker = blocked, nil })
 		initial, body := f.now, webhookBody(t, f.event())
 		done := make(chan int, 2)
 		send := func() { done <- sendWebhook(h, body, initial).Code }

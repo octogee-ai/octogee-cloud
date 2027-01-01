@@ -60,6 +60,7 @@ func TestMattermostWSConnectionCapsAndRelease(t *testing.T) {
 				upstream := &fakeMattermost{}
 				proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
 					deps.MaxConnsPerIP, deps.MaxConnections = tc.perIP, tc.total
+					deps.UpgradeLimiter = middleware.NewRateLimiter(100, time.Minute, nil, nil)
 				})
 				handler := fromAddr(proxy, trusted)
 				first := dialWS(t, handler, viaProxy(tc.clients[0]))
@@ -89,6 +90,7 @@ func TestMattermostWSUpgradeRateLimit(t *testing.T) {
 		upstream := &fakeMattermost{}
 		proxy := newWSProxy(t, upstream, func(deps *MattermostWSDeps) {
 			deps.UpgradeLimiter = middleware.NewRateLimiter(2, time.Minute, nil, nil)
+			deps.MaxConnsPerIP, deps.MaxConnections = 10, 20
 		})
 		handler := fromAddr(proxy, "10.0.0.1:44321")
 		upgrade := func(client string) {
@@ -221,21 +223,33 @@ func TestMattermostWSBrowserFrameExtendsItsIdleDeadline(t *testing.T) {
 
 // A browser that only answers pings stays connected, whichever way it signed in.
 func TestMattermostWSKeepsQuietConnectionsThatAnswerPings(t *testing.T) {
-	echo := func(conn *ws.Conn, _ byte, data string) { _ = conn.WriteText([]byte("echo:" + data)) }
+	const status, hello = `{"status":"OK","seq_reply":1}`, `{"event":"hello","data":{"connection_id":"conn-1"}}`
+	signIn := challengeFrame("alice-pat")
+	echo := func(conn *ws.Conn, _ byte, data string) {
+		if data == signIn {
+			_ = conn.WriteText([]byte(status))
+			_ = conn.WriteText([]byte(hello))
+			return
+		}
+		_ = conn.WriteText([]byte("echo:" + data))
+	}
 	greet := func(conn *ws.Conn) { _ = conn.WriteText([]byte(wsHello)) }
 	cookie := wsHeaders("")
 	cookie.Set("Cookie", "MMAUTHTOKEN=cookie-secret; other=should-not-forward")
 	for _, tc := range []struct {
-		name    string
-		headers http.Header
-		onOpen  func(*ws.Conn)
-		adjust  func(*MattermostWSDeps)
-		cookie  string
+		name      string
+		headers   http.Header
+		onOpen    func(*ws.Conn)
+		adjust    func(*MattermostWSDeps)
+		cookie    string
+		challenge bool
 	}{
 		{name: "ping interval left at its default", headers: wsHeaders(""), onOpen: greet},
 		{name: "ping interval as long as the idle timeout", headers: wsHeaders(""), onOpen: greet, adjust: func(deps *MattermostWSDeps) { deps.PingInterval = deps.ReadIdleTimeout }},
+		{name: "ping interval shorter than the idle timeout", headers: wsHeaders(""), onOpen: greet, adjust: func(deps *MattermostWSDeps) { deps.PingInterval = 45 * time.Millisecond }},
 		{name: "signed in by cookie", headers: cookie, onOpen: greet, cookie: "MMAUTHTOKEN=cookie-secret"},
 		{name: "signed in at the upgrade, without a hello", headers: wsHeaders("alice-oidc"), adjust: signedInAsAlice},
+		{name: "signed in by challenge", headers: wsHeaders(""), adjust: signedInAsAlice, challenge: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -252,6 +266,13 @@ func TestMattermostWSKeepsQuietConnectionsThatAnswerPings(t *testing.T) {
 				if tc.onOpen != nil {
 					wantText(t, client, wsHello)
 				}
+				var relayed []string
+				if tc.challenge {
+					sendText(t, client, signIn)
+					wantText(t, client, status)
+					wantText(t, client, hello)
+					relayed = append(relayed, signIn)
+				}
 				const frame = `{"seq":1,"action":"ping"}`
 				go func() {
 					time.Sleep(time.Second)
@@ -259,7 +280,7 @@ func TestMattermostWSKeepsQuietConnectionsThatAnswerPings(t *testing.T) {
 				}()
 				wantText(t, client, "echo:"+frame)
 				_ = client.WriteClose(1000, "done")
-				wantRelayed(t, proxy, upstream, frame)
+				wantRelayed(t, proxy, upstream, append(relayed, frame)...)
 				if got := upstream.headers.Get("Cookie"); got != tc.cookie {
 					t.Fatalf("upstream cookie = %q, want %q", got, tc.cookie)
 				}
@@ -326,19 +347,40 @@ func TestMattermostWSSignInDeadline(t *testing.T) {
 			upstream.wantDials(t, 0)
 		})
 	})
-	t.Run("Mattermost's hello ends it", func(t *testing.T) {
+	t.Run("it may be set under its older name", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			upstream := &fakeMattermost{
-				onOpen: func(conn *ws.Conn) { _ = conn.WriteText([]byte(wsHello)) },
-				reply:  func(conn *ws.Conn, _ byte, data string) { _ = conn.WriteText([]byte("ack:" + data)) },
+			client := dialWS(t, newWSProxy(t, &fakeMattermost{}, func(deps *MattermostWSDeps) { deps.InitialAuthTimeout = 2 * time.Second }), wsHeaders(""))
+			start := time.Now()
+			wantClose(t, client, wsClosePolicyViolation, "auth_timeout")
+			if elapsed := time.Since(start); elapsed != 2*time.Second {
+				t.Fatalf("closed after %s, want 2s", elapsed)
 			}
-			client := dialWS(t, newWSProxy(t, upstream, nil), wsHeaders(""))
-			_ = client.SetReadDeadline(time.Time{})
-			wantText(t, client, wsHello)
-			time.Sleep(16 * time.Second)
-			sendText(t, client, "after-hello")
-			wantText(t, client, "ack:after-hello")
-			_ = client.WriteClose(1000, "done")
 		})
 	})
+	for name, frames := range map[string][]string{
+		"Mattermost's hello ends it":                {`{"event":"hello"}`},
+		"Mattermost's hello after a status ends it": {`{"status":"OK","seq_reply":1}`, `{"event":"hello","data":{"connection_id":"conn-live"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &fakeMattermost{
+					onOpen: func(conn *ws.Conn) {
+						for _, frame := range frames {
+							_ = conn.WriteText([]byte(frame))
+						}
+					},
+					reply: func(conn *ws.Conn, _ byte, data string) { _ = conn.WriteText([]byte("ack:" + data)) },
+				}
+				client := dialWS(t, newWSProxy(t, upstream, nil), wsHeaders(""))
+				_ = client.SetReadDeadline(time.Time{})
+				for _, frame := range frames {
+					wantText(t, client, frame)
+				}
+				time.Sleep(16 * time.Second)
+				sendText(t, client, "after-hello")
+				wantText(t, client, "ack:after-hello")
+				_ = client.WriteClose(1000, "done")
+			})
+		})
+	}
 }
