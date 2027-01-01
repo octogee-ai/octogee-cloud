@@ -75,7 +75,7 @@ openclaw plugins install clawhub:@octogee-ai/octogee-access-tools
 
 ## Development
 
-From the repository root (`pnpm@12.23.0` workspace):
+From the repository root (`pnpm@12.31.0` workspace):
 
 ```sh
 pnpm install --frozen-lockfile

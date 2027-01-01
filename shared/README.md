@@ -98,7 +98,7 @@ The package root no longer exports the names that came from `types/agent`,
 }
 ```
 
-Workspace consumers link `@octogee/shared` via `pnpm@12.23.0` workspaces and
+Workspace consumers link `@octogee/shared` via `pnpm@12.31.0` workspaces and
 TypeScript Project References (`pnpm run build:libs` compiles `dist/`). Code
 imports it by package name. The `scripts/` and `tests/` packages also map an
 `@shared/*` alias to this directory's source in their TypeScript and Vitest

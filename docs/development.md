@@ -1,7 +1,7 @@
 # Develop Octogee Cloud
 
 You can test the connectors with Node.js 24 and Git. The TypeScript
-packages also need pnpm 12.23.0. The tests below use local fixtures, so
+packages also need pnpm 12.31.0. The tests below use local fixtures, so
 you can leave Docker stopped and keep your credentials out of the shell.
 
 ## Run the connector tests
@@ -56,7 +56,7 @@ Use a disposable project. Publishing from a live installation writes to GitHub.
 
 ## Run a TypeScript test
 
-From the repository root, confirm `pnpm --version` prints `12.23.0`, then run
+From the repository root, confirm `pnpm --version` prints `12.31.0`, then run
 the following commands. The install uses the workspace lockfile.
 
 ```bash

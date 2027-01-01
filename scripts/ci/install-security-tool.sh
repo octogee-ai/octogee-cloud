@@ -5,21 +5,21 @@ tool="${1:?tool name required}"
 case "$tool" in
   trivy)
     repo=aquasecurity/trivy
-    version=v0.76.2
-    asset=trivy_0.76.2_Linux-64bit.tar.gz
-    checksum=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+    version=v0.77.0
+    asset=trivy_0.77.0_Linux-64bit.tar.gz
+    checksum=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
     ;;
   osv-scanner)
     repo=google/osv-scanner
-    version=v2.7.1
+    version=v2.8.1
     asset=osv-scanner_linux_amd64
-    checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+    checksum=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
     ;;
   zizmor)
     repo=zizmorcore/zizmor
-    version=v1.32.0
+    version=v1.33.1
     asset=zizmor-x86_64-unknown-linux-gnu.tar.gz
-    checksum=bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+    checksum=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
     ;;
   *) echo "Unknown security tool: $tool" >&2; exit 2 ;;
 esac

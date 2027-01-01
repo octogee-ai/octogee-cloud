@@ -118,7 +118,7 @@ openclaw plugins install clawhub:@octogee-ai/octogee-broker-tools
 
 ## Development
 
-From the repository root (`pnpm@12.23.0` workspace; compiles strictly against
+From the repository root (`pnpm@12.31.0` workspace; compiles strictly against
 `@octogee/openclaw-plugin-types`):
 
 ```sh

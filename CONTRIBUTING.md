@@ -39,7 +39,7 @@ from the repository root. They need no service tokens or dependency install.
 node --test deploy/connectors/*.test.mjs
 ```
 
-For the TypeScript workspace, install pnpm 12.23.0. The following example
+For the TypeScript workspace, install pnpm 12.31.0. The following example
 checks the shared package and runs the repository linter. Use the package
 you changed in the two filter commands.
 
