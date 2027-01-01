@@ -16,8 +16,9 @@ import (
 
 func TestWorkspaceCommitLimitsEachCallerSeparately(t *testing.T) {
 	for name, caller := range map[string]struct{ first, same, other, forwarded string }{
-		"IPv4 address on any port": {"10.0.0.1:40000", "10.0.0.1:40001", "10.0.0.2:40000", "203.0.113.9"},
-		"IPv6 /56":                 {"[2001:db8:1:200::1]:40000", "[2001:db8:1:2ff:ffff::9]:40000", "[2001:db8:1:300::1]:40000", ""},
+		"IPv4 address on any port":            {"10.0.0.1:40000", "10.0.0.1:40001", "10.0.0.2:40000", "203.0.113.9"},
+		"IPv6 /56 behind a forwarded address": {"[2001:db8:1:200::1]:40000", "[2001:db8:1:2ff:ffff::9]:40000", "[2001:db8:1:300::1]:40000", "203.0.113.9"},
+		"IPv6 /56":                            {"[2001:db8:1:200::1]:40000", "[2001:db8:1:2ff:ffff::9]:40000", "[2001:db8:1:300::1]:40000", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{Getenv: func(string) string { return "" }})
