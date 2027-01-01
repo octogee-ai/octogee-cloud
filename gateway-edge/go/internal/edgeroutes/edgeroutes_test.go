@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -642,7 +641,8 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		t.Fatal("authenticated connector after reload should be ready")
 	}
 }
-func TestChannelsRunControlAndModel(t *testing.T) {
+
+func TestChatModelRefusesToSwitchALockedModel(t *testing.T) {
 	chID := "abcdefghijklmnopqrstuvwxyz"
 	cmHandler := NewChatModelHandler(ChatModelConfig{
 		LocalGatewayID: func() string { return "gw-alice" },
@@ -907,7 +907,6 @@ func TestToolSurfaceValidatorsAndWSBridge(t *testing.T) {
 	if !strings.Contains(string(readyMsg), `"tools.ready"`) {
 		t.Fatalf("expected tools.ready, got %s", string(readyMsg))
 	}
-	_ = io.Discard
 }
 
 func TestCoachReadinessBrokerContract(t *testing.T) {

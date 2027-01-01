@@ -233,11 +233,10 @@ func TestEdgeWarmStandbyClaimAndTransitionToRealServer(t *testing.T) {
 	}
 }
 
-func TestEdgeStandbyClaimDigestConflictAndRestartPersistence(t *testing.T) {
+func TestEdgeStandbyClaimSurvivesARestart(t *testing.T) {
 	pubPEM, priv := generateEdgeTestKeyPair(t)
 	statePath := filepath.Join(t.TempDir(), "edge-claim.json")
 
-	// 1. Verify claim digest mismatch returns 409 while matching retry returns 200.
 	standbyLn := ws.NewPipeListener()
 	defer standbyLn.Close()
 	standbyReady := make(chan struct{})
@@ -387,8 +386,7 @@ func TestEdgeStandbyClaimDigestConflictAndRestartPersistence(t *testing.T) {
 	}
 }
 
-func TestEdgeStandbyDuplicateClaimDigestMismatchReturns409(t *testing.T) {
-	// Verify computeEdgeClaimDigest distinguishes every claim field.
+func TestEdgeClaimDigestCoversEveryClaimField(t *testing.T) {
 	base := ClaimEdgeRequest{
 		GatewayID:            "gw-1",
 		RevisionID:           "rev-1",
@@ -397,6 +395,7 @@ func TestEdgeStandbyDuplicateClaimDigestMismatchReturns409(t *testing.T) {
 	}
 	baseDigest := computeEdgeClaimDigest(base)
 	for name, other := range map[string]ClaimEdgeRequest{
+		"gateway":  {GatewayID: "gw-2", RevisionID: "rev-1", OpenClawGatewayToken: "tok-1", AgentStoreDSN: "postgres://db1"},
 		"revision": {GatewayID: "gw-1", RevisionID: "rev-2", OpenClawGatewayToken: "tok-1", AgentStoreDSN: "postgres://db1"},
 		"token":    {GatewayID: "gw-1", RevisionID: "rev-1", OpenClawGatewayToken: "tok-2", AgentStoreDSN: "postgres://db1"},
 		"dsn":      {GatewayID: "gw-1", RevisionID: "rev-1", OpenClawGatewayToken: "tok-1", AgentStoreDSN: "postgres://db2"},

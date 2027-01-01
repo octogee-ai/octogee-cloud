@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -290,7 +289,6 @@ func TestMattermostInteractionHandlerAndHTTPProxy(t *testing.T) {
 	if rec2.Code != 200 {
 		t.Fatalf("expected 200 from MM proxy, got %d", rec2.Code)
 	}
-	_ = json.Valid
 }
 
 func TestMattermostInteractionHandlerRefusalsAndBounds(t *testing.T) {
