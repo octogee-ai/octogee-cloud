@@ -329,6 +329,22 @@ func TestOwnerTurnDecision(t *testing.T) {
 	}
 }
 
+// The owner's record and the store may hold nothing beyond what the turn itself is checked against.
+func TestOwnerTurnNeedsNoCoachStateOnTheAccount(t *testing.T) {
+	f := newOwnerTurnFixture(t)
+	f.owner.OpenClaw = platformstate.UserOpenClawState{}
+	f.store.slugs, f.store.roots, f.store.secrets = nil, nil, nil
+	deps := OpenClawRuntimeDeps{Store: f.store, TurnVerifier: f.verifier(t, "true")}
+	req := httptest.NewRequest(http.MethodPost, "/agent-usage-status", nil)
+	req.Header.Set(turncap.HeaderName, f.token(t, nil))
+	if !deps.VerifyAgentOwner(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner) {
+		t.Error("the owner's turn does not act as the owner")
+	}
+	if mm, channel, ok := deps.VerifyOwnerAutomation(t.Context(), req, "gw-1", ownerTurnAgent, "u-owner", f.owner, nil); !ok || mm != f.ownerMM || channel != f.coachDM {
+		t.Errorf("manages automations: %v as %q in %q", ok, mm, channel)
+	}
+}
+
 func TestModelKeyBrokerRequiresAnOwnerTurnExceptToInspect(t *testing.T) {
 	const usage, inspect = `{"agentId":"octogee-alice-coach"}`, `{"agentId":"octogee-alice-coach","requesterUid":"u-owner"}`
 	f := newOwnerTurnFixture(t)
@@ -339,6 +355,9 @@ func TestModelKeyBrokerRequiresAnOwnerTurnExceptToInspect(t *testing.T) {
 	}{
 		{name: "usage without a turn", enforce: "true", path: "/agent-usage-status", body: usage, want: 403},
 		{name: "usage without a turn during rollout", enforce: "false", path: "/agent-usage-status", body: usage, want: 200},
+		{name: "usage without a turn or a verifier", path: "/agent-usage-status", body: usage, want: 200},
+		{name: "usage with an invalid token and no verifier", token: "v1.invalid.token", path: "/agent-usage-status", body: usage, want: 403},
+		{name: "usage with an invalid token during rollout", enforce: "false", token: "v1.invalid.token", path: "/agent-usage-status", body: usage, want: 403},
 		{name: "usage in the owner's turn", enforce: "true", token: f.token(t, nil), path: "/agent-usage-status", body: usage, want: 200},
 		{name: "usage in a tainted turn", enforce: "true", token: f.token(t, func(c *turncap.Claims) { c.TaintClass = turncap.TaintScheduled }), path: "/agent-usage-status", body: usage, want: 403},
 		{name: "inspection without a turn", enforce: "true", path: "/broker-inspect", body: inspect, want: 200},
