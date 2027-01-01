@@ -148,20 +148,18 @@ func TestWorkspaceUpload(t *testing.T) {
 	}
 }
 
-// Every scope takes the same path and differs in its limit and answer, so one scope shows both sides of the limit.
 func TestMultipartWorkspaceRefusesFilePartsAtTheLimit(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		scope   uploadScope
-		limit   int
-		offsets []int
-		body    string
+		name  string
+		scope uploadScope
+		limit int
+		body  string
 	}{
-		{"public asset", publicAssetUpload, 100 << 20, []int{0}, `{"error":"Upload too large"}`},
-		{"gateway asset", gatewayAssetUpload, 100 << 20, []int{0}, `{"error":"invalid_workspace_blob"}`},
-		{"issue attachment", issueAttachmentUpload, maxAttachmentBytes, []int{-1, 0, 1}, `{"error":"Attachment too large","maxBytes":26214400}`},
+		{"public asset", publicAssetUpload, 100 << 20, `{"error":"Upload too large"}`},
+		{"gateway asset", gatewayAssetUpload, 100 << 20, `{"error":"invalid_workspace_blob"}`},
+		{"issue attachment", issueAttachmentUpload, maxAttachmentBytes, `{"error":"Attachment too large","maxBytes":26214400}`},
 	} {
-		for _, offset := range tc.offsets {
+		for _, offset := range []int{-1, 0, 1} {
 			var body bytes.Buffer
 			form := multipart.NewWriter(&body)
 			form.WriteField("slug", "alice")

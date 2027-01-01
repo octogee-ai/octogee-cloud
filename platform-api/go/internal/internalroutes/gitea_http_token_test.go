@@ -161,9 +161,11 @@ func (f *gitTokenFixture) issue(gatewayID, body string) hosts.GiteaHTTPToken {
 
 func TestGitHTTPTokenLifetimeIsNotCallerSupplied(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		token := newGitTokenFixture(t, nil).issue("gw1", `{"slug":"alice","ttlSeconds":3600}`)
-		if want := time.Now().UnixMilli() + fiveMinutesMs; token.ExpiresAt != want {
-			t.Fatalf("token expires at %d after a request for 3600 s, want %d", token.ExpiresAt, want)
+		for _, body := range []string{`{"slug":"alice"}`, `{"slug":"alice","ttlSeconds":3600}`} {
+			token := newGitTokenFixture(t, nil).issue("gw1", body)
+			if want := time.Now().UnixMilli() + fiveMinutesMs; token.ExpiresAt != want {
+				t.Fatalf("token for %s expires at %d, want %d", body, token.ExpiresAt, want)
+			}
 		}
 	})
 }
