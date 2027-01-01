@@ -500,28 +500,30 @@ func TestSleepMattermostWebhookOverlappingDeliveriesShareTheEarliestObservation(
 		return blocked, f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.WakeObservations = blocked, observations })
 	}
 
-	t.Run("neither is saved", func(t *testing.T) {
-		f := newWebhookFixture()
-		blocked := &overlappingWebhookStore{f.store, make(chan time.Time, 2), make(chan struct{})}
-		h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.SleepWaker = blocked, nil })
-		initial, body := f.now, webhookBody(t, f.event())
-		done := make(chan int, 2)
-		send := func() { done <- sendWebhook(h, body, initial).Code }
-		go send()
-		first := <-blocked.observations
-		f.now = initial.Add(time.Second)
-		go send()
-		second := <-blocked.observations
-		close(blocked.release)
-		for range 2 {
-			if code := <-done; code != http.StatusServiceUnavailable {
-				t.Errorf("status %d", code)
+	for name, sleepWaker := range map[string]sleepwake.Waker{"neither is saved": newRecordingWaker(), "neither is saved and nothing can wake": nil} {
+		t.Run(name, func(t *testing.T) {
+			f := newWebhookFixture()
+			blocked := &overlappingWebhookStore{f.store, make(chan time.Time, 2), make(chan struct{})}
+			h := f.replica(func(d *SleepMattermostWebhookDeps) { d.Store, d.SleepWaker = blocked, sleepWaker })
+			initial, body := f.now, webhookBody(t, f.event())
+			done := make(chan int, 2)
+			send := func() { done <- sendWebhook(h, body, initial).Code }
+			go send()
+			first := <-blocked.observations
+			f.now = initial.Add(time.Second)
+			go send()
+			second := <-blocked.observations
+			close(blocked.release)
+			for range 2 {
+				if code := <-done; code != http.StatusServiceUnavailable {
+					t.Errorf("status %d", code)
+				}
 			}
-		}
-		if !first.Equal(initial) || !second.Equal(initial) {
-			t.Errorf("observations %v and %v, want %v", first, second, initial)
-		}
-	})
+			if !first.Equal(initial) || !second.Equal(initial) {
+				t.Errorf("observations %v and %v, want %v", first, second, initial)
+			}
+		})
+	}
 	t.Run("the later one reports an earlier post and only the first receipt is saved", func(t *testing.T) {
 		f := newWebhookFixture()
 		blocked, h := blockedReplica(f, nil)
