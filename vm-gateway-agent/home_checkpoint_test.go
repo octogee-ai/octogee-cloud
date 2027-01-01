@@ -376,6 +376,13 @@ func TestHomeScope(t *testing.T) {
 	}
 }
 
+func assertHomeIdentity(t *testing.T, call recordedFetch) {
+	t.Helper()
+	if call.headers.Get("x-octogee-vm-home-token") != "id-octogee-api-vm-home" || call.headers.Get("x-octogee-sidecar-broker-token") != "" || call.headers.Get("x-k8s-sa-token") != "id-octogee-api" {
+		t.Fatal("expected tenant and dedicated VM home credentials only")
+	}
+}
+
 func TestCheckpointHome(t *testing.T) {
 	t.Run("records phase timings", func(t *testing.T) {
 		var now int64 = 12_000
@@ -609,8 +616,11 @@ func TestCheckpointHome(t *testing.T) {
 		if len(h.fetches) != 4 {
 			t.Fatalf("expected 4 fetches, got %d", len(h.fetches))
 		}
-		if h.fetches[0].headers.Get("x-octogee-sidecar-broker-token") != "id-octogee-api-sidecar-broker" {
-			t.Fatalf("missing sidecar token: %v", h.fetches[0].headers)
+		for _, i := range []int{0, 2, 3} {
+			assertHomeIdentity(t, h.fetches[i])
+		}
+		if h.fetches[1].headers.Get("x-octogee-vm-home-token") != "" {
+			t.Fatal("home identity sent to object storage")
 		}
 		if h.fetches[1].headers.Get("x-goog-if-generation-match") != "0" {
 			t.Fatalf("missing required header on upload: %v", h.fetches[1].headers)
@@ -717,6 +727,7 @@ func TestRestoreAndFreshCheckpointBackedHome(t *testing.T) {
 			"/internal/fleet/computer-home/download-url": func() (int, any) { return 404, map[string]any{"error": "no_checkpoint"} },
 		})
 		res404, err := RestoreHome(context.Background(), h404.deps, h404.scope)
+		assertHomeIdentity(t, h404.fetches[0])
 		if err != nil || res404.Status != "none" {
 			t.Fatalf("fresh 404 got (%+v, %v)", res404, err)
 		}

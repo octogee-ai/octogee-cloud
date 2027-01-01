@@ -257,7 +257,7 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 			capturedHeader = r.Header.Get(VerifiedTenantHeader)
 			capturedSig = r.Header.Get(VerifiedTenantSigHeader)
 			capturedPath = r.URL.Path
-			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == ""
+			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == "" && r.Header.Get("x-octogee-vm-home-token") == ""
 			return &http.Response{
 				StatusCode: http.StatusCreated,
 				Header: http.Header{
@@ -280,6 +280,7 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	req.Header.Set(VerifiedTenantHeader, "spoofed")
 	req.Header.Set("x-octogee-verified-tenant-spoof", "bad")
 	req.Header.Set(k8sauth.K8sSATokenHeader, "secret-jwt")
+	req.Header.Set("x-octogee-vm-home-token", "fixture")
 	ctx := WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Access-Control-Allow-Origin", "https://client.example")
@@ -965,69 +966,68 @@ func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAnd
 		HTTPClient:          jwksClient,
 		JWKSURL:             "https://jwks.example.internal/certs",
 	}
-	reviewers := NewGatewayIdentityReviewers(kube, vm)
-
-	// 1. GCE metadata token on SidecarBroker route MUST be rejected (403) without dispatching to Kubernetes TokenReview.
-	var diag bytes.Buffer
-	sidecarChain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
-		Reviewer:  reviewers.Tenant,
-		Store:     store,
-		Namespace: "gateway-fixture",
-		Metrics:   server.NewMetrics(),
-	}, NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
-		Reviewer:    reviewers.Sidecar,
-		Store:       store,
-		TokenHeader: k8sauth.SidecarBrokerTokenHeader,
-		Audience:    k8sauth.SidecarBrokerTokenAudience,
-		Namespace:   "gateway-fixture",
-		Logger:      servicelogger.New("fixture", servicelogger.WithWriter(&diag)),
-	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})))
-
-	reqGCESidecar := httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil)
-	reqGCESidecar.Header.Set(k8sauth.K8sSATokenHeader, gceTenantTok)
-	reqGCESidecar.Header.Set(k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
-	recGCESidecar := httptest.NewRecorder()
-	sidecarChain.ServeHTTP(recGCESidecar, reqGCESidecar)
-	if recGCESidecar.Code != http.StatusForbidden {
-		t.Fatalf("expected GCE metadata token on SidecarBroker to be rejected with 403, got %d", recGCESidecar.Code)
+	newChain := func() http.Handler {
+		reviewers := NewGatewayIdentityReviewers(kube, vm)
+		return NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+			Reviewer:  reviewers.Tenant,
+			Store:     store,
+			Namespace: "gateway-fixture",
+			Metrics:   server.NewMetrics(),
+		}, NewBrokerRouteAuth(reviewers, GatewayCredentialAuthOptions{
+			Store:     store,
+			Namespace: "gateway-fixture",
+		}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })))
 	}
+	chain := newChain()
+	const homeHeader = "x-octogee-vm-home-token"
+	const homePath = "/internal/fleet/computer-home/"
+	const homeAudience = "octogee-api-vm-home"
+	homeToken := strings.Join(sign(gceClaims(homeAudience)), ".")
+	other := gceClaims(homeAudience)
+	otherVM := other["google"].(map[string]any)["compute_engine"].(map[string]any)
+	otherVM["instance_id"], otherVM["instance_name"] = "1234567890123456790", "vm-1234567890123456790"
+	otherToken := strings.Join(sign(other), ".")
+
+	check := func(path, tenant string, want int, headers ...string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set(k8sauth.K8sSATokenHeader, tenant)
+		for i := 0; i < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		rec := httptest.NewRecorder()
+		chain.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("%s: got %d, want %d", path, rec.Code, want)
+		}
+	}
+	const connector = "/internal/connectors/access-token"
+	const runtime = "/internal/fleet/vm-runtime"
+	const restore = homePath + "download-url"
+	for _, op := range []string{"download-url", "checkpoint-url", "commit", "prune"} {
+		check(homePath+op, gceTenantTok, 200, homeHeader, homeToken)
+	}
+	check(restore, gceTenantTok, 403)
+	check(restore, gceTenantTok, 403, homeHeader, otherToken)
+	check(restore, gceTenantTok, 403, homeHeader, gceGatewayTok)
+	check(restore, gceTenantTok, 403, homeHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, homeHeader, k8sSidecarTok)
+	check(restore, gceTenantTok, 403, homeHeader, homeToken, homeHeader, homeToken)
+	check(restore, gceTenantTok, 403, homeHeader, homeToken, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(connector, gceTenantTok, 403, homeHeader, homeToken)
+	check(runtime, gceTenantTok, 403, homeHeader, homeToken)
+	check(runtime, gceTenantTok, 403, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok, homeHeader, homeToken)
+	check(connector, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(runtime, gceTenantTok, 200, k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
 	if k8sCalls != 0 {
-		t.Fatalf("expected GCE rejection on SidecarBroker not to hit Kubernetes TokenReview, got %d calls", k8sCalls)
+		t.Fatalf("expected no Kubernetes TokenReview calls for VM credentials, got %d", k8sCalls)
 	}
+	check(connector, k8sTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
 
-	// 2. GCE metadata token on GatewayCredential route still succeeds while VM gateways exist.
-	gatewayChain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
-		Reviewer:  reviewers.Tenant,
-		Store:     store,
-		Namespace: "gateway-fixture",
-		Metrics:   server.NewMetrics(),
-	}, NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
-		Reviewer:    reviewers.Gateway,
-		Store:       store,
-		TokenHeader: k8sauth.GatewayCredentialTokenHeader,
-		Audience:    k8sauth.GatewayCredentialTokenAudience,
-		Namespace:   "gateway-fixture",
-	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})))
-	reqGCEGateway := httptest.NewRequest(http.MethodPost, "/internal/fleet/vm-runtime", nil)
-	reqGCEGateway.Header.Set(k8sauth.K8sSATokenHeader, gceTenantTok)
-	reqGCEGateway.Header.Set(k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
-	recGCEGateway := httptest.NewRecorder()
-	gatewayChain.ServeHTTP(recGCEGateway, reqGCEGateway)
-	if recGCEGateway.Code != http.StatusOK {
-		t.Fatalf("expected GCE metadata token on GatewayCredential route to remain admitted (200), got %d", recGCEGateway.Code)
-	}
-
-	// 3. Kubernetes projected SA token on SidecarBroker route still succeeds (200).
-	reqK8sSidecar := httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil)
-	reqK8sSidecar.Header.Set(k8sauth.K8sSATokenHeader, k8sTenantTok)
-	reqK8sSidecar.Header.Set(k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
-	recK8sSidecar := httptest.NewRecorder()
-	sidecarChain.ServeHTTP(recK8sSidecar, reqK8sSidecar)
-	if recK8sSidecar.Code != http.StatusOK {
-		t.Fatalf("expected Kubernetes SA token on SidecarBroker route to succeed (200), got %d", recK8sSidecar.Code)
-	}
+	// During an API-first rollout, old agents still use the sidecar audience.
+	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "false")
+	chain = newChain()
+	check(restore, gceTenantTok, 200, k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	check(restore, gceTenantTok, 403, k8sauth.SidecarBrokerTokenHeader, gceGatewayTok)
 }
