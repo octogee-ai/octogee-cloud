@@ -425,6 +425,9 @@ func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T)
 		if got := calls.Load(); got != 1 {
 			t.Errorf("20 joined callers made %d requests in all", got)
 		}
+		if res, err := reviewer.Review(t.Context(), "jwt"); err != nil || !res.Authenticated || calls.Load() != 1 {
+			t.Errorf("caller after the joined review: %+v %v after %d requests", res, err, calls.Load())
+		}
 	})
 }
 
