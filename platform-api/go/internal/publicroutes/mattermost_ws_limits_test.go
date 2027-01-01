@@ -308,7 +308,12 @@ func TestMattermostWSSignInDeadline(t *testing.T) {
 			start := time.Now()
 			go func() {
 				for client.WritePing(nil) == nil && client.WriteText([]byte(`{"seq":1,"action":"ping"}`)) == nil {
-					time.Sleep(time.Second)
+					// The bubble's clock stops when the test returns, so a sleep that outlasts it never ends.
+					select {
+					case <-t.Context().Done():
+						return
+					case <-time.After(time.Second):
+					}
 				}
 			}()
 			wantClose(t, client, wsClosePolicyViolation, "auth_timeout")
