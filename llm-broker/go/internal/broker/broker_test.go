@@ -153,12 +153,13 @@ func testBrokerEnv(
 }
 
 func TestHealthzAndCatalog(t *testing.T) {
-	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+		tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{GatewayID: "gw1", Provider: model.ProviderOpenAI, Purpose: model.PurposeEmbeddings, OwnerUID: new("u1"), SecretName: "agent-embedding-token"})
 		deps.ProviderKeys[model.ProviderMeta] = ""
 	})
 	defer cleanup()
 
-	rec := brokerCall(h, "/healthz", "", "")
+	rec := bearerCall(h, "/healthz", "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("healthz status = %d", rec.Code)
 	}
@@ -169,8 +170,11 @@ func TestHealthzAndCatalog(t *testing.T) {
 		t.Fatalf("unexpected healthz providers: %+v", provs)
 	}
 
-	if rec = brokerCall(h, "/v1/catalog", "bad-tok", ""); rec.Code != http.StatusUnauthorized {
+	if rec = bearerCall(h, "/v1/catalog", "bad-tok", ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on invalid catalog token, got %d", rec.Code)
+	}
+	if rec = bearerCall(h, "/v1/catalog", "ogk_gw1_emb", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on embeddings catalog token, got %d", rec.Code)
 	}
 
 	rec = brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
@@ -350,7 +354,7 @@ func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}), nil)
 			defer cleanup()
-			rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+			rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
 				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
 			}
@@ -402,12 +406,12 @@ func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 	defer cleanup()
 
 	bigBody := fmt.Sprintf(`{"model":"claude-haiku-4-5","pad":"%s"}`, strings.Repeat("a", 300))
-	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", bigBody)
+	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", bigBody)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
 	}
 
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"secret-error-529"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"secret-error-529"}`)
 	if rec.Code != 529 {
 		t.Fatalf("expected passthrough status 529, got %d", rec.Code)
 	}
@@ -418,12 +422,12 @@ func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 		t.Fatalf("upstream error body leaked into logs: %s", joined)
 	}
 
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"slow-upstream"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"slow-upstream"}`)
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 on upstream header timeout, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 buffered response, got %d", rec.Code)
 	}
@@ -548,12 +552,12 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 
 	_ = state
 
-	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-sonnet-4-6"}`)
+	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-sonnet-4-6"}`)
 	if rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 when freeTier points to openrouter while using anthropic token, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = brokerCall(h, "/v1/chat/completions", "ogk_gw1_or", `{"model":"anthropic/claude-opus-4-6","stream":true}`)
+	rec = bearerCall(h, "/v1/chat/completions", "ogk_gw1_or", `{"model":"anthropic/claude-opus-4-6","stream":true}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 openrouter house model call, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -570,32 +574,32 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 	}, h.now())
 	h.deps.GrantResolver.InvalidateOwner("u1")
 
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_vtx", `{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_vtx", `{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK || !sawVertexRawPredict.Load() {
 		t.Fatalf("expected 200 Vertex rawPredict, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = brokerCall(h, "/v1/chat/completions", "ogk_gw1_vtx", `{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	rec = bearerCall(h, "/v1/chat/completions", "ogk_gw1_vtx", `{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"choices"`) {
 		t.Fatalf("expected 200 Vertex Gemini translated SSE, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = brokerCall(h, "/v1/models", "ogk_gw1_vtx", "")
+	rec = bearerCall(h, "/v1/models", "ogk_gw1_vtx", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "claude-haiku-4-5") {
 		t.Fatalf("expected 200 synthetic Vertex /v1/models, got %d", rec.Code)
 	}
 
-	rec = brokerCall(h, "/v1/responses", "ogk_gw1_meta", `{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`)
+	rec = bearerCall(h, "/v1/responses", "ogk_gw1_meta", `{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 stateful Meta request rejected, got %d", rec.Code)
 	}
 
-	rec = brokerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"wrong-model","input":"hello"}`)
+	rec = bearerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"wrong-model","input":"hello"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 unsupported embedding model, got %d", rec.Code)
 	}
 
-	rec = brokerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"text-embedding-3-small","input":"hello"}`)
+	rec = bearerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"text-embedding-3-small","input":"hello"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -654,12 +658,12 @@ func TestOwnerAccessIsRecheckedForEachRequest(t *testing.T) {
 	})
 	defer cleanup()
 
-	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with valid BYOK secret, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when BYOK gateway slug changed before secret resolution finished, got %d", rec.Code)
 	}
@@ -683,7 +687,7 @@ func TestOwnerAccessIsRecheckedForEachRequest(t *testing.T) {
 		},
 	}
 	h.deps.OwnerResolver.ClearCache()
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for suspended user, got %d", rec.Code)
 	}
@@ -703,7 +707,7 @@ func TestOwnerAccessIsRecheckedForEachRequest(t *testing.T) {
 		Rail: PrepaidBalanceRailID,
 	}, nowMs)
 	h.deps.GrantResolver.InvalidateOwner(owner)
-	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
+	rec = bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 when prepaid_balance has 0 balance, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -753,7 +757,7 @@ func TestNon2xxUpstreamErrorScrubsResolvedProviderAPIKey(t *testing.T) {
 	})
 	defer cleanup()
 
-	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	rec := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 status forwarded, got %d", rec.Code)
@@ -784,14 +788,14 @@ func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T
 	defer cleanup()
 
 	// 1. Successful request (with unknown pricing model -> triggers OnMeteringError).
-	recOk := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	recOk := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	if recOk.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", recOk.Code)
 	}
 
 	// 2. Upstream 503 error.
 	failUpstream.Store(true)
-	recErr := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	recErr := bearerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	if recErr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d", recErr.Code)
 	}

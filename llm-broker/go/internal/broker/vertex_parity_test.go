@@ -120,18 +120,34 @@ func TestVertexProtocolAndPrice(t *testing.T) {
 }
 
 func brokerCall(h http.Handler, path, token, body string) *httptest.ResponseRecorder {
-	method := "GET"
+	header := http.Header{"Content-Type": {"application/json"}}
+	if token != "" {
+		header.Set("x-api-key", token)
+	}
+	if path == "/v1/messages" {
+		header.Set("anthropic-beta", "one, two, ")
+	}
+	return sendToBroker(h, path, body, header)
+}
+
+func bearerCall(h http.Handler, path, token, body string) *httptest.ResponseRecorder {
+	header := http.Header{}
+	if token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
 	if body != "" {
-		method = "POST"
+		header.Set("Content-Type", "application/json")
+	}
+	return sendToBroker(h, path, body, header)
+}
+
+func sendToBroker(h http.Handler, path, body string, header http.Header) *httptest.ResponseRecorder {
+	method := http.MethodGet
+	if body != "" {
+		method = http.MethodPost
 	}
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	if token != "" {
-		r.Header.Set("x-api-key", token)
-	}
-	r.Header.Set("Content-Type", "application/json")
-	if path == "/v1/messages" {
-		r.Header.Set("anthropic-beta", "one, two, ")
-	}
+	r.Header = header
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
