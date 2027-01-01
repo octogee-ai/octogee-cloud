@@ -216,7 +216,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		case "fixture":
 			return adminapi.VerifiedIdentity{OwnerID: uid}, nil
 		case "fixture-admin":
-			return adminapi.VerifiedIdentity{OwnerID: "operator", Email: "operator@test.local", Operator: true, OperatorOnly: true}, nil
+			return adminapi.VerifiedIdentity{OwnerID: "operator", Email: "operator@example.com", Operator: true, OperatorOnly: true}, nil
 		default:
 			return adminapi.VerifiedIdentity{}, errors.New("unauthorized")
 		}

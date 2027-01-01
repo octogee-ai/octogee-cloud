@@ -793,11 +793,11 @@ func testParkedDeploy(t *testing.T, unclaimed bool) {
 	}
 	auditor := &adminapi.MutationAuditor{Store: db, Now: d.now}
 	handler := adminapi.NewServer(adminapi.ServerDeps{
-		Store:              db,
-		Auditor:            auditor,
-		ReleaseAuthority:   multiReleaseAuthority(releases),
-		Identity:           fixtureAdminIdentity(),
-		Now:                d.now,
+		Store:            db,
+		Auditor:          auditor,
+		ReleaseAuthority: multiReleaseAuthority(releases),
+		Identity:         fixtureAdminIdentity(),
+		Now:              d.now,
 	}).Handler()
 
 	deploy := func(sha, idem string) (int, string) {

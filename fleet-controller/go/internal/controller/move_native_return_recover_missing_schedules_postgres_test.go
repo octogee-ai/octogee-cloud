@@ -67,10 +67,10 @@ func TestPostgresNativeReturnRecoverMissingSchedulesEndToEnd(t *testing.T) {
 
 	var woken []string
 	srv := adminapi.NewServer(adminapi.ServerDeps{
-		Store:              c.db,
-		Identity:           fixtureAdminIdentity(),
-		Now:                func() time.Time { return *c.clock },
-		WakeLoop:           func(name string) { woken = append(woken, name) },
+		Store:    c.db,
+		Identity: fixtureAdminIdentity(),
+		Now:      func() time.Time { return *c.clock },
+		WakeLoop: func(name string) { woken = append(woken, name) },
 	})
 	call := func(query, body, key string) (int, map[string]any) {
 		t.Helper()

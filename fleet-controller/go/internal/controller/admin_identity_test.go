@@ -13,7 +13,7 @@ func fixtureAdminIdentity() adminapi.IdentityProviderFunc {
 			if token == "fixture" {
 				return adminapi.VerifiedIdentity{
 					OwnerID:      "operator",
-					Email:        "operator@test.local",
+					Email:        "operator@example.com",
 					Operator:     true,
 					OperatorOnly: true,
 				}, nil

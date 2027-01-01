@@ -320,10 +320,10 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		d.beforeWrite = d.checkWrite
 
 		srv := adminapi.NewServer(adminapi.ServerDeps{
-			Store:              db,
-			Identity:           fixtureAdminIdentity(),
-			Now:                func() time.Time { return time.UnixMilli(now) },
-			ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
+			Store:         db,
+			Identity:      fixtureAdminIdentity(),
+			Now:           func() time.Time { return time.UnixMilli(now) },
+			ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
 		})
 		defer srv.Shutdown(context.Background())
 
@@ -577,10 +577,10 @@ func TestPostgresArchivedBuilderReleaseUpgradeEndToEnd(t *testing.T) {
 		d.beforeWrite = d.checkWrite
 
 		srv := adminapi.NewServer(adminapi.ServerDeps{
-			Store:              db,
-			Identity:           fixtureAdminIdentity(),
-			Now:                func() time.Time { return time.UnixMilli(now) },
-			ReadSizingKey:      func(context.Context, string) (string, error) { return "small", nil },
+			Store:         db,
+			Identity:      fixtureAdminIdentity(),
+			Now:           func() time.Time { return time.UnixMilli(now) },
+			ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
 		})
 		defer srv.Shutdown(context.Background())
 

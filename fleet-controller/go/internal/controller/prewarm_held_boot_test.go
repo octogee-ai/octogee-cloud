@@ -386,12 +386,12 @@ func newHeldGuest(t *testing.T) *heldGuestFixture {
 		},
 	}, ""))
 	f.admin = adminapi.NewServer(adminapi.ServerDeps{
-		Store:              f.db,
-		ReleaseAuthority:   f,
-		Identity:           fixtureAdminIdentity(),
-		Now:                f.d.now,
-		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
-		VerifyHome:         f.d.verifyHome,
+		Store:            f.db,
+		ReleaseAuthority: f,
+		Identity:         fixtureAdminIdentity(),
+		Now:              f.d.now,
+		ReadSizingKey:    func(context.Context, string) (string, error) { return "retained", nil },
+		VerifyHome:       f.d.verifyHome,
 	}).Handler()
 	return f
 }
@@ -1054,12 +1054,12 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 		SourceSHA: sha3, ManifestDigest: digest3,
 	}
 	adminHandler := adminapi.NewServer(adminapi.ServerDeps{
-		Store:              db,
-		ReleaseAuthority:   fixtureAuthority{release3},
-		Identity:           fixtureAdminIdentity(),
-		Now:                d.now,
-		ReadSizingKey:      func(context.Context, string) (string, error) { return "retained", nil },
-		VerifyHome:         d.verifyHome,
+		Store:            db,
+		ReleaseAuthority: fixtureAuthority{release3},
+		Identity:         fixtureAdminIdentity(),
+		Now:              d.now,
+		ReadSizingKey:    func(context.Context, string) (string, error) { return "retained", nil },
+		VerifyHome:       d.verifyHome,
 	}).Handler()
 
 	now += 50
