@@ -115,7 +115,7 @@ func TestOperatorSharedMovePolicyAndRebuildOp(t *testing.T) {
 	}
 }
 
-func TestOperatorSharedRebuildStallResumeAndHelmGuard(t *testing.T) {
+func TestOperatorSharedRebuildUsesBothGateways(t *testing.T) {
 	origin, actor := "operator", "admin-uid"
 	op := platformstate.OperationRecord{
 		ID:        "op-op-shared",
