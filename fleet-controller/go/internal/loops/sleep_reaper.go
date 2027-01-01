@@ -46,12 +46,17 @@ type SleepReaperStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error
+	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error
+	CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
+	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error
 	ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimExpiredWaking(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimOwnedCleanup(ctx context.Context, gatewayID string, expectedEpoch int64, expectedOwner, cleanupOwner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimRecoveryWake(ctx context.Context, gatewayID, expectedState string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
 	ClaimSleepingCleanup(ctx context.Context, gatewayID string, expectedSleepingEpoch int64, owner string, nowMs, deadlineMs int64) (int64, string, error)
 	BindCleanupOwner(ctx context.Context, gatewayID string, expectedEpoch int64, reason, deploymentUID string) (int64, error)
+	CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	ListExpiredTransitions(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error)
@@ -199,6 +204,22 @@ func (s *PlatformSleepReaperStore) AbortSleepPrep(ctx context.Context, gatewayID
 	return s.Store.SleepState.AbortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason)
 }
 
+func (s *PlatformSleepReaperStore) GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error {
+	return s.Store.GuardWarmDiscard(ctx, id, epoch, name, uid, ref, remove)
+}
+
+func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {
+	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, stop)
+}
+
+func (s *PlatformSleepReaperStore) CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
+	return s.Store.CommitRecoveredWarmHome(ctx, row, ref)
+}
+
+func (s *PlatformSleepReaperStore) RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error {
+	return s.Store.RecoverWarmPreparation(ctx, row, nowMs, deadlineMs, podName, podUID)
+}
+
 func (s *PlatformSleepReaperStore) ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
 	return s.Store.SleepState.ClaimExpiredSleepPrep(ctx, gatewayID, expectedEpoch, owner, nowMs, deadlineMs)
 }
@@ -221,6 +242,10 @@ func (s *PlatformSleepReaperStore) ClaimSleepingCleanup(ctx context.Context, gat
 
 func (s *PlatformSleepReaperStore) BindCleanupOwner(ctx context.Context, gatewayID string, expectedEpoch int64, reason, deploymentUID string) (int64, error) {
 	return s.Store.SleepState.BindCleanupOwner(ctx, gatewayID, expectedEpoch, reason, deploymentUID)
+}
+
+func (s *PlatformSleepReaperStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.Store.CommitWarmAwake(ctx, id, epoch, name, uid, origin)
 }
 
 func (s *PlatformSleepReaperStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error {
@@ -589,6 +614,12 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	if err := r.store.CommitSleeping(ctx, gwID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
+			// An expired warm preparation may have committed the same archive.
+			// Leave recovery to the winner, including any subsequent wake.
+			if r.driver.Name() == sleepdriver.WarmPoolGCSDriverName {
+				r.warn("lost warm sleep fence; retaining archive", gwID, err)
+				return "failed"
+			}
 			r.warn("commit sleeping fence mismatch; deleting unreferenced snapshot", gwID, err)
 			if snapRef.ID != "" {
 				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -645,6 +676,18 @@ const (
 	readyPodWakeStopped
 )
 
+// Without a Deployment, InspectGatewayWorkload verifies the bare claimed
+// slot labels and owner references. Reject overlapping or terminating writers.
+func readyForWake(st sleepdriver.GatewayWorkloadStatus) bool {
+	if st.AmbiguousRollout || st.ReadyPod == nil || st.ReadyPod.UID == "" {
+		return false
+	}
+	if st.DeploymentExists {
+		return st.Replicas > 0
+	}
+	return st.ActivePods == 1 && st.ActivePod != nil && !st.ActivePod.Terminating && st.ActivePod.UID == st.ReadyPod.UID
+}
+
 // captureRestoredPodIdentity returns the pod UID and origin to target with
 // PostWake and verify before CommitAwake. When KubeClient is available and
 // driver.Restore omitted PodUID, inspection MUST establish a single unambiguous
@@ -660,7 +703,7 @@ func (r *SleepReaper) captureRestoredPodIdentity(ctx context.Context, gwID strin
 	if inspectErr != nil {
 		return "", "", fmt.Errorf("inspect restored pod identity: %w", inspectErr)
 	}
-	if st.AmbiguousRollout || !st.DeploymentExists || st.Replicas <= 0 || st.ReadyPod == nil || strings.TrimSpace(st.ReadyPod.UID) == "" {
+	if !readyForWake(st) {
 		return "", "", errors.New("restored pod identity unavailable or rollout ambiguous")
 	}
 	podUID = strings.TrimSpace(st.ReadyPod.UID)
@@ -683,11 +726,11 @@ func (r *SleepReaper) confirmPodBeforeCommit(ctx context.Context, gwID, expected
 		return fallbackOrigin, true
 	}
 	st, err := sleepdriver.InspectGatewayWorkload(ctx, r.kubeClient, r.namespace, gwID, r.edgePort)
-	if err != nil || st.AmbiguousRollout || !st.DeploymentExists || st.Replicas <= 0 || st.ReadyPod == nil {
+	if err != nil || !readyForWake(st) {
 		r.warn("reaper observed pod identity change or rollout ambiguity before commit awake; deferring reconciliation", gwID, err)
 		return "", false
 	}
-	if expectedPodUID != "" && st.ReadyPod.UID != expectedPodUID {
+	if (!st.DeploymentExists && expectedPodUID == "") || (expectedPodUID != "" && st.ReadyPod.UID != expectedPodUID) {
 		r.warn("reaper observed pod UID replacement before commit awake; deferring reconciliation", gwID, nil)
 		return "", false
 	}
@@ -704,14 +747,13 @@ func (r *SleepReaper) confirmPodBeforeCommit(ctx context.Context, gwID, expected
 // cancelled cleanup recovery, and recovery-restore resumption.
 func (r *SleepReaper) completeReadyPodWake(
 	parentCtx, rowCtx context.Context,
-	gwID string,
+	row platformstate.GatewaySleepState,
 	epoch int64,
 	wakeMode string,
-	sleptAtMs int64,
-	lastSeenPosts map[string]string,
 	podName, podUID, podOrigin string,
 	budget time.Duration,
 ) (readyPodWakeOutcome, error) {
+	gwID, sleptAtMs, lastSeenPosts := row.GatewayID, row.ReplayFrom(), row.LastSeenPosts
 	if r.supervisor != nil {
 		postBudget := max(budget/2, time.Millisecond)
 		postCtx, cancelPost := context.WithTimeout(rowCtx, postBudget)
@@ -732,6 +774,9 @@ func (r *SleepReaper) completeReadyPodWake(
 			LastSeenPostByChannel: lastSeenPosts,
 		})
 		cancelPost()
+		if postErr == nil && postResp.PodUID != "" && podUID != "" && postResp.PodUID != podUID {
+			return readyPodWakeDeferred, errors.New("post-wake returned a different pod UID")
+		}
 		if postErr != nil || !postResp.Ready {
 			if parentCtx.Err() != nil {
 				return readyPodWakeDeferred, parentCtx.Err()
@@ -754,6 +799,12 @@ func (r *SleepReaper) completeReadyPodWake(
 	confirmedOrigin, ok := r.confirmPodBeforeCommit(commitCtx, gwID, podUID, podOrigin)
 	if !ok {
 		return readyPodWakeDeferred, nil
+	}
+	if row.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		if err := r.store.CommitWarmAwake(commitCtx, gwID, epoch, podName, podUID, confirmedOrigin); err != nil {
+			return readyPodWakeDeferred, err
+		}
+		return readyPodWakeCommitted, nil
 	}
 	if commitErr := r.store.CommitAwake(commitCtx, gwID, epoch, confirmedOrigin, r.now().UnixMilli()); commitErr != nil {
 		r.checkSleepingOwnershipLoss(gwID, sleepdriver.GatewaySleepTarget{
@@ -818,7 +869,7 @@ func (r *SleepReaper) resumeRecoveryRestore(
 		r.warn("reaper could not verify restored pod identity after resumed recovery restore; leaving row in waking", row.GatewayID, podIDErr)
 		return false, nil
 	}
-	outcome, wakeErr := r.completeReadyPodWake(parentCtx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, wakeRes.PodName, podUID, podOrigin, budget)
+	outcome, wakeErr := r.completeReadyPodWake(parentCtx, rowCtx, row, claimedEpoch, wakeMode, wakeRes.PodName, podUID, podOrigin, budget)
 	switch outcome {
 	case readyPodWakeCommitted:
 		res.ReapedWake++
@@ -1375,6 +1426,9 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 }
 
 func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.GatewaySleepState, res *ExpiredTransitionResult) error {
+	if row.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		return r.reapWarmTransition(ctx, row, res)
+	}
 	rowNowMs := r.now().UnixMilli()
 	var reapErr error
 	reaped := false
@@ -1638,7 +1692,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 						if claimErr != nil {
 							return claimErr
 						}
-						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row, claimedEpoch, wakeMode, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 						if outcome == readyPodWakeCommitted {
 							res.ReapedWake++
 							reaped = true
@@ -1682,7 +1736,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				}
 				if nowRunning {
 					if !status.AmbiguousRollout && status.DeploymentExists && status.Replicas > 0 && status.ReadyPod != nil {
-						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row, claimedEpoch, wakeMode, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 						if outcome == readyPodWakeCommitted {
 							res.ReapedWake++
 							reaped = true
@@ -1786,7 +1840,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 					if claimErr != nil {
 						return claimErr
 					}
-					outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+					outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row, claimedEpoch, wakeMode, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 					switch outcome {
 					case readyPodWakeCommitted:
 						res.ReapedWake++
@@ -1914,7 +1968,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 
 			postFailed := false
 			if desiredRunning && status.DeploymentExists && status.Replicas > 0 && status.ReadyPod != nil {
-				outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+				outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row, claimedEpoch, wakeMode, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 				switch outcome {
 				case readyPodWakeCommitted:
 					res.ReapedWake++

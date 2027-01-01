@@ -477,6 +477,24 @@ func TestUpsertInstanceUsesCustomTurnCapabilitySecretName(t *testing.T) {
 		}
 	}
 
+	t.Run("warm service reconciliation preserves slot key", func(t *testing.T) {
+		regCalls, gotPaths, helmArgs = 0, nil, nil
+		err := runner.UpsertInstance(t.Context(), UpsertInstanceOpts{
+			Namespace: ns, GatewayID: gatewayID, GatewayRootRevision: "43",
+			ImageRepository: "ghcr.io/octogee-ai/gateway", ImageTag: "sha-abc", ChartPath: "/charts/gw",
+			GatewayClass: "isolated", SizingTier: "s", WarmPoolManaged: true, ServiceAccountName: "octogee-slot-1234567890",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if regCalls != 0 || strings.Contains(strings.Join(gotPaths, " "), defaultSecret) {
+			t.Errorf("warm upsert touched gateway turn keys: registrations=%d paths=%v", regCalls, gotPaths)
+		}
+		if !strings.Contains(strings.Join(helmArgs, " "), "warmPoolManaged=true") {
+			t.Errorf("warm services were not reconciled: %v", helmArgs)
+		}
+	})
+
 	// Empty override still resolves and registers the default per-gateway secret.
 	regCalls, regRev, gotPaths, helmArgs = 0, "", nil, nil
 	err = runner.UpsertInstance(context.Background(), UpsertInstanceOpts{

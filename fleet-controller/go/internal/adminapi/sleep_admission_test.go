@@ -2,19 +2,31 @@ package adminapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
 func sleepAdmissionFixture(t *testing.T) *gatewayReleasePort {
 	t.Helper()
+	return sleepAdmissionWithRoot(t, nil)
+}
+
+func sleepAdmissionWithRoot(t *testing.T, overrides placementRow) *gatewayReleasePort {
+	t.Helper()
 	p := newGatewayReleasePort(t)
 	p.user("uid-sleeptest", "sleeptest", "", nil)
-	p.isolated("builder-sleeptest", "uid-sleeptest", "sleeptest", nil)
+	p.isolated("builder-sleeptest", "uid-sleeptest", "sleeptest", overrides)
 	p.assignment("builder-sleeptest", "uid-sleeptest", "sleeptest", "serving", 1)
 	p.mirror("uid-sleeptest", "builder-sleeptest")
 	p.release("builder-sleeptest", 1, "current")
@@ -80,5 +92,552 @@ func TestPostgresSleepAdmissionScheduleClock(t *testing.T) {
 		if sleepErr, ok := err.(*SleepHTTPError); !ok || sleepErr.Code != "busy" || status != http.StatusConflict || driver.freezeCalls.Load() != 0 {
 			t.Fatalf("skew=%d: live untimed automation must defer sleep: status=%d freeze=%d err=%v", skew, status, driver.freezeCalls.Load(), err)
 		}
+	}
+}
+
+func TestPostgresWarmWakeRetryPreservesHome(t *testing.T) {
+	t.Run("same release", func(t *testing.T) { testWarmWakeRetry(t, false) })
+	t.Run("rollback", func(t *testing.T) { testWarmWakeRetry(t, true) })
+}
+
+func testWarmWakeRetry(t *testing.T, upgrade bool) {
+	p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2})
+	const id = "builder-sleeptest"
+	ctx := t.Context()
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.4.0.1:3001", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "leader", 200, 300)
+	p.check(err)
+	ref := fmt.Sprintf("gs://test-homes/homes/%s/sleep-e%d.tar.zst", id, epoch)
+	p.check(s.CommitSleeping(ctx, id, epoch, ref, "hash-current", 1, nil, map[string]string{"ch": "last"}, 210))
+	driver := &stubWarmPoolDriver{restoreErr: errors.New("no matching standby")}
+	wake := func() error {
+		o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: &PlatformSleepWakeStore{Store: p.db}, Driver: driver})
+		_, _, err := o.Wake(ctx, id, WakeRequest{Reason: "admin"})
+		return err
+	}
+	want := platformstate.WakeModeSnapshot
+	if upgrade {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+		p.release(id, 2, "next")
+		want = platformstate.WakeModeColdUpgrade
+	}
+	if err := wake(); err == nil || driver.lastRef.ID != ref || driver.lastTarget.WakeMode != want {
+		t.Fatalf("first wake ref=%q error=%v", driver.lastRef.ID, err)
+	}
+	row, err := s.Get(ctx, id)
+	p.check(err)
+	if row.SleepState != platformstate.SleepStateSleeping || row.WakeMode != want || ptrStringValue(row.SnapshotRef) != ref {
+		t.Fatalf("aborted wake lost home: %+v", row)
+	}
+	if upgrade {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 1}, nil))
+	}
+	driver.restoreErr = nil
+	driver.restoreResult = sleepdriver.WakeResult{Origin: "http://10.4.0.2:3001", PodName: "octogee-warm-slot2", PodUID: "uid2"}
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": driver.restoreResult.PodName, "podUid": driver.restoreResult.PodUID}}, nil))
+	p.check(wake())
+	row, err = s.Get(ctx, id)
+	p.check(err)
+	if driver.lastTarget.WakeMode != platformstate.WakeModeSnapshot {
+		t.Fatalf("retry kept obsolete wake mode %q", driver.lastTarget.WakeMode)
+	}
+	if driver.lastRef.ID != ref || driver.lastTarget.LastSeenPosts["ch"] != "last" || row.SleepState != platformstate.SleepStateAwake || ptrStringValue(row.ActiveEndpointOrigin) != driver.restoreResult.Origin || row.SnapshotRef != nil {
+		t.Fatalf("retry ref=%+v state=%+v", driver.lastRef, row)
+	}
+}
+
+func TestPostgresWarmReleaseChangeRetainsArchive(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "leader", 200, 300)
+	p.check(err)
+	ref := fmt.Sprintf("gs://test-homes/homes/%s/sleep-e%d.tar.zst", id, epoch)
+	p.check(s.CommitSleeping(ctx, id, epoch, ref, "hash-current", 1, nil, nil, 210))
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/deploy", `{"sourceSha":"` + strings.Repeat("b", 40) + `"}`},
+		{"POST", "/releases/1/rollback", "{}"},
+		{"PATCH", "", `{"desiredRelease":2}`},
+	} {
+		if status, body := p.call(tc.method, "/gateways/"+id+tc.path, tc.body); status != 202 {
+			t.Fatalf("%s %s status=%d body=%v", tc.method, tc.path, status, body)
+		}
+		row, err := s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || ptrStringValue(row.SnapshotPayloadHash) != "hash-current" || row.SnapshotRelease == nil || *row.SnapshotRelease != 1 {
+			t.Fatalf("after %s %s: %+v", tc.method, tc.path, row)
+		}
+	}
+}
+
+type warmHomeSigner struct{}
+
+func (warmHomeSigner) SignURL(_ context.Context, method, bucket, object string, _ time.Duration) (string, error) {
+	return "https://storage.test/" + bucket + "/" + object, nil
+}
+
+type restartOnWarmRead struct {
+	loops.SleepReaperStore
+	db *platformstate.Store
+}
+
+func (s *restartOnWarmRead) GetGatewayRoot(ctx context.Context, id string) (*platformstate.GatewayRoot, error) {
+	root, err := s.SleepReaperStore.GetGatewayRoot(ctx, id)
+	if err != nil || root == nil || root.DesiredStatus != "paused" {
+		return root, err
+	}
+	return root, s.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil)
+}
+
+func TestPostgresWarmReaperRecoversUploadedHome(t *testing.T) {
+	for _, scenario := range []string{"already stopped", "release during verification", "replacement pod", "replacement credentials", "restart during verification", "pause promoted", "restart promoted", "resume confirmation lost", "restart before lease", "missing archive", "restart during prepare", "restart during upload", "stop after failed resume", "exit after failed resume", "retry live preparation"} {
+		t.Run(scenario, func(t *testing.T) { testWarmPrepRecovery(t, scenario) })
+	}
+}
+
+func testWarmPrepRecovery(t *testing.T, scenario string) {
+	p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2, "liveRelease": nil})
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "octogee-warm-slot1", "podUid": "uid-1", "warmServiceAccountUid": "slot-credential", "warmTurnSecretUid": "slot-credential"}}, nil))
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "http://10.1.0.3:3001", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "dead-leader", 200, 300)
+	p.check(err)
+	ref := fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
+	promoted := scenario == "pause promoted" || scenario == "restart promoted"
+	oldRef := ref
+	if promoted {
+		p.check(s.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
+		wake, err := s.BeginWake(ctx, id, "peer", 400, 500)
+		p.check(err)
+		epoch = wake + 1
+		ref = fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, epoch)
+	}
+	if promoted || scenario == "restart during verification" || scenario == "restart before lease" {
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+	}
+	stopped := scenario == "restart during verification" || scenario == "release during verification" || strings.HasPrefix(scenario, "replacement")
+	live := scenario != "already stopped" && scenario != "missing archive" && !stopped
+	uploaded := scenario == "exit after failed resume" || stopped
+	failConfirm := false
+	replays := map[int64]int{}
+	deletes := 0
+	archives := 0
+	unbound, removedSA, removedKey := false, false, false
+	var firstPUT string
+	rt := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		switch {
+		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
+			if failConfirm {
+				failConfirm = false
+				rec.WriteHeader(503)
+				break
+			}
+			if live {
+				_, _ = rec.WriteString(`{"items":[{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"app":"octogee-gateway","gateway-id":"builder-sleeptest","gateway-instance":"builder-sleeptest","octogee.ai/pool-state":"claimed","octogee.ai/warm-pool":"s","octogee.ai/warm-slot":"slot1"}},"status":{"phase":"Running","podIP":"10.1.0.3","conditions":[{"type":"Ready","status":"True"}]}}]}`)
+			} else {
+				_, _ = rec.WriteString(`{"items":[]}`)
+			}
+		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			if scenario == "replacement pod" {
+				_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"replacement"}}`)
+				break
+			}
+			if !live {
+				rec.WriteHeader(404)
+				break
+			}
+			_, _ = rec.WriteString(`{"metadata":{"name":"octogee-warm-slot1","uid":"uid-1","labels":{"octogee.ai/warm-slot":"slot1"}}}`)
+		case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
+			archives++
+			if scenario == "restart during upload" || scenario == "restart promoted" {
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+			}
+			var body struct {
+				PutURL string
+				Epoch  int64
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !promoted {
+				if firstPUT != "" && firstPUT == body.PutURL {
+					t.Fatal("late first PUT can overwrite the retried archive")
+				}
+				firstPUT = body.PutURL
+				if body.Epoch != epoch+int64(archives) {
+					t.Fatalf("upload epoch=%d, want fresh attempt", body.Epoch)
+				}
+				ref = fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, body.Epoch)
+			}
+			if (promoted && body.Epoch != epoch) || body.PutURL != strings.Replace(ref, "gs://", "https://storage.test/", 1) {
+				t.Fatalf("wrong archive target: %+v err=%v", body, err)
+			}
+			if archives == 1 && scenario != "restart during upload" && !promoted {
+				rec.WriteHeader(503)
+				break
+			}
+			uploaded = true
+			_, _ = rec.WriteString(`{"ok":true,"sizeBytes":640}`)
+		case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/pods/octogee-warm-slot1"):
+			if !uploaded {
+				t.Error("deleted before archive")
+			}
+			live = false
+			deletes++
+			rec.WriteHeader(200)
+		case strings.Contains(req.URL.Path, "/serviceaccounts/") || strings.Contains(req.URL.Path, "/secrets/"):
+			if scenario == "replacement credentials" {
+				if req.Method == "GET" {
+					_, _ = rec.WriteString(`{"metadata":{"uid":"new-owner"}}`)
+					break
+				}
+				var opts struct{ Preconditions map[string]string }
+				if json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "slot-credential" {
+					t.Errorf("would remove replacement: %v", opts)
+				} else {
+					rec.WriteHeader(409)
+				}
+				break
+			}
+			if scenario != "exit after failed resume" && !strings.HasPrefix(scenario, "restart") {
+				rec.WriteHeader(404)
+				break
+			}
+			if req.Method == "GET" {
+				_, _ = rec.WriteString(`{"metadata":{"uid":"slot-credential"}}`)
+				break
+			}
+			var opts struct{ Preconditions map[string]string }
+			if req.Method != "DELETE" || !strings.HasSuffix(req.URL.Path, "slot1") || json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "slot-credential" {
+				t.Fatalf("unfenced cleanup %s", req.URL.Path)
+			}
+			if strings.Contains(req.URL.Path, "/serviceaccounts/") {
+				removedSA = true
+			} else {
+				removedKey = true
+			}
+			rec.WriteHeader(200)
+		case req.Method == "GET" && strings.Contains(req.URL.Path, "/deployments/"):
+			rec.WriteHeader(404)
+		case promoted && req.Method == "HEAD" && req.URL.String() == strings.Replace(oldRef, "gs://", "https://storage.test/", 1):
+			rec.Header().Set("Content-Length", "500")
+		case req.Method == "HEAD" && req.URL.String() == strings.Replace(ref, "gs://", "https://storage.test/", 1):
+			if scenario == "release during verification" {
+				p.release(id, 2, "next")
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+			}
+			if scenario == "restart during verification" {
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+			}
+			if !uploaded {
+				rec.WriteHeader(404)
+			} else {
+				rec.Header().Set("Content-Length", "640")
+				rec.WriteHeader(200)
+			}
+		default:
+			t.Errorf("unexpected recovery request %s %s", req.Method, req.URL)
+			rec.WriteHeader(400)
+		}
+		return rec.Result(), nil
+	})
+	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", rt, nil)
+	p.check(err)
+	client := kube.NewClient("test", tr)
+	priv, _ := generateTestOperatorKeys(t)
+	driver, err := sleepdriver.NewWarmPoolGCSDriver(sleepdriver.WarmPoolGCSConfig{FleetControllerPrivateKey: priv, Client: client, Bucket: "bucket", PostFreezeHook: func(_ context.Context, gatewayID, slotID, podUID string) error {
+		if gatewayID != id || slotID != "slot1" || podUID != "uid-1" {
+			t.Fatalf("unexpected binding %s/%s", gatewayID, slotID)
+		}
+		unbound = true
+		return nil
+	}, URLMinter: warmHomeSigner{}, HTTPClient: &http.Client{Transport: rt}})
+	p.check(err)
+	now := time.Now()
+	if scenario == "already stopped" {
+		now = time.UnixMilli(301)
+	}
+	fail := true
+	sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, _ string, target sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if scenario == "resume confirmation lost" {
+			if replays[req.Epoch] == 0 {
+				replays[req.Epoch]++
+				failConfirm = true
+			}
+			return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
+		}
+		if fail {
+			return sleepdriver.PostWakeResponse{}, errors.New("transient post-wake failure")
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, PodUID: target.PodUID, Epoch: req.Epoch}, nil
+	}}
+	sup.prepareSleepFn = func(_ context.Context, target sleepdriver.GatewaySleepTarget, req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+		if ((!promoted && req.Epoch <= epoch) || (promoted && req.Epoch != epoch)) || target.SleepEpoch != req.Epoch || target.PreviousOrigin != "http://10.1.0.3:3001" || target.PodUID != "uid-1" {
+			t.Fatalf("invalid preparation retry: %+v", target)
+		}
+		if scenario == "restart during prepare" {
+			p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+		}
+		return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: req.Epoch}, nil
+	}
+	newReaper := func() *loops.SleepReaper {
+		var store loops.SleepReaperStore = &loops.PlatformSleepReaperStore{Store: p.db}
+		if scenario == "restart before lease" {
+			store = &restartOnWarmRead{SleepReaperStore: store, db: p.db}
+		}
+		return loops.NewSleepReaper(loops.SleepReaperDeps{Driver: driver, Store: store, KubeClient: client, Namespace: "test", Supervisor: sup, Now: func() time.Time { return now }})
+	}
+	_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+	p.check(err)
+	row, err := s.Get(ctx, id)
+	p.check(err)
+	switch scenario {
+	case "release during verification":
+		if row.SleepState != platformstate.SleepStateSleeping || row.SnapshotRelease == nil || *row.SnapshotRelease != 1 {
+			t.Fatalf("lost producing release after update: %v", row.SnapshotRelease)
+		}
+		return
+	case "replacement pod":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || unbound || removedSA || removedKey {
+			t.Fatalf("recreated pod must block unbind and sleep commit: %+v", row)
+		}
+		return
+	case "replacement credentials":
+		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || removedSA || removedKey {
+			t.Fatalf("replacement blocked original sleep or lost its credentials: %+v", row)
+		}
+		return
+	case "restart before lease":
+		if row.SleepEpoch != epoch || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt != 300 || sup.prepareSleepCalls.Load() != 0 {
+			t.Fatalf("extended lease after restart: %+v", row)
+		}
+		return
+	case "restart during verification":
+		if row.SleepState != platformstate.SleepStateSleeping || row.NextScheduledWakeAt == nil || *row.NextScheduledWakeAt > now.UnixMilli() {
+			t.Fatalf("missed restart during verification: %+v", row)
+		}
+		return
+	case "restart promoted":
+		if deletes != 0 || !live || archives != 1 || unbound || removedSA || removedKey {
+			t.Fatalf("promoted restart: deletes=%d archives=%d", deletes, archives)
+		}
+		return
+	case "pause promoted":
+		if deletes != 1 || archives != 1 || live {
+			t.Fatalf("promoted home lost: deletes=%d archives=%d", deletes, archives)
+		}
+		now = now.Add(2 * time.Minute)
+		_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.NextScheduledWakeAt != nil {
+			t.Fatalf("did not persist fresh promoted home: %+v", row)
+		}
+		return
+	case "resume confirmation lost":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch || sup.postWakeCalls.Load() != 1 {
+			t.Fatalf("unexpected first resume: %+v", row)
+		}
+		now = now.Add(2 * time.Minute)
+		_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateAwake || sup.postWakeCalls.Load() != 2 || replays[epoch] != 1 || len(replays) != 1 {
+			t.Fatalf("resume replay: %v row=%+v", replays, row)
+		}
+		return
+	}
+	if live && sup.postWakeCalls.Load() != 1 {
+		t.Fatalf("expected one failed resume, row=%+v", row)
+	}
+	now = now.Add(2 * time.Minute)
+	r := newReaper()
+	switch scenario {
+	case "missing archive":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.LastSleepError == nil || !strings.Contains(*row.LastSleepError, "missing") || row.TransitionDeadlineAt == nil || *row.TransitionDeadlineAt <= now.Add(-2*time.Minute).UnixMilli() || row.SnapshotRef != nil || row.SleepEpoch != epoch {
+			t.Fatalf("missing archive not flagged for recovery: %+v", row)
+		}
+		return
+	case "already stopped":
+		if row.SleepState != platformstate.SleepStateSleepingPrep || row.SleepEpoch != epoch || row.LastSleepError != nil {
+			t.Fatalf("missing archive must preserve recovery epoch: %+v", row)
+		}
+		uploaded = true
+	case "restart during prepare", "restart during upload":
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		want := 0
+		if scenario == "restart during upload" {
+			want = 1
+		}
+		if sup.prepareSleepCalls.Load() != 1 || archives != want || deletes != 0 || !live || unbound || removedSA || removedKey {
+			t.Fatalf("ignored restart: archives=%d deletes=%d", archives, deletes)
+		}
+		return
+	case "stop after failed resume":
+		p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if deletes != 0 || row.SleepState == platformstate.SleepStateSleeping || sup.postWakeCalls.Load() != 1 || archives != 1 || row.SleepEpoch <= epoch || sup.prepareSleepCalls.Load() != 1 {
+			t.Fatalf("stopped recovery lost live home: deletes=%d row=%+v", deletes, row)
+		}
+		for range 2 {
+			now = now.Add(2 * time.Minute)
+			_, err = newReaper().RunExpiredTransitionReaperTick(ctx)
+			p.check(err)
+		}
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if deletes != 1 || archives != 2 || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.NextScheduledWakeAt != nil || row.LastSleepError != nil {
+			t.Fatalf("paused retry: deletes=%d archives=%d row=%+v", deletes, archives, row)
+		}
+		return
+	case "exit after failed resume":
+		live = false
+	case "retry live preparation":
+		fail = false
+		_, err = r.RunExpiredTransitionReaperTick(ctx)
+		p.check(err)
+		row, err = s.Get(ctx, id)
+		p.check(err)
+		if row.SleepState != platformstate.SleepStateAwake || sup.postWakeCalls.Load() != 2 || deletes != 0 {
+			t.Fatalf("resume retry failed: %+v", row)
+		}
+		return
+	}
+	res, err := r.RunExpiredTransitionReaperTick(ctx)
+	p.check(err)
+	row, err = s.Get(ctx, id)
+	p.check(err)
+	if scenario == "exit after failed resume" && (!unbound || !removedSA || !removedKey) {
+		t.Fatalf("recovered sleep without slot cleanup: unbound=%t account=%t key=%t", unbound, removedSA, removedKey)
+	}
+	if res.ReapedPrep != 1 || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.WakeMode != platformstate.WakeModeSnapshot || row.NextScheduledWakeAt == nil || *row.NextScheduledWakeAt > time.Now().UnixMilli() {
+		t.Fatalf("lost recovered archive or scheduled retry: %+v", row)
+	}
+}
+
+func TestPostgresWarmPreparationLease(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "peer", 200, 300)
+	p.check(err)
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "ephemeralWriter": map[string]any{"podName": "pod", "podUid": "uid"}}, nil))
+	old, err := s.Get(ctx, id)
+	p.check(err)
+	var fence *platformstate.FenceMismatchError
+	if err := p.db.RecoverWarmPreparation(ctx, *old, 299, 400, "pod", "uid"); !errors.As(err, &fence) {
+		t.Fatalf("claimed unexpired preparation: %v", err)
+	}
+	p.check(p.db.RecoverWarmPreparation(ctx, *old, 301, 400, "", ""))
+	if err := p.db.RecoverWarmPreparation(ctx, *old, 401, 500, "pod", "uid"); !errors.As(err, &fence) {
+		t.Fatalf("claimed stale deadline: %v", err)
+	}
+	live, err := s.Get(ctx, id)
+	p.check(err)
+	p.check(p.db.RecoverWarmPreparation(ctx, *live, 401, 500, "pod", "uid"))
+	if err := s.CommitSleeping(ctx, id, epoch, "obsolete", "", 1, nil, nil, 402); !errors.As(err, &fence) {
+		t.Fatalf("old leader committed: %v", err)
+	}
+	retry, err := s.Get(ctx, id)
+	p.check(err)
+	if retry.SleepEpoch != epoch+1 || retry.ReplayFrom() != old.ReplayFrom() {
+		t.Fatalf("lost preparation identity: %+v", retry)
+	}
+}
+
+func TestPostgresWarmDiscardFence(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	const ref = "gs://bucket/homes/builder-sleeptest/sleep-e1.tar.zst"
+	s := p.db.SleepState
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"ephemeralWriter": map[string]any{"podName": "pod", "podUid": "uid"}}, nil))
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	prep, err := s.BeginSleepPrep(ctx, id, "peer", 200, 300)
+	p.check(err)
+	p.check(s.CommitSleeping(ctx, id, prep, ref, "", 1, nil, nil, 210))
+	epoch, err := s.BeginWake(ctx, id, platformstate.WarmRestoring, 300, 400)
+	p.check(err)
+	// The reaper inspected an unready writer, but the leader won the race.
+	p.check(s.MarkWarmPostWake(ctx, id, epoch))
+	var fence *platformstate.FenceMismatchError
+	if err := p.db.CommitWarmAwake(ctx, id, epoch, "pod", "stale-uid", "http://10.0.0.1:3001"); !errors.As(err, &fence) {
+		t.Fatalf("committed a replaced writer: %v", err)
+	}
+	if _, err = s.ClaimExpiredWaking(ctx, id, epoch, platformstate.WarmDiscarding, 410, 500); !errors.As(err, &fence) {
+		t.Fatalf("discarded after PostWake: %v", err)
+	}
+	p.check(s.AbortWake(ctx, id, epoch, 420, platformstate.WakeModeSnapshot, "test reset"))
+	epoch, err = s.BeginWake(ctx, id, platformstate.WarmRestoring, 500, 600)
+	p.check(err)
+	now, err := s.DatabaseTime(ctx)
+	p.check(err)
+	discard, err := s.ClaimExpiredWaking(ctx, id, epoch, platformstate.WarmDiscarding, now, now+90000)
+	p.check(err)
+	if err = s.MarkWarmPostWake(ctx, id, epoch); !errors.As(err, &fence) {
+		t.Fatalf("stale leader sent PostWake: %v", err)
+	}
+	p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+	called := false
+	err = p.db.GuardWarmDiscard(ctx, id, discard, "pod", "uid", ref, func(context.Context) error { called = true; return nil })
+	if called || !errors.As(err, &fence) {
+		t.Fatalf("pause failed to fence discard: called=%t err=%v", called, err)
+	}
+}
+
+type retainedLegacyHome struct {
+	stubWarmPoolDriver
+	object string
+}
+
+func (d *retainedLegacyHome) UploadedHome(_ context.Context, id string, epoch int64) (string, error) {
+	if id != "builder-sleeptest" || epoch != 1 {
+		return "", errors.New("wrong legacy object")
+	}
+	return d.object, nil
+}
+func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
+	p := sleepAdmissionFixture(t)
+	ctx := t.Context()
+	const id = "builder-sleeptest"
+	s := p.db.SleepState
+	_, err := s.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	p.check(err)
+	epoch, err := s.BeginSleepPrep(ctx, id, "old", 200, 300)
+	p.check(err)
+	const ref = "gs://bucket/homes/builder-sleeptest/sleep-e1.tar.zst"
+	p.check(s.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
+	p.check(s.InvalidateSnapshot(ctx, id, platformstate.WakeModeColdUpgrade, 250))
+	drv := &retainedLegacyHome{stubWarmPoolDriver: stubWarmPoolDriver{restoreErr: errors.New("standby unavailable")}}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: &PlatformSleepWakeStore{Store: p.db}, Driver: drv})
+	if _, status, _ := o.Wake(ctx, id, WakeRequest{Reason: "admin"}); status != 409 || drv.restoreCalls != 0 {
+		t.Fatalf("missing home admitted: %d", status)
+	}
+	drv.object = ref
+	_, _, err = o.Wake(ctx, id, WakeRequest{Reason: "admin"})
+	row, readErr := s.Get(ctx, id)
+	p.check(readErr)
+	if err == nil || drv.lastRef.ID != ref || row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref {
+		t.Fatalf("verified home not relinked for retry: %+v err=%v", row, err)
 	}
 }

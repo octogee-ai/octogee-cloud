@@ -826,6 +826,11 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if ss != nil {
 		sleepState = ss.SleepState
 	}
+	// Pause reconciliation must not remove the only home while a warm
+	// preparation is waiting for archive verification or a live resume.
+	if sleepState == platformstate.SleepStateSleepingPrep && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		return nil
+	}
 	if sleepState == platformstate.SleepStateSleeping || sleepState == platformstate.SleepStateWaking {
 		// Invalidate stale snapshot defensively if desired_release rolled past snapshot_release,
 		// except for warm-pool-gcs whose /home/node tar.zst archives are compatible across releases.

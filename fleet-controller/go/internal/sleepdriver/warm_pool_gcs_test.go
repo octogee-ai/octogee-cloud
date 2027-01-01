@@ -399,8 +399,8 @@ func TestWarmPoolGCSDriverFreeze(t *testing.T) {
 
 	k8s := newFakeWarmKubeClient()
 	k8s.pods["octogee-warm-slot01"] = makeWarmPod("octogee-warm-slot01", "uid-pod-1", "10", "10.0.0.42", "slot01", "claimed", "repo/gw:v1", "repo/edge:v1")
-	k8s.serviceAccts["octogee-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot01"}}
-	k8s.secrets["gateway-turn-capability-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot01"}}
+	k8s.serviceAccts["octogee-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot01", "uid": "uid-octogee-slot-slot01"}}
+	k8s.secrets["gateway-turn-capability-slot-slot01"] = map[string]any{"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot01", "uid": "uid-gateway-turn-capability-slot-slot01"}}
 
 	minter := &stubSignedURLMinter{}
 	var postFreezeGW, postFreezeSlot string
@@ -410,7 +410,10 @@ func TestWarmPoolGCSDriverFreeze(t *testing.T) {
 		FleetControllerPrivateKey: fleetPriv,
 		URLMinter:                 minter,
 		HTTPClient:                httpClient,
-		PostFreezeHook: func(_ context.Context, gwID, slotID string) error {
+		PostFreezeHook: func(_ context.Context, gwID, slotID, podUID string) error {
+			if podUID != "uid-pod-1" {
+				t.Fatalf("unexpected unbind UID %q", podUID)
+			}
 			postFreezeGW = gwID
 			postFreezeSlot = slotID
 			return nil
@@ -496,7 +499,7 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 				if !edgeClaimed.Load() || edgeHealthPolls.Add(1) < 2 {
 					_, _ = rec.Write([]byte(`{"status":"standby"}`))
 				} else {
-					_, _ = rec.Write([]byte(`{"status":"ready"}`))
+					_, _ = rec.Write([]byte(`{"status":"ok"}`))
 				}
 			case podIP + ":3003/internal/lifecycle/claim":
 				body, _ := io.ReadAll(r.Body)
@@ -517,6 +520,8 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 				rec.WriteHeader(http.StatusOK)
 				if !supClaimed.Load() || supHealthPolls.Add(1) < 2 {
 					_, _ = rec.Write([]byte(`{"status":"standby","warmStandby":true}`))
+				} else if supHealthPolls.Load() == 2 {
+					_, _ = rec.Write([]byte(`{"status":"booting"}`))
 				} else {
 					_, _ = rec.Write([]byte(`{"status":"ready","warmStandby":false}`))
 				}
@@ -536,8 +541,9 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 	k8s.conflictPodRV["octogee-warm-slot01"] = true
 	k8s.pods["octogee-warm-slot02"] = makeWarmPod("octogee-warm-slot02", "uid-2", "11", podIP, "slot02", "standby", "repo/gw:v2", "repo/edge:v2")
 
+	k8s.serviceAccts["octogee-slot-slot02"] = map[string]any{"metadata": map[string]any{"name": "octogee-slot-slot02", "uid": "sa-slot2"}}
 	k8s.secrets["gateway-turn-capability-slot-slot02"] = map[string]any{
-		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot02"},
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot02", "uid": "secret-slot2"},
 		"data": map[string]any{
 			"private-key": base64.StdEncoding.EncodeToString([]byte(turnPriv)),
 			"public-key":  base64.StdEncoding.EncodeToString([]byte(turnPub)),
@@ -566,7 +572,7 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 			boundInfo = info
 			return nil
 		},
-		PostFreezeHook: func(context.Context, string, string) error {
+		PostFreezeHook: func(context.Context, string, string, string) error {
 			return nil
 		},
 	})
@@ -598,13 +604,16 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 		t.Fatalf("Restore failed: %v", err)
 	}
 
+	if supHealthPolls.Load() < 3 {
+		t.Error("promoted while supervisor was still booting")
+	}
 	if wakeRes.PodName != "octogee-warm-slot02" || wakeRes.PodUID != "uid-2" || wakeRes.CacheTier != "warm" {
 		t.Fatalf("unexpected WakeResult: %+v", wakeRes)
 	}
 	if wakeRes.Origin != fmt.Sprintf("http://%s:%d", podIP, edgePort) {
 		t.Fatalf("unexpected Origin: %q", wakeRes.Origin)
 	}
-	if boundInfo.ServiceAccountName != "octogee-slot-slot02" || boundInfo.PodName != "octogee-warm-slot02" || boundInfo.PodUID != "uid-2" || boundInfo.TurnCapabilityKeyID != turnKID || boundInfo.TurnCapabilityPublicKeyPEM != turnPub {
+	if boundInfo.ServiceAccountUID != "sa-slot2" || boundInfo.TurnSecretUID != "secret-slot2" || boundInfo.Release != 2 || boundInfo.ServiceAccountName != "octogee-slot-slot02" || boundInfo.PodName != "octogee-warm-slot02" || boundInfo.PodUID != "uid-2" || boundInfo.TurnCapabilityKeyID != turnKID || boundInfo.TurnCapabilityPublicKeyPEM != turnPub {
 		t.Fatalf("unexpected PreBindHook info: %+v", boundInfo)
 	}
 	// PreBindHook MUST run BEFORE any claim call hits the pod.
@@ -644,11 +653,13 @@ func TestWarmPoolGCSDriverRestorePreBindParallelClaimAndColdUpgradePreservation(
 
 func TestWarmPoolGCSDriverDeleteSnapshot(t *testing.T) {
 	k8s := newFakeWarmKubeClient()
+	deletes := 0
 	var deletedBucket, deletedPrefix string
 	drv, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{
 		Client: k8s,
 		Bucket: "octogee-warm-homes",
 		GCSDeleter: func(_ context.Context, bucket, prefix string) error {
+			deletes++
 			deletedBucket = bucket
 			deletedPrefix = prefix
 			return nil
@@ -663,8 +674,36 @@ func TestWarmPoolGCSDriverDeleteSnapshot(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DeleteSnapshot failed: %v", err)
 	}
-	if deletedBucket != "other-bucket" || deletedPrefix != "homes/gw-alice/" {
+	if deletedBucket != "other-bucket" || deletedPrefix != "homes/gw-alice/sleep-e4.tar.zst" {
 		t.Fatalf("unexpected delete target: bucket=%q prefix=%q", deletedBucket, deletedPrefix)
+	}
+	for _, ref := range []string{"", "gs://other-bucket/homes/gw-alice/", "gs://other-bucket/homes/gw-bob/sleep-e4.tar.zst"} {
+		if err := drv.DeleteSnapshot(t.Context(), GatewaySleepTarget{GatewayID: "gw-alice"}, SnapshotRef{Driver: WarmPoolGCSDriverName, ID: ref}); err == nil || deletes != 1 {
+			t.Fatalf("unsafe deletion %q: calls=%d err=%v", ref, deletes, err)
+		}
+	}
+	if err := drv.DeleteGatewayArchives(t.Context(), "gw-alice", ""); err != nil || deletedBucket != "octogee-warm-homes" || deletedPrefix != "homes/gw-alice/" {
+		t.Fatalf("retirement bucket=%q prefix=%q err=%v", deletedBucket, deletedPrefix, err)
+	}
+}
+
+func TestWarmPoolGCSDriverVerifyWarmWriter(t *testing.T) {
+	k := newFakeWarmKubeClient()
+	drv := &WarmPoolGCSDriver{client: k, edgePort: 3001}
+	target := GatewaySleepTarget{Namespace: "gw-ns", GatewayID: "gw-alice"}
+	expected := WakeResult{Origin: "http://10.0.0.9:3001", PodName: "octogee-warm-slot09", PodUID: "uid-9"}
+	k.pods[expected.PodName] = makeWarmPod(expected.PodName, expected.PodUID, "20", "10.0.0.9", "slot09", "claimed", "gw", "edge")
+	if err := drv.VerifyWarmWriter(t.Context(), target, expected); err != nil {
+		t.Fatal(err)
+	}
+	k.pods["octogee-warm-slot10"] = makeWarmPod("octogee-warm-slot10", "uid-10", "21", "10.0.0.10", "slot10", "claimed", "gw", "edge")
+	if err := drv.VerifyWarmWriter(t.Context(), target, expected); err == nil {
+		t.Fatal("accepted a second writer")
+	}
+	delete(k.pods, "octogee-warm-slot10")
+	k.pods[expected.PodName] = makeWarmPod(expected.PodName, "new-uid", "22", "10.0.0.9", "slot09", "claimed", "gw", "edge")
+	if err := drv.VerifyWarmWriter(t.Context(), target, expected); err == nil {
+		t.Fatal("accepted a replacement writer")
 	}
 }
 
@@ -730,7 +769,7 @@ func TestWarmPoolGCSDriverPreBindFailureRollsBackPod(t *testing.T) {
 	k8s := newFakeWarmKubeClient()
 	k8s.pods["octogee-warm-slot03"] = makeWarmPod("octogee-warm-slot03", "uid-3", "11", "10.0.0.3", "slot03", "standby", "repo/gw:v2", "repo/edge:v2")
 	k8s.secrets["gateway-turn-capability-slot-slot03"] = map[string]any{
-		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot03"},
+		"metadata": map[string]any{"name": "gateway-turn-capability-slot-slot03", "uid": "uid-gateway-turn-capability-slot-slot03"},
 		"data": map[string]any{
 			"private-key": base64.StdEncoding.EncodeToString([]byte(turnPriv)),
 			"public-key":  base64.StdEncoding.EncodeToString([]byte(turnPub)),
@@ -745,7 +784,7 @@ func TestWarmPoolGCSDriverPreBindFailureRollsBackPod(t *testing.T) {
 		PreBindHook: func(context.Context, WarmPodBindInfo) error {
 			return errors.New("postgres unavailable")
 		},
-		PostFreezeHook: func(context.Context, string, string) error {
+		PostFreezeHook: func(context.Context, string, string, string) error {
 			return nil
 		},
 	})
@@ -839,7 +878,7 @@ func TestWarmPoolGCSDriverFreezeResumesAfterPostFreezeFailure(t *testing.T) {
 		FleetControllerPrivateKey: fleetPriv,
 		URLMinter:                 &stubSignedURLMinter{},
 		HTTPClient:                httpClient,
-		PostFreezeHook: func(context.Context, string, string) error {
+		PostFreezeHook: func(context.Context, string, string, string) error {
 			if pfCalls.Add(1) == 1 {
 				return errors.New("transient db error")
 			}
@@ -934,7 +973,11 @@ func TestWarmPoolGCSDriverRestoreReusesClaimedPodWithoutClaimingSecond(t *testin
 			rec.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/health" {
 				rec.WriteHeader(http.StatusOK)
-				_, _ = rec.Write([]byte(`{"status":"ready"}`))
+				if r.URL.Port() == "3001" {
+					_, _ = rec.Write([]byte(`{"status":"ok"}`))
+				} else {
+					_, _ = rec.Write([]byte(`{"status":"ready"}`))
+				}
 				return rec.Result(), nil
 			}
 			rec.WriteHeader(http.StatusNotFound)
@@ -997,7 +1040,7 @@ func TestWarmPoolGCSDriverRollbackAbortsCredentialDeleteOnPodConflict(t *testing
 		PreBindHook: func(context.Context, WarmPodBindInfo) error {
 			return errors.New("pre-bind failed")
 		},
-		PostFreezeHook: func(context.Context, string, string) error {
+		PostFreezeHook: func(context.Context, string, string, string) error {
 			postFreezeCalled = true
 			return nil
 		},
@@ -1018,5 +1061,37 @@ func TestWarmPoolGCSDriverRollbackAbortsCredentialDeleteOnPodConflict(t *testing
 	}
 	if len(k8s.serviceAccts) != 1 || len(k8s.secrets) != 1 {
 		t.Fatalf("must preserve KSA and Secret when pod delete returns 409 Conflict, got sa=%d sec=%d", len(k8s.serviceAccts), len(k8s.secrets))
+	}
+}
+
+func TestWarmPoolGCSDriverHasWarmHome(t *testing.T) {
+	const ref = "gs://homes/homes/gw-a/sleep-e4.tar.zst"
+	status, size := http.StatusOK, "641"
+	client := &http.Client{Transport: warmRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodHead {
+			t.Fatalf("unexpected request: %s", req.Method)
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Length", size)
+		rec.WriteHeader(status)
+		return rec.Result(), nil
+	})}
+	drv, err := NewWarmPoolGCSDriver(WarmPoolGCSConfig{Client: newFakeWarmKubeClient(), Bucket: "homes", URLMinter: &stubSignedURLMinter{}, HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); err != nil || !ok {
+		t.Fatalf("verified home unavailable: %v", err)
+	}
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-b", ref); err == nil || ok {
+		t.Fatal("accepted foreign archive")
+	}
+	size = "0"
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); ok || err != nil {
+		t.Fatalf("empty archive: %v %v", ok, err)
+	}
+	status = http.StatusServiceUnavailable
+	if ok, err := drv.HasWarmHome(t.Context(), "gw-a", ref); ok || err == nil {
+		t.Fatal("ignored transient HEAD failure")
 	}
 }

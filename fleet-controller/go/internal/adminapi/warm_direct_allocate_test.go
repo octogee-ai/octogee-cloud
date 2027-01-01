@@ -20,6 +20,7 @@ type stubWarmPoolDriver struct {
 	lastRef       sleepdriver.SnapshotRef
 	restoreResult sleepdriver.WakeResult
 	restoreErr    error
+	verifyErr     error
 	restoreCalls  int
 }
 
@@ -42,6 +43,10 @@ func (d *stubWarmPoolDriver) Restore(_ context.Context, target sleepdriver.Gatew
 		return sleepdriver.WakeResult{}, d.restoreErr
 	}
 	return d.restoreResult, nil
+}
+
+func (d *stubWarmPoolDriver) VerifyWarmWriter(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.WakeResult) error {
+	return d.verifyErr
 }
 
 func (d *stubWarmPoolDriver) DeleteSnapshot(_ context.Context, _ sleepdriver.GatewaySleepTarget, _ sleepdriver.SnapshotRef) error {
@@ -428,5 +433,42 @@ func TestPostgresDirectInitialIsolatedBuilderAllocation(t *testing.T) {
 	check(err)
 	if ss == nil || ss.SleepState != platformstate.SleepStateAwake || ss.SleepDriver != platformstate.SleepDriverWarmPoolGCS {
 		t.Fatalf("expected awake warm-pool-gcs sleep state, got %+v", ss)
+	}
+}
+
+func TestWarmWakeAdmissionRequiresArchiveAndDriver(t *testing.T) {
+	const id = "gw-a"
+	ref := "gs://homes/homes/gw-a/sleep-e2.tar.zst"
+	for _, tc := range []struct {
+		name   string
+		ref    *string
+		driver *stubWarmPoolDriver
+	}{
+		{"missing archive", nil, &stubWarmPoolDriver{}},
+		{"blank archive", new("  "), &stubWarmPoolDriver{}},
+		{"missing driver", &ref, nil},
+		{"other driver", &ref, &stubWarmPoolDriver{name: platformstate.SleepDriverGKEPodSnapshot}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := &platformstate.GatewaySleepState{GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverWarmPoolGCS, SleepEpoch: 2, SnapshotRef: tc.ref, WakeMode: platformstate.WakeModeSnapshot}
+			store := &fakeSleepWakeStore{precondition: &WakePreconditionState{Root: isolatedRootFixture(id, "running")}, sleepState: row}
+			wake := func(d sleepdriver.SandboxSleepDriver) (int, error) {
+				o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: d})
+				_, status, err := o.Wake(t.Context(), id, WakeRequest{Reason: "admin"})
+				return status, err
+			}
+			var d sleepdriver.SandboxSleepDriver
+			if tc.driver != nil {
+				d = tc.driver
+			}
+			if status, err := wake(d); status != http.StatusConflict || err == nil || row.SleepState != platformstate.SleepStateSleeping || row.SleepEpoch != 2 || row.SnapshotRef != tc.ref || store.beginWakeCalls != 0 || tc.driver != nil && tc.driver.restoreCalls != 0 {
+				t.Fatalf("expected refusal before wake: status=%d err=%v row=%+v", status, err, row)
+			}
+			row.SnapshotRef = &ref
+			warm := &stubWarmPoolDriver{restoreResult: sleepdriver.WakeResult{Origin: "http://10.0.0.55:3001", PodName: "octogee-warm-slot2", PodUID: "uid-2"}}
+			if status, err := wake(warm); status != http.StatusOK || err != nil || warm.lastRef.ID != ref || row.SleepState != platformstate.SleepStateAwake || store.commitAwakeCalls != 1 {
+				t.Fatalf("valid wake status=%d err=%v row=%+v", status, err, row)
+			}
+		})
 	}
 }

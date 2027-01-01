@@ -464,8 +464,11 @@ type SleepWakeStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
+	MarkWarmPostWake(ctx context.Context, gatewayID string, epoch int64) error
 	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
+	CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
 	TouchActivityBatch(ctx context.Context, timestamps map[string]int64) error
@@ -722,12 +725,24 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
+func (s *PlatformSleepWakeStore) RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
+	return s.Store.SleepState.RelinkWarmHome(ctx, row, ref)
+}
+
+func (s *PlatformSleepWakeStore) MarkWarmPostWake(ctx context.Context, id string, epoch int64) error {
+	return s.Store.SleepState.MarkWarmPostWake(ctx, id, epoch)
+}
+
 func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
 	return s.Store.SleepState.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs, expectedEpoch)
 }
 
 func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
 	return s.Store.SleepState.AbortWake(ctx, gatewayID, expectedEpoch, nowMs, wakeMode, reason)
+}
+
+func (s *PlatformSleepWakeStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.Store.CommitWarmAwake(ctx, id, epoch, name, uid, origin)
 }
 
 func (s *PlatformSleepWakeStore) CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error {
@@ -1332,10 +1347,10 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	if err := o.store.CommitSleeping(ctx, gatewayID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
-			// Another writer already moved the row past (sleeping_prep, epoch)
-			// without referencing snapRef; clean up the unreferenced snapshot.
+			// Expired warm preparation recovery may have adopted this exact
+			// object. A lost fence is not proof that it is unreferenced.
 			o.log(fmt.Sprintf("[sleep-admin] CommitSleeping fence mismatch after freeze gateway=%s epoch=%d: %s", gatewayID, epoch, err.Error()))
-			if snapRef.ID != "" {
+			if snapRef.ID != "" && o.driver.Name() != sleepdriver.WarmPoolGCSDriverName {
 				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
 				cancel()
@@ -1483,6 +1498,33 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 	if staleWakeEvent(ss, req.OccurredAtMs) {
 		return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
 	}
+	// Older release changes cleared the reference without removing the
+	// portable archive. Never search earlier epochs or boot an empty home.
+	if ss.SleepState == platformstate.SleepStateSleeping && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
+		ss.WakeMode == platformstate.WakeModeColdUpgrade && ss.SnapshotRef == nil && ss.SleepEpoch > 0 && o.driver != nil && o.driver.Name() == sleepdriver.WarmPoolGCSDriverName {
+		if homes, ok := o.driver.(interface {
+			UploadedHome(context.Context, string, int64) (string, error)
+		}); ok {
+			ref, err := homes.UploadedHome(ctx, gatewayID, ss.SleepEpoch)
+			if err != nil {
+				return WakeResponse{}, http.StatusServiceUnavailable, fmt.Errorf("verify legacy warm home: %w", err)
+			}
+			if ref != "" {
+				if err := o.store.RelinkWarmHome(ctx, *ss, ref); err != nil {
+					var fence *platformstate.FenceMismatchError
+					if errors.As(err, &fence) {
+						return WakeResponse{}, http.StatusConflict, errRetryWakeAdmission
+					}
+					return WakeResponse{}, http.StatusServiceUnavailable, err
+				}
+				ss.SnapshotRef = &ref
+			}
+		}
+	}
+	if ss.SleepState == platformstate.SleepStateSleeping && ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
+		(strings.TrimSpace(ptrStringValue(ss.SnapshotRef)) == "" || o.driver == nil || o.driver.Name() != sleepdriver.WarmPoolGCSDriverName) {
+		return WakeResponse{}, http.StatusConflict, &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "warm home archive or matching driver unavailable"}
+	}
 	if ss.SleepState == platformstate.SleepStateSleepingPrep {
 		if req.Async && (req.Reason == "mattermost_post" || req.Reason == "mattermost_callback") {
 			at := req.OccurredAtMs
@@ -1570,7 +1612,11 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 
 	nowMs := o.now().UnixMilli()
 	beginCtx, beginCancel := context.WithTimeout(admission, 10*time.Second)
-	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
+	owner := o.ownerIdentity
+	if ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS {
+		owner = platformstate.WarmRestoring
+	}
+	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, owner, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
@@ -1744,7 +1790,10 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	// compatible across cold_upgrade release bumps, so preserve snapID only
 	// when the stored snapshot itself was produced by warm-pool-gcs.
 	isWarmPoolGCS := ss.SleepDriver == platformstate.SleepDriverWarmPoolGCS
-	if wakeMode == platformstate.WakeModeColdBoot || (wakeMode == platformstate.WakeModeColdUpgrade && !isWarmPoolGCS) {
+	if isWarmPoolGCS {
+		// A failed older wake may have left cold_boot alongside a valid home.
+		wakeMode = sleepdriver.WarmWakeMode(wakeMode, snapRelease, int64(pre.Root.DesiredRelease))
+	} else if wakeMode == platformstate.WakeModeColdBoot || wakeMode == platformstate.WakeModeColdUpgrade {
 		snapID = ""
 	}
 	if snapID == "" && wakeMode == platformstate.WakeModeSnapshot {
@@ -1790,15 +1839,30 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		Release:     snapRelease,
 	}
 
+	promotedWarmPod := false
 	abortWake := func(abortErr error, restoreAttempted bool) {
+		if promotedWarmPod {
+			// A live bare Pod cannot be rolled back by clearing a Deployment
+			// annotation. Keep waking fenced for reinspection and PostWake.
+			flight.err = abortErr
+			return
+		}
 		abortMode := platformstate.WakeModeColdBoot
 		if wakeMode == platformstate.WakeModeColdUpgrade {
 			abortMode = platformstate.WakeModeColdUpgrade
-		} else if !restoreAttempted && wakeMode == platformstate.WakeModeSnapshot {
+		} else if (isWarmPoolGCS || !restoreAttempted) && wakeMode == platformstate.WakeModeSnapshot {
 			abortMode = platformstate.WakeModeSnapshot
 		}
 		abortCtx, abortCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer abortCancel()
+		if isWarmPoolGCS {
+			// No restore annotations exist on a bare Pod.
+			if err := o.store.AbortWake(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); err != nil {
+				abortErr = errors.Join(abortErr, err)
+			}
+			flight.err = abortErr
+			return
+		}
 		candidates := o.getPendingAnnotationClears(gatewayID)
 		if restoreAttempted && snapID != "" && !slices.Contains(candidates, snapID) {
 			candidates = append(candidates, snapID)
@@ -1871,6 +1935,13 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		abortWake(fmt.Errorf("restore failed: %w", err), true)
 		return
 	}
+	promotedWarmPod = isWarmPoolGCS
+	if promotedWarmPod {
+		if err := o.store.MarkWarmPostWake(wakeCtx, gatewayID, epoch); err != nil {
+			flight.err = fmt.Errorf("fence warm PostWake: %w", err)
+			return
+		}
+	}
 	origin := strings.TrimSpace(wakeRes.Origin)
 	if origin == "" {
 		origin = o.fallbackOrigin(gatewayID)
@@ -1903,11 +1974,17 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 			return
 		}
 		if postResp.PodUID != "" {
+			if promotedWarmPod && postResp.PodUID != restoredPodUID {
+				abortWake(errors.New("post-wake returned a different warm pod UID"), true)
+				return
+			}
 			restoredPodUID = postResp.PodUID
 		}
 	}
 
-	if pre.Root.EphemeralWriter != nil && restoredPodUID != "" {
+	// Warm pre-bind already installed this writer. Rebinding here could
+	// overwrite a newer slot after a delayed PostWake response.
+	if !promotedWarmPod && pre.Root.EphemeralWriter != nil && restoredPodUID != "" {
 		if err := o.store.RebindEphemeralWriter(wakeCtx, gatewayID, restoredPodName, restoredPodUID); err != nil {
 			abortWake(fmt.Errorf("rebind ephemeralWriter failed: %w", err), true)
 			return
@@ -1915,7 +1992,23 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	}
 
 	completedAtMs := o.now().UnixMilli()
-	if err := o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs); err != nil {
+	if promotedWarmPod {
+		verifier, ok := o.driver.(interface {
+			VerifyWarmWriter(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.WakeResult) error
+		})
+		if !ok {
+			flight.err = errors.New("warm writer verification unavailable")
+			return
+		}
+		if err := verifier.VerifyWarmWriter(wakeCtx, target, wakeRes); err != nil {
+			flight.err = fmt.Errorf("verify warm writer after PostWake: %w", err)
+			return
+		}
+		err = o.store.CommitWarmAwake(wakeCtx, gatewayID, epoch, restoredPodName, restoredPodUID, origin)
+	} else {
+		err = o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs)
+	}
+	if err != nil {
 		// CommitAwake may have committed in Postgres before wakeCtx expired or
 		// the connection dropped. Re-read durable sleep state with a fresh
 		// context BEFORE touching the running Deployment, because a healthy
@@ -1925,6 +2018,10 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		curState, stateErr := o.store.GetSleepState(verifyCtx, gatewayID)
 		verifyCancel()
 		if stateErr != nil {
+			if promotedWarmPod {
+				flight.err = fmt.Errorf("commit warm wake uncertain: %w", err)
+				return
+			}
 			// Cannot confirm whether CommitAwake committed or this epoch is
 			// still owned. Do NOT scale down a potentially awake workload;
 			// attempt only a fenced AbortWake (rejected if already awake or
@@ -2662,8 +2759,10 @@ func (o *SleepWakeOrchestrator) ClaimDirectWarmPod(ctx context.Context, root pla
 		if err != nil {
 			return sleepdriver.WakeResult{}, fmt.Errorf("check sleep state before direct warm claim for %s: %w", root.GatewayID, err)
 		}
+		if existingSS != nil && existingSS.SleepState != platformstate.SleepStateAwake {
+			return sleepdriver.WakeResult{}, errors.New("direct allocation cannot replace a sleeping or transitioning gateway")
+		}
 		if existingSS != nil &&
-			existingSS.SleepState == platformstate.SleepStateAwake &&
 			existingSS.SleepDriver == platformstate.SleepDriverWarmPoolGCS &&
 			existingSS.ActiveEndpointOrigin != nil &&
 			strings.TrimSpace(*existingSS.ActiveEndpointOrigin) != "" {

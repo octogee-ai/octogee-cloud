@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
@@ -392,8 +396,9 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	}
 
 	info := sleepdriver.WarmPodBindInfo{
-		GatewayID:                  gwID,
-		SlotID:                     "slot123456",
+		GatewayID:         gwID,
+		SlotID:            "slot123456",
+		ServiceAccountUID: "sa-1", TurnSecretUID: "secret-1", Release: 1,
 		ServiceAccountName:         sleepdriver.WarmSlotSAPrefix + "slot123456",
 		PodName:                    sleepdriver.WarmSlotPodPrefix + "slot123456",
 		PodUID:                     "pod-uid-prebind",
@@ -429,6 +434,140 @@ func TestPostgresBindWarmPodSlotInStoreWithTurnCapabilityKey(t *testing.T) {
 	if rt == nil || value(rt.Runtime) != "cluster" {
 		t.Fatalf("expected fleet_registry runtime=cluster after pre-bind, got %+v", rt)
 	}
+
+	// Exercise the same registration callback used by the controller, with
+	// real Postgres bindings and a simulated Helm / Kubernetes transport.
+	runner := helm.NewSubprocessRunner(helm.RunnerDeps{
+		AuthEnsurer: &kube.AuthSecretEnsurer{Client: kube.NewClient("test", &vmChartTransport{})},
+		RegisterTurnPublicKey: func(ctx context.Context, id, rev, pub, kid string) error {
+			return registerTurnCapabilityKey(ctx, store, nowFn, id, rev, pub, kid)
+		},
+		RunHelm: func(_ context.Context, args []string, _ int) (helm.SubprocessResult, error) {
+			if args[0] == "status" {
+				return helm.SubprocessResult{Code: 1, Stderr: "release: not found"}, nil
+			}
+			return helm.SubprocessResult{}, nil
+		},
+	})
+	checkReconcile := func() {
+		t.Helper()
+		bound, err := store.Gateways.GetRoot(ctx, gwID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.UpsertInstance(ctx, helm.UpsertInstanceOpts{
+			Namespace: "test", GatewayID: gwID, GatewayRootRevision: bound.Revision,
+			ImageRepository: "ghcr.io/octogee-ai/gateway", ImageTag: "sha-abc", ChartPath: "/charts/gw",
+			GatewayClass: "isolated", SizingTier: "s", WarmPoolManaged: true, ServiceAccountName: value(bound.ServiceAccountName),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bound, err = store.Gateways.GetRoot(ctx, gwID)
+		if err != nil || bound == nil {
+			t.Fatalf("bound root after Helm: %v", err)
+		}
+		key, err := store.Gateways.GetTurnCapabilityKey(ctx, gwID)
+		if err != nil || key == nil || key.KID != info.TurnCapabilityKeyID || key.PublicKeyPEM != info.TurnCapabilityPublicKeyPEM || value(bound.ServiceAccountName) != info.ServiceAccountName || bound.EphemeralWriter["warmServiceAccountUid"] != info.ServiceAccountUID || bound.EphemeralWriter["warmTurnSecretUid"] != info.TurnSecretUID || bound.EphemeralWriter["podName"] != info.PodName || bound.EphemeralWriter["podUid"] != info.PodUID {
+			t.Fatalf("slot %s after Helm: key=%+v writer=%v err=%v", info.SlotID, key, bound.EphemeralWriter, err)
+		}
+	}
+	checkReconcile()
+	// Leave the first slot and all its credentials bound when its wake
+	// expires. The next claim must replace the entire writer identity.
+	retryEpoch := reapUnreadyBinding(t, store, info)
+	info.ServiceAccountUID = "sa-2"
+	info.TurnSecretUID = "secret-2"
+	info.SlotID = "slot789012"
+	info.ServiceAccountName = sleepdriver.WarmSlotSAPrefix + info.SlotID
+	info.PodName = sleepdriver.WarmSlotPodPrefix + info.SlotID
+	info.PodUID = "pod-uid-replacement"
+	info.TurnCapabilityKeyID = "turn-kid-2"
+	info.TurnCapabilityPublicKeyPEM = "-----BEGIN PUBLIC KEY-----\nREPLACEMENT\n-----END PUBLIC KEY-----\n"
+	if err := bindWarmPodSlotInStore(ctx, store, nowFn, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := unbindWarmPodSlotInStore(ctx, store, gwID, "slot123456", info.PodUID); err == nil {
+		t.Fatal("retired slot unbound replacement")
+	}
+	if err := unbindWarmPodSlotInStore(ctx, store, gwID, info.SlotID, "previous-uid"); err == nil {
+		t.Fatal("stale UID unbound same-name replacement")
+	}
+	if err := store.SleepState.CommitAwake(ctx, gwID, retryEpoch, "http://10.0.0.9:3001", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	checkReconcile()
+}
+
+type unreadySlotDriver struct{ stubControllerWarmDriver }
+
+func (unreadySlotDriver) HasWarmHome(context.Context, string, string) (bool, error) { return true, nil }
+
+func reapUnreadyBinding(t *testing.T, store *platformstate.Store, info sleepdriver.WarmPodBindInfo) int64 {
+	t.Helper()
+	ctx, id := t.Context(), info.GatewayID
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sleep := store.SleepState
+	_, err := sleep.EnsureAwake(ctx, id, platformstate.SleepDriverWarmPoolGCS, "", 100)
+	check(err)
+	epoch, err := sleep.BeginSleepPrep(ctx, id, "leader", 200, 300)
+	check(err)
+	ref := "gs://homes/homes/" + id + "/sleep-e1.tar.zst"
+	check(sleep.CommitSleeping(ctx, id, epoch, ref, "", 1, nil, nil, 210))
+	_, err = sleep.BeginWake(ctx, id, platformstate.WarmRestoring, 400, 500)
+	check(err)
+	deleted := false
+	version := "17"
+	tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "", roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		switch {
+		case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
+			items := []any{}
+			if !deleted {
+				labels := map[string]string{"app": "octogee-gateway", "gateway-id": id, "gateway-instance": id, "octogee.ai/pool-state": "claimed", "octogee.ai/warm-pool": "s", "octogee.ai/warm-slot": info.SlotID}
+				items = append(items, map[string]any{"metadata": map[string]any{"name": info.PodName, "uid": info.PodUID, "resourceVersion": version, "labels": labels}, "status": map[string]any{"phase": "Running", "podIP": "10.0.0.4"}})
+			}
+			check(json.NewEncoder(rec).Encode(map[string]any{"items": items}))
+		case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/pods/"+info.PodName):
+			var opts struct{ Preconditions map[string]string }
+			if json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != info.PodUID || opts.Preconditions["resourceVersion"] != version {
+				t.Fatalf("unfenced discard: %v", opts)
+			}
+			if version == "17" {
+				version = "19"
+				rec.WriteHeader(409)
+				break
+			}
+			deleted = true
+			rec.WriteHeader(200)
+		default:
+			rec.WriteHeader(404)
+		}
+		return rec.Result(), nil
+	}), nil)
+	check(err)
+	now := time.Now().UnixMilli()
+	r := loops.NewSleepReaper(loops.SleepReaperDeps{Store: &loops.PlatformSleepReaperStore{Store: store}, Driver: unreadySlotDriver{}, KubeClient: kube.NewClient("test", tr), Namespace: "test", Now: func() time.Time { return time.UnixMilli(now) }})
+	for tick := range 3 {
+		_, err := r.RunExpiredTransitionReaperTick(ctx)
+		check(err)
+		if tick == 0 && (deleted || version != "19") {
+			t.Fatal("did not preserve changed pod on conflict")
+		}
+		now += 240_000
+	}
+	row, err := sleep.Get(ctx, id)
+	check(err)
+	if !deleted || row.SleepState != platformstate.SleepStateSleeping || value(row.SnapshotRef) != ref {
+		t.Fatalf("unready slot not reaped: deleted=%t row=%+v", deleted, row)
+	}
+	retry, err := sleep.BeginWake(ctx, id, "next", now, now+1000)
+	check(err)
+	return retry
 }
 
 func TestPostgresResolveCurrentWarmPoolImagesPrefersNewestLiveSharedRelease(t *testing.T) {

@@ -228,6 +228,20 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
+func (s *fakeSleepWakeStore) RelinkWarmHome(context.Context, platformstate.GatewaySleepState, string) error {
+	return errors.New("unexpected legacy warm home")
+}
+
+func (s *fakeSleepWakeStore) MarkWarmPostWake(_ context.Context, _ string, epoch int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sleepState.SleepEpoch != epoch || s.sleepState.SleepState != platformstate.SleepStateWaking {
+		return errors.New("stale warm epoch")
+	}
+	s.sleepState.TransitionOwner = new(platformstate.WarmResuming)
+	return nil
+}
+
 func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, eventMs, expectedEpoch int64) (int64, error) {
 	s.mu.Lock()
 	s.eventTimes = append(s.eventTimes, eventMs)
@@ -279,6 +293,10 @@ func (s *fakeSleepWakeStore) AbortWake(_ context.Context, _ string, expectedEpoc
 		s.sleepState.LastSleepError = &reason
 	}
 	return nil
+}
+
+func (s *fakeSleepWakeStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	return s.CommitAwake(ctx, id, epoch, origin, time.Now().UnixMilli())
 }
 
 func (s *fakeSleepWakeStore) CommitAwake(_ context.Context, _ string, expectedEpoch int64, origin string, nowMs int64) error {
@@ -1883,6 +1901,79 @@ func TestPostgresSleepScheduleAfterFreeze(t *testing.T) {
 			due, err := p.db.SleepState.ListDueScheduledWakes(ctx, at, 10)
 			if err != nil || len(due) != 1 || due[0].GatewayID != "builder-sleeptest" {
 				t.Fatalf("newly frozen gateway should already be due: %v %v", due, err)
+			}
+		})
+	}
+}
+
+func TestWarmHomeSurvivesPoolExhaustion(t *testing.T) {
+	const id = "gw-a"
+	ref := "gs://test-homes/homes/gw-a/sleep-e2.tar.zst"
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 3}},
+		sleepState:   &platformstate.GatewaySleepState{GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverWarmPoolGCS, SleepEpoch: 2, SnapshotRef: &ref, WakeMode: platformstate.WakeModeSnapshot, LastStateChangeAt: 12345},
+	}
+	driver := &stubWarmPoolDriver{restoreErr: errors.New("no ready standby")}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: driver})
+	if _, _, err := o.Wake(t.Context(), id, WakeRequest{Reason: "admin"}); err == nil || driver.lastRef.ID != ref {
+		t.Fatalf("first restore ref=%q err=%v", driver.lastRef.ID, err)
+	}
+	driver.restoreErr = nil
+	driver.restoreResult = sleepdriver.WakeResult{Origin: "http://10.0.0.55:3001", PodName: "octogee-warm-slot2", PodUID: "uid-2"}
+	if _, _, err := o.Wake(t.Context(), id, WakeRequest{Reason: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	if driver.lastRef.ID != ref {
+		t.Errorf("retry mode=%s ref=%q, want %q", driver.lastTarget.WakeMode, driver.lastRef.ID, ref)
+	}
+}
+
+func TestWarmHomeSurvivesReleaseChange(t *testing.T) {
+	ref := "gs://test-homes/homes/gw-a/sleep-e2.tar.zst"
+	release := int64(1)
+	row := &platformstate.GatewaySleepState{SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverWarmPoolGCS, SnapshotRef: &ref, SnapshotRelease: &release}
+	if shouldInvalidateSnapshotOnReleaseChange(row, 2) {
+		t.Error("release change would clear the portable home archive")
+	}
+}
+
+func TestWarmLostSleepFenceRetainsArchive(t *testing.T) {
+	const id = "iso-grace"
+	store := &fakeSleepWakeStore{precondition: &WakePreconditionState{Root: isolatedRootFixture(id, "running"), Release: &platformstate.GatewayRelease{Release: 3, PayloadHash: "hash-v3"}}, sleepState: &platformstate.GatewaySleepState{GatewayID: id, SleepState: platformstate.SleepStateAwake, SleepDriver: platformstate.SleepDriverWarmPoolGCS}, commitSleepingErr: &platformstate.FenceMismatchError{Actual: platformstate.SleepStateSleeping}}
+	driver := &fakeSleepDriver{name: platformstate.SleepDriverWarmPoolGCS}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: driver})
+	if _, status, err := o.TriggerSleep(t.Context(), id, "admin", false); err == nil || status != 409 || driver.freezeCalls.Load() != 1 || driver.deleteSnapshotCalls.Load() != 0 {
+		t.Fatalf("lost commit status=%d err=%v freezes=%d deletes=%d", status, err, driver.freezeCalls.Load(), driver.deleteSnapshotCalls.Load())
+	}
+}
+
+func TestWarmHomePostWakeFailureKeepsPromotedSlotFenced(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response sleepdriver.PostWakeResponse
+		err      error
+	}{
+		{"unavailable", sleepdriver.PostWakeResponse{}, errors.New("503")},
+		{"different UID", sleepdriver.PostWakeResponse{Ready: true, PodUID: "different"}, nil},
+		{"duplicate writer", sleepdriver.PostWakeResponse{Ready: true, PodUID: "uid-2", Epoch: 2}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "gw-a"
+			ref := "gs://homes/homes/gw-a/sleep-e1.tar.zst"
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{Root: isolatedRootFixture(id, "running")},
+				sleepState:   &platformstate.GatewaySleepState{GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverWarmPoolGCS, SleepEpoch: 1, SnapshotRef: &ref, WakeMode: platformstate.WakeModeColdBoot},
+			}
+			d := &stubWarmPoolDriver{restoreResult: sleepdriver.WakeResult{Origin: "http://10.0.0.55:3001", PodName: "octogee-warm-slot2", PodUID: "uid-2"}}
+			sup := &fakeSupervisorClient{postWakeFn: func(context.Context, string, sleepdriver.GatewaySleepTarget, sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				if tc.name == "duplicate writer" {
+					d.verifyErr = errors.New("multiple active pods")
+				}
+				return tc.response, tc.err
+			}}
+			o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: d, Supervisor: sup})
+			if _, _, err := o.Wake(t.Context(), id, WakeRequest{Reason: "admin"}); err == nil || sup.postWakeCalls.Load() != 1 || d.lastRef.ID != ref || store.sleepState.SleepState != platformstate.SleepStateWaking || store.abortWakeCalls != 0 || store.rebindCalls != 0 {
+				t.Fatalf("error=%v state=%+v ref=%v rebinds=%d", err, store.sleepState, d.lastRef, store.rebindCalls)
 			}
 		})
 	}
