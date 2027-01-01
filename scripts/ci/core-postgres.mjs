@@ -199,13 +199,14 @@ function stopPrivateCluster({ started, data, directory, server }) {
   }
 }
 
+function cacheNativeCheckout(run) {
+  if (!process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim()) throw new Error("native-checkout needs OCTOGEE_CI_NATIVE_CACHE_DIR");
+  prepareNativeCheckout("", run, process.env);
+}
+
 export function runCorePostgresChecks({ only = "all" } = {}) {
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
-  if (only === "native-checkout") {
-    if (!process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim()) throw new Error("native-checkout needs OCTOGEE_CI_NATIVE_CACHE_DIR");
-    prepareNativeCheckout("", run, process.env);
-    return;
-  }
+  if (only === "native-checkout") return cacheNativeCheckout(run);
   const mode = parseMode(only);
   const { runGoFleetController, runGoFleetOther } = mode;
   const needsNative = runGoFleetController || runGoFleetOther;
