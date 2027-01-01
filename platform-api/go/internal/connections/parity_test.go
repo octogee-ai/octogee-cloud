@@ -115,6 +115,7 @@ func TestReturnURL(t *testing.T) {
 		{"https://app.example.com/dashboard", "https://app.example.com/dashboard"},
 		{"HTTPS://APP.EXAMPLE.COM/settings", "https://app.example.com/settings"},
 		{"//evil.com/x", "https://app.example.com/dashboard"},
+		{"//evil.com", "https://app.example.com/dashboard"},
 		{"/\\evil.com", "https://app.example.com/dashboard"},
 		{"/\\\\evil.com", "https://app.example.com/dashboard"},
 		{"https://evil.com/phish", "https://app.example.com/dashboard"},
@@ -123,6 +124,7 @@ func TestReturnURL(t *testing.T) {
 		{"javascript:bad", "https://app.example.com/dashboard"},
 		{"/%2Fevil.com", "https://app.example.com/dashboard"},
 		{"https://app.example.com:81/settings", "https://app.example.com/dashboard"},
+		{"https://app.example.com:81", "https://app.example.com/dashboard"},
 	}
 	for _, tc := range cases {
 		if got := d.returnURL(tc.raw).String(); got != tc.want {
