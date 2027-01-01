@@ -107,11 +107,11 @@ describe("parseAgentModelSelection", () => {
     expect(
       parseAgentModelSelection({
         primary: "platform-openrouter/z-ai/glm-5.2",
-        fallbacks: ["anthropic/claude-haiku-4-5"],
+        fallbacks: ["anthropic/claude-haiku-4-5", "c/d", "e/f"],
       }),
     ).toEqual({
       primary: "platform-openrouter/z-ai/glm-5.2",
-      fallbacks: ["anthropic/claude-haiku-4-5"],
+      fallbacks: ["anthropic/claude-haiku-4-5", "c/d", "e/f"],
     });
     expect(parseAgentModelSelection({ primary: "claude-cli/claude-opus-4-8" })).toEqual({
       primary: "claude-cli/claude-opus-4-8",

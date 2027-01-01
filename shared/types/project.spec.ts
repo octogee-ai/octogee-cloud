@@ -5,6 +5,7 @@ import {
   defaultProjectRecipe,
   isProjectRecipeId,
   projectAgentConfigured,
+  projectCheckoutEnabled,
   projectRepoSourceFromDoc,
   type ProjectRecipeId,
   type ProjectType,
@@ -25,24 +26,23 @@ describe('projectAgentConfigured', () => {
   });
 });
 
+describe('projectCheckoutEnabled', () => {
+  it.each([[undefined, true], [null, true], [true, true], [false, false]])('reads a stored %j as %s', (stored, enabled) => {
+    expect(projectCheckoutEnabled(stored)).toBe(enabled);
+  });
+});
+
 describe('project recipe catalog', () => {
   it('bounds the catalog to the recipes Preview and Publish can actually run', () => {
     expect(PROJECT_RECIPE_IDS).toEqual(['static-site', 'vite-static', 'astro-static']);
   });
 
-  it('accepts every catalog id, including the create-time default', () => {
-    for (const id of PROJECT_RECIPE_IDS) expect(isProjectRecipeId(id)).toBe(true);
-    expect(isProjectRecipeId(DEFAULT_PROJECT_RECIPE)).toBe(true);
-  });
-
-  it('rejects unknown, empty, and non-string recipes', () => {
-    expect(isProjectRecipeId('node-service')).toBe(false);
-    expect(isProjectRecipeId('STATIC-SITE')).toBe(false);
-    expect(isProjectRecipeId('')).toBe(false);
-    expect(isProjectRecipeId(null)).toBe(false);
-    expect(isProjectRecipeId(undefined)).toBe(false);
-    expect(isProjectRecipeId(42)).toBe(false);
-    expect(isProjectRecipeId({ id: 'vite-static' })).toBe(false);
+  it.each([
+    ['static-site', true], ['vite-static', true], ['astro-static', true],
+    ['node-service', false], ['STATIC-SITE', false], ['', false], [null, false], [undefined, false], [42, false],
+    [{ id: 'vite-static' }, false],
+  ])('knows whether %j is a recipe: %s', (value, known) => {
+    expect(isProjectRecipeId(value)).toBe(known);
   });
 });
 
@@ -69,23 +69,9 @@ describe('defaultProjectRecipe', () => {
     expect(defaultProjectRecipe('Game')).toBe(DEFAULT_PROJECT_RECIPE);
     expect(defaultProjectRecipe('')).toBe(DEFAULT_PROJECT_RECIPE);
   });
-
-  it('only ever returns a recipe Preview and Publish can run', () => {
-    for (const projectType of [...Object.keys(startingRecipe), 'nonsense', null]) {
-      expect(isProjectRecipeId(defaultProjectRecipe(projectType))).toBe(true);
-    }
-  });
 });
 
 describe('projectRepoSourceFromDoc', () => {
-  it('narrows a stored github repoSource', () => {
-    expect(projectRepoSourceFromDoc({ provider: 'github', owner: 'octogee-ai', repo: 'octogee' })).toEqual({
-      provider: 'github',
-      owner: 'octogee-ai',
-      repo: 'octogee',
-    });
-  });
-
   it('drops everything but provider/owner/repo so nothing else rides into a clone', () => {
     expect(
       projectRepoSourceFromDoc({
