@@ -10,6 +10,7 @@ import (
 )
 
 func TestLiveAdmissionClockWithdrawal(t *testing.T) {
+	t.Parallel()
 	// Both clock phases require the same dedicated journal owner.
 	if !ValidPeerUID(uint32(os.Geteuid())) {
 		t.Skip("requires dedicated UID")
@@ -69,8 +70,10 @@ func TestLiveAdmissionClockWithdrawal(t *testing.T) {
 }
 
 func TestLiveWithdrawalFailureCauses(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"refusal", "clock"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				o, _, _, dir, _, a := dispatchFixture(t)
 				refusal := errors.New("refused")
@@ -96,8 +99,10 @@ func TestLiveWithdrawalFailureCauses(t *testing.T) {
 }
 
 func TestLiveOrphanStopRecovery(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"no session", "wrong workload", "duplicate", "pending duplicate"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			f, cfg, _, _ := ownerEdges(t)
 			o, err := OpenOwner(t.Context(), cfg, privateDir(t), f)
 			if err != nil {
@@ -168,6 +173,7 @@ func TestLiveOrphanStopRecovery(t *testing.T) {
 }
 
 func TestLiveImpossibleStopCorrection(t *testing.T) {
+	t.Parallel()
 	o, f, _, _, _, session := dispatchFixture(t)
 	if err := o.Stage(session); err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 )
 
 func TestLiveProvisionalConfirmBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		strip bool
@@ -14,6 +15,7 @@ func TestLiveProvisionalConfirmBeforeDispatch(t *testing.T) {
 		{"missing stage ID", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, cfg, start, _ := ownerEdges(t)
 			dir := privateDir(t)
 			o, err := OpenOwner(t.Context(), cfg, dir, f)

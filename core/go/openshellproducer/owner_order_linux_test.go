@@ -41,6 +41,7 @@ func ownerEdges(t *testing.T) (*lifecycleFixture, LifecycleConfig, Confirmation,
 }
 
 func TestLiveWitnessDuringPlacement(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}
@@ -87,6 +88,7 @@ func TestLiveWitnessDuringPlacement(t *testing.T) {
 }
 
 func TestLivePlacementTimeRoundTrip(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	ctx := t.Context()
 	dir := privateDir(t)
@@ -123,6 +125,7 @@ func TestLivePlacementTimeRoundTrip(t *testing.T) {
 }
 
 func TestLiveInterruptedOwnerInitialization(t *testing.T) {
+	t.Parallel()
 	f, cfg, _, _ := ownerEdges(t)
 	ctx := t.Context()
 	dir := privateDir(t)

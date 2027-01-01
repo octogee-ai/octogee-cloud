@@ -23,6 +23,7 @@ import (
 // Exercise the production wire format and SQL projection. This fixture has
 // its own database so the service package can run concurrently.
 func TestRestartedMeterToController(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_METER_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set OCTOGEE_METER_TEST_POSTGRES_DSN to a separate disposable database")

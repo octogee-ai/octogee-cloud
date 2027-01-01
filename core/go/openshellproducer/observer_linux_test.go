@@ -34,6 +34,7 @@ func sourceSocket(t *testing.T) (*net.UnixListener, string) {
 }
 
 func TestLiveReplay(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	uid := uint32(os.Geteuid())
@@ -146,6 +147,7 @@ func TestLiveReplay(t *testing.T) {
 }
 
 func TestLiveRejectsFalseEvidence(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	source, err := OpenSource(privateDir(t), "node")
 	if err != nil {
@@ -300,6 +302,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 }
 
 func TestLiveClockRecovery(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	source, err := OpenSource(dir, "node")
 	if err != nil {
@@ -342,6 +345,7 @@ func TestLiveClockRecovery(t *testing.T) {
 }
 
 func TestLiveClockNoInitialAnchor(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	src, err := OpenSource(dir, "node")
 	if err != nil {
@@ -394,12 +398,14 @@ func TestLiveClockNoInitialAnchor(t *testing.T) {
 
 // A rejected stream head cannot cancel an earlier durable collector batch.
 func TestLiveDrainAfterRefusal(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	if !ValidPeerUID(uid) {
 		t.Skip("requires an authorized source UID")
 	}
 	for _, kind := range []string{"clock", "protocol", "outage", "stalled"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 			defer cancel()
 			source, err := OpenSource(privateDir(t), "node")
@@ -525,8 +531,10 @@ func TestLiveDrainAfterRefusal(t *testing.T) {
 }
 
 func TestLiveClockFailureReservesSequence(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"unstable", "offset"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			src, err := OpenSource(privateDir(t), "node")
 			if err != nil {
 				t.Fatal(err)
@@ -607,6 +615,7 @@ func TestLiveClockFailureReservesSequence(t *testing.T) {
 }
 
 func TestLiveReopenedRetryReservesOnFullJournal(t *testing.T) {
+	t.Parallel()
 	dir := privateDir(t)
 	src, err := OpenSource(dir, "node")
 	if err != nil {
@@ -653,6 +662,7 @@ func TestLiveReopenedRetryReservesOnFullJournal(t *testing.T) {
 }
 
 func TestLiveObserverSocketPath(t *testing.T) {
+	t.Parallel()
 	boot, err := bootID()
 	if err != nil {
 		t.Fatal(err)
@@ -685,6 +695,7 @@ func TestLiveObserverSocketPath(t *testing.T) {
 // The source may have discarded its copy once the meter accepted the
 // observation. Exercise the CLI's empty-input batch path after a reboot.
 func TestLivePreviousBootBatchDrain(t *testing.T) {
+	t.Parallel()
 	current, err := bootID()
 	if err != nil {
 		t.Fatal(err)

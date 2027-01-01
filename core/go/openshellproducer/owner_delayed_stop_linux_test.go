@@ -7,6 +7,7 @@ import (
 )
 
 func TestLiveOutOfOrderCapture(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	o, err := OpenOwner(t.Context(), cfg, privateDir(t), f)
 	if err != nil {

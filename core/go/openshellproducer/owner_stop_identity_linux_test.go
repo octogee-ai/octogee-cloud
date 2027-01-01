@@ -9,12 +9,14 @@ import (
 )
 
 func TestLiveStopIdentityCorrection(t *testing.T) {
+	t.Parallel()
 	for _, member := range []string{"session", "workload"} {
 		for _, field := range []string{"workload", "placement", "workspace", "realm", "epoch", "attempt", "session"} {
 			if member == "workload" && field == "session" {
 				continue
 			}
 			t.Run(member+"/"+field, func(t *testing.T) {
+				t.Parallel()
 				o, f, _, _, _, opening := dispatchFixture(t)
 				if err := o.Stage(opening); err != nil {
 					t.Fatal(err)
@@ -60,6 +62,14 @@ func TestLiveStopIdentityCorrection(t *testing.T) {
 				if err := o.StageStops(stamps[0], stamps[1]); !errors.Is(err, errInvalid) {
 					t.Fatal("accepted invalid stop pair", err)
 				}
+				if pending, err := o.Staged(); err != nil || len(pending) != 0 {
+					t.Fatal("published only part of the pair", pending, err)
+				}
+				if member == "workload" {
+					if _, err := o.WitnessForStage(original[0]); !errors.Is(err, errInvalid) {
+						t.Fatal("released the valid session stamp", err)
+					}
+				}
 				time.Sleep(10 * time.Millisecond)
 				fixed, err := o.WitnessForStage(original[bad])
 				if err != nil {
@@ -99,6 +109,7 @@ func TestLiveStopIdentityCorrection(t *testing.T) {
 }
 
 func TestLiveUnrelatedStopPair(t *testing.T) {
+	t.Parallel()
 	o, f, _, _, _, session := dispatchFixture(t)
 	if err := o.Stage(session); err != nil {
 		t.Fatal(err)
@@ -145,6 +156,7 @@ func TestLiveUnrelatedStopPair(t *testing.T) {
 }
 
 func TestLiveStopCorrectionRejectsUnrelated(t *testing.T) {
+	t.Parallel()
 	o, f, _, _, _, session := dispatchFixture(t)
 	if err := o.Stage(session); err != nil {
 		t.Fatal(err)

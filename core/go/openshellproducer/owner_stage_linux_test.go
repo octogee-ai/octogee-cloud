@@ -12,6 +12,7 @@ import (
 )
 
 func TestLiveStageBeforeHistoryCommit(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	open := func(h PlacementHistory) *Owner {
@@ -106,6 +107,7 @@ func TestLiveStageBeforeHistoryCommit(t *testing.T) {
 }
 
 func TestLiveStageBoundsAndRecovery(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)
@@ -177,6 +179,7 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 }
 
 func TestLiveStageCompetingLookup(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, _ := ownerEdges(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}
@@ -248,6 +251,7 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 }
 
 func TestLiveStageFenceDuringLookup(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	dir := privateDir(t)
 	o, err := OpenOwner(t.Context(), cfg, dir, f)
@@ -293,6 +297,7 @@ func TestLiveStageFenceDuringLookup(t *testing.T) {
 }
 
 func TestLiveWitnessWithoutStagingDuringLookup(t *testing.T) {
+	t.Parallel()
 	f, cfg, start, stop := ownerEdges(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}

@@ -6,6 +6,7 @@ import (
 )
 
 func TestLiveFirstCapturedStampSurvivesCompetingIssue(t *testing.T) {
+	t.Parallel()
 	h, cfg, first, other := ownerEdges(t)
 	o, err := OpenOwner(t.Context(), cfg, privateDir(t), h)
 	if err != nil {

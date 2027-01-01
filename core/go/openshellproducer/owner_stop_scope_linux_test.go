@@ -27,8 +27,10 @@ func stopScopeFixture(t *testing.T) (*Owner, []Confirmation, func(Confirmation, 
 }
 
 func TestLiveStopRepairPlacementIsolation(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"original placement", "other placement"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			o, log, witness := stopScopeFixture(t)
 			other := log[0]
 			other.PlacementID, other.WorkspaceID, other.AttemptID = "other", "other-space", "other-attempt"
@@ -70,9 +72,11 @@ func TestLiveStopRepairPlacementIsolation(t *testing.T) {
 }
 
 func TestLiveStopRepairCompletedAttempt(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"committed", "pending", "split"} {
 		for _, activity := range []string{"session", "workload"} {
 			t.Run(mode+"/"+activity, func(t *testing.T) {
+				t.Parallel()
 				o, log, witness := stopScopeFixture(t)
 				prefix := []Confirmation{log[0], log[1], log[2], log[3]}
 				session, workload := log[4], log[5]
