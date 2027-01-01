@@ -436,58 +436,67 @@ func TestInternalUpstreamRouteTimeoutValidationAndOverride(t *testing.T) {
 }
 
 func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const email = "gw-vm@example.iam.gserviceaccount.com"
-		keys := []jwk{publicJWK("valid-k", signingKey())}
-		var fetches atomic.Int32
-		release := make(chan struct{})
-		now := func() time.Time { return time.Now().Add(-48 * time.Hour) }
-		reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
-			Audience: k8sauth.TenantBindingAudience, ProjectID: "example", ServiceAccountEmail: email, Namespace: "octogee", JWKSURL: "https://jwks.example/certs", Now: now,
-			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				fetches.Add(1)
-				<-release
-				raw, err := json.Marshal(map[string]any{"keys": keys})
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw))}, err
-			})},
+	for name, clock := range map[string]func() time.Time{
+		"system clock": nil, "its own clock": func() time.Time { return time.Now().Add(-48 * time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const email = "gw-vm@example.iam.gserviceaccount.com"
+				keys := []jwk{publicJWK("valid-k", signingKey())}
+				var fetches atomic.Int32
+				release := make(chan struct{})
+				now := clock
+				if now == nil {
+					now = time.Now
+				}
+				reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
+					Audience: k8sauth.TenantBindingAudience, ProjectID: "example", ServiceAccountEmail: email, Namespace: "octogee", JWKSURL: "https://jwks.example/certs", Now: clock,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						fetches.Add(1)
+						<-release
+						raw, err := json.Marshal(map[string]any{"keys": keys})
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw))}, err
+					})},
+				})
+				review := func(kid string, key *rsa.PrivateKey, want bool) {
+					t.Helper()
+					res, err := reviewer(t.Context(), signJWT(t, kid, key, map[string]any{
+						"iss": "https://accounts.google.com", "aud": k8sauth.TenantBindingAudience, "exp": now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
+						"google": map[string]any{"compute_engine": map[string]any{"project_id": "example", "zone": "us-central1-a", "instance_id": "12345", "instance_name": "vm-12345"}},
+					}))
+					if err != nil || res.Authenticated != want {
+						t.Errorf("%s: authenticated %v, %v, want %v", kid, res.Authenticated, err, want)
+					}
+				}
+				wantFetches := func(want int32) {
+					t.Helper()
+					if got := fetches.Load(); got != want {
+						t.Fatalf("key set fetched %d times, want %d", got, want)
+					}
+				}
+
+				// Concurrent lookups of unknown keys share one fetch.
+				var lookups sync.WaitGroup
+				for i := range 16 {
+					lookups.Go(func() { review(fmt.Sprintf("unknown-%d", i), otherSigningKey(), false) })
+				}
+				synctest.Wait()
+				close(release)
+				lookups.Wait()
+				wantFetches(1)
+
+				// For 15 seconds another unknown key fetches nothing, and a known one still works.
+				time.Sleep(15*time.Second - time.Nanosecond)
+				keys = append(keys, publicJWK("rotated-k", otherSigningKey()))
+				review("rotated-k", otherSigningKey(), false)
+				review("valid-k", signingKey(), true)
+				wantFetches(1)
+				time.Sleep(time.Nanosecond)
+				review("rotated-k", otherSigningKey(), true)
+				wantFetches(2)
+			})
 		})
-		review := func(kid string, key *rsa.PrivateKey, want bool) {
-			t.Helper()
-			res, err := reviewer(t.Context(), signJWT(t, kid, key, map[string]any{
-				"iss": "https://accounts.google.com", "aud": k8sauth.TenantBindingAudience, "exp": now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
-				"google": map[string]any{"compute_engine": map[string]any{"project_id": "example", "zone": "us-central1-a", "instance_id": "12345", "instance_name": "vm-12345"}},
-			}))
-			if err != nil || res.Authenticated != want {
-				t.Errorf("%s: authenticated %v, %v, want %v", kid, res.Authenticated, err, want)
-			}
-		}
-		wantFetches := func(want int32) {
-			t.Helper()
-			if got := fetches.Load(); got != want {
-				t.Fatalf("key set fetched %d times, want %d", got, want)
-			}
-		}
-
-		// Concurrent lookups of unknown keys share one fetch.
-		var lookups sync.WaitGroup
-		for i := range 16 {
-			lookups.Go(func() { review(fmt.Sprintf("unknown-%d", i), otherSigningKey(), false) })
-		}
-		synctest.Wait()
-		close(release)
-		lookups.Wait()
-		wantFetches(1)
-
-		// For 15 seconds another unknown key fetches nothing, and a known one still works.
-		time.Sleep(15*time.Second - time.Nanosecond)
-		keys = append(keys, publicJWK("rotated-k", otherSigningKey()))
-		review("rotated-k", otherSigningKey(), false)
-		review("valid-k", signingKey(), true)
-		wantFetches(1)
-		time.Sleep(time.Nanosecond)
-		review("rotated-k", otherSigningKey(), true)
-		wantFetches(2)
-	})
+	}
 }
 
 func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
