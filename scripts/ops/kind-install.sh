@@ -379,8 +379,11 @@ install_infrastructure() {
   k apply -f "$ROOT/scripts/ops/kind/infrastructure.yaml" >/dev/null
   k rollout status statefulset/postgres --timeout=5m
   k rollout status statefulset/seaweedfs --timeout=5m
-  local bucket
+  # SeaweedFS 4.59 rejects an existing bucket on upgrade. Only create missing buckets.
+  local bucket buckets
+  buckets="$(echo s3.bucket.list | k exec -i statefulset/seaweedfs -- weed shell | awk '{print $1}')"
   for bucket in octogee-assets octogee-workspaces; do
+    if grep -Fxq "$bucket" <<<"$buckets"; then continue; fi
     echo "s3.bucket.create -name $bucket" | k exec -i statefulset/seaweedfs -- weed shell >/dev/null
   done
   k exec -i statefulset/postgres -- psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 \
