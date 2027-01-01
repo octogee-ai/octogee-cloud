@@ -3669,16 +3669,20 @@ func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = drv.DeleteSnapshot(
-					context.Background(),
-					GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
-					SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
-				)
-				if err != nil {
-					t.Fatalf("DeleteSnapshot err = %v", err)
-				}
-				if len(gcsDeletes) != 1 || gcsDeletes[0] != tc.wantTarget {
-					t.Fatalf("gcsDeletes = %v, want [%s]", gcsDeletes, tc.wantTarget)
+				// Go randomizes map iteration, so a choice that follows it needs several reads to show.
+				for range 16 {
+					gcsDeletes = nil
+					err = drv.DeleteSnapshot(
+						context.Background(),
+						GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
+						SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
+					)
+					if err != nil {
+						t.Fatalf("DeleteSnapshot err = %v", err)
+					}
+					if len(gcsDeletes) != 1 || gcsDeletes[0] != tc.wantTarget {
+						t.Fatalf("gcsDeletes = %v, want [%s]", gcsDeletes, tc.wantTarget)
+					}
 				}
 			})
 		}

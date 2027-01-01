@@ -151,7 +151,7 @@ func fixtureSchemaDefinition(ctx context.Context, pool *pgxpool.Pool, schema str
 	err := pool.QueryRow(ctx, strings.ReplaceAll(`WITH relation AS (SELECT * FROM pg_class WHERE relnamespace = $1::regnamespace)
 		SELECT md5(string_agg(part, E'\n' ORDER BY part)) FROM (
 			SELECT concat_ws(' ', nspowner, nspacl) FROM pg_namespace WHERE oid = $1::regnamespace
-			UNION ALL SELECT concat_ws(' ', relkind, relname, relowner, relacl, relrowsecurity, relforcerowsecurity, reloptions) FROM relation
+			UNION ALL SELECT concat_ws(' ', relkind, relname, relowner, relacl, relrowsecurity, relforcerowsecurity, relreplident, reloptions) FROM relation
 			UNION ALL SELECT concat_ws(' ', relname, attnum, attname, atttypid, attnotnull, attacl, pg_get_expr(adbin, adrelid))
 				FROM relation JOIN pg_attribute ON attrelid = relation.oid LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attnum > 0
 			UNION ALL SELECT concat_ws(' ', relname, conname, convalidated, pg_get_constraintdef(pg_constraint.oid)) FROM relation JOIN pg_constraint ON conrelid = relation.oid
