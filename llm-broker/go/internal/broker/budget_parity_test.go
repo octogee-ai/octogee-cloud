@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,16 +27,30 @@ func TestConcurrentSpendAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name, rail                                     string
 		parallel, maxTokens, inputTokens, outputTokens int
+		interruption                                   model.FundedBudgetInterruption
 	}{
-		{"window", SpendWindowRailID, 5, 4000, 10000, 100},
-		{"funded", FundedBudgetRailID, 4, 2000, 100000, 10},
-		{"single large output", SpendWindowRailID, 2, 64000, 1000, 100},
-		{"prepaid", PrepaidBalanceRailID, 4, 4000, 10000, 10},
+		{"window", SpendWindowRailID, 5, 4000, 10000, 100, ""},
+		{"funded", FundedBudgetRailID, 4, 2000, 100000, 10, model.InterruptionExhausted},
+		{"funded awaiting an increase", FundedBudgetRailID, 6, 2000, 100000, 10, model.InterruptionAwaitingIncrease},
+		{"single large output", SpendWindowRailID, 2, 64000, 1000, 100, ""},
+		{"prepaid", PrepaidBalanceRailID, 4, 4000, 10000, 10, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var upstream atomic.Int32
+			var upstream, interrupted atomic.Int32
 			release := make(chan struct{})
+			tokenFile := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenFile, []byte("webhook-token\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/interrupted" {
+					body, _ := io.ReadAll(r.Body)
+					if got, want := string(body), fmt.Sprintf(`{"reason":%q,"uid":"u1"}`, tc.interruption); got != want || r.Header.Get(k8sSATokenHeader) != "webhook-token" {
+						t.Errorf("interruption webhook got %s with token %q, want %s", got, r.Header.Get(k8sSATokenHeader), want)
+					}
+					interrupted.Add(1)
+					return
+				}
 				n := upstream.Add(1)
 				if n == 1 {
 					select {
@@ -48,6 +65,7 @@ func TestConcurrentSpendAdmission(t *testing.T) {
 			h, ledger, _, cleanup := testBrokerEnv(t, handler, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
 				deps.RequireOwnerGrants = true
 				deps.OnMeteringError = func(err error) { t.Errorf("metering: %v", err) }
+				deps.OnBudgetInterruption = BudgetInterruptionWebhookHandler(func(string) string { return "http://webhook.pipe/interrupted" }, deps.HTTPClient, tokenFile)
 			})
 			defer cleanup()
 			unblock := func() {
@@ -79,6 +97,10 @@ func TestConcurrentSpendAdmission(t *testing.T) {
 				binding := map[string]any{"grantId": "fixture"}
 				expires := now + 600000
 				grant.FundedBudget = &model.FundedBudget{OwnerUID: "u1", LedgerKey: "funded", LedgerBinding: binding, LedgerRetentionMs: 600000, CapUsd: 1, HardCapUsd: 1, ExpiresAtMs: expires}
+				if tc.interruption == model.InterruptionAwaitingIncrease {
+					grant.FundedBudget.HardCapUsd = 2
+					grant.FundedBudget.NextCapIncreaseAtMs = new(now + 60000)
+				}
 				if _, err := ledger.UpsertFundedBudget(ctx, model.UpsertFundedBudgetInput{OwnerUID: "u1", LedgerKey: "funded", Binding: binding, ExpiresAtMs: expires, NowMs: now}); err != nil {
 					t.Fatal(err)
 				}
@@ -126,6 +148,9 @@ func TestConcurrentSpendAdmission(t *testing.T) {
 			}
 			if upstream.Load() != 1 {
 				t.Fatal("more than one request reached the provider")
+			}
+			if tc.interruption != "" && int(interrupted.Load()) != tc.parallel-1 {
+				t.Fatalf("%d refusals were reported, want %d", interrupted.Load(), tc.parallel-1)
 			}
 			owner := "u1"
 			if h.reservations.ReservedSpendUsd(model.WindowOwnerKey("gw1", &owner)) != 0 || h.reservations.ReservedBalanceUsd(PlatformBalanceLedger(owner)) != 0 || h.reservations.ReservedFundedBudgetUsd("funded") != 0 {
