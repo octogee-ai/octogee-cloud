@@ -665,6 +665,9 @@ func TestMountOrConvergeUserRemovesFreeTierBootstrapAndRespectsLease(t *testing.
 			}
 		})
 	}
+	if len(rpc.created) != 0 {
+		t.Fatalf("an isolated mount created agents outside its patch: %v", rpc.created)
+	}
 }
 
 func seedContextTemplates(t *testing.T, tiers map[string]string, projectTemplate string) string {
