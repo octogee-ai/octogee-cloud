@@ -161,6 +161,13 @@ describe("commit-client.commit", () => {
     });
   });
 
+  it("carries the message of a failure that has no code", async () => {
+    const { impl } = fakeFetch({ ok: false, status: 500, payload: { error: "push failed" } });
+    const error = await createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme").catch((err: unknown) => err);
+    expect(error).toMatchObject({ code: "control-error", message: "push failed" });
+    expect((error as { edgeCode?: string }).edgeCode).toBeUndefined();
+  });
+
   it("names the status of a failure that carries no detail", async () => {
     const { impl } = fakeFetch({ ok: false, status: 502, payload: undefined });
     await expect(createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme"))
@@ -227,9 +234,9 @@ describe("commit-client — multi-agent project lane", () => {
 
 describe("commit authentication", () => {
   const SECRET = "legacy-agent-proof-secret";
-  const AT = 1_700_000_000_000;
-  // HMAC-SHA256 under SECRET of "octogee-workspace-commit-v1\n1700000000000\n/internal/workspace/commit\n" and the commit body.
-  const SIGNATURE = "c487d9765540c54e0ec491540793902978ee3a33db629afe3b2e6959fbdd793d";
+  const AT = 1_700_000_000_123;
+  // HMAC-SHA256 under SECRET of "octogee-workspace-commit-v1\n1700000000123\n/internal/workspace/commit\n" and the commit body.
+  const SIGNATURE = "333491d3e7693786a7c970aa12c36364e3db036d9d6db90099855a1b3809bf2e";
   const TOKEN_AUTH = { [TURN_TOKEN_HEADER]: TURN_TOKEN };
   const LEGACY_AUTH = { "x-octogee-agent-proof-timestamp": String(AT), "x-octogee-agent-proof-signature": SIGNATURE };
 
@@ -249,9 +256,10 @@ describe("commit authentication", () => {
   // Every row is an owner with a readable legacy secret unless it says otherwise, so a wrong fallback sends a commit.
   it.each<[string, Scenario, Record<string, string> | RegExp]>([
     ["a token on the request", { request: { ...TURN, turnToken: ` ${TURN_TOKEN} ` } }, TOKEN_AUTH],
-    ["a minted token", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} ` }) }, TOKEN_AUTH],
+    ["a minted token", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} `, expiresAt: 1_900_000_000 }) }, TOKEN_AUTH],
     ["a minted token for a turn without a run", { request: { ...TURN, runId: undefined }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
     ["a minted token for a non-owner", { request: { ...TURN, senderIsOwner: false }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
+    ["a minted token for an unknown sender", { request: { ...TURN, senderIsOwner: undefined }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
     ["an empty minted token", { request: TURN, mint: json(200, { token: " " }) }, /response was empty/],
     ["a minted body without a token", { request: TURN, mint: json(200, null) }, /response was empty/],
     ["a mint answered 404", { request: TURN, mint: json(404, {}) }, LEGACY_AUTH],
@@ -274,6 +282,7 @@ describe("commit authentication", () => {
     ["a provided token", { request: TURN, options: provides(` ${TURN_TOKEN} `) }, TOKEN_AUTH],
     ["a provider without a token for a turn", { request: TURN, options: provides(null) }, /token is unavailable/],
     ["a provider without a token and no turn", { options: provides(null) }, LEGACY_AUTH],
+    ["a provider without a token for an unknown sender", { request: { senderIsOwner: undefined }, options: provides(null) }, /not a verified owner/],
     ["a provider that fails for a turn", { request: TURN, options: { turnTokenProvider: fails } }, /could not obtain .*lookup failed/],
     ["a provider asked about a channel without a turn", { request: { channelId: TURN.channelId }, options: provides(TURN_TOKEN) }, /both channelId and turnId/],
   ])("decides %s", async (_name, { agentId = AGENT_ID, request, mint, options }, expected) => {

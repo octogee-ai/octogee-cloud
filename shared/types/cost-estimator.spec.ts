@@ -55,6 +55,7 @@ describe("estimateGatewayMonthlyCost", () => {
   });
 
   it("shares a tier's total between its target and its typical users", () => {
+    expect(estimateGatewayMonthlyCost("s")).toMatchObject({ perUserAtTarget: 51, perUserAtTypical: 51 });
     expect(estimateGatewayMonthlyCost("m")).toMatchObject({ perUserAtTarget: 49, perUserAtTypical: 32 });
     expect(estimateGatewayMonthlyCost("l")).toMatchObject({ perUserAtTarget: 48, perUserAtTypical: 32 });
   });
@@ -83,6 +84,10 @@ describe("estimateFleetMonthlyCost", () => {
         l: { count: 1, subtotalUsd: 191, onDemandSubtotalUsd: 191, spotCount: 0, onDemandCount: 1 },
       },
     });
+  });
+
+  it("adds up an on-demand fleet without savings", () => {
+    expect(estimateFleetMonthlyCost(["m", "l"])).toMatchObject({ totalUsd: 288, onDemandTotalUsd: 288, savingsUsd: 0 });
   });
 
   it("empty fleet returns zero total and empty breakdown", () => {

@@ -97,6 +97,8 @@ describe("native final reply diagnostics", () => {
     [{ sessionKey: undefined }, { sessionKey: undefined }, { hasSessionKey: false, decision: "missing_binding" }],
     [{}, { accountId: undefined }, { hasAccountId: false, decision: "missing_binding" }],
     [{ sessionKey: "private-other-session" }, {}, { sessionMatches: false, decision: "binding_mismatch" }],
+    [{}, { sessionKey: "private-other-session" }, { sessionMatches: false, decision: "binding_mismatch" }],
+    [{}, { conversationId: "channel:foreign" }, { conversationMatches: false, decision: "binding_mismatch" }],
     [{}, { conversationId: "private-other-channel" }, { conversationMatches: false, decision: "binding_mismatch" }],
     [
       { success: false, isFinalReply: false, messageId: undefined }, { conversationId: "private-other-channel" },

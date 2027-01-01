@@ -196,7 +196,7 @@ describe("shared gateway selection", () => {
   });
 
   it.each([
-    { gatewayId: "shared-9" }, { gatewayClass: "isolated" }, { desiredStatus: "draining" }, { ready: false },
+    { gatewayId: "shared-9" }, { gatewayId: "isolated" }, { gatewayClass: "isolated" }, { desiredStatus: "draining" }, { ready: false },
     { serving: false }, { heartbeatFresh: false }, { liveReleaseReady: false }, { assignmentCount: -1 }, { incomingMigrationCount: 0.5 },
   ])("does not accept a gateway with %j", (overrides) => {
     expect(isAcceptingSharedGateway(config, candidate("shared-0"))).toBe(true);

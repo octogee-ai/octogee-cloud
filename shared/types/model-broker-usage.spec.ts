@@ -31,6 +31,7 @@ describe("model broker usage storage contract", () => {
     expect(windowOwnerKey({ ownerUid: "owner-1", gatewayId: "gw-1" })).toBe("owner-1");
     expect(windowOwnerKey({ ownerUid: null, gatewayId: "gw-1" })).toBe("gw-1");
     expect(modelBrokerWindowDocId("owner-1", 3_600_000)).toBe("owner-1_3600000");
+    expect(modelBrokerWindowDocId("owner-1", Date.UTC(2026, 6, 2))).toBe("owner-1_1782950400000");
   });
 
   it("rounds timestamps down to usage and rate windows", () => {

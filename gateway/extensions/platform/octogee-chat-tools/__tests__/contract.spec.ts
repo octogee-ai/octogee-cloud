@@ -654,9 +654,10 @@ describe("plugin contract", () => {
   const projectRoom = "c".repeat(26);
   const thread = "e".repeat(26);
   const bobSession = `agent:octogee-bob-coach:mattermost:channel:${room}`;
+  const mikeGroup = { accountId: "mike-coach", sessionKey: `agent:octogee-mike-coach:mattermost:group:${room}` };
 
   async function dispatch(
-    { event, bindings = [], ...route }: { event?: object; bindings?: unknown[]; senderId?: string; conversationId?: string; sessionKey?: string } = {},
+    { event, bindings = [], ...route }: { event?: object; bindings?: unknown[]; accountId?: string; senderId?: string; conversationId?: string; sessionKey?: string } = {},
   ) {
     const { default: plugin } = await import("../index.js");
     const { api, hooks, errors } = buildFakeApi();
@@ -680,7 +681,7 @@ describe("plugin contract", () => {
     sessionContext.authorizeDispatch.mockReset().mockRejectedValue(
       code === "a plain error" ? new Error("private detail") : new SessionContextError(code, "private detail"),
     );
-    const { result, errors } = await dispatch();
+    const { result, errors } = await dispatch(mikeGroup);
     expect(result).toEqual(text ? { handled: true, text } : { handled: true });
     expect(sessionContext.authorizeDispatch).toHaveBeenCalledTimes(1);
     expect(errors).toEqual([expect.stringContaining("private detail")]);
@@ -690,6 +691,7 @@ describe("plugin contract", () => {
   const badRoute = "invalid session route";
   it.each([
     ["an event from another sender", { event: { senderId: "c".repeat(26) } }, conflict],
+    ["a hook sender other than the event's", { ...mikeGroup, senderId: "c".repeat(26), event: { senderId: user } }, conflict],
     ["an event for another session", { event: { sessionKey: `${bobSession}:thread:${thread}` } }, conflict],
     ["an event from another provider", { event: { channel: "webchat" } }, conflict],
     ["a short peer", { sessionKey: "agent:octogee-bob-coach:mattermost:channel:short" }, badRoute],
@@ -707,6 +709,8 @@ describe("plugin contract", () => {
   it.each([
     ["the owner", {}],
     ["another sender", { senderId: "d".repeat(26) }],
+    ["a mention", { event: { content: "@Piper help" } }],
+    ["a command", { event: { content: "/status" } }],
     ["a thread reply", { sessionKey: `agent:octogee-bob-coach:mattermost:channel:${projectRoom}:thread:${thread}` }],
   ])("silently discards a project message from %s before calling the workspace agent or broker", async (_case, route) => {
     sessionContext.authorizeDispatch.mockReset().mockResolvedValue({ authorized: true });
@@ -806,6 +810,12 @@ describe("plugin contract", () => {
     requesterSenderId: user, nativeChannelId: room, turnId: "root-post-turn-1", runId: "per-run-uuid-2",
   };
   const requestContext = { requesterSenderId: user, nativeChannelId: room, accountId: "alice-coach" };
+  const deliveredCtx = {
+    agentId: "octogee-alice-coach", agentAccountId: "alice-coach", messageChannel: "mattermost",
+    requesterSenderId: user, nativeChannelId: room, turnId: "turn-abc-123",
+    deliveryContext: { accountId: "alice-coach", channel: "mattermost", to: `channel:${room}` },
+  };
+  const member = "m".repeat(26);
   const minted = () => new Response(JSON.stringify({ token: "v1.edge-minted.sig", expiresAt: 1_900_000_000 }), { status: 200 });
   const refused = (status: number, error: string) => () => new Response(JSON.stringify({ error }), { status });
 
@@ -832,12 +842,46 @@ describe("plugin contract", () => {
       turnToken: (init?.headers as Record<string, string>)["X-Octogee-Turn-Token"], body: JSON.parse(String(init?.body)),
     }));
     return {
-      call: async (name: keyof typeof TOOL_PARAMS, ctx: object) =>
-        (await registered.find((tool) => tool.name === name)!.factory(ctx).execute("call", TOOL_PARAMS[name])).result,
+      call: async (name: keyof typeof TOOL_PARAMS, ctx: object, params: object = TOOL_PARAMS[name]) =>
+        (await registered.find((tool) => tool.name === name)!.factory(ctx).execute("call", params)).result,
+      requestCount: () => fetchSpy.mock.calls.length,
       tokenRequests: () => requests("http://127.0.0.1:3001/internal/turn-capability/token"),
       brokerRequests: () => requests("http://broker"),
     };
   }
+
+  it.each(toolNames)("%s sends a member's own turn without a run id to the broker", async (name) => {
+    const tools = await chatTools(minted);
+    const ctx = { ...deliveredCtx, requesterSenderId: member, senderIsOwner: false };
+    expect((await tools.call(name, ctx)).code).toBeUndefined();
+    expect(tools.tokenRequests().map(({ body }) => body)).toEqual([
+      { agentId: "octogee-alice-coach", channelId: room, turnId: "turn-abc-123" },
+    ]);
+    expect(tools.brokerRequests()).toEqual([
+      { turnToken: "v1.edge-minted.sig", body: expect.objectContaining({ requestContext: { ...requestContext, requesterSenderId: member } }) },
+    ]);
+  });
+
+  it("names the account a turn was delivered through rather than the agent's own", async () => {
+    const tools = await chatTools(minted);
+    await tools.call("octogee_chat_search", { ...deliveredCtx, agentAccountId: "other-account", senderIsOwner: false });
+    expect(tools.brokerRequests()[0]!.body.requestContext).toEqual(requestContext);
+  });
+
+  it("reads the history of the current channel when none is named", async () => {
+    const tools = await chatTools(minted, "true");
+    expect((await tools.call("octogee_chat_history", { ...turnCtx, senderIsOwner: true }, {})).code).toBeUndefined();
+    expect(tools.tokenRequests()).toHaveLength(1);
+    expect(tools.brokerRequests()).toHaveLength(1);
+    expect(tools.brokerRequests()[0]!.body).not.toHaveProperty("channel");
+    expect(tools.brokerRequests()[0]!.body.currentChannelId).toBe(room);
+  });
+
+  it.each(toolNames)("%s acts for the agent of each call, not the first one", async (name) => {
+    const tools = await chatTools(minted);
+    for (const slug of ["alice", "bob"]) await tools.call(name, { ...turnCtx, agentId: `octogee-${slug}-coach`, senderIsOwner: true });
+    expect(tools.tokenRequests().map(({ body }) => body.agentId)).toEqual(["octogee-alice-coach", "octogee-bob-coach"]);
+  });
 
   it.each(toolNames.flatMap((name) => [[name, false, ""], [name, true, "true"]] as const))(
     "%s sends the turn's own token and its requester to the broker (owner %s, enforcement %j)", async (name, senderIsOwner, enforce) => {
@@ -851,7 +895,7 @@ describe("plugin contract", () => {
   );
 
   it.each([
-    ["the edge is down and the sender is not the owner", refused(503, "unavailable"), "", { ...turnCtx, senderIsOwner: false }, 3],
+    ["the edge is down and the sender is not the owner", refused(503, "unavailable"), "", { ...deliveredCtx, requesterSenderId: member, senderIsOwner: false }, 3],
     ["the edge does not know the turn", refused(403, "turn_not_found"), "", { ...turnCtx, senderIsOwner: true }, 3],
     ["the edge forbids the turn", refused(403, "forbidden"), "", { ...turnCtx, senderIsOwner: true }, 3],
     ["enforcement is on and only a run id is known", minted, "true", { ...turnCtx, turnId: undefined, senderIsOwner: true }, 0],
@@ -863,11 +907,12 @@ describe("plugin contract", () => {
     const tools = await chatTools(mint, enforce);
     for (const name of toolNames) expect((await tools.call(name, ctx)).code, name).toBe("auth-unavailable");
     expect(tools.tokenRequests()).toHaveLength(tokenRequests);
-    expect(tools.brokerRequests()).toEqual([]);
+    expect(tools.requestCount()).toBe(tokenRequests);
   });
 
   it.each([
     ["with its requester when the edge is down", { ...turnCtx, senderIsOwner: true }, 1, requestContext],
+    ["with its requester when the edge is down and no run is known", { ...deliveredCtx, senderIsOwner: true }, 1, requestContext],
     ["without a partial requester", { agentId: turnCtx.agentId, agentAccountId: "alice-coach", senderIsOwner: true }, 0, undefined],
     [
       "without asking the edge about a channel target that is not an id",
