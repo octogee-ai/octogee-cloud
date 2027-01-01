@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
 const (
@@ -408,9 +410,7 @@ func TestSharedBootFailsClosedWhenCredentialRemovalOrPermissionTighteningFails(t
 			"    ;;\n" +
 			"esac\n" +
 			"exit $status\n"
-		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		nodetest.Write(t, shimPath, shim, 0o755)
 		if res := h.run("apply-gateway-class-policy", "PATH="+binDir+":/usr/bin:/bin"); res.Exit == 0 {
 			t.Fatalf("expected chmod failure on unchanged auth profile store to fail boot, got: %s", res.Output())
 		}

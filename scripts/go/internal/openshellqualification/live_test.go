@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
 const (
@@ -287,9 +288,7 @@ func TestCommandLineFailuresCountAsUnusable(t *testing.T) {
 		want   int
 	}{"exits": {"echo out; echo err >&2; exit 10", 10}, "killed": {"kill -9 $$", 127}, "floods": {"exec yes", 127}} {
 		binary := filepath.Join(directory, name)
-		if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		nodetest.Write(t, binary, "#!/bin/sh\n"+tc.script+"\n", 0o700)
 		if got := CLI(binary)(t.Context()); got.Exit != tc.want || len(got.Stdout) > outputLimit {
 			t.Errorf("a command that %s returned %d and %d bytes, want %d", name, got.Exit, len(got.Stdout), tc.want)
 		}
