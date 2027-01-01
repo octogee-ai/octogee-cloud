@@ -94,13 +94,7 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 		}
 		counted[i] = umbrella(installed, replicas)
 	}
-	autoscaling := set{}
-	for i, workload := range workloads {
-		if workload.autoscaling != "" {
-			autoscaling[workload.autoscaling+".enabled"], autoscaling[workload.autoscaling+".minReplicas"], autoscaling[workload.autoscaling+".maxReplicas"] = "true", strconv.Itoa(2+i), strconv.Itoa(6+i)
-		}
-	}
-	for i, workload := range workloads {
+	for _, workload := range workloads {
 		t.Run(workload.name, func(t *testing.T) {
 			t.Parallel()
 			for at, replicas := range workload.counts {
@@ -136,10 +130,10 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 			if defaults.Find("HorizontalPodAutoscaler", workload.name) != nil {
 				t.Error("autoscaling is on by default")
 			}
-			scaled := umbrella(installed, autoscaling).Objects(t)
+			scaled := umbrella(installed, set{workload.autoscaling + ".enabled": "true", workload.autoscaling + ".minReplicas": "3", workload.autoscaling + ".maxReplicas": "7"}).Objects(t)
 			scaler := scaled.Get(t, "HorizontalPodAutoscaler", workload.name)
 			charttest.Equal(t, "scale target", charttest.At(scaler, "spec.scaleTargetRef"), "{apiVersion: apps/v1, kind: Deployment, name: "+workload.name+"}")
-			if charttest.At(scaler, "spec.minReplicas") != 2+i || charttest.At(scaler, "spec.maxReplicas") != 6+i {
+			if charttest.At(scaler, "spec.minReplicas") != 3 || charttest.At(scaler, "spec.maxReplicas") != 7 {
 				t.Errorf("autoscaler bounds = %v", charttest.At(scaler, "spec"))
 			}
 			if got := charttest.At(scaled.Get(t, "Deployment", workload.name), "spec.replicas"); got != nil {
@@ -147,6 +141,11 @@ func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
 			}
 			if scaled.Find("PodDisruptionBudget", workload.name) == nil {
 				t.Error("autoscaled workload has no disruption budget")
+			}
+			for _, other := range workloads {
+				if other.name != workload.name && (scaled.Find("HorizontalPodAutoscaler", other.name) != nil || charttest.At(scaled.Get(t, "Deployment", other.name), "spec.replicas") == nil) {
+					t.Errorf("autoscaling %s also changes %s", workload.name, other.name)
+				}
 			}
 		})
 	}
