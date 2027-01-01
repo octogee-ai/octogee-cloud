@@ -596,6 +596,29 @@ func TestPostgresWarmPreparationProducerAndDelayedFreeze(t *testing.T) {
 	if row.SleepState != platformstate.SleepStateAwake || ptrStringValue(row.ActiveEndpointOrigin) != "http://live" {
 		t.Fatalf("lost resumed writer: %+v", row)
 	}
+
+	// Same Pod and a valid lease again. Only the epoch distinguishes the
+	// delayed freeze from the current attempt.
+	now, err = s.DatabaseTime(ctx)
+	p.check(err)
+	next, err := s.BeginSleepPrep(ctx, id, "leader", now, now+60000)
+	p.check(err)
+	var fence *platformstate.FenceMismatchError
+	stop := func(context.Context) error { deleted = true; return nil }
+	if err := guard(stop); !errors.As(err, &fence) || deleted {
+		t.Fatalf("stale freeze during epoch %d: err=%v deleted=%t", next, err, deleted)
+	}
+	p.check(p.db.GuardWarmFreeze(ctx, id, next, "pod", "uid", "running", stop))
+	if !deleted {
+		t.Fatal("current freeze did not stop the writer")
+	}
+	ref := fmt.Sprintf("gs://bucket/homes/%s/sleep-e%d.tar.zst", id, next)
+	p.check(s.CommitSleeping(ctx, id, next, ref, "", 2, nil, nil, now+1))
+	row, err = s.Get(ctx, id)
+	p.check(err)
+	if row.SleepState != platformstate.SleepStateSleeping || ptrStringValue(row.SnapshotRef) != ref || row.SnapshotRelease == nil || *row.SnapshotRelease != 1 {
+		t.Fatalf("sleep commit lost the producing release: %+v", row)
+	}
 }
 
 func TestPostgresWarmPreparationLease(t *testing.T) {
