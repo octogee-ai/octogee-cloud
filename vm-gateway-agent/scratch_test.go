@@ -1010,6 +1010,11 @@ func TestMigrateScratchDirNeverChangesWhatIsOutside(t *testing.T) {
 				}
 				owners, reached := scratchOwners{}, map[string]bool{}
 				hooks := owners.hooks(t)
+				chmodded := map[inodeKey]bool{}
+				hooks.fchmod = func(fd int, mode uint32) error {
+					chmodded[fdInodeKey(t, fd)] = true
+					return syscall.Fchmod(fd, mode)
+				}
 				hook := func(rel string) {
 					if slices.Contains(tc.at, rel) && !reached[rel] {
 						reached[rel] = true
@@ -1050,6 +1055,9 @@ func TestMigrateScratchDirNeverChangesWhatIsOutside(t *testing.T) {
 						wantTree(t, p, map[string]os.FileMode{"": want})
 						if owner, changed := owners[pathInodeKey(t, p)]; changed {
 							t.Errorf("%s now belongs to %v", p, owner)
+						}
+						if chmodded[pathInodeKey(t, p)] {
+							t.Errorf("%s had its mode changed", p)
 						}
 						return nil
 					}); err != nil {
