@@ -1376,7 +1376,9 @@ func TestSleepWakeActiveWSByteTransferActivityAndBatchCap(t *testing.T) {
 		return coord.ActiveConnections("gw-ws") == 0
 	})
 
-	// Verify max 500 entries per POST /internal/sleep/activity batch.
+	// Verify max 500 entries per POST /internal/sleep/activity batch,
+	// once the timed flush cannot take any of them.
+	coord.Close()
 	batchMu.Lock()
 	batches = nil
 	batchMu.Unlock()
@@ -1388,23 +1390,22 @@ func TestSleepWakeActiveWSByteTransferActivityAndBatchCap(t *testing.T) {
 		t.Fatalf("FlushActivity failed: %v", err)
 	}
 
-	// The timed flush may have taken some of these entries and still be sending them.
-	waitUntil(t, 10*time.Second, "all 1,050 gateways reported", func() bool {
-		batchMu.Lock()
-		defer batchMu.Unlock()
-		seen := make(map[string]bool, 1050)
-		for idx, b := range batches {
-			if len(b) > MaxActivityBatchSize {
-				t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
-			}
-			for id := range b {
-				if strings.HasPrefix(id, "gw-batch-") {
-					seen[id] = true
-				}
+	batchMu.Lock()
+	defer batchMu.Unlock()
+	seen := make(map[string]bool, 1050)
+	for idx, b := range batches {
+		if len(b) > MaxActivityBatchSize {
+			t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
+		}
+		for id := range b {
+			if strings.HasPrefix(id, "gw-batch-") {
+				seen[id] = true
 			}
 		}
-		return len(seen) == 1050
-	})
+	}
+	if len(seen) != 1050 {
+		t.Fatalf("%d gateways were reported when the flush returned, want 1050", len(seen))
+	}
 }
 
 // --- 9. NewServer Env Wiring (Optional vs Enabled) ---
