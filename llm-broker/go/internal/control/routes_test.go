@@ -751,8 +751,8 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 	}
 	for i, want := range wantLogs {
 		entry := logger.entries[i]
-		if entry.level != "info" || entry.fields["actor"] != want.actor || entry.fields["owner"] != want.owner || entry.fields["action"] != want.action {
-			t.Errorf("audit log[%d]: got %+v, want actor=%q owner=%q action=%q", i, entry, want.actor, want.owner, want.action)
+		if entry.level != "info" || entry.fields["actorDigest"] != auditDigest(want.actor) || entry.fields["ownerDigest"] != auditDigest(want.owner) || entry.fields["action"] != want.action {
+			t.Errorf("audit log[%d]: got %+v, want actorDigest=%q ownerDigest=%q action=%q", i, entry, auditDigest(want.actor), auditDigest(want.owner), want.action)
 		}
 	}
 }

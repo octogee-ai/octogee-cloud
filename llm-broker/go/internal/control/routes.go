@@ -1,7 +1,9 @@
 package control
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -704,16 +706,9 @@ func (h *Handler) requireFinancialMutation(w http.ResponseWriter, principal cont
 	return true
 }
 
-func sanitizeAuditString(raw string) string {
-	cleaned := strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", "")
-	var b strings.Builder
-	b.Grow(len(cleaned))
-	for i := 0; i < len(cleaned); i++ {
-		if c := cleaned[i]; c >= 0x20 && c <= 0x7e {
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
+func auditDigest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:12])
 }
 
 func (h *Handler) auditFinancialMutation(principal controlPrincipal, ownerUID string, action string, extra map[string]any) {
@@ -721,13 +716,13 @@ func (h *Handler) auditFinancialMutation(principal controlPrincipal, ownerUID st
 		return
 	}
 	fields := map[string]any{
-		"actor":  sanitizeAuditString(principal.actor),
-		"owner":  sanitizeAuditString(ownerUID),
-		"action": sanitizeAuditString(action),
+		"actorDigest": auditDigest(principal.actor),
+		"ownerDigest": auditDigest(ownerUID),
+		"action":      action,
 	}
 	for k, v := range extra {
 		if s, ok := v.(string); ok {
-			fields[k] = sanitizeAuditString(s)
+			fields[k+"Digest"] = auditDigest(s)
 		} else {
 			fields[k] = v
 		}
