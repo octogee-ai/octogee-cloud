@@ -51,6 +51,18 @@ func (r databaseRun) index(t *testing.T, fragments ...string) int {
 
 func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 	t.Helper()
+	run, temporary := runDatabaseScript(t, change)
+	if left, _ := filepath.Glob(filepath.Join(temporary, "oc-pg-*")); run.directory == "" || len(left) > 0 {
+		t.Errorf("the private cluster was left behind: %q", left)
+	}
+	if last := run.Calls[len(run.Calls)-1]; !last.Has("stop") {
+		t.Errorf("the last command was %s, not stopping the private server", last)
+	}
+	return run
+}
+
+func runDatabaseScript(t *testing.T, change func(*database)) (databaseRun, string) {
+	t.Helper()
 	setup := database{user: "501", role: "t", scheduler: "`Cron migration already ${row.status}`"}
 	change(&setup)
 	temporary, err := os.MkdirTemp("", "pg")
@@ -115,13 +127,7 @@ func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 		"NODE_OPTIONS": nodetest.Preload(t, onlyFakes), "USER_ID": setup.user, "TMPDIR": temporary, "OCTOGEE_CI_NATIVE_CACHE_DIR": setup.cache,
 		"OCTOGEE_TEST_POSTGRES_DSN": "postgresql://ambient-must-not-be-used/example",
 	}})
-	if left, _ := filepath.Glob(filepath.Join(temporary, "oc-pg-*")); run.directory == "" || len(left) > 0 {
-		t.Errorf("the private cluster was left behind: %q", left)
-	}
-	if last := run.Calls[len(run.Calls)-1]; !last.Has("stop") {
-		t.Errorf("the last command was %s, not stopping the private server", last)
-	}
-	return run
+	return run, temporary
 }
 
 func writeCheckout(t *testing.T, root, scheduler string) {
@@ -340,6 +346,36 @@ func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 	reused.Succeeded(t).Never(t, "corepack")
 	if len(reused.Matching("emit-ddl "+filepath.Join(cache, pin.SourceSha))) != 1 {
 		t.Error("the cached checkout was not used")
+	}
+}
+
+func TestPreparesThePinnedCheckoutWithoutADatabase(t *testing.T) {
+	t.Parallel()
+	pin := nodetest.Decode[struct{ SourceSha string }](t, nodetest.Read(t, scripttest.Path("gateway/openclaw-tarball/current.json")))
+	cache := t.TempDir()
+	only := func(d *database) { d.cache, d.args = cache, []string{"--only=native-checkout"} }
+	prepared, temporary := runDatabaseScript(t, only)
+	prepared.Succeeded(t).Ordered(t, "git init", "fetch --depth=1 https://github.com/ceckert/openclaw.git "+pin.SourceSha, "checkout --detach "+pin.SourceSha, "corepack pnpm")
+	for _, call := range prepared.Calls {
+		if call.Tool != "git" && call.Tool != "corepack" {
+			t.Errorf("preparing the checkout ran %s", call)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(temporary, "oc-pg-*")); len(left) > 0 {
+		t.Errorf("preparing the checkout left %q", left)
+	}
+	if again, _ := runDatabaseScript(t, only); len(again.Succeeded(t).Calls) > 0 {
+		t.Errorf("a prepared checkout was prepared again: %v", again.Calls)
+	}
+	suites := checkDatabase(t, func(d *database) { d.cache, d.args = cache, []string{"--only=go-fleet"} })
+	suites.Succeeded(t).Never(t, "corepack")
+	if len(suites.Matching("emit-ddl "+filepath.Join(cache, pin.SourceSha))) != 1 {
+		t.Error("the suites did not use the prepared checkout")
+	}
+	nowhere, _ := runDatabaseScript(t, func(d *database) { d.args = []string{"--only=native-checkout"} })
+	nowhere.Refused(t, "native-checkout needs OCTOGEE_CI_NATIVE_CACHE_DIR")
+	if len(nowhere.Calls) > 0 {
+		t.Errorf("with nowhere to keep the checkout it ran %v", nowhere.Calls)
 	}
 }
 
