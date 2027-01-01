@@ -9,16 +9,20 @@ import (
 
 func TestWindowStartMath(t *testing.T) {
 	for name, window := range map[string]struct {
-		start  func(int64) int64
-		length int64
+		start            func(int64) int64
+		exported, length int64
 	}{
-		"usage": {UsageWindowStartMs, 4 * 60 * 60 * 1000},
-		"week":  {WeekWindowStartMs, 7 * 24 * 60 * 60 * 1000},
-		"rate":  {RateWindowStartMs, 60 * 1000},
+		"usage": {UsageWindowStartMs, ModelBrokerUsageWindowMs, 4 * 60 * 60 * 1000},
+		"week":  {WeekWindowStartMs, ModelBrokerWeekWindowMs, 7 * 24 * 60 * 60 * 1000},
+		"rate":  {RateWindowStartMs, ModelBrokerRateWindowMs, 60 * 1000},
 	} {
+		if window.exported != window.length {
+			t.Errorf("%s window is exported as %d ms, want %d", name, window.exported, window.length)
+		}
 		for _, at := range []struct{ now, want int64 }{
 			{0, 0}, {window.length - 1, 0}, {window.length, window.length}, {window.length + 1, window.length},
 			{3000*window.length - 1, 2999 * window.length}, {3000 * window.length, 3000 * window.length},
+			{1_800_000_123_456, 1_800_000_123_456 - 1_800_000_123_456%window.length},
 		} {
 			if got := window.start(at.now); got != at.want {
 				t.Errorf("%s window at %d starts at %d, want %d", name, at.now, got, at.want)
@@ -51,6 +55,7 @@ func TestRecordRefusesInvalidEntry(t *testing.T) {
 		field  string
 		change func(*UsageLedgerEntry)
 	}{
+		{"event id", func(e *UsageLedgerEntry) { *e = UsageLedgerEntry{} }},
 		{"event id", func(e *UsageLedgerEntry) { e.EventID = "" }},
 		{"owner key", func(e *UsageLedgerEntry) { e.OwnerKey = "" }},
 		{"creation time", func(e *UsageLedgerEntry) { e.CreatedAt = -1 }},

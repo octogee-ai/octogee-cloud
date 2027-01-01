@@ -195,6 +195,21 @@ func TestPostgresMigratorRecordsWhatItApplied(t *testing.T) {
 	})
 }
 
+func TestPostgresMigratorRepeatsOnACurrentSchema(t *testing.T) {
+	t.Parallel()
+	db := newMigrationDB(t)
+	versions := allVersions()
+	for _, applied := range [][]int{versions, nil} {
+		got, err := db.migrate(MigrateOptions{DeploymentTargetID: "test-central"})
+		if want := (MigrationResult{Applied: applied, Version: versions[len(versions)-1]}); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("migrated as %+v, %v, want %+v", got, err, want)
+		}
+	}
+	if err := AssertDeploymentTarget(t.Context(), db.pool, "test-central", db.schema); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestPostgresMigratorBindsOneDeploymentTarget(t *testing.T) {
 	t.Parallel()
 	db := newMigrationDB(t)

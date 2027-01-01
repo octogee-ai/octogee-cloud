@@ -255,6 +255,7 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"verifier", "command", `{"op":"drain"}`, 403},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`, 403},
 		{"worker", "collect", string(mixed), 403},
+		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"},{"workerId":"worker-b","environment":"test"}]`, 400},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"}]`, 400},
 		{"verifier", "verify", "null", 400},
 		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`, 403},
