@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -153,7 +154,8 @@ func escapingSnapshot(t *testing.T, files ...tar.Header) []byte {
 }
 
 // startStandby waits for a claim on an in-memory listener. download answers
-// each snapshot request with the archive it returns.
+// each snapshot request with the archive it returns; without it the claim has
+// no HTTP client of its own.
 func startStandby(t *testing.T, ctx context.Context, homeDir string, env map[string]string, download func(*http.Request) []byte) *standbyRun {
 	t.Helper()
 	pubPEM, priv := generateTestEd25519KeyPair(t)
@@ -173,14 +175,18 @@ func startStandby(t *testing.T, ctx context.Context, homeDir string, env map[str
 	deps.Paths.OpenClawBinary = filepath.Join(homeDir, "missing-openclaw")
 	deps.Log = func(string) {}
 
+	var downloads *http.Client
+	if download != nil {
+		downloads = &http.Client{Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(download(r)))}, nil
+		})}
+	}
 	ready, done := make(chan struct{}), make(chan standbyResult, 1)
 	go func() {
 		env, claimed, err := RunStandbyClaim(ctx, deps, StandbyClaimOptions{
-			ListenFn: func(string, string) (net.Listener, error) { return ln, nil },
-			HTTPClient: &http.Client{Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(download(r)))}, nil
-			})},
-			Ready: ready,
+			ListenFn:   func(string, string) (net.Listener, error) { return ln, nil },
+			HTTPClient: downloads,
+			Ready:      ready,
 		})
 		done <- standbyResult{env, claimed, err}
 	}()
@@ -324,54 +330,66 @@ func TestStandbyClaimHealthAuthSnapshotExtractAndEnvHandoff(t *testing.T) {
 // other claim is refused, and the first caller hanging up stops nothing.
 func TestStandbyClaimIsSharedByTheSameClaimOnly(t *testing.T) {
 	snapshot := standbySnapshot(t, nil)
-	home := t.TempDir()
-	synctest.Test(t, func(t *testing.T) {
-		started, release := make(chan struct{}), make(chan struct{})
-		var downloads atomic.Int32
-		standby := startStandby(t, t.Context(), home, nil, func(*http.Request) []byte {
-			if downloads.Add(1) == 1 {
-				close(started)
-			}
-			<-release
-			return snapshot
+	for _, firstHangsUp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first caller hangs up=%v", firstHangsUp), func(t *testing.T) {
+			home := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				started, release := make(chan struct{}), make(chan struct{})
+				var downloads atomic.Int32
+				standby := startStandby(t, t.Context(), home, nil, func(*http.Request) []byte {
+					if downloads.Add(1) == 1 {
+						close(started)
+					}
+					<-release
+					return snapshot
+				})
+				claim := func(ctx context.Context, gateway, revision, token, signature string) <-chan int {
+					status := make(chan int, 1)
+					go func() {
+						status <- standby.claim(ctx, gateway, `{"gatewayId":"`+gateway+`","revisionId":"`+revision+`","openclawGatewayToken":"`+token+`","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=`+signature+`"}`)
+					}()
+					return status
+				}
+				firstCtx, hangUp := context.WithCancel(t.Context())
+				defer hangUp()
+				first := claim(firstCtx, "gw-one", "rev-1", "tok-1", "sig1")
+				<-started
+				for name, status := range map[string]<-chan int{
+					"another gateway":  claim(t.Context(), "gw-two", "rev-1", "tok-1", "sig1"),
+					"another revision": claim(t.Context(), "gw-one", "rev-2", "tok-1", "sig1"),
+					"another token":    claim(t.Context(), "gw-one", "rev-1", "tok-2", "sig1"),
+				} {
+					if got := <-status; got != http.StatusConflict {
+						t.Errorf("%s = %d, want 409", name, got)
+					}
+				}
+				same := claim(t.Context(), "gw-one", "rev-1", "tok-1", "sig1")
+				signedAgain := claim(t.Context(), "gw-one", "rev-1", "tok-1", "sig2")
+				synctest.Wait()
+				if firstHangsUp {
+					hangUp()
+					if got := <-first; got != 0 {
+						t.Errorf("the caller that hung up got %d", got)
+					}
+				}
+				close(release)
+				if !firstHangsUp {
+					if got := <-first; got != http.StatusOK {
+						t.Errorf("the first claim = %d, want 200", got)
+					}
+				}
+				if a, b := <-same, <-signedAgain; a != http.StatusOK || b != http.StatusOK {
+					t.Errorf("the waiting claims = %d and %d, want 200", a, b)
+				}
+				if got := <-standby.done; got.err != nil || !got.claimed || got.env["GATEWAY_ID"] != "gw-one" {
+					t.Errorf("standby ended with %+v", got)
+				}
+				if got := downloads.Load(); got != 1 {
+					t.Errorf("downloaded the snapshot %d times, want once", got)
+				}
+			})
 		})
-		claim := func(ctx context.Context, gateway, revision, token, signature string) <-chan int {
-			status := make(chan int, 1)
-			go func() {
-				status <- standby.claim(ctx, gateway, `{"gatewayId":"`+gateway+`","revisionId":"`+revision+`","openclawGatewayToken":"`+token+`","snapshotDownloadUrl":"https://storage.googleapis.com/test-bucket/s.tar.zst?X-Goog-Signature=`+signature+`"}`)
-			}()
-			return status
-		}
-		firstCtx, hangUp := context.WithCancel(t.Context())
-		first := claim(firstCtx, "gw-one", "rev-1", "tok-1", "sig1")
-		<-started
-		for name, status := range map[string]<-chan int{
-			"another gateway":  claim(t.Context(), "gw-two", "rev-1", "tok-1", "sig1"),
-			"another revision": claim(t.Context(), "gw-one", "rev-2", "tok-1", "sig1"),
-			"another token":    claim(t.Context(), "gw-one", "rev-1", "tok-2", "sig1"),
-		} {
-			if got := <-status; got != http.StatusConflict {
-				t.Errorf("%s = %d, want 409", name, got)
-			}
-		}
-		same := claim(t.Context(), "gw-one", "rev-1", "tok-1", "sig1")
-		signedAgain := claim(t.Context(), "gw-one", "rev-1", "tok-1", "sig2")
-		synctest.Wait()
-		hangUp()
-		if got := <-first; got != 0 {
-			t.Errorf("the caller that hung up got %d", got)
-		}
-		close(release)
-		if a, b := <-same, <-signedAgain; a != http.StatusOK || b != http.StatusOK {
-			t.Errorf("the waiting claims = %d and %d, want 200", a, b)
-		}
-		if got := <-standby.done; got.err != nil || !got.claimed || got.env["GATEWAY_ID"] != "gw-one" {
-			t.Errorf("standby ended with %+v", got)
-		}
-		if got := downloads.Load(); got != 1 {
-			t.Errorf("downloaded the snapshot %d times, want once", got)
-		}
-	})
+	}
 }
 
 func TestStandbyClaimFailedSnapshotLeavesHomePristineForNextGateway(t *testing.T) {
@@ -412,11 +430,20 @@ func TestStandbyClaimFailedSnapshotLeavesHomePristineForNextGateway(t *testing.T
 }
 
 func TestStandbyClaimRejectsInvalidIdentifiersAndPreservesProtectedEnv(t *testing.T) {
+	for name, download := range map[string]func(*http.Request) []byte{
+		"own HTTP client": func(*http.Request) []byte { return nil },
+		"no HTTP client":  nil,
+	} {
+		t.Run(name, func(t *testing.T) { testStandbyRejectsInvalidIdentifiers(t, download) })
+	}
+}
+
+func testStandbyRejectsInvalidIdentifiers(t *testing.T, download func(*http.Request) []byte) {
 	home := t.TempDir()
 	ctx, cancel := context.WithCancel(t.Context())
 	standby := startStandby(t, ctx, home, map[string]string{
 		"PATH": "/usr/bin:/bin", "CLAUDE_BIN": "/usr/local/bin/claude", "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
-	}, func(*http.Request) []byte { return nil })
+	}, download)
 	for name, body := range map[string]string{
 		"traversal in the gateway": `{"gatewayId":"../evil","openclawGatewayToken":"tok"}`,
 		"slash in the revision":    `{"gatewayId":"gw-ok","revisionId":"rev/1","openclawGatewayToken":"tok"}`,

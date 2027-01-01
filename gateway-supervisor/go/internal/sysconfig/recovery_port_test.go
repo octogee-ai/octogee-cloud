@@ -131,9 +131,13 @@ func (r *recoveryRepo) recover(validate func(string) error, acceptCurrent *bool)
 }
 
 func (r *recoveryRepo) converge(expected string) RemoteConvergenceResult {
+	return r.convergeWith(expected, acceptAll)
+}
+
+func (r *recoveryRepo) convergeWith(expected string, validate func(string) error) RemoteConvergenceResult {
 	return ConvergeSystemConfigToRemoteCommit(RemoteConvergenceOptions{
 		Slug: "fixture", OpenClawDir: r.openclawDir, RepoDir: r.repoDir, ConfigPath: r.configPath,
-		ExpectedCommit: expected, LookupEnv: r.lookup, GitExec: r.gitExec(), ValidateConfig: acceptAll,
+		ExpectedCommit: expected, LookupEnv: r.lookup, GitExec: r.gitExec(), ValidateConfig: validate,
 	})
 }
 
@@ -242,8 +246,10 @@ func TestSystemConfigConvergenceAdoptsOnlyThePinnedOrAttributedRemoteCommit(t *t
 	t.Run("the pinned commit is already checked out", func(t *testing.T) {
 		t.Parallel()
 		r, accepted := newRecoveryRepo(t, validRecoveryConfig(t, nil))
-		if got := r.converge(accepted); got != (RemoteConvergenceResult{Outcome: ConvergenceAdopted, AdoptedCommit: accepted}) {
-			t.Fatalf("result=%+v", got)
+		for _, validate := range []func(string) error{acceptAll, nil} {
+			if got := r.convergeWith(accepted, validate); got != (RemoteConvergenceResult{Outcome: ConvergenceAdopted, AdoptedCommit: accepted}) {
+				t.Fatalf("result=%+v", got)
+			}
 		}
 	})
 	t.Run("invalid pinned commit is refused before any git command", func(t *testing.T) {
@@ -479,13 +485,22 @@ func TestSystemConfigRecoveryPrefersTheValidCommittedHead(t *testing.T) {
 		t.Parallel()
 		acceptedConfig := validRecoveryConfig(t, map[string]any{"acceptedHead": true})
 		r, accepted := newRecoveryRepo(t, acceptedConfig)
-		if err := os.WriteFile(r.configPath, []byte("not-json\n"), 0o600); err != nil {
-			t.Fatal(err)
+		acceptCurrent := false
+		for _, run := range []func() RecoveryResult{
+			func() RecoveryResult { return r.recover(acceptAll, nil) },
+			func() RecoveryResult { return r.recover(nil, &acceptCurrent) },
+		} {
+			if err := os.WriteFile(r.configPath, []byte("not-json\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := run(); got != (RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: accepted}) {
+				t.Fatalf("result=%+v", got)
+			}
+			if r.read(t, OpenClawConfigFilename) != acceptedConfig {
+				t.Fatal("the accepted config was not restored")
+			}
 		}
-		if got := r.recover(acceptAll, nil); got != (RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: accepted}) {
-			t.Fatalf("result=%+v", got)
-		}
-		if r.read(t, OpenClawConfigFilename) != acceptedConfig || r.ran("rev-list") != 0 || r.ran("commit") != 0 || r.ran("push") != 0 {
+		if r.ran("rev-list") != 0 || r.ran("commit") != 0 || r.ran("push") != 0 {
 			t.Fatalf("commands=%v", r.commands)
 		}
 	})

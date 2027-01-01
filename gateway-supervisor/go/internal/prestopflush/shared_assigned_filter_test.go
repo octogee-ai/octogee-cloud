@@ -15,7 +15,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 )
 
-// touchedUsers lists, per step, the users whose data a flush read or wrote.
+// touchedUsers lists, per step, the users whose data a flush read or wrote, as
+// often as it did.
 type touchedUsers struct {
 	mu                                            sync.Mutex
 	agents, persisted, synced, manifests, uploads []string
@@ -24,10 +25,8 @@ type touchedUsers struct {
 func (u *touchedUsers) add(list *[]string, value string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !slices.Contains(*list, value) {
-		*list = append(*list, value)
-		slices.Sort(*list)
-	}
+	*list = append(*list, value)
+	slices.Sort(*list)
 }
 
 func (u *touchedUsers) ReadAgentSessions(_ context.Context, _ string, agentID string) ([]AgentSession, error) {
@@ -104,12 +103,14 @@ func TestPreStopFlushTouchesOnlyTheUsersOfThisGateway(t *testing.T) {
 		rosterStatus     int
 		wantUsers        []string
 		wantRosterReads  int
+		noProjects       bool
 	}{
-		{"users who moved away", "shared", []string{"alice"}, []string{"alice", "og-eckert", "pipwinter17x"}, http.StatusOK, []string{"alice"}, 1},
-		{"every user moved away", "shared", nil, []string{"og-eckert", "santaclaus"}, http.StatusOK, nil, 1},
-		{"the assigned users are unknown", "shared", []string{"alice"}, []string{"alice", "og-eckert"}, http.StatusInternalServerError, nil, 1},
-		{"a user without files here", "shared", []string{"missing-user"}, []string{"og-eckert"}, http.StatusOK, nil, 1},
-		{"a dedicated gateway", "dedicated", nil, []string{"alice"}, http.StatusInternalServerError, []string{"alice"}, 0},
+		{"users who moved away", "shared", []string{"alice"}, []string{"alice", "og-eckert", "pipwinter17x"}, http.StatusOK, []string{"alice"}, 1, false},
+		{"every user moved away", "shared", nil, []string{"og-eckert", "santaclaus"}, http.StatusOK, nil, 1, false},
+		{"the assigned users are unknown", "shared", []string{"alice"}, []string{"alice", "og-eckert"}, http.StatusInternalServerError, nil, 1, false},
+		{"a user without files here", "shared", []string{"missing-user"}, []string{"og-eckert"}, http.StatusOK, nil, 1, false},
+		{"a dedicated gateway", "dedicated", nil, []string{"alice"}, http.StatusInternalServerError, []string{"alice"}, 0, false},
+		{"a dedicated gateway that persists no projects", "dedicated", nil, []string{"alice"}, http.StatusInternalServerError, []string{"alice"}, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newSharedFlushFixture(t, tc.class, tc.onDisk)
@@ -155,14 +156,18 @@ func TestPreStopFlushTouchesOnlyTheUsersOfThisGateway(t *testing.T) {
 				return jsonResponse(http.StatusOK, map[string]any{}, nil), nil
 			})
 			broker := fleetbroker.NewClient("gw-1", "rev-1", fleetbroker.ClientOptions{LookupEnv: fx.lookup, HTTPClient: &http.Client{Transport: rt}})
+			persist := func(_ context.Context, slug string) error {
+				touched.add(&touched.persisted, slug)
+				return nil
+			}
+			if tc.noProjects {
+				persist = nil
+			}
 			res, err := RunFullFlush(t.Context(), FullFlushOptions{
-				LookupEnv:     fx.lookup,
-				Broker:        broker,
-				SessionReader: &touched,
-				PersistProjects: func(_ context.Context, slug string) error {
-					touched.add(&touched.persisted, slug)
-					return nil
-				},
+				LookupEnv:       fx.lookup,
+				Broker:          broker,
+				SessionReader:   &touched,
+				PersistProjects: persist,
 				SyncPath: func(_ context.Context, p string) error {
 					rel, err := filepath.Rel(filepath.Join(fx.openclawDir, "customers"), p)
 					if err != nil {
@@ -206,8 +211,8 @@ func TestPreStopFlushTouchesOnlyTheUsersOfThisGateway(t *testing.T) {
 			for step, lists := range map[string][2][]string{
 				"read the sessions of": {touched.agents, slices.Compact(wantAgents)},
 				"persisted":            {touched.persisted, wantPersisted},
-				"synced":               {touched.synced, tc.wantUsers},
-				"read the manifest of": {touched.manifests, tc.wantUsers},
+				"synced":               {slices.Compact(touched.synced), tc.wantUsers},
+				"read the manifest of": {slices.Compact(touched.manifests), tc.wantUsers},
 				"uploaded for":         {touched.uploads, tc.wantUsers},
 			} {
 				if !slices.Equal(lists[0], lists[1]) {

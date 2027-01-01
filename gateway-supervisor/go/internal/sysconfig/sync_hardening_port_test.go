@@ -285,6 +285,52 @@ func TestSystemConfigDeletedLiveConfigIsRestoredFromTheAcceptedHead(t *testing.T
 	})
 }
 
+// What a rejected edit falls back to moves forward with each checkpoint, and
+// rejections add up until an edit is accepted.
+func TestSystemConfigRejectedEditsRestoreTheLatestCheckpoint(t *testing.T) {
+	t.Parallel()
+	c := newHardenedCheckout(t, true, func(config map[string]any) { config["userSetting"] = false })
+	opts := SyncOptions{OpenClawDir: c.openclawDir, LookupEnv: c.lookup}
+	result, err := CheckpointDurableSystemConfigForSlug(c.slug, opts)
+	if err != nil || !result.Committed || !result.Pushed || result.AcceptedCommit == c.accepted || c.gitea.remoteHead(c.slug) != result.AcceptedCommit {
+		t.Fatalf("checkpoint = %+v, %v", result, err)
+	}
+	if msg := runRealGit(t, c.repoDir, "log", "-1", "--format=%B"); !strings.Contains(msg, "Octogee-Config-Source: auto-watch") {
+		t.Errorf("commit = %q", msg)
+	}
+	checkpointed := c.file(t, OpenClawConfigFilename)
+	opts.DurablePolicy = true
+	for i, tc := range []struct {
+		errorCode string
+		edit      func()
+	}{
+		{"platform-invariant-violation", func() {
+			config := readJSONFile(t, c.configPath)
+			config["gateway"] = map[string]any{"bind": "0.0.0.0"}
+			writeJSONFile(t, c.configPath, config)
+		}},
+		{"openclaw-json-missing", func() {
+			if err := os.Remove(c.configPath); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		dirtySince := c.status()["dirtySince"]
+		tc.edit()
+		rejected, err := SyncSystemConfigForSlug(c.slug, opts)
+		if err != nil || !rejected.Rejected || rejected.ErrorCode != tc.errorCode {
+			t.Fatalf("%s: %+v, %v", tc.errorCode, rejected, err)
+		}
+		if c.file(t, OpenClawConfigFilename) != checkpointed || c.head(t) != result.AcceptedCommit {
+			t.Errorf("%s: the checkpointed config was not restored", tc.errorCode)
+		}
+		st := c.status()
+		if st["rejectedCount"] != float64(i+1) || st["dirtySince"] == nil || i > 0 && st["dirtySince"] != dirtySince {
+			t.Errorf("%s: status = %v after %d rejections, dirty since %v", tc.errorCode, st, i+1, dirtySince)
+		}
+	}
+}
+
 func TestSystemConfigSyncRecordsOnlyAProvenAcceptedHead(t *testing.T) {
 	t.Parallel()
 	t.Run("attributed commit and accepted pushed head", func(t *testing.T) {

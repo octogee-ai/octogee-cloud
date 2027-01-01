@@ -343,6 +343,11 @@ func TestHydrateFailuresAndDigestChecks(t *testing.T) {
 	if !errors.As(err, &hErr) || hErr.ReasonCode != "toolchain-lock-digest-mismatch" {
 		t.Fatalf("expected digest mismatch, got %v", err)
 	}
+	opts.RegistryCredentialsProvider = nil
+	_, err = Hydrate(context.Background(), opts)
+	if !errors.As(err, &hErr) || hErr.ReasonCode != "toolchain-lock-digest-mismatch" {
+		t.Fatalf("expected digest mismatch without credentials, got %v", err)
+	}
 
 	opts = hydrateOptions(root, pkgPath, lockPath, lockSha, groupsPath, groupsSha)
 	opts.RegistryCredentialsProvider = func(context.Context) (fleetbroker.NPMRegistryCredentials, error) {

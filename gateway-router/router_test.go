@@ -523,25 +523,35 @@ func TestRouterAnswers502WhenTheUpstreamFails(t *testing.T) {
 	for _, tc := range []struct {
 		upstream, reason string
 		http, webSocket  time.Duration
+		// The router runs with its own timeouts and no Log.
+		defaults bool
 	}{
 		{upstream: "refused", reason: "gateway_unreachable"},
 		{upstream: "unanswered", reason: "gateway_timeout", http: connectTimeout, webSocket: connectTimeout},
 		{upstream: "silent", reason: "gateway_timeout", http: idleTimeout, webSocket: connectTimeout},
+		{upstream: "unread", reason: "gateway_timeout", http: idleTimeout, webSocket: connectTimeout},
+		{upstream: "refused", reason: "gateway_unreachable", defaults: true},
+		{upstream: "unanswered", reason: "gateway_timeout", http: 10 * time.Second, webSocket: 10 * time.Second, defaults: true},
+		{upstream: "silent", reason: "gateway_timeout", http: 180 * time.Second, webSocket: 10 * time.Second, defaults: true},
 	} {
 		for _, webSocket := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s webSocket=%v", tc.upstream, webSocket), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s webSocket=%v defaults=%v", tc.upstream, webSocket, tc.defaults), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					netSim := newPipeNetwork(t)
-					silent := netSim.listen("silent:3001")
-					go func() {
-						for conn, err := silent.Accept(); err == nil; conn, err = silent.Accept() {
-							t.Cleanup(func() { _ = conn.Close() })
-							go func() { _, _ = io.Copy(io.Discard, conn) }()
-						}
-					}()
+					for _, host := range []string{"silent", "unread"} {
+						upstream := netSim.listen(host + ":3001")
+						go func() {
+							for conn, err := upstream.Accept(); err == nil; conn, err = upstream.Accept() {
+								t.Cleanup(func() { _ = conn.Close() })
+								if host == "silent" {
+									go func() { _, _ = io.Copy(io.Discard, conn) }()
+								}
+							}
+						}()
+					}
 					var logMu sync.Mutex
 					var logged []string
-					router := NewRouter(RouterOptions{
+					options := RouterOptions{
 						Namespace:              "octogee",
 						TargetOriginForGateway: func(string, string) string { return "http://" + tc.upstream + ":3001" },
 						UpstreamConnectTimeout: connectTimeout,
@@ -558,7 +568,11 @@ func TestRouterAnswers502WhenTheUpstreamFails(t *testing.T) {
 							defer logMu.Unlock()
 							logged = append(logged, fmt.Sprint(msg, meta["reason"]))
 						},
-					})
+					}
+					if tc.defaults {
+						options.UpstreamConnectTimeout, options.UpstreamIdleTimeout, options.Log = 0, 0, nil
+					}
+					router := NewRouter(options)
 					conn, err := netSim.dialContext(t.Context(), "tcp", netSim.serve("router:3001", router))
 					if err != nil {
 						t.Fatal(err)
@@ -598,12 +612,26 @@ func TestRouterAnswers502WhenTheUpstreamFails(t *testing.T) {
 					synctest.Wait()
 					logMu.Lock()
 					defer logMu.Unlock()
-					if len(logged) != 1 || logged[0] != wantLog {
+					if !tc.defaults && (len(logged) != 1 || logged[0] != wantLog) {
 						t.Errorf("logged %q, want %q", logged, wantLog)
 					}
 				})
 			})
 		}
+	}
+}
+
+func TestRouterDialsTheNetworkWithoutADialer(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "from the gateway")
+	}))
+	defer upstream.Close()
+	router := NewRouter(RouterOptions{Namespace: "octogee", TargetOriginForGateway: func(string, string) string { return upstream.URL }})
+	defer router.CloseIdleConnections()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/g/walter-blue/workspace/github/repos", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "from the gateway" {
+		t.Fatalf("answer = %d %q", rec.Code, rec.Body)
 	}
 }
 

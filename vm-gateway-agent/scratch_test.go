@@ -366,6 +366,10 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 			{name: "the volume is new", drop: "cache", want: "octogee root-only"},
 			{name: "the default is now declared", owners: owners{"cache": {1000, 1000, 0o755}}, want: "/scratch-0:1000:1000:0755"},
 		},
+		"no declared owner after a restart": {
+			{name: "first", want: "octogee root-only"},
+			{name: "after a restart", restart: true, want: "octogee root-only"},
+		},
 		"another owner": {
 			{name: "gateway", owners: gateway, want: gatewaySpec},
 			{name: "gateway again", owners: gateway},
@@ -379,6 +383,10 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 			{name: "sticky", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}, want: "/scratch-0:999:998:1777"},
 			{name: "sticky again", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}},
 		},
+		"only the sticky bit changes": {
+			{name: "open to all", owners: owners{"cache": {999, 998, 0o777}}, want: "/scratch-0:999:998:0777"},
+			{name: "sticky", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}, want: "/scratch-0:999:998:1777"},
+		},
 		"a failed helper": {
 			{name: "unrelated", names: []string{"b"}, owners: both, want: "/scratch-0:1000:1000:0770"},
 			{name: "gateway", owners: gateway, want: gatewaySpec},
@@ -386,6 +394,13 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 			{name: "back to gateway", owners: gateway, want: gatewaySpec},
 			{name: "gateway again", owners: gateway},
 			{name: "unrelated again", names: []string{"b"}, owners: both},
+		},
+		"a failed helper is tried again": {
+			{name: "gateway", owners: gateway, want: gatewaySpec},
+			{name: "shared fails", owners: shared, fail: "helper", want: sharedSpec},
+			{name: "shared once more", owners: shared, want: sharedSpec},
+			{name: "shared again", owners: shared},
+			{name: "back to gateway", owners: gateway, want: gatewaySpec},
 		},
 		"another agent process": {
 			{name: "gateway", owners: gateway, want: gatewaySpec},
@@ -729,6 +744,7 @@ func TestMigrateScratchDirNoticesModeBitsTheKernelDropped(t *testing.T) {
 		{"setgid of the root", 0o770, syscall.S_ISGID, "", "setgid"},
 		{"setgid asked for", os.ModeSetgid | 0o750, syscall.S_ISGID, "", "setgid"},
 		{"setgid not needed", 0o700, syscall.S_ISGID, "", ""},
+		{"setgid not needed in a subdirectory", 0o700, syscall.S_ISGID, "sub", ""},
 		{"sticky", os.ModeSticky | 0o777, syscall.S_ISVTX, "", "sticky"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1005,6 +1021,11 @@ func TestMigrateScratchDirNeverChangesWhatIsOutside(t *testing.T) {
 				}
 				owners, reached := scratchOwners{}, map[string]bool{}
 				hooks := owners.hooks(t)
+				chmodded := map[inodeKey]bool{}
+				hooks.fchmod = func(fd int, mode uint32) error {
+					chmodded[fdInodeKey(t, fd)] = true
+					return syscall.Fchmod(fd, mode)
+				}
 				hook := func(rel string) {
 					if slices.Contains(tc.at, rel) && !reached[rel] {
 						reached[rel] = true
@@ -1045,6 +1066,9 @@ func TestMigrateScratchDirNeverChangesWhatIsOutside(t *testing.T) {
 						wantTree(t, p, map[string]os.FileMode{"": want})
 						if owner, changed := owners[pathInodeKey(t, p)]; changed {
 							t.Errorf("%s now belongs to %v", p, owner)
+						}
+						if chmodded[pathInodeKey(t, p)] {
+							t.Errorf("%s had its mode changed", p)
 						}
 						return nil
 					}); err != nil {
@@ -1224,12 +1248,12 @@ func TestMigrateScratchDirHardLinks(t *testing.T) {
 	}
 }
 
-func scratchPrepareInBackground(ctx context.Context, d DockerEngine, vm string, cache *ScratchPermissionCache, owner ScratchOwnerPerm) <-chan error {
+func scratchPrepareInBackground(ctx context.Context, d DockerEngine, vm string, cache *ScratchPermissionCache, owner ScratchOwnerPerm, stopServices func(context.Context) error) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		done <- PrepareScratchVolumes(ctx, PrepareScratchInput{
 			Engine: d, Image: "sha256:agent", VMID: vm, StateRoot: "/srv/octogee", Names: []string{"cache"},
-			VolumeOwners: map[string]ScratchOwnerPerm{"cache": owner}, ReadyCache: cache,
+			VolumeOwners: map[string]ScratchOwnerPerm{"cache": owner}, ReadyCache: cache, BeforeMigrate: stopServices,
 		})
 	}()
 	return done
@@ -1238,6 +1262,12 @@ func scratchPrepareInBackground(ctx context.Context, d DockerEngine, vm string, 
 // One computer's volumes are changed by one helper at a time. Another computer
 // does not wait, and a waiting caller can give up.
 func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
+	for _, stops := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stops services=%v", stops), func(t *testing.T) { scratchSerializes(t, stops) })
+	}
+}
+
+func scratchSerializes(t *testing.T, stops bool) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newFakeDocker()
 		release := make(chan struct{})
@@ -1266,14 +1296,23 @@ func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
 			}
 			return nil, false, nil
 		}
+		var stopServices func(context.Context) error
+		if stops {
+			stopServices = func(context.Context) error {
+				mu.Lock()
+				defer mu.Unlock()
+				steps = append(steps, "stop services")
+				return nil
+			}
+		}
 		cache := &ScratchPermissionCache{}
 		gateway, shared := ScratchOwnerPerm{1000, 1000, 0o700}, ScratchOwnerPerm{999, 998, 0o770}
-		first := scratchPrepareInBackground(t.Context(), d, "vm-a", cache, gateway)
+		first := scratchPrepareInBackground(t.Context(), d, "vm-a", cache, gateway, stopServices)
 		synctest.Wait()
 		ctx, giveUp := context.WithCancel(t.Context())
-		impatient := scratchPrepareInBackground(ctx, d, "vm-a", cache, shared)
+		impatient := scratchPrepareInBackground(ctx, d, "vm-a", cache, shared, stopServices)
 		synctest.Wait()
-		second := scratchPrepareInBackground(t.Context(), d, "vm-a", cache, shared)
+		second := scratchPrepareInBackground(t.Context(), d, "vm-a", cache, shared, stopServices)
 		synctest.Wait()
 		if got := cache.waiterCount("vm-a"); got != 2 {
 			t.Errorf("%d callers wait, want 2", got)
@@ -1285,7 +1324,7 @@ func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
 		if got := cache.waiterCount("vm-a"); got != 1 {
 			t.Errorf("%d callers wait after one gave up, want 1", got)
 		}
-		if err := <-scratchPrepareInBackground(t.Context(), d, "vm-b", cache, shared); err != nil {
+		if err := <-scratchPrepareInBackground(t.Context(), d, "vm-b", cache, shared, nil); err != nil {
 			t.Errorf("another computer: %v", err)
 		}
 		close(release)
@@ -1293,12 +1332,16 @@ func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
 			t.Error(err)
 		}
 		for _, owner := range []ScratchOwnerPerm{shared, gateway} {
-			if err := <-scratchPrepareInBackground(t.Context(), d, "vm-a", cache, owner); err != nil {
+			if err := <-scratchPrepareInBackground(t.Context(), d, "vm-a", cache, owner, stopServices); err != nil {
 				t.Error(err)
 			}
 		}
-		const a, b = "start /scratch-0:1000:1000:0700", "start /scratch-0:999:998:0770"
-		if want := []string{a, "end", b, "end", a, "end"}; !slices.Equal(steps, want) {
+		const stop, a, b = "stop services", "start /scratch-0:1000:1000:0700", "start /scratch-0:999:998:0770"
+		want := []string{stop, a, "end", stop, b, "end", stop, a, "end"}
+		if !stops {
+			want = []string{a, "end", b, "end", a, "end"}
+		}
+		if !slices.Equal(steps, want) {
 			t.Errorf("steps = %q, want %q", steps, want)
 		}
 		if len(cache.locks) != 0 {

@@ -204,6 +204,9 @@ func TestSecretsApplyRetriesOnlyConfigConflicts(t *testing.T) {
 	plan := BuildOpenClawSecretsPlan([]AuthProfileAPIKeyTarget{{AgentID: "octogee-alice-coach", Path: "profiles.p.key"}}, func() time.Time {
 		return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	})
+	if at, err := time.Parse(time.RFC3339, BuildOpenClawSecretsPlan(nil, nil).GeneratedAt); err != nil || time.Since(at).Abs() > time.Hour {
+		t.Fatalf("a plan without a clock was made at %v, %v", at, err)
+	}
 	for _, tc := range []struct {
 		name     string
 		replies  []reply
