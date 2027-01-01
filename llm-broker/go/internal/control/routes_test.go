@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -629,7 +630,8 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		}
 		return env[k]
 	}
-	if writers := newControlAuthConfig(defaults).financialSAs; len(writers) != 2 {
+	wantDefault := map[string]struct{}{"octogee-api": {}, "octogee-glm-controller": {}}
+	if writers := newControlAuthConfig(defaults).financialSAs; !maps.Equal(writers, wantDefault) {
 		t.Fatalf("unexpected default writers: %v", writers)
 	}
 	// Membership in only one list never grants mutation rights.

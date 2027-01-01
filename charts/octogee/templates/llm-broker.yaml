@@ -121,7 +121,16 @@ spec:
               value: {{ join "," . | quote }}
               {{- end }}
             {{- end }}
-            {{- with .Values.llmBroker.controlFinancialServiceAccounts }}
+            {{- $writers := .Values.llmBroker.controlFinancialServiceAccounts }}
+            {{- if not (kindIs "slice" $writers) }}
+            {{- fail "llmBroker.controlFinancialServiceAccounts must be a list" }}
+            {{- end }}
+            {{- range $writers }}
+            {{- if or (not (kindIs "string" .)) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .)) (gt (len .) 253) }}
+            {{- fail "llmBroker.controlFinancialServiceAccounts requires nonempty service account names" }}
+            {{- end }}
+            {{- end }}
+            {{- with $writers }}
             - name: LLM_BROKER_CONTROL_FINANCIAL_SAS
               value: {{ join "," . | quote }}
             {{- end }}

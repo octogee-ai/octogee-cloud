@@ -36,6 +36,13 @@ func TestSleepSettingsRenderedOnce(t *testing.T) {
 	}
 }
 
+func TestBrokerRejectsInvalidWriters(t *testing.T) {
+	t.Parallel()
+	for _, accounts := range []string{`[""]`, `[billing-api, " "]`, `["billing-api,reports"]`, `[null]`, `billing-api`} {
+		umbrellaWith("llmBroker: {controlFinancialServiceAccounts: "+accounts+"}", vms).Refused(t, "controlFinancialServiceAccounts")
+	}
+}
+
 func TestOptionalSettingsAppearOnlyWhenSet(t *testing.T) {
 	t.Parallel()
 	sandbox := "registry.example/sandbox@" + digest
