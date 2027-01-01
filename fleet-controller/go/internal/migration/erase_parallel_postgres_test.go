@@ -326,7 +326,12 @@ func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 	lock(near)
 	_, err = holder.Exec(f.ctx, "DROP SCHEMA "+leaving+" CASCADE")
 	f.check(err)
-	f.awaitReader(500*time.Millisecond, done, near, moving)
+	select {
+	case err := <-done:
+		t.Fatalf("the erasure did not wait for a store it could not read: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	f.awaitReader(0, done, near, moving)
 	f.check(holder.Commit(f.ctx))
 	f.check(<-done)
 	if left := f.schemas(f.ctx, "%"); !slices.Equal(left, []string{near, moving}) {
