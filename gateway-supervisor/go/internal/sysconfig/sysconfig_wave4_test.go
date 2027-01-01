@@ -13,9 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
 )
 
 type stubRoundTripper struct {
@@ -452,8 +450,6 @@ func TestSystemConfigWatcherAndCommands(t *testing.T) {
 	if err != nil || parsed.SourcePath != "/tmp/a.json" || parsed.ApproveHash != "sha256:abc" || !parsed.HasApproveHash {
 		t.Fatalf("unexpected parsed args: %+v err=%v", parsed, err)
 	}
-	_, _ = sysconfiglease.IsSystemConfigWatchDisabled(dir, "alice")
-	_ = giteabroker.SystemConfigRepoName()
 }
 
 func TestRecoveryAndConvergenceAndLegacyReconcile(t *testing.T) {
