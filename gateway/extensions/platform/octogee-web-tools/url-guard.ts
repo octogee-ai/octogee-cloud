@@ -48,34 +48,42 @@ function isBlockedIpv4Octets(octets: [number, number, number, number]): boolean 
   return a >= 224;
 }
 
-function extractMappedIpv4FromIpv6(host: string): [number, number, number, number] | null {
-  const lower = host.toLowerCase();
-  if (!lower.startsWith("::ffff:")) return null;
-  const tail = lower.slice("::ffff:".length);
-  if (tail.includes(".")) {
-    return parseIpv4Octets(tail);
+function parseIpv6Groups(host: string): number[] {
+  const [head = "", tail = ""] = host.split("::");
+  const leading = head ? head.split(":") : [];
+  const trailing = tail ? tail.split(":") : [];
+  const zeros = Array<string>(8 - leading.length - trailing.length).fill("0");
+  return [...leading, ...zeros, ...trailing].map((group) => Number.parseInt(group, 16));
+}
+
+function extractEmbeddedIpv4(groups: number[]): [number, number, number, number] | null {
+  const prefix = groups.slice(0, 6).map((group) => group.toString(16)).join(":");
+  let embedded: number[];
+  switch (prefix) {
+    case "0:0:0:0:0:0": // IPv4-compatible, ::/96
+    case "0:0:0:0:0:ffff": // IPv4-mapped, ::ffff:0:0/96
+    case "0:0:0:0:ffff:0": // IPv4-translated, ::ffff:0:0:0/96
+    case "64:ff9b:0:0:0:0": // NAT64, 64:ff9b::/96
+      embedded = groups.slice(6);
+      break;
+    default:
+      if (groups[0] !== 0x2002) return null;
+      embedded = groups.slice(1, 3); // 6to4, 2002::/16
   }
-  const groups = tail.split(":");
-  if (groups.length !== 2) return null;
-  const hi = Number.parseInt(groups[0]!, 16);
-  const lo = Number.parseInt(groups[1]!, 16);
-  if (!Number.isFinite(hi) || !Number.isFinite(lo)) return null;
-  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  const [hi, lo] = embedded as [number, number];
+  return [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
 }
 
 function isBlockedIpv6(host: string): boolean {
-  const clean = host.split("%")[0] ?? host;
-  if (isIP(clean) !== 6) return false;
-  const lower = clean.toLowerCase();
-  if (lower === "::" || lower === "::1") return true;
-  const mapped = extractMappedIpv4FromIpv6(lower);
-  if (mapped) return isBlockedIpv4Octets(mapped);
-  const firstGroup = lower.split(":")[0] ?? "";
-  if (!firstGroup) return false;
-  const word = Number.parseInt(firstGroup, 16);
-  if (!Number.isFinite(word)) return true;
+  if (isIP(host) !== 6) return false;
+  const groups = parseIpv6Groups(host);
+  const embedded = extractEmbeddedIpv4(groups);
+  if (embedded) return isBlockedIpv4Octets(embedded);
+  const [first, second, third] = groups as [number, number, number];
+  // 64:ff9b:1::/48 (local-use NAT64)
+  if (first === 0x64 && second === 0xff9b && third === 1) return true;
   // fc00::/7 (unique local) and fe80::/10 (link-local) and ff00::/8 (multicast)
-  return (word & 0xfe00) === 0xfc00 || (word & 0xffc0) === 0xfe80 || (word & 0xff00) === 0xff00;
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
 }
 
 function collectConfiguredInternalHosts(extraUrls: readonly (string | undefined)[]): Set<string> {
