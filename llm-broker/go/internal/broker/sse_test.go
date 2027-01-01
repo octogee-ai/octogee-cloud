@@ -333,15 +333,16 @@ var (
 	vertexChat        = usageSource{model.ProviderVertex, chatCompletionsPath}
 )
 
-func collect(source usageSource, chunks ...string) (*SSEUsageCollector, int) {
-	collector, overflows := NewSSEUsageCollector(UsageExtractorFor(source.provider, source.path)), 0
-	for _, chunk := range chunks {
+func collect(source usageSource, chunks ...string) (*SSEUsageCollector, []int) {
+	collector := NewSSEUsageCollector(UsageExtractorFor(source.provider, source.path))
+	var overflowed []int
+	for i, chunk := range chunks {
 		if collector.Push([]byte(chunk)) != nil {
-			overflows++
+			overflowed = append(overflowed, i)
 		}
 	}
 	collector.Finish()
-	return collector, overflows
+	return collector, overflowed
 }
 
 func sseEvent(data string) string { return "data: " + data + "\n\n" }
@@ -580,10 +581,10 @@ func TestAbortedStreamIsBilledForVisibleOutputUntilFinalUsageArrives(t *testing.
 			for _, event := range tc.events {
 				chunks = append(chunks, sseEvent(event))
 			}
-			collector, overflows := collect(tc.source, chunks...)
+			collector, overflowed := collect(tc.source, chunks...)
 			got := collector.ToMeteredUsage(true, 400).Usage
-			if overflows != 0 || got == nil || got.InputTokens != tc.input || got.OutputTokens != tc.output {
-				t.Fatalf("billed %+v after %d overflows, want input %v and output %v", got, overflows, tc.input, tc.output)
+			if overflowed != nil || got == nil || got.InputTokens != tc.input || got.OutputTokens != tc.output {
+				t.Fatalf("billed %+v after chunks %v overflowed, want input %v and output %v", got, overflowed, tc.input, tc.output)
 			}
 		})
 	}
@@ -597,6 +598,7 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 	toolCall := `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"` + big + `"}}`
 	unfinishedToolCall := strings.TrimSuffix(toolCall, `"}}`)
 	comment := ": " + big
+	rest := strings.Repeat("i", 140_000)
 	outputText := func(text string) string { return `{"type":"response.output_text.delta","delta":"` + text + `"}` }
 	typed := func(kind, data string) string { return "event: " + kind + "\n" + sseEvent(data) }
 	completed := func(usage string) string {
@@ -615,100 +617,105 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 	reasoningDelta := reasoning + strings.Repeat("r", 1_000_004-len("data: ")-len(reasoning)-len(reasoningEnd)) + reasoningEnd
 
 	for _, tc := range []struct {
-		name      string
-		source    usageSource
-		chunks    []string
-		overflows int
-		input     float64
-		cached    float64
-		output    float64
-		most      float64
-		emitted   int
-		id        string
-		unbilled  bool
+		name       string
+		source     usageSource
+		chunks     []string
+		overflowed []int
+		input      float64
+		cached     float64
+		output     float64
+		most       float64
+		emitted    int
+		id         string
+		unbilled   bool
 	}{
 		{
-			name: "tool call cut off after a small delta", source: anthropicMessages, overflows: 1,
+			name: "tool call cut off after a small delta", source: anthropicMessages, overflowed: []int{1},
 			chunks: []string{sseEvent(start) + sseEvent(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}`), "data: " + unfinishedToolCall},
 			input:  50, output: 275_000, most: 275_100,
 		},
 		{
-			name: "tool call followed by final usage", source: anthropicMessages, overflows: 1,
+			name: "tool call followed by final usage", source: anthropicMessages, overflowed: []int{1},
 			chunks: []string{sseEvent(start), "data: " + unfinishedToolCall, `"}}` + "\n\n", sseEvent(`{"type":"message_delta","usage":{"output_tokens":280000}}`)},
 			input:  50, output: 280_000, id: "msg_big",
 		},
 		{
-			name: "tool call without final usage", source: anthropicMessages, overflows: 1,
+			name: "tool call followed by final usage below its estimate", source: anthropicMessages, overflowed: []int{1},
+			chunks: []string{sseEvent(start), "data: " + unfinishedToolCall, `"}}` + "\n\n", sseEvent(`{"type":"message_delta","usage":{"output_tokens":500}}`)},
+			input:  50, output: 500, id: "msg_big",
+		},
+		{
+			name: "tool call without final usage", source: anthropicMessages, overflowed: []int{1},
 			chunks: []string{sseEvent(start), sseEvent(toolCall)},
 			input:  50, output: 275_000, most: 275_100,
 		},
 		{
-			name: "comment, start and tool call without final usage", source: anthropicMessages, overflows: 2,
+			name: "comment, start and tool call without final usage", source: anthropicMessages, overflowed: []int{0, 2},
 			chunks: []string{comment + "\n\n", sseEvent(start), sseEvent(toolCall)},
 			input:  50, output: 275_000, most: 275_100,
 		},
 		{
-			name: "final usage followed by a tool call", source: anthropicMessages, overflows: 1,
+			name: "final usage followed by a tool call", source: anthropicMessages, overflowed: []int{1},
 			chunks: []string{sseEvent(final), sseEvent(toolCall)},
 			input:  287_500, output: 275_000, most: 275_100,
 		},
 		{
-			name: "final usage followed by an unfinished tool call", source: anthropicMessages, overflows: 1,
+			name: "final usage followed by an unfinished tool call", source: anthropicMessages, overflowed: []int{1},
 			chunks: []string{sseEvent(final), "data: " + unfinishedToolCall},
 			input:  287_500, output: 275_000, most: 275_100,
 		},
 		{
-			name: "comment before a response with no output", source: openAIResponses, overflows: 1,
+			name: "comment before a response with no output", source: openAIResponses, overflowed: []int{0},
 			chunks: []string{comment + "\n\n", sseEvent(completed(`{"input_tokens":50,"output_tokens":0,"total_tokens":50}`))},
 			input:  50,
 		},
 		{
-			name: "comment before a response with no usage at all", source: openAIResponses, overflows: 1,
+			name: "comment before a response with no usage at all", source: openAIResponses, overflowed: []int{0},
 			chunks:   []string{comment + "\n\n", sseEvent(completed(`{"input_tokens":0,"output_tokens":0,"total_tokens":0}`))},
 			unbilled: true,
 		},
 		{
-			name: "arguments before a response that omits its output", source: openAIResponses, overflows: 1,
+			name: "arguments before a response that omits its output", source: openAIResponses, overflowed: []int{0},
 			chunks: []string{sseEvent(`{"type":"response.function_call_arguments.delta","delta":"` + big + `"}`), sseEvent(completed(`{"input_tokens":50}`))},
 			input:  50, output: 275_000, most: 275_100,
 		},
 		{
-			name: "comment after final usage", source: anthropicMessages, overflows: 1,
+			name: "comment after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), comment + "\n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "split comment after final usage", source: anthropicMessages, overflows: 1,
+			name: "split comment after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), comment, "still-comment\n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "unfinished comment after final usage", source: anthropicMessages, overflows: 1,
+			name: "unfinished comment after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), comment},
 			input:  50, output: 15,
 		},
 		{
-			name: "event id and comment after final usage", source: anthropicMessages, overflows: 1,
+			name: "event id and comment after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), "id: evt-99\n" + comment + "\n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "event id, retry and split comment after final usage", source: anthropicMessages, overflows: 1,
+			name: "event id, retry and split comment after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), "id: evt-100\nretry: 5000\n" + comment, "keepalive-tail\n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "comment and end marker after final usage", source: anthropicMessages, overflows: 1,
+			name: "comment and end marker after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), comment + "\ndata: [DONE]\n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "comment and split end marker after final usage", source: anthropicMessages, overflows: 1,
+			name: "comment and split end marker after final usage", source: anthropicMessages, overflowed: []int{2},
 			chunks: []string{sseEvent(start), sseEvent(final), comment, "\ndata:   [DONE]  \n\n"},
 			input:  50, output: 15,
 		},
 		{
-			name: "echoed instructions with event headers", source: openAIResponses, overflows: 2,
+			name: "echoed instructions with event headers", source: openAIResponses, overflowed: []int{0, 3},
 			chunks: []string{
 				typed("response.created", `{"type":"response.created","response":{"id":"resp_1","instructions":"`+big+`"}}`),
 				typed("response.output_text.delta", outputText("Hello, ")),
@@ -718,7 +725,7 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 300_000, output: 4, emitted: 13, id: "resp_1",
 		},
 		{
-			name: "split echoed instructions", source: openAIResponses, overflows: 2,
+			name: "split echoed instructions", source: openAIResponses, overflowed: []int{0, 3},
 			chunks: []string{
 				`data: {"type":"response.created","response":{"id":"resp_2","instructions":"` + big,
 				`"}}` + "\n\n" + sseEvent(outputText("Hello, ")),
@@ -729,7 +736,7 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 300_000, output: 4, emitted: 13, id: "resp_2",
 		},
 		{
-			name: "echoed instructions before the type, with event headers", source: openAIResponses, overflows: 2,
+			name: "echoed instructions before the type, with event headers", source: openAIResponses, overflowed: []int{0, 2},
 			chunks: []string{
 				typed("response.created", `{"response":{"instructions":"`+big+`"},"type":"response.created"}`),
 				typed("response.output_text.delta", outputText("Hello, world!")),
@@ -738,7 +745,7 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 287_500, output: 4, emitted: 13,
 		},
 		{
-			name: "echoed instructions before the type", source: openAIResponses, overflows: 2,
+			name: "echoed instructions before the type", source: openAIResponses, overflowed: []int{0, 2},
 			chunks: []string{
 				sseEvent(`{"response":{"instructions":"` + big + nested + `created"}`),
 				sseEvent(outputText("Hello, world!")),
@@ -747,16 +754,16 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 287_500, output: 4, emitted: 13,
 		},
 		{
-			name: "split echoed instructions before the type", source: openAIResponses, overflows: 2,
+			name: "split echoed instructions before the type", source: openAIResponses, overflowed: []int{0, 3},
 			chunks: []string{
-				`data: {"response":{"instructions":"` + big, "tail" + nested + `created"}` + "\n\n",
+				`data: {"response":{"instructions":"` + big, rest + nested + `created"}` + "\n\n",
 				sseEvent(outputText("Hello, world!")),
-				`data: {"response":{"instructions":"` + big, "tail" + nested + `completed"}` + "\n\n",
+				`data: {"response":{"instructions":"` + big, rest + nested + `completed"}` + "\n\n",
 			},
 			input: 287_500, output: 4, emitted: 13,
 		},
 		{
-			name: "incomplete response with hidden reasoning", source: openAIResponses, overflows: 2,
+			name: "incomplete response with hidden reasoning", source: openAIResponses, overflowed: []int{0, 1},
 			chunks: []string{
 				sseEvent(`{"type":"response.created","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `"}}`),
 				sseEvent(`{"type":"response.incomplete","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `",` + hiddenUsage + `}}`),
@@ -764,40 +771,40 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
 		},
 		{
-			name: "split incomplete response before the type", source: openAIResponses, overflows: 1,
+			name: "split incomplete response before the type", source: openAIResponses, overflowed: []int{0},
 			chunks: []string{
 				`data: {"response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big,
-				`tail",` + hiddenUsage + `},"type":"response.incomplete"}` + "\n\n",
+				rest + `",` + hiddenUsage + `},"type":"response.incomplete"}` + "\n\n",
 			},
 			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
 		},
 		{
-			name: "reasoning text and its reported tokens", source: vertexChat, overflows: 1,
+			name: "reasoning text and its reported tokens", source: vertexChat, overflowed: []int{0},
 			chunks: []string{sseEvent(reasoningDelta), sseEvent(reasoningUsage("250001"))},
 			input:  50, output: 250_001,
 		},
 		{
-			name: "text snapshot and reported reasoning", source: vertexChat, overflows: 1,
+			name: "text snapshot and reported reasoning", source: vertexChat, overflowed: []int{0},
 			chunks: []string{sseEvent(textDone), sseEvent(reasoningUsage("1000"))},
 			input:  50, output: 276_000, most: 276_100,
 		},
 		{
-			name: "deltas repeated by snapshots", source: openAIResponses, overflows: 4,
+			name: "deltas repeated by snapshots", source: openAIResponses, overflowed: []int{11, 12, 13, 14},
 			chunks: append(slices.Repeat([]string{sseEvent(outputText(big[:100_000]))}, 11),
 				sseEvent(textDone), sseEvent(partDone), sseEvent(itemDone),
 				sseEvent(`{"type":"response.completed","response":{"id":"resp_snap","output":[{"content":[{"text":"`+big+`"}]}]}}`)),
 			input: 287_500, output: 275_000,
 		},
 		{
-			name: "snapshots without deltas", source: openAIResponses, overflows: 3,
+			name: "snapshots without deltas", source: openAIResponses, overflowed: []int{0, 1, 2},
 			chunks: []string{sseEvent(textDone), sseEvent(partDone), sseEvent(itemDone)},
 			input:  287_500, output: 275_000, most: 275_100,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			collector, overflows := collect(tc.source, tc.chunks...)
-			if overflows != tc.overflows {
-				t.Fatalf("%d chunks overflowed, want %d", overflows, tc.overflows)
+			collector, overflowed := collect(tc.source, tc.chunks...)
+			if !slices.Equal(overflowed, tc.overflowed) {
+				t.Fatalf("chunks %v overflowed, want %v", overflowed, tc.overflowed)
 			}
 			if tc.emitted > 0 && collector.EmittedOutputChars != tc.emitted {
 				t.Fatalf("counted %d output characters, want %d", collector.EmittedOutputChars, tc.emitted)
@@ -811,7 +818,7 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 					}
 					continue
 				}
-				if got == nil || got.InputTokens != tc.input || got.CacheReadInputTokens != tc.cached || got.OutputTokens < tc.output || got.OutputTokens > max(tc.output, tc.most) {
+				if got == nil || got.InputTokens != tc.input || got.CacheCreationInputTokens != 0 || got.CacheReadInputTokens != tc.cached || got.OutputTokens < tc.output || got.OutputTokens > max(tc.output, tc.most) {
 					t.Fatalf("aborted %v: billed %+v, want input %v, cached %v and output %v to %v", aborted, got, tc.input, tc.cached, tc.output, max(tc.output, tc.most))
 				}
 				if tc.id != "" && metered.MessageID != tc.id || tc.cached > 0 && metered.Model != "gpt-5.4-mini" {
@@ -1032,13 +1039,12 @@ func TestSSEUsageCollectorReleasesOversizedBufferCapacity(t *testing.T) {
 			t.Fatalf("expected len>998000 and cap>1MB, got len=%d cap=%d", len(collector.buffered), cap(collector.buffered))
 		}
 		basePtr := &collector.buffered[0]
-		oneByte := []byte("c")
-		for range 16 {
-			if err := collector.Push(oneByte); err != nil {
-				t.Fatalf("1-byte push: %v", err)
+		for _, chunk := range append([]string{strings.Repeat("c", 484)}, slices.Repeat([]string{"c"}, 16)...) {
+			if err := collector.Push([]byte(chunk)); err != nil {
+				t.Fatalf("%d-byte push: %v", len(chunk), err)
 			}
 			if &collector.buffered[0] != basePtr {
-				t.Fatal("buffer backing array reallocated/cloned while appending 1-byte chunks below cap")
+				t.Fatal("buffer backing array reallocated/cloned while appending small chunks below cap")
 			}
 		}
 	})
