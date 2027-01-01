@@ -242,6 +242,21 @@ func TestPostgresHeartbeatSurvivesSilentGateway(t *testing.T) {
 	}
 }
 
+func TestPostgresHeartbeatPollEndsAnUnansweredRequest(t *testing.T) {
+	t.Parallel()
+	f := newWakeConfigFixture(t, "gw-silent", "gw-healthy")
+	f.assign("gw-healthy")
+	f.guests["gw-silent"].answer = func(ctx context.Context) { <-ctx.Done() }
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := f.poller.PollOnce(ctx); err != nil || ctx.Err() != nil {
+		t.Fatalf("the poll did not end the request itself: %v, %v", err, ctx.Err())
+	}
+	if mounted, _ := f.live("gw-healthy").Heartbeat["mountedCustomers"].([]any); len(mounted) != 1 {
+		t.Errorf("gw-healthy was not recorded: %v", f.live("gw-healthy").Heartbeat)
+	}
+}
+
 // Another poll can commit a newer heartbeat before an observed unmount.
 // Replaying the unmount must keep that heartbeat and the newest config report.
 func TestPostgresReplayedUnmountKeepsNewestConfigReport(t *testing.T) {
