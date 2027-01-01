@@ -37,11 +37,6 @@ describe("agent characters", () => {
     expect(back).not.toContain("data-mouth");
   });
 
-  it.each(CHARACTER_STYLES)("draws as many left as right arms on %s", (style) => {
-    const svg = characterSvg({ style, color: "#0ea5e9" });
-    expect(count(svg, 'data-part="arm-l"')).toBe(count(svg, 'data-part="arm-r"'));
-  });
-
   it.each([["octo", 0], ["blob", 1], ["droplet", 1], ["ghost", 1], ["star", 0], ["kit", 1]] as const)(
     "draws %s with %i arm on each side", (style, arms) => {
       const svg = characterSvg({ style, color: "#0ea5e9" });

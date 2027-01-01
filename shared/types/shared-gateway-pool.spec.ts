@@ -257,7 +257,7 @@ describe("shared gateway selection", () => {
 
 describe("initial placement capacity", () => {
   it("queues a signup while the only warm member is full and its peer is starting", () => {
-    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })], { uid: "new" }))
+    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })]))
       .toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
   it("counts incoming migrations against the new-placement budget", () => {
