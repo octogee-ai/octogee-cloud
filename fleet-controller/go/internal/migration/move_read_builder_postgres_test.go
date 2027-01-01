@@ -582,6 +582,11 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 			c.spec.Ack["transferAttemptId"] = "unrelated"
 			c.patchOp(map[string]any{"schedulerHandoff": c.spec.Handoff})
 		}},
+		{name: "active-with-unrelated-acknowledgment-and-pinned-retirement", stage: "committed", want: "builder final delivery is not acknowledged", retired: true, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.spec.Ack["transferAttemptId"] = "unrelated"
+			c.patchOp(map[string]any{"schedulerHandoff": c.spec.Handoff})
+		}},
 		{name: "activating-assignment-not-from-commit", stage: "committed", act: func(c *builderCutoverCase) {
 			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
 		}},
