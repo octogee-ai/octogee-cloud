@@ -359,16 +359,16 @@ func TestPrebootAnchorCacheDeduplicatesReadAgentAnchors(t *testing.T) {
 	}
 }
 
-func TestPrepareFreshIsolatedPostgresStatePassesMarkConvergedOnlyWhenRequested(t *testing.T) {
+func TestRunAgentAnchorRestoreMarksOnlyFreshHomesConverged(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
-		markConverged bool
+		agentRecorded bool
 		pending       bool
 		wantFlag      bool
 	}{
-		{name: "brand new home marks converged", markConverged: true, wantFlag: true},
-		{name: "migrating user omits mark converged"},
-		{name: "interrupted preparation runs upgrade", pending: true, markConverged: true},
+		{name: "brand new home marks converged", wantFlag: true},
+		{name: "migrating user omits mark converged", agentRecorded: true},
+		{name: "interrupted preparation runs upgrade", pending: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -427,9 +427,16 @@ printf '{"ok":true,"status":"prepared","storeId":"%%s","namespace":"%%s","path":
 					t.Fatal(err)
 				}
 			}
-			prepared, err := PrepareFreshIsolatedPostgresState(context.Background(), ops, stateDir, lookup, true, tc.markConverged, nil)
-			if err != nil || !prepared {
-				t.Fatalf("PrepareFreshIsolatedPostgresState prepared=%v err=%v", prepared, err)
+			recorded := fleetbroker.AgentAnchorsResponse{}
+			if tc.agentRecorded {
+				recorded.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-fresh-retired", StoreID: "22222222-2222-4222-8222-222222222222", Schema: "octogee_agent_1"}}
+			}
+			result, err := RunAgentAnchorRestore(t.Context(), AgentAnchorRestoreInput{
+				LookupEnv: lookup, Ops: ops, PreloadedAnchors: &recorded,
+				ReadConfig: func() (map[string]any, error) { return map[string]any{}, nil },
+			})
+			if err != nil || result.Skipped {
+				t.Fatalf("restore skipped=%t err=%v", result.Skipped, err)
 			}
 			rawArgs, err := os.ReadFile(argsFile)
 			if err != nil {
