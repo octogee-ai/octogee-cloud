@@ -28,15 +28,44 @@ func loginAdminFixture(t *testing.T) (gatewayStore, *pgx.Conn) {
 func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 	t.Parallel()
 	s, blocker := loginAdminFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
-	defer cancel()
+	ctx := t.Context()
+	start := time.Now()
+	if err := s.withAdmin(ctx, commitChanges, func(ctx context.Context, _ pgx.Tx) error {
+		if deadline, ok := ctx.Deadline(); !ok || deadline.Before(start.Add(30*time.Second)) || deadline.After(time.Now().Add(30*time.Second)) {
+			t.Errorf("store administration deadline = %v, want 30s", deadline.Sub(start))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	err := s.provision(ctx, "fixture", func() error { return nil })
-	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || time.Since(start) < 29*time.Second {
-		t.Fatalf("expected store deadline before caller deadline, elapsed=%v caller=%v err=%v", time.Since(start), ctx.Err(), err)
+	// The deadline ends a wait for another controller's lock. Cancel in its place once the wait has begun.
+	bounded, cancel := context.WithCancel(ctx)
+	defer cancel()
+	issued := make(chan error, 1)
+	go func() {
+		issued <- s.provision(bounded, "fixture", func() error { return nil })
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-issued:
+			t.Fatalf("issued a login while another controller held its lock: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+		if err := blocker.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_locks waiting JOIN pg_locks held USING (locktype, database, classid, objid, objsubid) WHERE held.pid = pg_backend_pid() AND held.granted AND waiting.locktype = 'advisory' AND NOT waiting.granted)").Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	select {
+	case err := <-issued:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("store administration failed with %v, want the cancellation", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("store administration outlived its deadline")
 	}
 }
 
