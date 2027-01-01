@@ -30,8 +30,8 @@ func loginAdminFixture(t *testing.T) (gatewayStore, *pgx.Conn) {
 // waiting for it. Done never closes, so work that uses the caller's context directly goes on.
 type activeCaller struct {
 	context.Context
-	limits  chan func()
-	expired atomic.Bool
+	limits   chan func()
+	expiring atomic.Bool
 }
 
 func (c *activeCaller) AfterFunc(end func()) func() bool {
@@ -44,16 +44,23 @@ func (c *activeCaller) AfterFunc(end func()) func() bool {
 
 func (c *activeCaller) Done() <-chan struct{} { return make(chan struct{}) }
 
+// Err gives the derived context its reason once, before that context ends. The caller itself has none.
 func (c *activeCaller) Err() error {
-	if c.expired.Load() {
+	if c.expiring.CompareAndSwap(true, false) {
 		return context.DeadlineExceeded
 	}
 	return nil
 }
 
-func (c *activeCaller) expireLimit() {
-	c.expired.Store(true)
-	(<-c.limits)()
+func (c *activeCaller) expireLimit(t *testing.T) {
+	t.Helper()
+	select {
+	case end := <-c.limits:
+		c.expiring.Store(true)
+		end()
+	case <-time.After(10 * time.Second):
+		t.Fatal("store administration derived no limit from its caller")
+	}
 }
 
 func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
@@ -78,17 +85,20 @@ func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 	go func() {
 		issued <- s.provision(caller, "fixture", func() error { return nil })
 	}()
+	begin := time.After(time.Minute)
 	for waiting := false; !waiting; {
 		select {
 		case err := <-issued:
 			t.Fatalf("issued a login while another controller held its lock: %v", err)
+		case <-begin:
+			t.Fatal("store administration did not wait for the lock")
 		case <-time.After(5 * time.Millisecond):
 		}
 		if err := blocker.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_locks waiting JOIN pg_locks held USING (locktype, database, classid, objid, objsubid) WHERE held.pid = pg_backend_pid() AND held.granted AND waiting.locktype = 'advisory' AND NOT waiting.granted)").Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 	}
-	caller.expireLimit()
+	caller.expireLimit(t)
 	select {
 	case err := <-issued:
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -96,6 +106,9 @@ func TestPostgresGatewayStoreAdminDeadline(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("store administration outlived its deadline")
+	}
+	if err := caller.Err(); err != nil {
+		t.Fatalf("the caller ended too: %v", err)
 	}
 }
 
