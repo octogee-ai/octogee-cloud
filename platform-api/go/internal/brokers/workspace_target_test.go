@@ -155,6 +155,47 @@ func TestWorkspaceGitLanes(t *testing.T) {
 	}
 }
 
+// The requests are the bodies the gateway edge sends. It refuses a grant that differs from these
+// replies: an id on any kind but "repository", a missing commit author or another project.
+func TestWorkspaceBrokersAnswerTheGatewayEdgeWire(t *testing.T) {
+	t.Setenv("OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN", "users.example.test")
+	_, h, signer := workspaceBrokerFixture(t)
+	coach, _, err := signer.Mint(turncap.Claims{GatewayID: "gw1", WorkspaceID: "alice", AgentID: "octogee-alice-coach", ActorUID: "owner", IsOwner: true, ChannelID: strings.Repeat("c", 26), TurnID: "turn-wire", TaintClass: turncap.TaintTrustedOwner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, header, credential, body string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set(header, credential)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s = %d %v %s", path, body, w.Code, w.Header(), w.Body)
+		}
+		return strings.TrimSpace(w.Body.String())
+	}
+	for _, tc := range []struct{ project, repository string }{
+		{`null`, `{"kind":"workspace"}`},
+		{`"demo"`, `{"id":71,"kind":"repository"}`},
+		{`"blank"`, `{"kind":"unrecorded-project"}`},
+		{`"checkpoint"`, `{"kind":"project-checkpoint"}`},
+		{`"github"`, `{"kind":"github-checkout"}`},
+	} {
+		got := post("/internal/workspace-git/authorize", "Authorization", "Bearer owner",
+			`{"access":"read","gatewayId":"gw1","projectSlug":`+tc.project+`,"resolveGithubToken":false,"slug":"alice"}`)
+		want := `{"commitAuthor":{"email":"alice@users.example.test","name":"alice"},"gatewayId":"gw1","githubToken":null,"projectSlug":` + tc.project + `,"repository":` + tc.repository + `,"slug":"alice","uid":"owner"}`
+		if got != want {
+			t.Errorf("git authorization for project %s:\n got %s\nwant %s", tc.project, got, want)
+		}
+		got = post("/internal/workspace-commit/verify-proof", turncap.HeaderName, coach,
+			`{"gatewayId":"gw1","target":{"agentId":"octogee-alice-coach","slug":"alice","project":`+tc.project+`}}`)
+		if want := `{"repository":` + tc.repository + `}`; got != want {
+			t.Errorf("commit proof for project %s: got %s, want %s", tc.project, got, want)
+		}
+	}
+}
+
 func TestWorkspaceCommitProjects(t *testing.T) {
 	_, h, signer := workspaceBrokerFixture(t)
 	chID := strings.Repeat("c", 26)
