@@ -363,9 +363,12 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 		"no declared owner": {
 			{name: "first", want: "octogee root-only"},
 			{name: "again"},
-			{name: "after a restart", restart: true, want: "octogee root-only"},
 			{name: "the volume is new", drop: "cache", want: "octogee root-only"},
 			{name: "the default is now declared", owners: owners{"cache": {1000, 1000, 0o755}}, want: "/scratch-0:1000:1000:0755"},
+		},
+		"no declared owner after a restart": {
+			{name: "first", want: "octogee root-only"},
+			{name: "after a restart", restart: true, want: "octogee root-only"},
 		},
 		"another owner": {
 			{name: "gateway", owners: gateway, want: gatewaySpec},
@@ -377,19 +380,27 @@ func TestPrepareScratchVolumesRunsTheHelperOnlyWhenNeeded(t *testing.T) {
 			{name: "the same as 0755", owners: owners{"cache": {999, 998, 0o755}}},
 			{name: "setgid", owners: owners{"cache": {999, 998, os.ModeSetgid | 0o755}}, want: "/scratch-0:999:998:2755"},
 			{name: "setgid again", owners: owners{"cache": {999, 998, os.ModeSetgid | 0o755}}},
-			{name: "open to all", owners: owners{"cache": {999, 998, 0o777}}, want: "/scratch-0:999:998:0777"},
 			{name: "sticky", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}, want: "/scratch-0:999:998:1777"},
 			{name: "sticky again", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}},
+		},
+		"only the sticky bit changes": {
+			{name: "open to all", owners: owners{"cache": {999, 998, 0o777}}, want: "/scratch-0:999:998:0777"},
+			{name: "sticky", owners: owners{"cache": {999, 998, os.ModeSticky | 0o777}}, want: "/scratch-0:999:998:1777"},
 		},
 		"a failed helper": {
 			{name: "unrelated", names: []string{"b"}, owners: both, want: "/scratch-0:1000:1000:0770"},
 			{name: "gateway", owners: gateway, want: gatewaySpec},
 			{name: "shared fails", owners: shared, fail: "helper", want: sharedSpec},
-			{name: "shared once more", owners: shared, want: sharedSpec},
-			{name: "shared again", owners: shared},
 			{name: "back to gateway", owners: gateway, want: gatewaySpec},
 			{name: "gateway again", owners: gateway},
 			{name: "unrelated again", names: []string{"b"}, owners: both},
+		},
+		"a failed helper is tried again": {
+			{name: "gateway", owners: gateway, want: gatewaySpec},
+			{name: "shared fails", owners: shared, fail: "helper", want: sharedSpec},
+			{name: "shared once more", owners: shared, want: sharedSpec},
+			{name: "shared again", owners: shared},
+			{name: "back to gateway", owners: gateway, want: gatewaySpec},
 		},
 		"another agent process": {
 			{name: "gateway", owners: gateway, want: gatewaySpec},
@@ -1251,6 +1262,12 @@ func scratchPrepareInBackground(ctx context.Context, d DockerEngine, vm string, 
 // One computer's volumes are changed by one helper at a time. Another computer
 // does not wait, and a waiting caller can give up.
 func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
+	for _, stops := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stops services=%v", stops), func(t *testing.T) { scratchSerializes(t, stops) })
+	}
+}
+
+func scratchSerializes(t *testing.T, stops bool) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newFakeDocker()
 		release := make(chan struct{})
@@ -1279,11 +1296,14 @@ func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
 			}
 			return nil, false, nil
 		}
-		stopServices := func(context.Context) error {
-			mu.Lock()
-			defer mu.Unlock()
-			steps = append(steps, "stop services")
-			return nil
+		var stopServices func(context.Context) error
+		if stops {
+			stopServices = func(context.Context) error {
+				mu.Lock()
+				defer mu.Unlock()
+				steps = append(steps, "stop services")
+				return nil
+			}
 		}
 		cache := &ScratchPermissionCache{}
 		gateway, shared := ScratchOwnerPerm{1000, 1000, 0o700}, ScratchOwnerPerm{999, 998, 0o770}
@@ -1317,7 +1337,11 @@ func TestPrepareScratchVolumesSerializesPerComputer(t *testing.T) {
 			}
 		}
 		const stop, a, b = "stop services", "start /scratch-0:1000:1000:0700", "start /scratch-0:999:998:0770"
-		if want := []string{stop, a, "end", stop, b, "end", stop, a, "end"}; !slices.Equal(steps, want) {
+		want := []string{stop, a, "end", stop, b, "end", stop, a, "end"}
+		if !stops {
+			want = []string{a, "end", b, "end", a, "end"}
+		}
+		if !slices.Equal(steps, want) {
 			t.Errorf("steps = %q, want %q", steps, want)
 		}
 		if len(cache.locks) != 0 {

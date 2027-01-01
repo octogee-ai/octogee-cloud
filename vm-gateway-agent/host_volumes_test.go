@@ -299,7 +299,7 @@ func TestAFailedVolumeKeepsDownOnlyItsOwnServices(t *testing.T) {
 	const gateway, edge = "octogee-gateway", "octogee-gateway-edge"
 	for _, path := range []string{"new computer", "new version", "running"} {
 		for _, volume := range []string{"data", "edge-broken"} {
-			for _, tc := range []struct{ edgeMountsData, startFails bool }{{}, {edgeMountsData: true}, {edgeMountsData: true, startFails: true}} {
+			for _, tc := range []struct{ edgeMountsData, startFails bool }{{}, {startFails: true}, {edgeMountsData: true}, {edgeMountsData: true, startFails: true}} {
 				if tc.startFails && (path != "running" || volume != "edge-broken") {
 					continue
 				}
