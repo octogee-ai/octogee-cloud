@@ -68,7 +68,6 @@ llmBroker:
   prepaidCreditMarkupMultiplier: 1.25
   budgetInterruptionWebhookUrl: http://product-api:3002/internal/budget
   controlAllowedServiceAccounts: [octogee-api, octogee-product-api]
-  controlFinancialServiceAccounts: [billing-api, billing-worker]
   controlTokenAudience: broker-control
 `, map[string]string{
 			"LLM_BROKER_PLATFORM_DB_CA_FILE":             "/etc/octogee/platform-db/ca.crt",
@@ -76,7 +75,6 @@ llmBroker:
 			"LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL": "http://product-api:3002/internal/budget",
 			"LLM_BROKER_CONTROL_ALLOWED_SAS":             "octogee-api,octogee-product-api",
 			"LLM_BROKER_CONTROL_TOKEN_AUDIENCE":          "broker-control",
-			"LLM_BROKER_CONTROL_FINANCIAL_SAS":           "billing-api,billing-worker",
 		}},
 		{"controller identity", "glm-controller", `glm-controller:
   fleetIdentity: {googleClientId: client, operatorEmails: [ada@example.com, grace@example.com]}
@@ -89,6 +87,13 @@ llmBroker:
 			"FLEET_OIDC_AUDIENCE":              "fleet-admin",
 			"FLEET_OIDC_JWKS_URI":              "https://idp.example/jwks.json",
 			"OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN": "users.example",
+		}},
+		{"broker writers are a subset of readers", "llm-broker", `llmBroker:
+  controlAllowedServiceAccounts: [billing-api, billing-worker, reports]
+  controlFinancialServiceAccounts: [billing-api, billing-worker]
+`, map[string]string{
+			"LLM_BROKER_CONTROL_ALLOWED_SAS":   "billing-api,billing-worker,reports",
+			"LLM_BROKER_CONTROL_FINANCIAL_SAS": "billing-api,billing-worker",
 		}},
 		{"Builder sandbox default", "glm-controller", "global: {computer: {vmSpec: {desktop: omarchy}}}\nglm-controller: {builderOpenShell: {defaultImage: '" + sandbox + "'}}\n", map[string]string{
 			"OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE": sandbox,
