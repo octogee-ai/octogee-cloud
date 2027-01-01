@@ -12,6 +12,7 @@ type mountPatchRPC struct {
 	current any
 	patch   any
 	created []string
+	reloads int
 }
 
 func (r *mountPatchRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
@@ -24,6 +25,7 @@ func (r *mountPatchRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []
 }
 
 func (r *mountPatchRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
+	r.reloads++
 	return SecretsReloadResult{OK: true}, nil
 }
 
