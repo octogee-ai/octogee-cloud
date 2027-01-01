@@ -59,6 +59,8 @@ type fakeReaperStore struct {
 	bindCleanupCalls       int
 	bindCleanupFn          func(gatewayID string, expectedEpoch int64, reason, deploymentUID string) (int64, error)
 	commitAwakeAttempts    int
+	warmCommitNames        []string
+	warmCommitUIDs         []string
 	commitAwakeCalls       int
 	commitAwakeErr         error
 	lastCommitAwakeEpoch   int64
@@ -91,7 +93,7 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
-func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	state, err := s.GetSleepState(ctx, gatewayID)
 	if err != nil {
 		return err
@@ -196,7 +198,7 @@ func (s *fakeReaperStore) GuardWarmDiscard(ctx context.Context, id string, epoch
 	return remove(ctx)
 }
 
-func (s *fakeReaperStore) GuardWarmFreeze(context.Context, string, int64, string, string, func(context.Context) error) error {
+func (s *fakeReaperStore) GuardWarmFreeze(context.Context, string, int64, string, string, string, func(context.Context) error) error {
 	return errors.New("unexpected paused warm freeze")
 }
 
@@ -376,6 +378,10 @@ func (s *fakeReaperStore) BindCleanupOwner(ctx context.Context, id string, ep in
 }
 
 func (s *fakeReaperStore) CommitWarmAwake(ctx context.Context, id string, epoch int64, name, uid, origin string) error {
+	s.mu.Lock()
+	s.warmCommitNames = append(s.warmCommitNames, name)
+	s.warmCommitUIDs = append(s.warmCommitUIDs, uid)
+	s.mu.Unlock()
 	return s.CommitAwake(ctx, id, epoch, origin, time.Now().UnixMilli())
 }
 
@@ -2494,6 +2500,9 @@ func TestWarmReaperConfirmsBarePod(t *testing.T) {
 	now = now.Add(101 * time.Millisecond)
 	store.expired[0] = *row
 	res, err = reaper.RunExpiredTransitionReaperTick(t.Context())
+	if len(store.warmCommitNames) != 1 || store.warmCommitNames[0] != "octogee-warm-slot2" || store.warmCommitUIDs[0] != "uid-2" || store.commitAwakeAttempts != 1 {
+		t.Fatalf("wrong wake commit: %v %v attempts=%d", store.warmCommitNames, store.warmCommitUIDs, store.commitAwakeAttempts)
+	}
 	if err != nil || res.ReapedWake != 1 || row.SleepState != stAwake || sup.postWakeCalls != 2 || store.abortWakeCalls != 0 || store.commitAwakeCalls != 1 || store.lastCommitAwakeOrigin != "http://10.0.0.55:3001" {
 		t.Fatalf("reap=%+v post=%d row=%+v err=%v", res, sup.postWakeCalls, row, err)
 	}

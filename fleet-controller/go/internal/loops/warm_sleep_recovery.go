@@ -228,7 +228,7 @@ func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformsta
 		return errors.New("guarded warm freeze unavailable")
 	}
 	guard := func(stop func(context.Context) error) error {
-		return r.store.GuardWarmFreeze(ctx, id, row.SleepEpoch+1, pod.Name, pod.UID, stop)
+		return r.store.GuardWarmFreeze(ctx, id, row.SleepEpoch+1, pod.Name, pod.UID, "paused", stop)
 	}
 	if err := guard(nil); err != nil {
 		r.warn("paused warm preparation changed before upload", id, err)
@@ -247,7 +247,7 @@ func (r *SleepReaper) refreezePausedWarmPod(ctx context.Context, row platformsta
 func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, pod sleepdriver.GatewayPodInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return r.store.ResumePreparation(ctx, row.GatewayID, row.SleepEpoch, "recovered expired warm preparation", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
+	return r.store.ResumePreparation(ctx, row.GatewayID, row.SleepEpoch, "recovered expired warm preparation", pod.Origin, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 		if root == nil || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
 			root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name ||
 			live == nil || live.SleepDriver != platformstate.SleepDriverWarmPoolGCS || live.TransitionDeadlineAt == nil || *live.TransitionDeadlineAt > through {

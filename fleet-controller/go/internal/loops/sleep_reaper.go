@@ -41,13 +41,13 @@ type SleepReaperStore interface {
 	sleepdriver.ScheduleStore
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
-	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error
+	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
 	GuardWarmDiscard(ctx context.Context, id string, epoch int64, name, uid, ref string, remove func(context.Context) error) error
-	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error
+	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error
 	CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
 	RecoverWarmPreparation(ctx context.Context, row platformstate.GatewaySleepState, nowMs, deadlineMs int64, podName, podUID string) error
 	ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error)
@@ -181,8 +181,8 @@ func (s *PlatformSleepReaperStore) DatabaseTime(ctx context.Context) (int64, err
 	return s.Store.SleepState.DatabaseTime(ctx)
 }
 
-func (s *PlatformSleepReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
-	return s.Store.ResumePreparation(ctx, gatewayID, epoch, reason, resume)
+func (s *PlatformSleepReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+	return s.Store.ResumePreparationAt(ctx, gatewayID, epoch, reason, origin, resume)
 }
 
 func (s *PlatformSleepReaperStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -208,8 +208,8 @@ func (s *PlatformSleepReaperStore) GuardWarmDiscard(ctx context.Context, id stri
 	return s.Store.GuardWarmDiscard(ctx, id, epoch, name, uid, ref, remove)
 }
 
-func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {
-	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, stop)
+func (s *PlatformSleepReaperStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
+	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, desired, stop)
 }
 
 func (s *PlatformSleepReaperStore) CommitRecoveredWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
@@ -549,7 +549,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
-		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
+		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, "", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
 		})
@@ -586,7 +586,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		// exclusively from the authoritative PostgreSQL schedule ledger below.
 	}
 
-	snapRef, err := r.driver.Freeze(ctx, target)
+	snapRef, err := sleepdriver.FreezePrepared(ctx, r.driver, r.store, target)
 	if err != nil {
 		recoverPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
 		if !errors.Is(err, sleepdriver.ErrSleepUnsupported) {

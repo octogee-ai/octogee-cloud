@@ -747,15 +747,18 @@ func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id s
 	if !ok || slot == "" {
 		return nil
 	}
-	uid, found, err := d.objectUID(ctx, podPath(ns, podName))
+	var current kube.K8sObject
+	found, err := d.client.Get(ctx, podPath(ns, podName), &current)
 	if err != nil {
 		return err
 	}
-	if found && uid != podUID {
-		return errors.New("warm slot was replaced during recovery")
-	}
 	if found {
-		return errors.New("warm slot still present")
+		// Only an independently identified claim for another gateway
+		// proves this is unrelated. Never collect the new slot's keys.
+		other := current.Metadata.Labels["gateway-id"]
+		if podUID == "" || current.Metadata.UID == podUID || other == id || !isClaimedBareWarmPod(current, other) {
+			return errors.New("warm slot still present or replacement ownership uncertain")
+		}
 	}
 	_, unbind, _ := d.hooks()
 	if unbind != nil {
@@ -768,7 +771,7 @@ func (d *WarmPoolGCSDriver) CleanupStoppedWarmSlot(ctx context.Context, ns, id s
 	// orphan sweep. A different Pod UID owns its own credentials.
 	sa, _ := writer["warmServiceAccountUid"].(string)
 	secret, _ := writer["warmTurnSecretUid"].(string)
-	if sa == "" || secret == "" {
+	if found || sa == "" || secret == "" {
 		return nil
 	}
 	return d.deleteSlotResources(ctx, ns, slot, sa, secret)
@@ -806,7 +809,21 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 	return d.FreezeWithGuard(ctx, target, nil)
 }
 
-// FreezeWithGuard permits a paused retry to lock the writer only for
+// FreezePrepared protects both ordinary admin and idle sleep against a
+// concurrent resume of the same Pod while the archive upload is in flight.
+func FreezePrepared(ctx context.Context, driver SandboxSleepDriver, store interface {
+	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error
+}, target GatewaySleepTarget) (SnapshotRef, error) {
+	warm, ok := driver.(*WarmPoolGCSDriver)
+	if !ok {
+		return driver.Freeze(ctx, target)
+	}
+	return warm.FreezeWithGuard(ctx, target, func(stop func(context.Context) error) error {
+		return store.GuardWarmFreeze(ctx, target.GatewayID, target.SleepEpoch, target.PodName, target.PodUID, "running", stop)
+	})
+}
+
+// FreezeWithGuard permits the caller to lock the writer only for
 // Kubernetes removal. The upload and post-freeze store callback must
 // run outside that lock.
 func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewaySleepTarget, guard func(func(context.Context) error) error) (SnapshotRef, error) {
@@ -831,7 +848,7 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 				if trimmedPod := strings.TrimSpace(target.PodName); strings.HasPrefix(trimmedPod, WarmSlotPodPrefix) {
 					resumedSlotID = strings.TrimPrefix(trimmedPod, WarmSlotPodPrefix)
 				}
-				if postFreeze != nil {
+				if postFreeze != nil && resumedSlotID != "" {
 					if pfErr := postFreeze(ctx, target.GatewayID, resumedSlotID, target.PodUID); pfErr != nil {
 						return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
 					}
@@ -934,7 +951,7 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 		return SnapshotRef{}, err
 	}
 
-	if postFreeze != nil {
+	if postFreeze != nil && slotID != "" {
 		if err := postFreeze(ctx, target.GatewayID, slotID, podUID); err != nil {
 			return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, err)
 		}
