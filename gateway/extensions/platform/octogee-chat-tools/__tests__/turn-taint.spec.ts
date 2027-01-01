@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { containsNonOwnerChatMessages, escalateTurnCapabilityTaint, fetchTurnCapabilityToken } from "../turn-token.js";
+import { itEscalatesTurnTaint } from "./turn-taint-cases.js";
+
 vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (def: unknown) => def,
 }));
@@ -209,5 +212,53 @@ describe("octogee-chat-tools SAIF live turn-taint escalation on non-owner chat r
     expect(out.result.code).toBe("auth-unavailable");
     expect(out.result.results).toEqual([]);
     expect(JSON.stringify(out.result)).not.toContain("SECRET_COLLAB_INJECTION");
+  });
+});
+
+describe("chat turn-taint request", () => {
+  itEscalatesTurnTaint(escalateTurnCapabilityTaint);
+});
+
+describe("containsNonOwnerChatMessages", () => {
+  const alice = { username: "alice" };
+  it.each<[string, unknown, string | null, boolean]>([
+    ["the owner's message", [{ author: alice }], "alice", false],
+    ["the owner's name in another case", [{ author: { username: " Alice " } }], "alice", false],
+    ["the agent's own message", [{ self: true, author: { username: "alice-coach" } }], "alice", false],
+    ["another author", [{ author: { username: "bob" } }], "alice", true],
+    ["another author after the owner", [{ author: alice }, { author: { username: "bob" } }], "alice", true],
+    ["author_is_owner false on the agent's own message", [{ author_is_owner: false, self: true, author: alice }], "alice", true],
+    ["author.is_owner false under the owner's name", [{ author: { ...alice, is_owner: false } }], "alice", true],
+    ["a truthy self that is not true", [{ self: "true", author: { username: "bob" } }], "alice", true],
+    ["an unknown author", [{ author: { username: "(unknown)" } }], "(unknown)", true],
+    ["no author", [{ snippet: "hi" }], "alice", true],
+    ["an entry that is not an object", ["hi"], "alice", true],
+    ["an entry that is a list", [[]], "alice", true],
+    ["a null entry", [null], "alice", true],
+    ["the owner's message with no workspace slug", [{ author: alice }], null, true],
+    ["the owner's message with a blank workspace slug", [{ author: alice }], "  ", true],
+    ["no messages", [], null, false],
+    ["no message list", undefined, null, false],
+  ])("reads %s", (_name, entries, slug, tainted) => {
+    expect(containsNonOwnerChatMessages(entries, slug)).toBe(tainted);
+  });
+});
+
+describe("fetchTurnCapabilityToken", () => {
+  const lookup = { agentId: "octogee-alice-coach", channelId: "b".repeat(26), turnId: "turn-1" };
+  it.each<[string, Response, string | null | RegExp]>([
+    ["a token", Response.json({ token: " v1.token " }), "v1.token"],
+    ["an empty token", Response.json({ token: "" }), /response was empty/],
+    ["a blank token", Response.json({ token: "  " }), /response was empty/],
+    ["a token that is not text", Response.json({ token: 7 }), /response was empty/],
+    ["a body that is not JSON", new Response("<html>"), /response was empty/],
+    ["404", Response.json({}, { status: 404 }), null],
+    ["503", Response.json({}, { status: 503 }), null],
+    ["403", Response.json({ token: "v1.token" }, { status: 403 }), /denied \(403\)/],
+    ["500", Response.json({}, { status: 500 }), /denied \(500\)/],
+  ])("resolves %s", async (_name, response, expected) => {
+    const token = fetchTurnCapabilityToken(lookup, { edgeUrl: "http://edge.test", gatewayToken: "gw", fetchImpl: async () => response });
+    if (expected instanceof RegExp) await expect(token).rejects.toThrow(expected);
+    else await expect(token).resolves.toBe(expected);
   });
 });

@@ -16,16 +16,29 @@ function base64UrlDecode(value: string): Buffer {
 }
 
 describe("generateIdentity", () => {
-  it("returns Ed25519 PEM keys with a sha256 device id", () => {
+  it("returns Ed25519 PEM keys and the sha256 of the raw public key as the device id", () => {
     const identity = generateIdentity();
+    const { x } = crypto.createPublicKey(identity.publicKeyPem).export({ format: "jwk" });
+    const rawPublicKey = Buffer.from(x!, "base64url");
 
-    expect(identity.deviceId).toMatch(/^[0-9a-f]{64}$/);
+    expect(rawPublicKey).toHaveLength(32);
+    expect(identity.deviceId).toBe(crypto.createHash("sha256").update(rawPublicKey).digest("hex"));
     expect(identity.publicKeyPem).toMatch(/^-----BEGIN PUBLIC KEY-----/);
     expect(identity.privateKeyPem).toMatch(/^-----BEGIN PRIVATE KEY-----/);
   });
 
   it("derives distinct device ids from distinct keypairs", () => {
     expect(generateIdentity().deviceId).not.toBe(generateIdentity().deviceId);
+  });
+});
+
+describe("publicKeyRawBase64UrlFromPem", () => {
+  it("encodes the raw key in unpadded base64url", () => {
+    const x = "Mw-m-__-wAHmSBxKtCdIDjY_-kNLpr4EUx-A99aMUJE";
+    const pem = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x }, format: "jwk" })
+      .export({ type: "spki", format: "pem" }).toString();
+
+    expect(publicKeyRawBase64UrlFromPem(pem)).toBe(x);
   });
 });
 

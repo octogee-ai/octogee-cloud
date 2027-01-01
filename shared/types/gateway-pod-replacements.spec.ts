@@ -55,6 +55,12 @@ describe("summarizeGatewayPodReplacements", () => {
     expect(summary.lastAgeMs).toBe(HOUR);
   });
 
+  it("drops a loss from a window at the moment it is that old", () => {
+    const recentAt = [NOW - 7 * DAY, NOW - 7 * DAY + 1, NOW - DAY, NOW - DAY + 1];
+    expect(summarizeGatewayPodReplacements(stored({ recentAt, total: 4 }), NOW)).toMatchObject({ count24h: 1, count7d: 3 });
+    expect(pruneGatewayPodReplacementWindow(recentAt, NOW)).toEqual(recentAt.slice(1));
+  });
+
   it("passes the vacated instance identity through for the preemption join", () => {
     const summary = summarizeGatewayPodReplacements(
       stored({

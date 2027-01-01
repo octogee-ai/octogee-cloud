@@ -34,15 +34,24 @@ describe("parsePlatformFreeConfig", () => {
     expect(PLATFORM_FREE_CONFIG_DOC).toBe("free");
   });
 
-  it("accepts bounded fractional allowances and rejects malformed values", () => {
-    expect(parsePlatformFreeConfig({ schemaVersion: 1, workspaceStorageGb: 2.5 })).toEqual({
-      schemaVersion: 1,
-      workspaceStorageGb: 2.5,
-    });
-    expect(parsePlatformFreeConfig({ schemaVersion: 1, workspaceStorageGb: 0 })).toBeNull();
-    expect(parsePlatformFreeConfig({ schemaVersion: 1, workspaceStorageGb: 1001 })).toBeNull();
-    expect(parsePlatformFreeConfig({ schemaVersion: 2, workspaceStorageGb: 10 })).toBeNull();
-    expect(parsePlatformFreeConfig(null)).toBeNull();
+  it.each([
+    [0.5, true], [2.5, true], [1000, true],
+    [0, false], [-1, false], [1000.5, false], [1001, false], [Infinity, false], [NaN, false], ["10", false], [undefined, false],
+  ])("for a workspace allowance of %s GB accepts it: %s", (workspaceStorageGb, accepted) => {
+    const config = { schemaVersion: 1, workspaceStorageGb };
+    expect(parsePlatformFreeConfig(config)).toEqual(accepted ? config : null);
+  });
+
+  it.each([
+    null, [], "free", { workspaceStorageGb: 10 }, { schemaVersion: 2, workspaceStorageGb: 10 },
+    { schemaVersion: 1, workspaceStorageGb: 10, updatedBy: 7 },
+  ])("rejects the malformed document %j", (document) => {
+    expect(parsePlatformFreeConfig(document)).toBeNull();
+  });
+
+  it("keeps who changed the allowance and when", () => {
+    const config = { schemaVersion: 1, workspaceStorageGb: 10, updatedAt: 5, updatedBy: "operator-uid" };
+    expect(parsePlatformFreeConfig(config)).toEqual(config);
   });
 });
 
@@ -54,10 +63,6 @@ describe("DEFAULT_HOUSE_MODEL_REF", () => {
       provider: "openai",
       upstreamModelId: "gpt-6-luna",
     });
-  });
-
-  it("always resolves against the catalog — a compiled default outside it would strand the free tier", () => {
-    expect(resolveHouseModel(DEFAULT_HOUSE_MODEL_REF)).not.toBeNull();
   });
 });
 
@@ -198,6 +203,11 @@ describe("User agent default dial", () => {
 });
 
 describe("resolveOpsAgentModel", () => {
+  it("names the runtime model of an OpenRouter ref", () => {
+    expect(resolveOpsAgentModel("platform-openrouter/anthropic/claude-fable-5.1")?.runtimeModelRef)
+      .toBe("openrouter/anthropic/claude-fable-5.1");
+  });
+
   it("rejects non-OpenRouter models", () => {
     expect(resolveOpsAgentModel("anthropic/claude-haiku-4-5")).toBeNull();
     expect(resolveOpsAgentModel("platform-openai/gpt-5.4-mini")).toBeNull();
@@ -205,43 +215,14 @@ describe("resolveOpsAgentModel", () => {
 });
 
 describe("resolveHouseModel", () => {
-  it("splits an anthropic ref into the broker provider + bare upstream model id", () => {
-    expect(resolveHouseModel("anthropic/claude-haiku-4-5")).toEqual({
-      ref: "anthropic/claude-haiku-4-5",
-      provider: "anthropic",
-      upstreamModelId: "claude-haiku-4-5",
-    });
-  });
-
-  it("splits a platform-openai ref into the broker provider + bare upstream model id", () => {
-    expect(resolveHouseModel("platform-openai/gpt-5.4-mini")).toEqual({
-      ref: "platform-openai/gpt-5.4-mini",
-      provider: "openai",
-      upstreamModelId: "gpt-5.4-mini",
-    });
-  });
-
-  it("keeps the anthropic vendor prefix on an OpenRouter Claude model id", () => {
-    expect(resolveHouseModel("platform-openrouter/anthropic/claude-fable-5.1")).toEqual({
-      ref: "platform-openrouter/anthropic/claude-fable-5.1",
-      provider: "openrouter",
-      upstreamModelId: "anthropic/claude-fable-5.1",
-    });
-    expect(resolveOpsAgentModel("platform-openrouter/anthropic/claude-fable-5.1")?.runtimeModelRef)
-      .toBe("openrouter/anthropic/claude-fable-5.1");
-  });
-
-  it("splits a platform-openrouter ref into the broker provider + openrouter model id", () => {
-    expect(resolveHouseModel("platform-openrouter/z-ai/glm-5.2")).toEqual({
-      ref: "platform-openrouter/z-ai/glm-5.2",
-      provider: "openrouter",
-      upstreamModelId: "z-ai/glm-5.2",
-    });
-    expect(resolveHouseModel("platform-openrouter/deepseek/deepseek-v4-pro")).toEqual({
-      ref: "platform-openrouter/deepseek/deepseek-v4-pro",
-      provider: "openrouter",
-      upstreamModelId: "deepseek/deepseek-v4-pro",
-    });
+  it.each([
+    ["anthropic/claude-haiku-4-5", "anthropic", "claude-haiku-4-5"],
+    ["platform-openai/gpt-5.4-mini", "openai", "gpt-5.4-mini"],
+    ["platform-openrouter/anthropic/claude-fable-5.1", "openrouter", "anthropic/claude-fable-5.1"],
+    ["platform-openrouter/z-ai/glm-5.2", "openrouter", "z-ai/glm-5.2"],
+    ["platform-openrouter/deepseek/deepseek-v4-pro", "openrouter", "deepseek/deepseek-v4-pro"],
+  ])("splits %s into provider %s and upstream model %s", (ref, provider, upstreamModelId) => {
+    expect(resolveHouseModel(ref)).toEqual({ ref, provider, upstreamModelId });
   });
 
   it("returns null for a ref outside the catalog", () => {

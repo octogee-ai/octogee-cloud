@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import {
   createCommitClient,
-  createWorkspaceCommitProofSignature,
   COMMIT_PATH,
   TURN_CAPABILITY_TOKEN_PATH,
   TURN_TOKEN_HEADER,
+  type CommitClientOptions,
+  type CommitRequest,
 } from "../commit-client.js";
 import { readMattermostAgentProofSecret } from "../mattermost-agent-proof.js";
 
@@ -32,6 +33,7 @@ const CONTROL = "http://127.0.0.1:3001";
 const PUSHED = "0123456789abcdef0123456789abcdef01234567";
 const AGENT_ID = "octogee-acme-coach";
 const TURN_TOKEN = "v1.signed-turn-payload.signed-ed25519-sig";
+const PUSHED_RESULT = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
 
 function clientOptions(fetchImpl: ReturnType<typeof fakeFetch>["impl"]) {
   return {
@@ -56,53 +58,6 @@ describe("commit-client.commit", () => {
     });
     expect(calls[0].headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
     expect(calls[0].headers["x-octogee-agent-proof-signature"]).toBeUndefined();
-  });
-
-  it("fetches a turn capability token from gateway-edge when turnToken is not passed directly", async () => {
-    const calls: FakeCall[] = [];
-    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-      calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
-      if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ token: TURN_TOKEN, expiresAt: 1_900_000_000 }),
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }),
-      };
-    };
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl,
-      gatewayToken: "gw-loopback-token",
-    });
-
-    await client.commit(AGENT_ID, "acme", {
-      message: "checkpoint",
-      channelId: "cccccccccccccccccccccccccc",
-      turnId: "turn-99",
-    });
-
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toEqual({
-      url: `${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer gw-loopback-token",
-      },
-      body: {
-        agentId: AGENT_ID,
-        channelId: "cccccccccccccccccccccccccc",
-        turnId: "turn-99",
-      },
-    });
-    expect(calls[1].headers[TURN_TOKEN_HEADER]).toBe(TURN_TOKEN);
-    expect(calls[1].body).toEqual({ agentId: AGENT_ID, slug: "acme", message: "checkpoint" });
   });
 
   it("sends explicit completion and requires a confirmation from the edge", async () => {
@@ -162,10 +117,12 @@ describe("commit-client.commit", () => {
     expect(await client.commit(AGENT_ID, "acme")).toEqual({ committed: false, pushed: true, nothingToCommit: true, commit: PUSHED, divertedBlobs: 2 });
   });
 
-  it("rejects an incomplete success response", async () => {
-    const { impl } = fakeFetch({ ok: true, status: 200, payload: { committed: true } });
-    const client = createCommitClient(clientOptions(impl));
-    await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "bad-response" });
+  it.each([
+    { committed: undefined }, { committed: "true" }, { pushed: undefined }, { nothingToCommit: undefined },
+    { divertedBlobs: undefined }, { divertedBlobs: -1 }, { divertedBlobs: 1.5 }, { divertedBlobs: "0" },
+  ])("rejects a success response with %j", async (patch) => {
+    const { impl } = fakeFetch({ ok: true, status: 200, payload: { ...PUSHED_RESULT, ...patch } });
+    await expect(createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "bad-response" });
   });
 
   it.each([
@@ -190,24 +147,24 @@ describe("commit-client.commit", () => {
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
   });
 
-  it("maps a non-ok response to control-error", async () => {
-    const { impl } = fakeFetch({ ok: false, status: 500, payload: { error: "push failed" } });
-    const client = createCommitClient(clientOptions(impl));
-    await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
-  });
-
   it("carries the gateway-edge code through so the agent can tell the failures apart", async () => {
     const { impl } = fakeFetch({
       ok: false,
       status: 503,
       payload: { error: "Agent identity verification temporarily unavailable.", code: "PROOF_UNAVAILABLE", paths: ["large.zip"] },
     });
-    const client = createCommitClient(clientOptions(impl));
-    await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({
+    await expect(createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme")).rejects.toMatchObject({
       code: "control-error",
+      message: "Agent identity verification temporarily unavailable.",
       edgeCode: "PROOF_UNAVAILABLE",
       paths: ["large.zip"],
     });
+  });
+
+  it("names the status of a failure that carries no detail", async () => {
+    const { impl } = fakeFetch({ ok: false, status: 502, payload: undefined });
+    await expect(createCommitClient(clientOptions(impl)).commit(AGENT_ID, "acme"))
+      .rejects.toMatchObject({ code: "control-error", message: "workspace commit failed (502)" });
   });
 
   it("maps an unreachable endpoint to control-error", async () => {
@@ -229,255 +186,6 @@ describe("commit-client.commit", () => {
 
     await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
     expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({ signal: expect.any(AbortSignal) });
-  });
-
-  it("treats an incomplete success body as bad-response", async () => {
-    const { impl } = fakeFetch({ ok: true, status: 200, payload: { pushed: true } });
-    const client = createCommitClient(clientOptions(impl));
-    await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "bad-response" });
-  });
-
-  it("fails closed before the request when the turn capability token is unavailable", async () => {
-    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: {} });
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      turnTokenProvider: async () => null,
-    });
-    await expect(client.commit(AGENT_ID, "acme")).rejects.toMatchObject({ code: "control-error" });
-    expect(calls).toEqual([]);
-  });
-
-  it("falls back to legacy HMAC proof headers when channelId is absent (Control UI / local owner session)", async () => {
-    const { impl, calls } = fakeFetch({
-      ok: true,
-      status: 200,
-      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
-    });
-    const fixedNow = 1_700_000_000_000;
-    const secret = "legacy-agent-proof-secret";
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      gatewayToken: "gw-loopback-token",
-      agentProofSecretProvider: async () => secret,
-      now: () => fixedNow,
-    });
-
-    const result = await client.commit(AGENT_ID, "acme", {
-      message: "control-ui save",
-      turnId: "local-run-id",
-      senderIsOwner: true,
-    });
-
-    expect(result.pushed).toBe(true);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
-    expect(calls[0]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
-    const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "control-ui save" });
-    expect(calls[0]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
-    expect(calls[0]!.headers["x-octogee-agent-proof-signature"]).toBe(
-      createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
-    );
-  });
-
-  it.each([404, 503] as const)(
-    "falls back to legacy HMAC proof headers when edge token minting returns %d during rollout",
-    async (mintStatus) => {
-      const calls: FakeCall[] = [];
-      const fixedNow = 1_700_000_000_123;
-      const secret = "legacy-rollout-secret";
-      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
-        if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) {
-          return {
-            ok: false,
-            status: mintStatus,
-            json: async () => ({ error: "unavailable" }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 }),
-        };
-      };
-      const client = createCommitClient({
-        controlUrl: CONTROL,
-        fetchImpl,
-        gatewayToken: "gw-loopback-token",
-        agentProofSecretProvider: async () => secret,
-        now: () => fixedNow,
-      });
-
-      const result = await client.commit(AGENT_ID, "acme", {
-        message: "rollout save",
-        channelId: "cccccccccccccccccccccccccc",
-        turnId: "turn-rollout-1",
-        senderIsOwner: true,
-      });
-
-      expect(result.pushed).toBe(true);
-      expect(calls).toHaveLength(2);
-      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
-      expect(calls[1]!.url).toBe(`${CONTROL}${COMMIT_PATH}`);
-      expect(calls[1]!.headers[TURN_TOKEN_HEADER]).toBeUndefined();
-      const expectedBody = JSON.stringify({ agentId: AGENT_ID, slug: "acme", message: "rollout save" });
-      expect(calls[1]!.headers["x-octogee-agent-proof-timestamp"]).toBe(String(fixedNow));
-      expect(calls[1]!.headers["x-octogee-agent-proof-signature"]).toBe(
-        createWorkspaceCommitProofSignature(secret, String(fixedNow), COMMIT_PATH, expectedBody),
-      );
-    },
-  );
-
-  it("fails closed without falling back to legacy HMAC when edge explicitly denies turn token with 403", async () => {
-    const calls: FakeCall[] = [];
-    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-      calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
-      return {
-        ok: false,
-        status: 403,
-        json: async () => ({ error: "forbidden" }),
-      };
-    };
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl,
-      gatewayToken: "gw-loopback-token",
-      agentProofSecretProvider: async () => "legacy-rollout-secret",
-    });
-
-    await expect(
-      client.commit(AGENT_ID, "acme", {
-        message: "denied turn",
-        channelId: "cccccccccccccccccccccccccc",
-        turnId: "turn-denied-1",
-      }),
-    ).rejects.toMatchObject({ code: "control-error" });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
-  });
-
-  it("fails closed without falling back to legacy HMAC when turnTokenProvider throws", async () => {
-    const { impl, calls } = fakeFetch({
-      ok: true,
-      status: 200,
-      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
-    });
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      turnTokenProvider: async () => {
-        throw new Error("turn mint denied");
-      },
-      agentProofSecretProvider: async () => "legacy-rollout-secret",
-    });
-
-    await expect(
-      client.commit(AGENT_ID, "acme", {
-        message: "provider error",
-        channelId: "cccccccccccccccccccccccccc",
-        turnId: "turn-err-1",
-      }),
-    ).rejects.toMatchObject({ code: "control-error" });
-    expect(calls).toHaveLength(0);
-  });
-
-  it("fails closed when channelId is set and turnId is absent without sending a commit request", async () => {
-    const { impl, calls } = fakeFetch({
-      ok: true,
-      status: 200,
-      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
-    });
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      gatewayToken: "gw-loopback-token",
-      agentProofSecretProvider: async () => "legacy-rollout-secret",
-    });
-
-    await expect(
-      client.commit(AGENT_ID, "acme", {
-        message: "partial lookup",
-        channelId: "cccccccccccccccccccccccccc",
-      }),
-    ).rejects.toMatchObject({ code: "control-error" });
-    expect(calls).toHaveLength(0);
-  });
-
-  it.each([false, undefined] as const)(
-    "fails closed on 503 rollout fallback when channelId+turnId are set and senderIsOwner is %s",
-    async (senderIsOwner) => {
-      const calls: FakeCall[] = [];
-      const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? JSON.parse(init.body) : undefined });
-        return {
-          ok: false,
-          status: 503,
-          json: async () => ({ error: "unavailable" }),
-        };
-      };
-      const client = createCommitClient({
-        controlUrl: CONTROL,
-        fetchImpl,
-        gatewayToken: "gw-loopback-token",
-        agentProofSecretProvider: async () => "legacy-rollout-secret",
-      });
-
-      await expect(
-        client.commit(AGENT_ID, "acme", {
-          message: "non-owner 503",
-          channelId: "cccccccccccccccccccccccccc",
-          turnId: "turn-rollout-2",
-          senderIsOwner,
-        }),
-      ).rejects.toMatchObject({ code: "control-error" });
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.url).toBe(`${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`);
-    },
-  );
-
-  it("rejects undefined senderIsOwner when turn metadata is absent without falling back to legacy HMAC", async () => {
-    const { impl, calls } = fakeFetch({
-      ok: true,
-      status: 200,
-      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
-    });
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      gatewayToken: "gw-loopback-token",
-      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
-    });
-
-    await expect(client.commit(AGENT_ID, "acme", { message: "unverified caller" })).rejects.toMatchObject({
-      code: "control-error",
-    });
-    expect(calls).toHaveLength(0);
-  });
-
-  it("fails closed when agentId is empty even if channelId and turnId are both present", async () => {
-    const { impl, calls } = fakeFetch({
-      ok: true,
-      status: 200,
-      payload: { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 },
-    });
-    const client = createCommitClient({
-      controlUrl: CONTROL,
-      fetchImpl: impl,
-      gatewayToken: "gw-loopback-token",
-      agentProofSecretProvider: async () => "legacy-agent-proof-secret",
-    });
-
-    await expect(
-      client.commit("", "acme", {
-        message: "missing agent",
-        channelId: "cccccccccccccccccccccccccc",
-        turnId: "turn-1",
-        senderIsOwner: true,
-      }),
-    ).rejects.toMatchObject({ code: "control-error" });
-    expect(calls).toHaveLength(0);
   });
 
   it("redacts malformed Mattermost account secrets JSON so sentinel secrets never leak into errors", async () => {
@@ -514,5 +222,93 @@ describe("commit-client — multi-agent project lane", () => {
       message: "checkpoint",
       project: "orbit",
     });
+  });
+});
+
+describe("commit authentication", () => {
+  const SECRET = "legacy-agent-proof-secret";
+  const AT = 1_700_000_000_000;
+  // HMAC-SHA256 under SECRET of "octogee-workspace-commit-v1\n1700000000000\n/internal/workspace/commit\n" and the commit body.
+  const SIGNATURE = "c487d9765540c54e0ec491540793902978ee3a33db629afe3b2e6959fbdd793d";
+  const TOKEN_AUTH = { [TURN_TOKEN_HEADER]: TURN_TOKEN };
+  const LEGACY_AUTH = { "x-octogee-agent-proof-timestamp": String(AT), "x-octogee-agent-proof-signature": SIGNATURE };
+
+  const TURN = { channelId: "c".repeat(26), turnId: "turn-1", runId: "run-1" };
+  const provides = (token: string | null) => ({ turnTokenProvider: async () => token });
+  const fails = async () => { throw new Error("lookup failed"); };
+  const json = (status: number, body: unknown) => () => Response.json(body, { status });
+
+  interface Scenario {
+    agentId?: string;
+    request?: CommitRequest;
+    /** The edge's answer to a token request. A row without one must not ask. */
+    mint?: () => Response;
+    options?: CommitClientOptions;
+  }
+
+  // Every row is an owner with a readable legacy secret unless it says otherwise, so a wrong fallback sends a commit.
+  it.each<[string, Scenario, Record<string, string> | RegExp]>([
+    ["a token on the request", { request: { ...TURN, turnToken: ` ${TURN_TOKEN} ` } }, TOKEN_AUTH],
+    ["a minted token", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} ` }) }, TOKEN_AUTH],
+    ["a minted token for a turn without a run", { request: { ...TURN, runId: undefined }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
+    ["a minted token for a non-owner", { request: { ...TURN, senderIsOwner: false }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
+    ["an empty minted token", { request: TURN, mint: json(200, { token: " " }) }, /response was empty/],
+    ["a minted body without a token", { request: TURN, mint: json(200, null) }, /response was empty/],
+    ["a mint answered 404", { request: TURN, mint: json(404, {}) }, LEGACY_AUTH],
+    ["a mint answered 503", { request: TURN, mint: json(503, {}) }, LEGACY_AUTH],
+    ["a mint answered 503 for a non-owner", { request: { ...TURN, senderIsOwner: false }, mint: json(503, {}) }, /not a verified owner/],
+    ["a mint answered 503 for an unknown sender", { request: { ...TURN, senderIsOwner: undefined }, mint: json(503, {}) }, /not a verified owner/],
+    ["a mint answered 403", { request: TURN, mint: json(403, { token: TURN_TOKEN }) }, /denied \(403\)/],
+    ["a mint answered 500", { request: TURN, mint: json(500, {}) }, /denied \(500\)/],
+    ["an unreachable mint", { request: TURN, mint: () => { throw new Error("ECONNREFUSED"); } }, /could not obtain .*ECONNREFUSED/],
+    ["no gateway token to mint with", { request: TURN, options: { gatewayToken: " " } }, /missing gateway token/],
+    ["a turn without an agent", { agentId: "", request: TURN }, /requires agentId/],
+    ["a channel without a turn", { request: { channelId: TURN.channelId } }, /both channelId and turnId/],
+    ["a turn without a channel", { request: { turnId: "local-run-id" } }, LEGACY_AUTH],
+    ["no turn", {}, LEGACY_AUTH],
+    ["no turn for a non-owner", { request: { senderIsOwner: false } }, /not a verified owner/],
+    ["no turn for an unknown sender", { request: { senderIsOwner: undefined } }, /not a verified owner/],
+    ["no turn and no legacy secret", { options: { agentProofSecretProvider: async () => null } }, /token is unavailable/],
+    ["no turn and no legacy secret source", { options: { agentProofSecretProvider: undefined } }, /token is unavailable/],
+    ["no turn and an unreadable legacy secret", { options: { agentProofSecretProvider: fails } }, /could not read agent identity proof/],
+    ["a provided token", { request: TURN, options: provides(` ${TURN_TOKEN} `) }, TOKEN_AUTH],
+    ["a provider without a token for a turn", { request: TURN, options: provides(null) }, /token is unavailable/],
+    ["a provider without a token and no turn", { options: provides(null) }, LEGACY_AUTH],
+    ["a provider that fails for a turn", { request: TURN, options: { turnTokenProvider: fails } }, /could not obtain .*lookup failed/],
+    ["a provider asked about a channel without a turn", { request: { channelId: TURN.channelId }, options: provides(TURN_TOKEN) }, /both channelId and turnId/],
+  ])("decides %s", async (_name, { agentId = AGENT_ID, request, mint, options }, expected) => {
+    const calls: FakeCall[] = [];
+    const client = createCommitClient({
+      controlUrl: CONTROL,
+      gatewayToken: "gw-loopback-token",
+      agentProofSecretProvider: async () => SECRET,
+      now: () => AT,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: JSON.parse(init?.body ?? "null") });
+        if (url.endsWith(TURN_CAPABILITY_TOKEN_PATH)) return mint!();
+        return Response.json(PUSHED_RESULT);
+      },
+      ...options,
+    });
+    const commit = client.commit(agentId, "acme", { message: "checkpoint", senderIsOwner: true, ...request });
+
+    const sent: FakeCall[] = mint ? [{
+      url: `${CONTROL}${TURN_CAPABILITY_TOKEN_PATH}`,
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer gw-loopback-token" },
+      body: { agentId: AGENT_ID, ...TURN, runId: request?.runId },
+    }] : [];
+    if (expected instanceof RegExp) {
+      await expect(commit).rejects.toMatchObject({ code: "control-error", message: expect.stringMatching(expected) });
+    } else {
+      await expect(commit).resolves.toEqual(PUSHED_RESULT);
+      sent.push({
+        url: `${CONTROL}${COMMIT_PATH}`,
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...expected },
+        body: { agentId: AGENT_ID, slug: "acme", message: "checkpoint" },
+      });
+    }
+    expect(calls).toEqual(sent);
   });
 });

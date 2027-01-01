@@ -31,22 +31,16 @@ describe("google capability bundles", () => {
     }
   });
 
-  it("auth requests add the identity scope to the capability bundle", () => {
-    expect(googleAuthRequestScopes("gmail")).toEqual([
-      "https://www.googleapis.com/auth/gmail.modify",
-      GOOGLE_IDENTITY_SCOPE,
-    ]);
-  });
-
-  it("auth requests add the identity scope to the tasks and contacts bundles", () => {
-    expect(googleAuthRequestScopes("tasks")).toEqual([
-      "https://www.googleapis.com/auth/tasks",
-      GOOGLE_IDENTITY_SCOPE,
-    ]);
-    expect(googleAuthRequestScopes("contacts")).toEqual([
-      "https://www.googleapis.com/auth/contacts.readonly",
-      GOOGLE_IDENTITY_SCOPE,
-    ]);
+  it.each<[GoogleCapability, string]>([
+    ["calendar", "https://www.googleapis.com/auth/calendar.events"],
+    ["gmail", "https://www.googleapis.com/auth/gmail.modify"],
+    ["drive", "https://www.googleapis.com/auth/drive.file"],
+    ["tasks", "https://www.googleapis.com/auth/tasks"],
+    ["contacts", "https://www.googleapis.com/auth/contacts.readonly"],
+  ])("requests %s with its data scope and identity, and recognizes it in a grant of either order", (capability, scope) => {
+    expect(googleAuthRequestScopes(capability)).toEqual([scope, GOOGLE_IDENTITY_SCOPE]);
+    expect(googleCapabilitiesFromScopes([scope, GOOGLE_IDENTITY_SCOPE])).toEqual([capability]);
+    expect(googleCapabilitiesFromScopes([GOOGLE_IDENTITY_SCOPE, scope])).toEqual([capability]);
   });
 
   it("drive full read is declared for verification but part of no default bundle", () => {
@@ -69,40 +63,10 @@ describe("google capability bundles", () => {
 });
 
 describe("googleCapabilitiesFromScopes", () => {
-  it("derives a capability from its granted data scope", () => {
-    expect(
-      googleCapabilitiesFromScopes([
-        "https://www.googleapis.com/auth/gmail.modify",
-        GOOGLE_IDENTITY_SCOPE,
-      ]),
-    ).toEqual(["gmail"]);
-  });
-
-  it("granular consent unticking a data scope drops that capability", () => {
-    expect(
-      googleCapabilitiesFromScopes([
-        GOOGLE_IDENTITY_SCOPE,
-        "https://www.googleapis.com/auth/calendar.events",
-      ]),
-    ).toEqual(["calendar"]);
-  });
-
   it("ignores unknown scopes and handles missing input", () => {
     expect(googleCapabilitiesFromScopes(["openid", GOOGLE_DRIVE_FULL_READ_SCOPE])).toEqual([]);
     expect(googleCapabilitiesFromScopes(undefined)).toEqual([]);
     expect(googleCapabilitiesFromScopes(null)).toEqual([]);
-  });
-
-  it("recognizes tasks and contacts from their granted data scopes", () => {
-    expect(
-      googleCapabilitiesFromScopes(["https://www.googleapis.com/auth/tasks", GOOGLE_IDENTITY_SCOPE]),
-    ).toEqual(["tasks"]);
-    expect(
-      googleCapabilitiesFromScopes([
-        "https://www.googleapis.com/auth/contacts.readonly",
-        GOOGLE_IDENTITY_SCOPE,
-      ]),
-    ).toEqual(["contacts"]);
   });
 
   it("orders capabilities stably: calendar, gmail, drive, tasks, contacts", () => {
@@ -126,18 +90,13 @@ describe("google catalog entry — platform client", () => {
     expect(google.consumption).toBe("agent-runtime");
     expect(google.implemented).toBe(true);
     expect(google.scopes).toEqual(GOOGLE_SCOPES);
+    expect(google).not.toHaveProperty("clientSource");
+    expect(google).not.toHaveProperty("platformScopes");
   });
 
   it("the tagline gestures at the wider suite in eight words or fewer", () => {
     expect(google.tagline.split(" ").length).toBeLessThanOrEqual(8);
     expect(google.tagline).toMatch(/more/i);
-  });
-
-  it("the per-user client concept is gone from the catalog shape", () => {
-    // @ts-expect-error clientSource was removed with the BYO-client path
-    expect(google.clientSource).toBeUndefined();
-    // @ts-expect-error platformScopes was removed with the BYO-client path
-    expect(google.platformScopes).toBeUndefined();
   });
 });
 
