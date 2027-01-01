@@ -815,9 +815,9 @@ func TestPostgresWarmLegacyReleaseInvalidation(t *testing.T) {
 }
 
 func TestPostgresFirstDeploymentSleep(t *testing.T) {
-	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired", "expired changed IP", "expired unready replacement", "expired new deployment"} {
+	for _, change := range []string{"none", "pod", "deployment", "writer", "resume", "delete conflict", "expired", "expired changed IP", "expired unready replacement", "expired new deployment", "expired release", "release", "leader"} {
 		t.Run(change, func(t *testing.T) {
-			p := sleepAdmissionFixture(t)
+			p := sleepAdmissionWithRoot(t, placementRow{"latestRelease": 2})
 			ctx := t.Context()
 			const id = "builder-sleeptest"
 			s := p.db.SleepState
@@ -831,6 +831,9 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			}
 			var epoch int64
 			version, ip := "8", "10.1.0.3"
+			if change == "delete conflict" {
+				ip = "10.1.0.5"
+			}
 			quiesced := false
 			drainReads := 0
 			podUID, depUID := "pod1", "dep1"
@@ -870,7 +873,7 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 					fmt.Fprintf(rec, `{"metadata":{"uid":"%s","resourceVersion":"%s"},"spec":{"replicas":1}}`, depUID, version)
 				case req.Method == "POST" && req.URL.Path == "/internal/lifecycle/archive-home":
 					uploaded = true
-					version = "9"
+					version += "a"
 					switch change {
 					case "pod":
 						podUID = "replacement"
@@ -887,10 +890,11 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 						Preconditions     map[string]string
 						PropagationPolicy string
 					}
-					if !uploaded || json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "dep1" || opts.Preconditions["resourceVersion"] != "9" || opts.PropagationPolicy != "Foreground" {
+					if !uploaded || json.NewDecoder(req.Body).Decode(&opts) != nil || opts.Preconditions["uid"] != "dep1" || opts.Preconditions["resourceVersion"] != version || opts.PropagationPolicy != "Foreground" {
 						t.Fatal("unfenced delete")
 					}
 					if change == "delete conflict" {
+						version += "b"
 						rec.WriteHeader(409)
 						break
 					}
@@ -909,13 +913,25 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			root, err := p.db.Gateways.GetRoot(ctx, id)
 			p.check(err)
 			p.check(sleepdriver.PinSleepDeployment(ctx, driver, &target, root))
-			if target.PodUID != "pod1" || target.PreviousOrigin != "http://10.1.0.3:3001" {
+			if target.PodUID != "pod1" || target.PreviousOrigin != "http://"+ip+":3001" {
 				t.Fatalf("prepare target: %+v", target)
 			}
 			target.Preparation.Leader = "owner"
 			epoch, err = s.BeginSleepPrep(ctx, id, target.Preparation.Identity(), now, deadline)
 			p.check(err)
 			target.SleepEpoch = epoch
+			if change == "release" || change == "expired release" {
+				p.release(id, 2, "next")
+				p.check(p.db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+			}
+			if change == "leader" {
+				stale := target
+				stale.Preparation.Leader = "different"
+				if _, err := sleepdriver.FreezePrepared(ctx, driver, p.db, stale); err == nil || deleted {
+					t.Fatal("accepted stale leader")
+				}
+				change = "none"
+			}
 			quiesced = true
 			resumes := 0
 			sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, origin string, pinned sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
@@ -955,7 +971,7 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 				if change != "delete conflict" {
 					return
 				}
-				p.check(p.db.ResumePreparation(ctx, id, epoch, "delete conflict", func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
+				p.check((&PlatformSleepWakeStore{Store: p.db}).ResumePreparation(ctx, id, epoch, "delete conflict", target.ResumeOrigin(), func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
 					lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: target.Preparation.Identity(), GatewayOwner: "uid-sleeptest", ReplayThroughMs: through}
 					return sleepdriver.ResumeAfterFailedSleep(ctx, driver, sup, target, lease, through, nil)
 				}))
@@ -964,6 +980,9 @@ func TestPostgresFirstDeploymentSleep(t *testing.T) {
 			p.check(err)
 			if row.SleepState != platformstate.SleepStateAwake || resumes != 1 || deleted || ptrStringValue(row.ActiveEndpointOrigin) != "http://"+ip+":3001" {
 				t.Fatalf("failed resume: %+v", row)
+			}
+			if change == "expired release" {
+				return
 			}
 			change = "none"
 			uploaded = false

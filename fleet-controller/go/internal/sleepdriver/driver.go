@@ -34,6 +34,14 @@ type GatewaySleepTarget struct {
 	MMInteractionsCallbackBaseURL string
 }
 
+// ResumeOrigin only republishes an endpoint verified against a pinned Deployment.
+func (t GatewaySleepTarget) ResumeOrigin() string {
+	if t.Preparation.DeploymentUID != "" {
+		return t.PreviousOrigin
+	}
+	return ""
+}
+
 type SnapshotRef struct {
 	Driver      string // "gke-pod-snapshot" | "k8s-checkpoint" | "kata-clh" | "noop"
 	ID          string // PodSnapshot name, OCI checkpoint ref, or GCS/NVMe URI

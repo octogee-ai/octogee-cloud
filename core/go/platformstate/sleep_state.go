@@ -345,8 +345,7 @@ func PreparedDeployment(owner *string) (DeploymentPreparation, bool) {
 func (p DeploymentPreparation) Owns(root *GatewayRoot) bool {
 	return root.GatewayClass == "isolated" && root.SizingTier != nil && *root.SizingTier == "s" &&
 		root.DesiredStatus == "running" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil &&
-		root.EphemeralWriter == nil && root.OwnerUID != nil && *root.OwnerUID == p.OwnerUID &&
-		root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && int64(root.DesiredRelease) == p.Release
+		root.EphemeralWriter == nil && root.OwnerUID != nil && *root.OwnerUID == p.OwnerUID
 }
 
 // GuardDeploymentFreeze covers the first sleep after migration from Shared.
@@ -358,6 +357,7 @@ func (s *Store) GuardDeploymentFreeze(ctx context.Context, gatewayID string, epo
 	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
 		pin, ok := PreparedDeployment(state.TransitionOwner)
 		if !ok || *state.TransitionOwner != identity || !pin.Owns(root) ||
+			root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || int64(root.DesiredRelease) != pin.Release ||
 			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now || stop == nil {
 			return errors.New("deployment preparation or ownership changed")
 		}

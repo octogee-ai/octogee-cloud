@@ -505,7 +505,6 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		r.warn("read schedule before sleep", gwID, err)
 		return "failed"
 	}
-	nowMs = r.now().UnixMilli()
 	if due {
 		return "deferred"
 	}
@@ -537,6 +536,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		return "failed"
 	}
 	target.Preparation.Leader = r.ownerIdentity
+	nowMs = r.now().UnixMilli()
 	epoch, err := r.store.BeginSleepPrep(ctx, gwID, target.Preparation.Identity(), nowMs, nowMs+r.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -559,7 +559,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	target.SleepEpoch = epoch
 	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
-		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, "", func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
+		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, target.ResumeOrigin(), func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: target.Preparation.Identity(), GatewayOwner: ownerUID}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, r.driver, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
 		})

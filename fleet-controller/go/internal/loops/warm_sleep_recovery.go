@@ -266,7 +266,8 @@ func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformsta
 		if deploymentUID != "" {
 			d, ok := r.driver.(*sleepdriver.WarmPoolGCSDriver)
 			pin, pinned := platformstate.PreparedDeployment(live.TransitionOwner)
-			if !ok || !pinned || pin.DeploymentUID != deploymentUID || !pin.Owns(root) {
+			if !ok || !pinned || pin.DeploymentUID != deploymentUID || !pin.Owns(root) ||
+				(pin.PodUID != pod.UID && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease)) {
 				return errors.New("deployment changed before preparation resume")
 			}
 			// A paused original may be unready. A replacement must already be

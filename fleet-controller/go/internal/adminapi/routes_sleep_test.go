@@ -102,7 +102,7 @@ func (s *fakeSleepWakeStore) CheckSleepPreconditions(_ context.Context, gatewayI
 
 func (s *fakeSleepWakeStore) DatabaseTime(context.Context) (int64, error) { return 1798220000000, nil }
 
-func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	live, err := s.CheckSleepPreconditions(ctx, gatewayID)
 	if err != nil {
 		return err
