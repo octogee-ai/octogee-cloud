@@ -213,6 +213,25 @@ func TestVerifyRejectsTamperingExpiryGatewayMismatchAndOversizedTTL(t *testing.T
 	}
 }
 
+func TestParsePublicKeysPEMAcceptsKeysSeparatedByWhitespace(t *testing.T) {
+	pub1, _ := generatePEMPair(t)
+	pub2, _ := generatePEMPair(t)
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	for name, bundle := range map[string]string{
+		"nothing between":        pub1 + pub2,
+		"blank line":             pub1 + "\n" + pub2,
+		"several blank lines":    strings.TrimSpace(pub1) + "\n\n\n" + pub2,
+		"spaces and tabs":        pub1 + " \t\n  " + pub2,
+		"CRLF with a blank line": crlf(pub1) + "\r\n" + crlf(pub2),
+		"whitespace around":      "\n \t" + pub1 + "\n" + pub2 + "\n\n ",
+	} {
+		keys, err := ParsePublicKeysPEM(bundle)
+		if err != nil || len(keys) != 2 {
+			t.Errorf("%s: got %d keys and error %v, want 2 keys", name, len(keys), err)
+		}
+	}
+}
+
 func TestParsePublicKeysPEMRejectsCorruptedInput(t *testing.T) {
 	pub1, _ := generatePEMPair(t)
 	for name, bundle := range map[string]string{
