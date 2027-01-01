@@ -118,24 +118,21 @@ describe("identity-client", () => {
     ).rejects.toMatchObject({ code: "control-error" });
   });
 
-  it("fails closed when turn token is unavailable and both senderIsOwner and requestContext are absent", async () => {
-    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
-    const client = createIdentityClient({
-      brokerUrl: "http://octogee-api:3001",
-      fetchImpl: impl,
-      tokenProvider: async () => "gateway-sa-token",
-      turnTokenProvider: async () => null,
-    });
+  it.each(["octogee-alice-coach", "octogee-alice-proj-orbit-coach"])(
+    "fails closed for %s when the turn token, senderIsOwner and requestContext are all absent", async (agentId) => {
+      const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+      const client = createIdentityClient({
+        brokerUrl: "http://octogee-api:3001",
+        fetchImpl: impl,
+        tokenProvider: async () => "gateway-sa-token",
+        turnTokenProvider: async () => null,
+      });
 
-    await expect(
-      client.setDefaultAgentIdentity({
-        workspaceSlug: "alice",
-        agentId: "octogee-alice-coach",
-        name: "Hijack",
-      }),
-    ).rejects.toMatchObject({ code: "auth-unavailable" });
-    expect(calls).toHaveLength(0);
-  });
+      await expect(client.setDefaultAgentIdentity({ workspaceSlug: "alice", agentId, name: "Hijack" }))
+        .rejects.toMatchObject({ code: "auth-unavailable" });
+      expect(calls).toHaveLength(0);
+    },
+  );
 
   it("propagates turnTokenProvider errors without falling back to tokenless identity mutations", async () => {
     const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
@@ -159,25 +156,6 @@ describe("identity-client", () => {
           nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
           accountId: "alice-coach",
         },
-      }),
-    ).rejects.toMatchObject({ code: "auth-unavailable" });
-    expect(calls).toHaveLength(0);
-  });
-
-  it("fails closed for project agents when turn token is unavailable and both senderIsOwner and requestContext are absent", async () => {
-    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
-    const client = createIdentityClient({
-      brokerUrl: "http://octogee-api:3001",
-      fetchImpl: impl,
-      tokenProvider: async () => "gateway-sa-token",
-      turnTokenProvider: async () => null,
-    });
-
-    await expect(
-      client.setDefaultAgentIdentity({
-        workspaceSlug: "alice",
-        agentId: "octogee-alice-proj-orbit-coach",
-        name: "Hijack",
       }),
     ).rejects.toMatchObject({ code: "auth-unavailable" });
     expect(calls).toHaveLength(0);
@@ -236,6 +214,33 @@ describe("resolveAvatarPath", () => {
 });
 
 describe("readWorkspaceAvatarBase64", () => {
+  it("reads an avatar of exactly 2 MiB and refuses one a byte larger", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "octogee-avatar-size-"));
+    await mkdir(path.join(root, "alice"));
+    const largest = Buffer.alloc(2 * 1024 * 1024, 7);
+    await writeFile(path.join(root, "alice", "largest.png"), largest);
+    await writeFile(path.join(root, "alice", "larger.png"), Buffer.alloc(largest.length + 1, 7));
+
+    expect(await readWorkspaceAvatarBase64(root, "alice", "largest.png") === largest.toString("base64")).toBe(true);
+    await expect(readWorkspaceAvatarBase64(root, "alice", "larger.png")).rejects.toMatchObject({ code: "avatar-too-large" });
+  });
+
+  it("refuses an avatar that grows past the limit after its size was checked", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "octogee-avatar-grow-"));
+    const file = path.join(root, "alice", "avatar.png");
+    await mkdir(path.dirname(file));
+    await writeFile(file, "small");
+    const ops: AvatarFileOps = {
+      lstat, realpath, open,
+      stat: async (filePath) => {
+        const info = await stat(filePath);
+        await writeFile(file, Buffer.alloc(2 * 1024 * 1024 + 1));
+        return info;
+      },
+    };
+    await expect(readWorkspaceAvatarBase64(root, "alice", "avatar.png", ops)).rejects.toMatchObject({ code: "avatar-too-large" });
+  });
+
   it("rejects final and intermediate symlinks instead of reading another workspace", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "octogee-avatar-"));
     await mkdir(path.join(root, "alice", ".octogee"), { recursive: true });
