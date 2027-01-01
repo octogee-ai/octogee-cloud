@@ -117,6 +117,57 @@ func makeWellFormedJWT(issuer string) string {
 	return hdr + "." + pay + "." + sig
 }
 
+// Enforcement must decide on the tenant that binding derived from the caller's token and on the request it passed along.
+func TestTenantBindingFeedsEnforcement(t *testing.T) {
+	u1 := platformstate.PlatformUserRecord{UID: "u1", Slug: new("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated", OwnerUID: &u1.UID, BuilderSlug: u1.Slug},
+			"gw2": {GatewayID: "gw2", DesiredStatus: "running", GatewayClass: "shared"},
+		},
+		users:     map[string]*platformstate.PlatformUserRecord{"u1": &u1, "u2": {UID: "u2", Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw2"}}},
+		slugUsers: map[string]*platformstate.PlatformUserRecord{"alice": &u1},
+		gwUsers:   map[string][]platformstate.PlatformUserRecord{"gw1": {u1}},
+	}
+	h := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Store: store, Namespace: "octogee", Metrics: server.NewMetrics(),
+		Reviewer: func(context.Context, string, ...ReviewOptions) (ExtendedReviewResult, error) {
+			return ExtendedReviewResult{ReviewResult: k8sauth.ReviewResult{
+				Authenticated: true, SAName: "octogee-gw-gw1", Namespace: "octogee", Audiences: []string{k8sauth.TenantBindingAudience},
+				PodName: "octogee-gateway-gw1-0", PodUID: "pod-uid-1",
+			}}, nil
+		},
+	}, NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: store}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	})))
+	for _, tc := range []struct {
+		name, method, path, body string
+		anonymous                bool
+		want                     int
+	}{
+		{"no caller token", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw1"}`, true, http.StatusForbidden},
+		{"own gateway and user", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw1","uid":"u1"}`, false, http.StatusOK},
+		{"another gateway", http.MethodPost, "/internal/fleet/user-snapshot", `{"gatewayId":"gw2","uid":"u1"}`, false, http.StatusForbidden},
+		{"no gateway named", http.MethodPost, "/internal/fleet/workspace-access", `{}`, false, http.StatusOK},
+		{"another gateway's workspaces", http.MethodPost, "/internal/fleet/workspace-access", `{"gatewayId":"gw2"}`, false, http.StatusForbidden},
+		{"another gateway's user without a slug", http.MethodPost, "/internal/fleet/set-provisioning-status", `{"uid":"u2"}`, false, http.StatusForbidden},
+		{"platform route", http.MethodGet, "/internal/platform/users/u1", "", false, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			if !tc.anonymous {
+				req.Header.Set(k8sauth.K8sSATokenHeader, makeWellFormedJWT("kubernetes/serviceaccount"))
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || tc.want == http.StatusOK && rec.Body.String() != tc.body {
+				t.Fatalf("%d %s, want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+		})
+	}
+}
+
 func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	routes, err := ParseInternalUpstreamRoutes(`[{"prefix":"/internal/product-hooks","upstream":"http://product-api.octogee.svc:3002/base","policy":"self-scoped-gateway"}]`)
 	if err != nil {
@@ -390,8 +441,9 @@ func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
 		keys := []jwk{publicJWK("valid-k", signingKey())}
 		var fetches atomic.Int32
 		release := make(chan struct{})
+		now := func() time.Time { return time.Now().Add(-48 * time.Hour) }
 		reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
-			Audience: k8sauth.TenantBindingAudience, ProjectID: "example", ServiceAccountEmail: email, Namespace: "octogee", JWKSURL: "https://jwks.example/certs",
+			Audience: k8sauth.TenantBindingAudience, ProjectID: "example", ServiceAccountEmail: email, Namespace: "octogee", JWKSURL: "https://jwks.example/certs", Now: now,
 			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 				fetches.Add(1)
 				<-release
@@ -402,7 +454,7 @@ func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
 		review := func(kid string, key *rsa.PrivateKey, want bool) {
 			t.Helper()
 			res, err := reviewer(t.Context(), signJWT(t, kid, key, map[string]any{
-				"iss": "https://accounts.google.com", "aud": k8sauth.TenantBindingAudience, "exp": time.Now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
+				"iss": "https://accounts.google.com", "aud": k8sauth.TenantBindingAudience, "exp": now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
 				"google": map[string]any{"compute_engine": map[string]any{"project_id": "example", "zone": "us-central1-a", "instance_id": "12345", "instance_name": "vm-12345"}},
 			}))
 			if err != nil || res.Authenticated != want {
