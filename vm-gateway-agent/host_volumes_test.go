@@ -212,6 +212,9 @@ func TestEnsureHostDirOnDisk(t *testing.T) {
 		if err := ensure(0o700); err == nil {
 			t.Fatal("the failure was cached")
 		}
+		if stops != 2 {
+			t.Fatalf("%d stops before two failed attempts, want one each", stops)
+		}
 		stops = 0
 	}
 	plantTree(t, dir, map[string]os.FileMode{"sub/": 0o700})
@@ -296,18 +299,18 @@ func TestAFailedVolumeKeepsDownOnlyItsOwnServices(t *testing.T) {
 	const gateway, edge = "octogee-gateway", "octogee-gateway-edge"
 	for _, path := range []string{"new computer", "new version", "running"} {
 		for _, volume := range []string{"data", "edge-broken"} {
-			for _, startFails := range []bool{false, true} {
-				if startFails && (path != "running" || volume != "edge-broken") {
+			for _, tc := range []struct{ edgeMountsData, startFails bool }{{}, {edgeMountsData: true}, {edgeMountsData: true, startFails: true}} {
+				if tc.startFails && (path != "running" || volume != "edge-broken") {
 					continue
 				}
-				t.Run(fmt.Sprintf("%s/%s/startFails=%v", path, volume, startFails), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/%s/edgeMountsData=%v/startFails=%v", path, volume, tc.edgeMountsData, tc.startFails), func(t *testing.T) {
 					b := homeBundleFixture()
 					if volume == "data" {
 						b.Init = nil // it mounts the volume too, and then nothing may start
 					}
 					b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"}, GatewayVmRuntimeVolume{Name: "edge-broken", Kind: "emptyDir"})
 					b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
-					b.Containers[1].Mounts = append(slices.DeleteFunc(b.Containers[1].Mounts, func(m GatewayVmRuntimeMount) bool { return m.Volume == "data" }),
+					b.Containers[1].Mounts = append(slices.DeleteFunc(b.Containers[1].Mounts, func(m GatewayVmRuntimeMount) bool { return m.Volume == "data" && !tc.edgeMountsData }),
 						GatewayVmRuntimeMount{Volume: "edge-broken", MountPath: "/edge-cache"})
 					h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 					plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
@@ -332,17 +335,17 @@ func TestAFailedVolumeKeepsDownOnlyItsOwnServices(t *testing.T) {
 						}
 						if method == http.MethodPost && reqPath == "/containers/"+gateway+"/start" {
 							steps = append(steps, "start")
-							if startFails {
+							if tc.startFails {
 								return nil, true, errors.New("cannot start")
 							}
 						}
 						return nil, false, nil
 					}
 					_, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
-					if err == nil || !strings.Contains(err.Error(), "cannot hand over "+volume) || strings.Contains(err.Error(), "cannot start") != startFails {
+					if err == nil || !strings.Contains(err.Error(), "cannot hand over "+volume) || strings.Contains(err.Error(), "cannot start") != tc.startFails {
 						t.Fatalf("err = %v", err)
 					}
-					up := map[string]bool{gateway: volume != "data" && !startFails, edge: volume != "edge-broken"}
+					up := map[string]bool{gateway: volume != "data" && !tc.startFails, edge: volume == "data" && !tc.edgeMountsData}
 					for i, name := range []string{gateway, edge} {
 						c := h.docker.containers[name]
 						if running := c != nil && c.Running; running != up[name] {
