@@ -239,6 +239,11 @@ describe("commit authentication", () => {
   const SIGNATURE = "333491d3e7693786a7c970aa12c36364e3db036d9d6db90099855a1b3809bf2e";
   const TOKEN_AUTH = { [TURN_TOKEN_HEADER]: TURN_TOKEN };
   const LEGACY_AUTH = { "x-octogee-agent-proof-timestamp": String(AT), "x-octogee-agent-proof-signature": SIGNATURE };
+  const wholeSecond = { now: () => 1_700_000_000_000 };
+  const WHOLE_SECOND_AUTH = {
+    "x-octogee-agent-proof-timestamp": "1700000000000",
+    "x-octogee-agent-proof-signature": "c487d9765540c54e0ec491540793902978ee3a33db629afe3b2e6959fbdd793d",
+  };
 
   const TURN = { channelId: "c".repeat(26), turnId: "turn-1", runId: "run-1" };
   const provides = (token: string | null) => ({ turnTokenProvider: async () => token });
@@ -256,7 +261,8 @@ describe("commit authentication", () => {
   // Every row is an owner with a readable legacy secret unless it says otherwise, so a wrong fallback sends a commit.
   it.each<[string, Scenario, Record<string, string> | RegExp]>([
     ["a token on the request", { request: { ...TURN, turnToken: ` ${TURN_TOKEN} ` } }, TOKEN_AUTH],
-    ["a minted token", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} `, expiresAt: 1_900_000_000 }) }, TOKEN_AUTH],
+    ["a minted token", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} ` }) }, TOKEN_AUTH],
+    ["a minted token with its expiry", { request: TURN, mint: json(200, { token: ` ${TURN_TOKEN} `, expiresAt: 1_900_000_000 }) }, TOKEN_AUTH],
     ["a minted token for a turn without a run", { request: { ...TURN, runId: undefined }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
     ["a minted token for a non-owner", { request: { ...TURN, senderIsOwner: false }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
     ["a minted token for an unknown sender", { request: { ...TURN, senderIsOwner: undefined }, mint: json(200, { token: TURN_TOKEN }) }, TOKEN_AUTH],
@@ -264,6 +270,7 @@ describe("commit authentication", () => {
     ["a minted body without a token", { request: TURN, mint: json(200, null) }, /response was empty/],
     ["a mint answered 404", { request: TURN, mint: json(404, {}) }, LEGACY_AUTH],
     ["a mint answered 503", { request: TURN, mint: json(503, {}) }, LEGACY_AUTH],
+    ["a mint answered 503 on a whole second", { request: TURN, mint: json(503, {}), options: wholeSecond }, WHOLE_SECOND_AUTH],
     ["a mint answered 503 for a non-owner", { request: { ...TURN, senderIsOwner: false }, mint: json(503, {}) }, /not a verified owner/],
     ["a mint answered 503 for an unknown sender", { request: { ...TURN, senderIsOwner: undefined }, mint: json(503, {}) }, /not a verified owner/],
     ["a mint answered 403", { request: TURN, mint: json(403, { token: TURN_TOKEN }) }, /denied \(403\)/],
@@ -274,6 +281,7 @@ describe("commit authentication", () => {
     ["a channel without a turn", { request: { channelId: TURN.channelId } }, /both channelId and turnId/],
     ["a turn without a channel", { request: { turnId: "local-run-id" } }, LEGACY_AUTH],
     ["no turn", {}, LEGACY_AUTH],
+    ["no turn on a whole second", { options: wholeSecond }, WHOLE_SECOND_AUTH],
     ["no turn for a non-owner", { request: { senderIsOwner: false } }, /not a verified owner/],
     ["no turn for an unknown sender", { request: { senderIsOwner: undefined } }, /not a verified owner/],
     ["no turn and no legacy secret", { options: { agentProofSecretProvider: async () => null } }, /token is unavailable/],
