@@ -41,8 +41,6 @@ func sleepController(t *testing.T, pn *pipeNetwork, states map[string]string, wa
 			gateway.SleepEpoch = 42
 		case "gw-cold":
 			gateway.SleepEpoch, gateway.WakeMode = 7, "cold_boot"
-		case "gw-retry":
-			gateway.SleepEpoch = 3
 		}
 		gateways = append(gateways, gateway)
 	}
@@ -235,7 +233,14 @@ func TestSleepWakeSSEStateSyncReconnectAndTokenRotation(t *testing.T) {
 	}
 }
 
+// The wake answers with epoch 43, the next one after gw-sleep's.
 func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing.T) {
+	for _, gatewayID := range []string{"gw-sleep", "gw-sleep-missed-updates"} {
+		t.Run(gatewayID, func(t *testing.T) { testWakeBeforeSigning(t, gatewayID) })
+	}
+}
+
+func testWakeBeforeSigning(t *testing.T, gatewayID string) {
 	pn := newPipeNetwork()
 	httpClient := pn.client()
 	signingKey, pub := generateTestKeyPair(t)
@@ -279,14 +284,14 @@ func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing
 	var wakeCalls atomic.Int32
 	var wakeReq wakeRequest
 	var wakeAuth string
-	states := map[string]string{"gw-sleep": sleepStateSleeping}
+	states := map[string]string{gatewayID: sleepStateSleeping}
 	controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, _ string, req wakeRequest) {
 		wakeCalls.Add(1)
 		wakeAuth, wakeReq = r.Header.Get("Authorization"), req
 		// Advance clock by 45s (> 30s proof window) during wake to prove signing happens strictly AFTER wake.
 		nowMs.Store(46_000)
 		writeJSON(w, http.StatusOK, wakeResponse{
-			GatewayID:     "gw-sleep",
+			GatewayID:     gatewayID,
 			SleepState:    sleepStateAwake,
 			SleepEpoch:    43,
 			Origin:        freshEdge.URL,
@@ -313,7 +318,7 @@ func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing
 	}()
 
 	waitUntil(t, 2*time.Second, "gw-sleep visible as sleeping", func() bool {
-		s, ok := sleepClient.lookup("gw-sleep")
+		s, ok := sleepClient.lookup(gatewayID)
 		return ok && s.SleepState == sleepStateSleeping
 	})
 
@@ -332,7 +337,7 @@ func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing
 	routerSrv := pn.serve(t, routerHandler)
 
 	resp, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-sleep/mattermost/interactions/default",
+		routerSrv.URL+"/internal/openclaw/mattermost/"+gatewayID+"/mattermost/interactions/default",
 		"application/json",
 		strings.NewReader(`{"context":{"action":"approve"}}`),
 	)
@@ -371,7 +376,7 @@ func TestWakeBeforeSigningProducesFreshTimestampAndUsesReturnedOrigin(t *testing
 	// Second callback after wake uses cached awake state + returned origin with zero extra Wake() calls.
 	nowMs.Store(47_000)
 	resp2, err := httpClient.Post(
-		routerSrv.URL+"/internal/openclaw/mattermost/gw-sleep/mattermost/interactions/default",
+		routerSrv.URL+"/internal/openclaw/mattermost/"+gatewayID+"/mattermost/interactions/default",
 		"application/json",
 		strings.NewReader(`{"context":{"action":"second"}}`),
 	)
@@ -430,65 +435,67 @@ func TestWakeTimeoutAnd504ReturnEphemeralJSONAndTriggerAsyncWake(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pn := newPipeNetwork()
-			var syncCalls atomic.Int32
-			var asyncCalls atomic.Int32
-			asyncDone := make(chan wakeRequest, 1)
-			holdCh := make(chan struct{})
-			defer close(holdCh)
-			states := map[string]string{"gw-cold": tc.sleepState}
-			controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, _ string, req wakeRequest) {
-				if !req.Async {
-					syncCalls.Add(1)
-					tc.controllerFn(w, r, holdCh)
-					return
+		for _, gatewayID := range []string{"gw-cold", "gw-snapshot"} {
+			t.Run(tc.name+"/"+gatewayID, func(t *testing.T) {
+				pn := newPipeNetwork()
+				var syncCalls atomic.Int32
+				var asyncCalls atomic.Int32
+				asyncDone := make(chan wakeRequest, 1)
+				holdCh := make(chan struct{})
+				defer close(holdCh)
+				states := map[string]string{gatewayID: tc.sleepState}
+				controllerURL := sleepController(t, pn, states, func(w http.ResponseWriter, r *http.Request, _ string, req wakeRequest) {
+					if !req.Async {
+						syncCalls.Add(1)
+						tc.controllerFn(w, r, holdCh)
+						return
+					}
+					asyncCalls.Add(1)
+					select {
+					case asyncDone <- req:
+					default:
+					}
+					writeJSON(w, http.StatusAccepted, map[string]any{"gatewayId": gatewayID, "sleepState": "waking", "sleepEpoch": 8})
+				})
+				var gatewayDialed atomic.Bool
+				routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, map[string]string{"CALLBACK_WAKE_TIMEOUT_MS": "80"}, serverOptions{
+					targetOrigin: func(string) string {
+						gatewayDialed.Store(true)
+						return "http://127.0.0.1:1"
+					},
+				})
+				start := time.Now()
+				status, payload := postInteraction(t, pn.client(), routerURL, gatewayID, `{"context":{"action":"click"}}`)
+				elapsed := time.Since(start)
+				if status != http.StatusOK {
+					t.Fatalf("status = %d, want 200", status)
 				}
-				asyncCalls.Add(1)
-				select {
-				case asyncDone <- req:
-				default:
+				if payload["ephemeral_text"] != wakePendingEphemeralText {
+					t.Fatalf("ephemeral_text = %q, want %q", payload["ephemeral_text"], wakePendingEphemeralText)
 				}
-				writeJSON(w, http.StatusAccepted, map[string]any{"gatewayId": "gw-cold", "sleepState": "waking", "sleepEpoch": 8})
-			})
-			var gatewayDialed atomic.Bool
-			routerURL := startSleepRouter(t, pn, controllerURL, "127.0.0.0/8", states, map[string]string{"CALLBACK_WAKE_TIMEOUT_MS": "80"}, serverOptions{
-				targetOrigin: func(string) string {
-					gatewayDialed.Store(true)
-					return "http://127.0.0.1:1"
-				},
-			})
-			start := time.Now()
-			status, payload := postInteraction(t, pn.client(), routerURL, "gw-cold", `{"context":{"action":"click"}}`)
-			elapsed := time.Since(start)
-			if status != http.StatusOK {
-				t.Fatalf("status = %d, want 200", status)
-			}
-			if payload["ephemeral_text"] != wakePendingEphemeralText {
-				t.Fatalf("ephemeral_text = %q, want %q", payload["ephemeral_text"], wakePendingEphemeralText)
-			}
-			if elapsed > 2*time.Second {
-				t.Fatalf("expected bounded wake timeout, took %v", elapsed)
-			}
-			if gatewayDialed.Load() {
-				t.Fatal("gateway should not be dialed when wake timed out")
-			}
-			if syncCalls.Load() != 1 {
-				t.Fatalf("sync wake calls = %d, want 1", syncCalls.Load())
-			}
+				if elapsed > 2*time.Second {
+					t.Fatalf("expected bounded wake timeout, took %v", elapsed)
+				}
+				if gatewayDialed.Load() {
+					t.Fatal("gateway should not be dialed when wake timed out")
+				}
+				if syncCalls.Load() != 1 {
+					t.Fatalf("sync wake calls = %d, want 1", syncCalls.Load())
+				}
 
-			select {
-			case asyncReq := <-asyncDone:
-				if !asyncReq.Async || asyncReq.Reason != "mattermost_callback" {
-					t.Fatalf("unexpected async wake payload: %+v", asyncReq)
+				select {
+				case asyncReq := <-asyncDone:
+					if !asyncReq.Async || asyncReq.Reason != "mattermost_callback" {
+						t.Fatalf("unexpected async wake payload: %+v", asyncReq)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected async wake request to fire after timeout")
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("expected async wake request to fire after timeout")
-			}
-			if asyncCalls.Load() != 1 {
-				t.Fatalf("async wake calls = %d, want 1", asyncCalls.Load())
-			}
-		})
+				if asyncCalls.Load() != 1 {
+					t.Fatalf("async wake calls = %d, want 1", asyncCalls.Load())
+				}
+			})
+		}
 	}
 }
 
