@@ -575,16 +575,16 @@ func (c *Conn) writeCloseFrame(code int, reason string) error {
 	c.closeDeadline = time.Now().Add(closeWriteTimeout)
 	_ = c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
-	if len(reason) > 123 {
-		cut := 123
+	if len(reason) > maxControlPayload-2 {
+		cut := maxControlPayload - 2
 		for !utf8.RuneStart(reason[cut]) {
 			cut--
 		}
 		reason = reason[:cut]
 	}
-	buf := make([]byte, 2+len(reason))
-	binary.BigEndian.PutUint16(buf[:2], uint16(code))
-	copy(buf[2:], reason)
+	buf := make([]byte, 2, maxControlPayload)
+	binary.BigEndian.PutUint16(buf, uint16(code))
+	buf = append(buf, reason...)
 	return c.writeFrameLocked(OpClose, buf)
 }
 
