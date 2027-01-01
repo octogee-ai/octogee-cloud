@@ -621,6 +621,17 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		},
 	}
 	h := NewHandler(deps)
+	// The complete default writer set must stay independent of deployment readers.
+	defaults := deps
+	defaults.Getenv = func(k string) string {
+		if k == "LLM_BROKER_CONTROL_FINANCIAL_SAS" {
+			return ""
+		}
+		return env[k]
+	}
+	if writers := newControlAuthConfig(defaults).financialSAs; len(writers) != 2 {
+		t.Fatalf("unexpected default writers: %v", writers)
+	}
 	// Membership in only one list never grants mutation rights.
 	for _, tc := range []struct {
 		sa, allowed, writers string
@@ -629,7 +640,10 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		{"octogee-api", "", "", true, true},
 		{"octogee-glm-controller", "", "", true, true},
 		{"octogee-cron", "", "", true, false},
-		{"billing-api", "billing-api", "", true, false},
+		{"billing-api", "billing-api,billing-worker", "", true, false},
+		{"billing-worker", "billing-api,billing-worker", "", true, false},
+		{"octogee-api", "", " , ", true, false},
+		{"octogee-glm-controller", "", "  ", true, false},
 		{"octogee-api", "octogee-api,billing-api", "billing-api", true, false},
 		{"billing-api", "octogee-api,billing-api", "billing-api", true, true},
 		{"billing-api", "octogee-api", "billing-api", false, false},

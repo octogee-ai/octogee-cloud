@@ -64,7 +64,7 @@ func serviceAccounts(raw string, defaults []string) map[string]struct{} {
 			out[trimmed] = struct{}{}
 		}
 	}
-	if len(out) == 0 {
+	if raw == "" {
 		for _, def := range defaults {
 			out[def] = struct{}{}
 		}
