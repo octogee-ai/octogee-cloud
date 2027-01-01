@@ -231,6 +231,11 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 			t.Fatalf("%s recheck status %d calls %v", role, w.Code, b.calls)
 		}
 	}
+	event := usage.Event{WorkerID: "worker-a", Environment: "test", Version: 1, TenantID: "tenant-a", BuilderID: "b", BootID: "c", Sequence: 1, PlacementID: "p1", Epoch: 1, AttemptID: "a", Kind: usage.AllocationStart}
+	another := event
+	another.WorkerID, another.Sequence = "worker-b", 2
+	mixed, err := json.Marshal([]usage.Event{event, another})
+	requireOK(t, err)
 	for _, tc := range []struct {
 		role, path, body string
 		want             int
@@ -249,6 +254,7 @@ func TestRejectUnverifiedOrOutOfScopeClient(t *testing.T) {
 		{"reporter", "inspect", `{"placementId":"p1"}`, 403},
 		{"verifier", "command", `{"op":"drain"}`, 403},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"prod"}]`, 403},
+		{"worker", "collect", string(mixed), 403},
 		{"worker", "collect", `[{"workerId":"worker-a","environment":"test"}]`, 400},
 		{"verifier", "verify", "null", 400},
 		{"worker", "report", `{"tenantId":"tenant-a","environment":"test"}`, 403},
