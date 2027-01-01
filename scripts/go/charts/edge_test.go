@@ -134,10 +134,16 @@ func TestPreviewGatewayServesOnlyItsWildcardHost(t *testing.T) {
 	charttest.Equal(t, "health check", charttest.At(objects.Get(t, "HealthCheckPolicy", "preview-gateway-backend"), "spec.default.config"),
 		"{type: HTTP, httpHealthCheck: {portSpecification: USE_SERVING_PORT, requestPath: /health}}")
 	for _, field := range []string{"domain", "certificateMapName", "staticIpName", "securityPolicyName"} {
-		umbrella(previewGateway, set{"previewGateway." + field: ""}).Refused(t, field)
+		t.Run("no "+field, func(t *testing.T) {
+			t.Parallel()
+			umbrella(previewGateway, set{"previewGateway." + field: ""}).Refused(t, field)
+		})
 	}
 	for _, domain := range []string{"*.previews.example.com", "https://previews.example.com", "Previews.Example.com", "previews.example.com."} {
-		umbrella(previewGateway, set{"previewGateway.domain": domain}).Refused(t, "domain")
+		t.Run(domain, func(t *testing.T) {
+			t.Parallel()
+			umbrella(previewGateway, set{"previewGateway.domain": domain}).Refused(t, "domain")
+		})
 	}
 }
 

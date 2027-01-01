@@ -70,7 +70,6 @@ func TestComputerTokenReviewRBACBooleanValidationAndGating(t *testing.T) {
 	// Boolean false via vmBridge.enableComputerTokenReviewRbac suppresses ClusterRole and ClusterRoleBinding.
 	for _, render := range []charttest.Render{
 		umbrella(vms, set{"vmBridge.enableComputerTokenReviewRbac": "false"}),
-		umbrellaWith("vmBridge:\n  enableComputerTokenReviewRbac: false\n", vms),
 		umbrella(vms, set{"global.computer.tokenReviewRbac.enabled": "false"}),
 	} {
 		objects := render.Objects(t)

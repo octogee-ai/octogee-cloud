@@ -183,7 +183,10 @@ func TestSeparateGatewayNamespace(t *testing.T) {
 		{"link-local API server", set{"projectRunner.apiServerEgressCidrs[0]": "169.254.169.254/32"}, "link-local"},
 		{"no Service range", set{"networkPolicy.serviceCidr": ""}, "networkPolicy.serviceCidr is required"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { umbrella(gatewayNamespace, defaultDeny, tc.values).Refused(t, tc.reason) })
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			umbrella(gatewayNamespace, defaultDeny, tc.values).Refused(t, tc.reason)
+		})
 	}
 	umbrella(defaultDeny, set{"global.gatewayFleet.isolatedNamespace.enabled": "true", "networkPolicy.serviceCidr": "10.96.0.0/12"}).Refused(t, "apiServerEgressCidrs")
 }

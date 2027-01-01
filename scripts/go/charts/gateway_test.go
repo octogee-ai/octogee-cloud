@@ -215,7 +215,10 @@ func TestGatewayRefusesUnsafeValues(t *testing.T) {
 		{"arm64 isolated image", merge(isolatedPod, set{`nodeSelector.kubernetes\.io/arch`: "arm64"}), "linux/amd64 only"},
 		{"home over the Autopilot ceiling", merge(isolatedPod, set{"ephemeralHomeGiB": "7"}), "10Gi pod ephemeral storage ceiling"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { gateway(tc.values).Refused(t, tc.reason) })
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gateway(tc.values).Refused(t, tc.reason)
+		})
 	}
 }
 
@@ -409,6 +412,7 @@ func TestSharedOpenShellPolicy(t *testing.T) {
 		"openshell.shared.policy.networkPolicies[0].port":               "443",
 		"openshell.shared.policy.networkPolicies[0].protocol":           "rest",
 		"openshell.shared.policy.networkPolicies[0].allowedIps[0]":      "2606:4700:4700::/48",
+		"openshell.shared.policy.networkPolicies[0].allowedIps[1]":      "104.16.0.0/13",
 		"openshell.shared.policy.networkPolicies[0].rules[0].method":    "GET",
 		"openshell.shared.policy.networkPolicies[0].rules[0].path":      "/**",
 		"openshell.shared.policy.networkPolicies[0].binaries[0]":        "/usr/local/bin/node",
@@ -422,7 +426,7 @@ func TestSharedOpenShellPolicy(t *testing.T) {
 	charttest.Equal(t, "landlock", charttest.At(policy, "landlock"), "{compatibility: hard_requirement}")
 	charttest.Equal(t, "writable paths", charttest.At(policy, "filesystem_policy.read_write"), "[/sandbox, /tmp, /dev/null]")
 	charttest.Equal(t, "network", charttest.At(policy, "network_policies.npm_registry"),
-		"{name: npm registry, endpoints: [{host: registry.npmjs.org, port: 443, protocol: rest, enforcement: enforce, allowed_ips: ['2606:4700:4700::/48'], rules: [{allow: {method: GET, path: '/**'}}]}], binaries: [{path: /usr/local/bin/node}]}")
+		"{name: npm registry, endpoints: [{host: registry.npmjs.org, port: 443, protocol: rest, enforcement: enforce, allowed_ips: ['2606:4700:4700::/48', 104.16.0.0/13], rules: [{allow: {method: GET, path: '/**'}}]}], binaries: [{path: /usr/local/bin/node}]}")
 	egress := objects.Get(t, "NetworkPolicy", "octogee-gateway-openshell-egress-gw-a")
 	charttest.Equal(t, "egress", charttest.At(egress, "spec.egress"),
 		"[{to: [{ipBlock: {cidr: 10.42.0.10/32}}, {namespaceSelector: {matchLabels: {system: openshell}}, podSelector: {matchLabels: {app: openshell}}}], ports: [{protocol: TCP, port: 8443}]}]")
@@ -452,7 +456,10 @@ func TestSharedOpenShellRefusesUnsafeValues(t *testing.T) {
 	t.Parallel()
 	const shared = "openshell.shared."
 	refused := func(name string, values set, reason string) {
-		t.Run(name, func(t *testing.T) { gatewayWith(openShell, values).Refused(t, reason) })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			gatewayWith(openShell, values).Refused(t, reason)
+		})
 	}
 	refused("isolated gateway", isolated, "allowed on shared gateways only")
 	refused("no network policy", set{"networkPolicy.enabled": "false"}, "requires networkPolicy.enabled")
