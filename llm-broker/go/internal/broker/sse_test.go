@@ -754,6 +754,15 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			input: 287_500, output: 4, emitted: 13,
 		},
 		{
+			name: "split echoed instructions before the type, with a short tail", source: openAIResponses, overflowed: []int{0, 3},
+			chunks: []string{
+				`data: {"response":{"instructions":"` + big, "tail" + nested + `created"}` + "\n\n",
+				sseEvent(outputText("Hello, world!")),
+				`data: {"response":{"instructions":"` + big, "tail" + nested + `completed"}` + "\n\n",
+			},
+			input: 287_500, output: 4, emitted: 13,
+		},
+		{
 			name: "split echoed instructions before the type", source: openAIResponses, overflowed: []int{0, 3},
 			chunks: []string{
 				`data: {"response":{"instructions":"` + big, rest + nested + `created"}` + "\n\n",
@@ -767,6 +776,14 @@ func TestEventsTooLargeToBufferAreBilledOnce(t *testing.T) {
 			chunks: []string{
 				sseEvent(`{"type":"response.created","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `"}}`),
 				sseEvent(`{"type":"response.incomplete","response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big + `",` + hiddenUsage + `}}`),
+			},
+			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
+		},
+		{
+			name: "split incomplete response before the type, with a short tail", source: openAIResponses, overflowed: []int{0},
+			chunks: []string{
+				`data: {"response":{"id":"resp_3","model":"gpt-5.4-mini","instructions":"` + big,
+				`tail",` + hiddenUsage + `},"type":"response.incomplete"}` + "\n\n",
 			},
 			input: 250_000, cached: 50_000, output: 8_000, id: "resp_3",
 		},
@@ -1039,7 +1056,8 @@ func TestSSEUsageCollectorReleasesOversizedBufferCapacity(t *testing.T) {
 			t.Fatalf("expected len>998000 and cap>1MB, got len=%d cap=%d", len(collector.buffered), cap(collector.buffered))
 		}
 		basePtr := &collector.buffered[0]
-		for _, chunk := range append([]string{strings.Repeat("c", 484)}, slices.Repeat([]string{"c"}, 16)...) {
+		oneByteChunks := slices.Repeat([]string{"c"}, 16)
+		for _, chunk := range slices.Concat(oneByteChunks, []string{strings.Repeat("c", 484)}, oneByteChunks) {
 			if err := collector.Push([]byte(chunk)); err != nil {
 				t.Fatalf("%d-byte push: %v", len(chunk), err)
 			}
