@@ -37,7 +37,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''(^|/)[^/]+_test\.go$''']
 regexes = [
-  '''^(AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=|HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=)$''',
+  '''^(AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=|HyAeHRwbGhoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=|dGhlIHNhbXBsZSBub25jZQ==)$''',
 ]
 
 [[allowlists]]

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -406,8 +407,8 @@ func TestHomeFsUploadAndSaveResponseAndTarHelpers(t *testing.T) {
 		t.Fatalf("saved size = %d (%v), want %d", gotSize, err, buf.Len())
 	}
 	sum, err := fsImpl.SHA256(dest)
-	if err != nil || len(sum) != 64 {
-		t.Fatalf("sha256 = %q, %v", sum, err)
+	if want := fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())); err != nil || sum != want {
+		t.Fatalf("sha256 = %q, %v, want %q", sum, err, want)
 	}
 }
 

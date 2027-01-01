@@ -152,8 +152,10 @@ func TestOpenShellPolicyChangeDoesNotChangeContainerSpecVersion(t *testing.T) {
 	if gw1.Config.Labels[OpenShellPolicyLabel] != gw2.Config.Labels[OpenShellPolicyLabel] {
 		t.Fatalf("mount label changed on policy-only rule addition: %q != %q", gw1.Config.Labels[OpenShellPolicyLabel], gw2.Config.Labels[OpenShellPolicyLabel])
 	}
-	if SpecVersion(gw1) != SpecVersion(gw2) {
-		t.Fatalf("ContainerSpecVersion changed on policy-only rule addition: %q != %q", SpecVersion(gw1), SpecVersion(gw2))
+	for i, service := range plan1.Services {
+		if before, after := SpecVersion(service), SpecVersion(plan2.Services[i]); before != after {
+			t.Fatalf("a policy-only rule restarts %s: %q != %q", service.Name, before, after)
+		}
 	}
 
 	fp1, err := OpenShellPolicyFingerprint(base.OpenShell)

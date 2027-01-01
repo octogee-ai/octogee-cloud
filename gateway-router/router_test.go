@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -14,10 +15,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -514,128 +518,92 @@ func TestRouterStreamsResponseWithoutBufferingAndPreservesMultiValueHeaders(t *t
 	}
 }
 
-func TestRouterAnswersTyped502WhenUpstreamAcceptsSocketButNeverResponds(t *testing.T) {
-	netSim := newPipeNetwork(t)
-	silentLn := netSim.listen("silent:3001")
-	var heldConns []net.Conn
-	var heldMu sync.Mutex
-	go func() {
-		for {
-			c, err := silentLn.Accept()
-			if err != nil {
-				return
-			}
-			heldMu.Lock()
-			heldConns = append(heldConns, c)
-			heldMu.Unlock()
+func TestRouterAnswers502WhenTheUpstreamFails(t *testing.T) {
+	const connectTimeout, idleTimeout = 3 * time.Second, 7 * time.Second
+	for _, tc := range []struct {
+		upstream, reason string
+		http, webSocket  time.Duration
+	}{
+		{upstream: "refused", reason: "gateway_unreachable"},
+		{upstream: "unanswered", reason: "gateway_timeout", http: connectTimeout, webSocket: connectTimeout},
+		{upstream: "silent", reason: "gateway_timeout", http: idleTimeout, webSocket: connectTimeout},
+	} {
+		for _, webSocket := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s webSocket=%v", tc.upstream, webSocket), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					netSim := newPipeNetwork(t)
+					silent := netSim.listen("silent:3001")
+					go func() {
+						for conn, err := silent.Accept(); err == nil; conn, err = silent.Accept() {
+							t.Cleanup(func() { _ = conn.Close() })
+							go func() { _, _ = io.Copy(io.Discard, conn) }()
+						}
+					}()
+					var logMu sync.Mutex
+					var logged []string
+					router := NewRouter(RouterOptions{
+						Namespace:              "octogee",
+						TargetOriginForGateway: func(string, string) string { return "http://" + tc.upstream + ":3001" },
+						UpstreamConnectTimeout: connectTimeout,
+						UpstreamIdleTimeout:    idleTimeout,
+						DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+							if tc.upstream == "unanswered" {
+								<-ctx.Done()
+								return nil, ctx.Err()
+							}
+							return netSim.dialContext(ctx, network, addr)
+						},
+						Log: func(msg string, meta map[string]any) {
+							logMu.Lock()
+							defer logMu.Unlock()
+							logged = append(logged, fmt.Sprint(msg, meta["reason"]))
+						},
+					})
+					conn, err := netSim.dialContext(t.Context(), "tcp", netSim.serve("router:3001", router))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer conn.Close()
+					path, upgrade, wantLog, wait := "workspace/github/repos", "close", "[gateway-router] upstream HTTP proxy failed"+tc.reason, tc.http
+					if webSocket {
+						path, upgrade, wantLog, wait = "mm/websocket", "Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13", "[gateway-router] upstream WebSocket proxy failed<nil>", tc.webSocket
+					}
+					start := time.Now()
+					_, _ = io.WriteString(conn, "GET /g/walter-blue/"+path+" HTTP/1.1\r\nHost: api.example.com\r\nConnection: "+upgrade+"\r\n\r\n")
+					raw, err := io.ReadAll(conn)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if took := time.Since(start); took != wait {
+						t.Errorf("answered after %v, want %v", took, wait)
+					}
+					if webSocket {
+						if string(raw) != "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" {
+							t.Errorf("answer = %q", raw)
+						}
+					} else {
+						res, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var payload map[string]any
+						if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+							t.Fatal(err)
+						}
+						want := map[string]any{"error": "gateway upstream unavailable", "reason": tc.reason, "gatewayId": "walter-blue", "surface": "api"}
+						if res.StatusCode != http.StatusBadGateway || !reflect.DeepEqual(payload, want) {
+							t.Errorf("answer = %d %v, want 502 %v", res.StatusCode, payload, want)
+						}
+					}
+					synctest.Wait()
+					logMu.Lock()
+					defer logMu.Unlock()
+					if len(logged) != 1 || logged[0] != wantLog {
+						t.Errorf("logged %q, want %q", logged, wantLog)
+					}
+				})
+			})
 		}
-	}()
-	t.Cleanup(func() {
-		heldMu.Lock()
-		for _, c := range heldConns {
-			_ = c.Close()
-		}
-		heldMu.Unlock()
-	})
-
-	var logMu sync.Mutex
-	var logged []struct {
-		msg  string
-		meta map[string]any
-	}
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://silent:3001" },
-		UpstreamIdleTimeout:    100 * time.Millisecond,
-		DialContext:            netSim.dialContext,
-		Log: func(msg string, meta map[string]any) {
-			logMu.Lock()
-			logged = append(logged, struct {
-				msg  string
-				meta map[string]any
-			}{msg, meta})
-			logMu.Unlock()
-		},
-	})
-	routerAddr := netSim.serve("router:3001", router)
-	client := netSim.httpClient()
-
-	start := time.Now()
-	res, err := client.Get("http://" + routerAddr + "/g/fixture-m-42e59213/workspace/github/repos")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 502 {
-		t.Fatalf("expected 502, got %d", res.StatusCode)
-	}
-	var payload map[string]any
-	_ = json.NewDecoder(res.Body).Decode(&payload)
-	if payload["error"] != "gateway upstream unavailable" || payload["reason"] != "gateway_timeout" ||
-		payload["gatewayId"] != "fixture-m-42e59213" || payload["surface"] != "api" {
-		t.Fatalf("unexpected payload: %v", payload)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatalf("timeout took too long: %v", time.Since(start))
-	}
-	logMu.Lock()
-	defer logMu.Unlock()
-	if len(logged) == 0 || logged[0].msg != "[gateway-router] upstream HTTP proxy failed" || logged[0].meta["reason"] != "gateway_timeout" {
-		t.Fatalf("unexpected logs: %+v", logged)
-	}
-}
-
-func TestRouterAnswersTyped502GatewayTimeoutOnHttpConnectBlackhole(t *testing.T) {
-	netSim := newPipeNetwork(t)
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://blackhole:3001" },
-		UpstreamConnectTimeout: 60 * time.Millisecond,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-	})
-	routerAddr := netSim.serve("router:3001", router)
-	client := netSim.httpClient()
-
-	res, err := client.Get("http://" + routerAddr + "/g/walter-blue/byosub/health")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 502 {
-		t.Fatalf("expected 502, got %d", res.StatusCode)
-	}
-	var payload map[string]any
-	_ = json.NewDecoder(res.Body).Decode(&payload)
-	if payload["reason"] != "gateway_timeout" {
-		t.Fatalf("expected gateway_timeout, got %v", payload)
-	}
-}
-
-func TestRouterNamesRefusedUpstreamAsUnreachableInTyped502(t *testing.T) {
-	netSim := newPipeNetwork(t)
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://closed-port:1" },
-		DialContext:            netSim.dialContext,
-	})
-	routerAddr := netSim.serve("router:3001", router)
-	client := netSim.httpClient()
-
-	res, err := client.Get("http://" + routerAddr + "/g/walter-blue/byosub/health")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 502 {
-		t.Fatalf("expected 502, got %d", res.StatusCode)
-	}
-	var payload map[string]any
-	_ = json.NewDecoder(res.Body).Decode(&payload)
-	if payload["error"] != "gateway upstream unavailable" || payload["reason"] != "gateway_unreachable" {
-		t.Fatalf("unexpected payload: %v", payload)
 	}
 }
 
@@ -1170,95 +1138,6 @@ func TestRouterForwardsNon101UpstreamUpgradeResponse(t *testing.T) {
 	)
 }
 
-func TestRouterWebSocketUpgradeConnectTimeoutReturns502BadGateway(t *testing.T) {
-	netSim := newPipeNetwork(t)
-	var logMu sync.Mutex
-	var loggedMsgs []string
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://blackhole:3001" },
-		UpstreamConnectTimeout: 50 * time.Millisecond,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-		Log: func(msg string, _ map[string]any) {
-			logMu.Lock()
-			loggedMsgs = append(loggedMsgs, msg)
-			logMu.Unlock()
-		},
-	})
-	routerAddr := netSim.serve("router:3001", router)
-
-	conn, err := netSim.dialContext(context.Background(), "tcp", routerAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	start := time.Now()
-	_, _ = io.WriteString(conn, "GET /g/walter-blue/mm/websocket HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
-	raw, err := io.ReadAll(conn)
-	if err != nil && !errors.Is(err, io.EOF) {
-		t.Fatal(err)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatalf("WS connect timeout took too long: %v", time.Since(start))
-	}
-	if string(raw) != "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" {
-		t.Fatalf("expected 502 Bad Gateway close response, got %q", string(raw))
-	}
-	logMu.Lock()
-	defer logMu.Unlock()
-	if len(loggedMsgs) == 0 || loggedMsgs[0] != "[gateway-router] upstream WebSocket proxy failed" {
-		t.Fatalf("expected WebSocket failure log, got %v", loggedMsgs)
-	}
-}
-
-func TestRouterWebSocketUpgradeHandshakeTimeoutReturns502BadGateway(t *testing.T) {
-	netSim := newPipeNetwork(t)
-	ln := netSim.listen("silent-ws:3001")
-	var held []net.Conn
-	var mu sync.Mutex
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		mu.Lock()
-		held = append(held, c)
-		mu.Unlock()
-		_, _ = io.Copy(io.Discard, c)
-	}()
-	t.Cleanup(func() {
-		mu.Lock()
-		for _, c := range held {
-			_ = c.Close()
-		}
-		mu.Unlock()
-	})
-
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://silent-ws:3001" },
-		UpstreamConnectTimeout: 50 * time.Millisecond,
-		DialContext:            netSim.dialContext,
-	})
-	routerAddr := netSim.serve("router:3001", router)
-
-	conn, err := netSim.dialContext(context.Background(), "tcp", routerAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	_, _ = io.WriteString(conn, "GET /g/walter-blue/mm/websocket HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
-	raw, _ := io.ReadAll(conn)
-	if string(raw) != "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" {
-		t.Fatalf("expected 502 Bad Gateway close response, got %q", string(raw))
-	}
-}
-
 func TestBuildTargetURLPreservesEscapedSegmentsAndQuery(t *testing.T) {
 	origin, _ := url.Parse("http://127.0.0.1:3001")
 	u := buildTargetURL(origin, "/api/g/walter/a%2Fb?x=1%262")
@@ -1268,64 +1147,74 @@ func TestBuildTargetURLPreservesEscapedSegmentsAndQuery(t *testing.T) {
 }
 
 func TestRouterRetiresPooledUpstreamConnectionsBeforeTheEdgeIdleClose(t *testing.T) {
-	const edgeKeepAlive = 5 * time.Second
-	netSim := newPipeNetwork(t)
-	ln := netSim.listen("upstream:3001")
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				br := bufio.NewReader(conn)
-				var lastResponse time.Time
-				for {
-					req, err := http.ReadRequest(br)
-					if err != nil {
-						return
-					}
-					if !lastResponse.IsZero() && time.Since(lastResponse) >= edgeKeepAlive {
-						return
-					}
-					_, _ = io.Copy(io.Discard, req.Body)
-					if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
-						return
-					}
-					lastResponse = time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		const edgeKeepAlive = 5 * time.Second
+		var connections atomic.Int32
+		netSim := newPipeNetwork(t)
+		ln := netSim.listen("upstream:3001")
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
 				}
-			}()
-		}
-	}()
+				connections.Add(1)
+				go func() {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					var lastResponse time.Time
+					for {
+						req, err := http.ReadRequest(br)
+						if err != nil {
+							return
+						}
+						if !lastResponse.IsZero() && time.Since(lastResponse) >= edgeKeepAlive {
+							return
+						}
+						_, _ = io.Copy(io.Discard, req.Body)
+						if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+							return
+						}
+						lastResponse = time.Now()
+					}
+				}()
+			}
+		}()
 
-	router := NewRouter(RouterOptions{
-		Namespace:              "octogee",
-		TargetOriginForGateway: func(string, string) string { return "http://upstream:3001" },
-		DialContext:            netSim.dialContext,
+		router := NewRouter(RouterOptions{
+			Namespace:              "octogee",
+			TargetOriginForGateway: func(string, string) string { return "http://upstream:3001" },
+			DialContext:            netSim.dialContext,
+		})
+		t.Cleanup(router.CloseIdleConnections)
+		routerAddr := netSim.serve("router:3001", router)
+		client := netSim.httpClient()
+		t.Cleanup(client.CloseIdleConnections)
+		post := func() int {
+			req, _ := http.NewRequest(http.MethodPost, "http://"+routerAddr+"/g/walter-blue/byosub/health", strings.NewReader("hello"))
+			req.Host = "api.example.com"
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			return res.StatusCode
+		}
+
+		if code := post(); code != http.StatusOK {
+			t.Fatalf("first POST = %d, want 200", code)
+		}
+		// A request sent just before the edge closes the connection would arrive too late.
+		time.Sleep(edgeKeepAlive - 500*time.Millisecond)
+		if code := post(); code != http.StatusOK || connections.Load() != 2 {
+			t.Fatalf("POST just before the edge keep-alive = %d on connection %d, want 200 on a second connection", code, connections.Load())
+		}
+		time.Sleep(edgeKeepAlive + 100*time.Millisecond)
+		if code := post(); code != http.StatusOK {
+			t.Fatalf("POST after the edge keep-alive = %d, want 200: the router reused a connection the edge had closed", code)
+		}
 	})
-	t.Cleanup(router.CloseIdleConnections)
-	routerAddr := netSim.serve("router:3001", router)
-	client := netSim.httpClient()
-	post := func() int {
-		req, _ := http.NewRequest(http.MethodPost, "http://"+routerAddr+"/g/walter-blue/byosub/health", strings.NewReader("hello"))
-		req.Host = "api.example.com"
-		res, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
-		return res.StatusCode
-	}
-
-	if code := post(); code != http.StatusOK {
-		t.Fatalf("first POST = %d, want 200", code)
-	}
-	time.Sleep(edgeKeepAlive + 100*time.Millisecond)
-	if code := post(); code != http.StatusOK {
-		t.Fatalf("POST after the edge keep-alive = %d, want 200: the router reused a connection the edge had closed", code)
-	}
 }
 
 func TestRouterAnswersCORSPreflightWithoutDialingUpstream(t *testing.T) {

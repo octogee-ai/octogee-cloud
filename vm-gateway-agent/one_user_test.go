@@ -24,6 +24,8 @@ func builderWithDesktop(desktop string) *GatewayVmRuntimeBundle {
 }
 
 func lastOwner(afs *fakeAgentFs, path string) string {
+	afs.mu.Lock()
+	defer afs.mu.Unlock()
 	owner := ""
 	for _, call := range afs.chownCalls {
 		if call.path == path {
@@ -31,6 +33,15 @@ func lastOwner(afs *fakeAgentFs, path string) string {
 		}
 	}
 	return owner
+}
+
+func wantOwner(t *testing.T, afs *fakeAgentFs, want string, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if owner := lastOwner(afs, path); owner != want {
+			t.Fatalf("%s belongs to %q, want %q", path, owner, want)
+		}
+	}
 }
 
 func TestOnlyTheEdgeHasItsOwnUserOnABuilder(t *testing.T) {
@@ -244,7 +255,6 @@ func TestTokensStayReadableWhileUsersChange(t *testing.T) {
 						readers = append(readers, user{1000, 1000})
 					}
 				}
-				h.docker.override = inspectWithUser(h.docker)
 				uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDsWithPending(t.Context(), h.d, b, "both", pending)
 				if err != nil {
 					t.Fatal(err)

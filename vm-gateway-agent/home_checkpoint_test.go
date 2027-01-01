@@ -874,9 +874,6 @@ func TestHomeDiagnosticsBoundary(t *testing.T) {
 		}
 		return
 	}
-	if _, err := exec.LookPath("tar"); err != nil {
-		t.Skip("tar unavailable")
-	}
 	for _, diag := range []string{SourceDoctorDiagnosticsHomePath, CarriedAgentDiagnosticsHomePath} {
 		root := t.TempDir()
 		data := filepath.Join(root, "data")

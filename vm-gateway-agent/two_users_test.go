@@ -96,11 +96,17 @@ func TestBuilderUsersOnARealComputer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := exec.Command("docker", "build", "-q", "-t", builderUsersImage, "-")
-	build.Stdin = strings.NewReader(string(dockerfile))
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
+	// The image is mostly downloads and the tests are mostly compiling.
+	image := make(chan error, 1)
+	go func() {
+		build := exec.CommandContext(t.Context(), "docker", "build", "-q", "-t", builderUsersImage, "-")
+		build.Stdin = strings.NewReader(string(dockerfile))
+		out, err := build.CombinedOutput()
+		if err != nil {
+			err = fmt.Errorf("%w\n%s", err, out)
+		}
+		image <- err
+	}()
 	files := t.TempDir()
 	linux := []string{"GOOS=linux", "CGO_ENABLED=0", "GOARCH=" + mustRun(t, "", nil, "docker", "version", "--format", "{{.Server.Arch}}"), "GOFLAGS="}
 	for output, source := range map[string][]string{
@@ -109,7 +115,10 @@ func TestBuilderUsersOnARealComputer(t *testing.T) {
 		"tests/edge.test":                        {"../gateway-edge/go", "test", "-c", "./internal/edgeroutes"},
 		"usr/local/bin/octogee-vm-gateway-agent": {".", "build", "."},
 	} {
-		mustRun(t, source[0], linux, "go", append(source[1:len(source)-1], "-o", filepath.Join(files, output), source[len(source)-1])...)
+		mustRun(t, source[0], linux, "go", append(source[1:len(source)-1], "-ldflags=-s -w", "-o", filepath.Join(files, output), source[len(source)-1])...)
+	}
+	if err := <-image; err != nil {
+		t.Fatal(err)
 	}
 	computer := mustRun(t, "", nil, "docker", "create", "--privileged", "--tmpfs", "/run", "-v", "/var/lib/docker", "-e", "CI="+os.Getenv("CI"), builderUsersImage)
 	t.Cleanup(func() {
@@ -123,7 +132,17 @@ func TestBuilderUsersOnARealComputer(t *testing.T) {
 		logs, _ := runCommand(t, "", nil, "docker", "exec", computer, "tail", "-n", "40", "/var/log/dockerd.log")
 		t.Fatalf("the computer did not start: %v\n%s\n%s", err, out, logs)
 	}
-	out, err := runCommand(t, "", nil, "docker", "exec", computer, "sh", "-ec", builderUsersAgent)
+	// These change owners for real, which only root can do.
+	out, err := runCommand(t, "", nil, "docker", "exec", computer, "/tests/agent.test", "-test.v", "-test.run", "Scratch|TestEnsureHostDirOnDisk|TestHomeFsReplaceDirectoryContentsRootSSHOwnership")
+	if err != nil {
+		t.Errorf("as root: %v\n%s", err, out)
+	}
+	for _, name := range []string{"TestHomeFsReplaceDirectoryContentsRootSSHOwnership", "TestPrepareScratchVolumesRepairsAChangedRoot", "TestMigrateScratchDirModes"} {
+		if !strings.Contains(out, "--- PASS: "+name+" ") {
+			t.Errorf("%s did not pass as root", name)
+		}
+	}
+	out, err = runCommand(t, "", nil, "docker", "exec", computer, "sh", "-ec", builderUsersAgent)
 	t.Log(out)
 	// A test that was skipped inside must not pass here.
 	if err != nil || !strings.Contains(out, "--- PASS: TestOneHomeTwoUsers") {

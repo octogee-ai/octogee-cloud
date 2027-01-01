@@ -380,3 +380,110 @@ func TestPostgresEnsureAuthorizedSchemaWithWithheldCreate(t *testing.T) {
 		t.Fatalf("nspowner = %q, %v; want %q", gotOwner, err, ownerRole)
 	}
 }
+
+// The test server's administrator cannot make superusers or roles with CREATEDB
+// or BYPASSRLS, so the simulated catalogue above refuses those.
+//
+// Everything here happens in one transaction that is rolled back, so the roles
+// and schemas are never visible to anyone else on the server.
+func TestPostgresAuthorizedSchemaRefusals(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	conn, err := OpenSchemaAdminConn(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	tx, err := conn.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := tx.Exec(t.Context(), statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	role := func(name string) string { return fmt.Sprintf("octogee_refusal_%d_%s", conn.PgConn().PID(), name) }
+	// The administrator of a managed server is not a superuser, who may act as every role.
+	admin := role("admin")
+	exec("CREATE ROLE " + admin + " LOGIN CREATEROLE")
+	exec("GRANT " + admin + " TO CURRENT_USER WITH SET TRUE")
+	exec("GRANT CREATE ON DATABASE " + pgx.Identifier{conn.Config().Database}.Sanitize() + " TO " + admin)
+	for name, options := range map[string]string{
+		"owner": "", "other": "", "unadopted": "", "createrole": "CREATEROLE", "login": "LOGIN",
+	} {
+		exec("CREATE ROLE " + role(name) + " " + options)
+		if name != "unadopted" {
+			exec("GRANT " + role(name) + " TO " + admin + " WITH SET TRUE")
+		}
+	}
+	for name, login := range map[string]struct {
+		options string
+		owners  []string
+	}{
+		"one": {"LOGIN", []string{"owner"}}, "two": {"LOGIN", []string{"owner", "other"}}, "none": {"LOGIN", nil},
+		"nologin": {"", []string{"owner"}}, "ofcreaterole": {"LOGIN", []string{"createrole"}}, "oflogin": {"LOGIN", []string{"login"}}, "ofunadopted": {"LOGIN", []string{"unadopted"}},
+	} {
+		exec("CREATE ROLE " + role(name) + " " + login.options)
+		for _, owner := range login.owners {
+			exec("GRANT " + role(owner) + " TO " + role(name))
+		}
+	}
+	exec("SET LOCAL ROLE " + admin)
+
+	for _, login := range []string{"two", "none", "nologin", "ofcreaterole", "oflogin", "ofunadopted", "missing"} {
+		if owner, err := ResolveLoginOwnerRole(t.Context(), tx, role(login)); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("owner of login %q = %q, %v, want none", login, owner, err)
+		}
+	}
+	if owner, err := ResolveLoginOwnerRole(t.Context(), tx, role("one")); err != nil || owner != role("owner") {
+		t.Errorf("owner = %q, %v, want %q", owner, err, role("owner"))
+	}
+
+	schema := role("schema")
+	schemas := func() (n int) {
+		t.Helper()
+		if err := tx.QueryRow(t.Context(), "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1", schema).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, owner := range []string{"admin", "createrole", "login", "unadopted", "missing"} {
+		if err := EnsureAuthorizedSchema(t.Context(), tx, schema, role(owner)); err == nil || !strings.Contains(err.Error(), "missing or ineligible") || schemas() != 0 {
+			t.Errorf("schema for role %q: %v, %d schemas", owner, err, schemas())
+		}
+	}
+	exec("RESET ROLE")
+	exec("ALTER DEFAULT PRIVILEGES FOR ROLE " + role("owner") + " GRANT USAGE ON SCHEMAS TO " + role("other"))
+	exec("ALTER DEFAULT PRIVILEGES FOR ROLE " + admin + " GRANT USAGE ON SCHEMAS TO " + role("other"))
+	exec("SET LOCAL ROLE " + admin)
+	if err := EnsureAuthorizedSchema(t.Context(), tx, schema, role("owner")); err == nil || !strings.Contains(err.Error(), "non-owner grants") || schemas() != 0 {
+		t.Errorf("a schema born with a grant to another role: %v, %d schemas left", err, schemas())
+	}
+	exec("RESET ROLE")
+	exec("ALTER DEFAULT PRIVILEGES FOR ROLE " + role("owner") + " REVOKE USAGE ON SCHEMAS FROM " + role("other"))
+	exec("ALTER DEFAULT PRIVILEGES FOR ROLE " + admin + " REVOKE USAGE ON SCHEMAS FROM " + role("other"))
+	exec("SET LOCAL ROLE " + admin)
+	for range 2 {
+		if err := EnsureAuthorizedSchema(t.Context(), tx, schema, role("owner")); err != nil || schemas() != 1 {
+			t.Fatalf("its own schema: %v, %d schemas", err, schemas())
+		}
+	}
+	if err := EnsureAuthorizedSchema(t.Context(), tx, schema, role("other")); err == nil || !strings.Contains(err.Error(), "owned by a different role") {
+		t.Errorf("another owner's schema: %v", err)
+	}
+	for _, grantee := range []string{role("other"), "PUBLIC"} {
+		exec("SET LOCAL ROLE " + role("owner"))
+		exec("GRANT USAGE ON SCHEMA " + schema + " TO " + grantee)
+		exec("SET LOCAL ROLE " + admin)
+		if err := EnsureAuthorizedSchema(t.Context(), tx, schema, role("owner")); err == nil || !strings.Contains(err.Error(), "non-owner grants") {
+			t.Errorf("a schema that %s may use: %v", grantee, err)
+		}
+		exec("SET LOCAL ROLE " + role("owner"))
+		exec("REVOKE USAGE ON SCHEMA " + schema + " FROM " + grantee)
+	}
+}

@@ -11,6 +11,7 @@ import (
 )
 
 func TestRestartAfterReadOnlyPrelaunchSeed(t *testing.T) {
+	t.Parallel()
 	const slug = "alice"
 	root := t.TempDir()
 	lookup := writeValidIsolatedEnv(t, root, slug)
@@ -87,12 +88,14 @@ func TestRestartAfterReadOnlyPrelaunchSeed(t *testing.T) {
 }
 
 func TestBuilderAcceptedCommit(t *testing.T) {
+	t.Parallel()
 	for _, competing := range []bool{false, true} {
 		name := "retained"
 		if competing {
 			name = "competing"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			lookup := writeValidIsolatedEnv(t, root, "alice")
 			bare := filepath.Join(root, "bare.git")

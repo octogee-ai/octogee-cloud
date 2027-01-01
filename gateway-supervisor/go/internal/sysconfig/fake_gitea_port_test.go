@@ -32,16 +32,21 @@ type fakeGitea struct {
 	failTokenIssue bool
 }
 
+var gitExecPath = sync.OnceValues(func() (string, error) {
+	out, err := exec.Command(resolveGitBinary(), "--exec-path").Output()
+	return strings.TrimSpace(string(out)), err
+})
+
 func newFakeGitea(t *testing.T) *fakeGitea {
 	t.Helper()
-	execPath, err := exec.Command(resolveGitBinary(), "--exec-path").Output()
+	execPath, err := gitExecPath()
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
 	f := &fakeGitea{t: t, root: root, scopes: []string{"write:repository"}, valid: map[string][]string{}}
 	f.backend = &cgi.Handler{
-		Path: filepath.Join(strings.TrimSpace(string(execPath)), "git-http-backend"),
+		Path: filepath.Join(execPath, "git-http-backend"),
 		Env: []string{
 			"GIT_PROJECT_ROOT=" + root,
 			"GIT_HTTP_EXPORT_ALL=1",

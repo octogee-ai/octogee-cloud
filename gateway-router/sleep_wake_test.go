@@ -1388,23 +1388,23 @@ func TestSleepWakeActiveWSByteTransferActivityAndBatchCap(t *testing.T) {
 		t.Fatalf("FlushActivity failed: %v", err)
 	}
 
-	batchMu.Lock()
-	defer batchMu.Unlock()
-	seen := make(map[string]bool, 1050)
-	for idx, b := range batches {
-		if len(b) > MaxActivityBatchSize {
-			t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
+	// The timed flush may have taken some of these entries and still be sending them.
+	waitUntil(t, 10*time.Second, "all 1,050 gateways reported", func() bool {
+		batchMu.Lock()
+		defer batchMu.Unlock()
+		seen := make(map[string]bool, 1050)
+		for idx, b := range batches {
+			if len(b) > MaxActivityBatchSize {
+				t.Fatalf("batch[%d] exceeded max %d entries: got %d", idx, MaxActivityBatchSize, len(b))
+			}
+			for id := range b {
+				if strings.HasPrefix(id, "gw-batch-") {
+					seen[id] = true
+				}
+			}
 		}
-		for k := range b {
-			seen[k] = true
-		}
-	}
-	for i := range 1050 {
-		id := fmt.Sprintf("gw-batch-%04d", i)
-		if !seen[id] {
-			t.Fatalf("missing gateway %s from flushed batches", id)
-		}
-	}
+		return len(seen) == 1050
+	})
 }
 
 // --- 9. NewServer Env Wiring (Optional vs Enabled) ---

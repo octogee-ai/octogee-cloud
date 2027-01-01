@@ -428,6 +428,8 @@ func TestServerAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
 	} {
 		router := NewServer(ServerOptions{Getenv: func(k string) string {
 			return map[string]string{"K8S_NAMESPACE": "octogee", "OCTOGEE_ALLOW_LOCAL_ORIGINS": tc.setting}[k]
+		}, DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}
 		}})
 		req := httptest.NewRequest(http.MethodOptions, "/g/shared-retired/chat-model", nil)
 		req.Header.Set("Origin", tc.origin)

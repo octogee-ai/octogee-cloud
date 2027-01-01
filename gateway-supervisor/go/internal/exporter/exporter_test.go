@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
 type pipeListener struct {
@@ -132,6 +131,4 @@ func TestExporterOverNetPipe(t *testing.T) {
 	if missResp.StatusCode != 404 || string(missBody) != "not found" {
 		t.Fatalf("/missing = %d %q", missResp.StatusCode, string(missBody))
 	}
-
-	_ = sysconfig.StateClean
 }

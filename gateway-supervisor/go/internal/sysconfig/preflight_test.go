@@ -126,10 +126,11 @@ echo '{"valid":true}'
 		t.Fatal(err)
 	}
 	prev := privateValidationTimeout
-	privateValidationTimeout = 400 * time.Millisecond
+	// Longer than one run on a busy machine, shorter than all of them in a row.
+	privateValidationTimeout = 1600 * time.Millisecond
 	t.Cleanup(func() { privateValidationTimeout = prev })
 
-	const workers = 4
+	const workers = 12
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	for i := range workers {
@@ -192,6 +193,7 @@ echo '{"valid":true}'
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
+	privateValidationTimeout = prev
 	if _, err := PreflightDurableConfig(t.Context(), dir, nil, map[string]any{}, nil, false, lookup); err != nil {
 		t.Fatalf("expected subsequent preflight to succeed after timeout released semaphore, got %v", err)
 	}

@@ -338,6 +338,19 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		}
 		return &DockerResponse{Status: 200, Body: out}, nil
 	}
+	if method == http.MethodPost && reqPath == "/volumes/create" {
+		req := body.(map[string]any)
+		name := req["Name"].(string)
+		volume := map[string]any{
+			"Name":       name,
+			"Driver":     req["Driver"],
+			"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+			"Labels":     req["Labels"],
+			"Options":    map[string]any{},
+		}
+		f.volumes[name] = volume
+		return &DockerResponse{Status: 201, Body: volume}, nil
+	}
 	if hasPrefix(reqPath, "/volumes/") {
 		vName, _ := url.PathUnescape(reqPath[len("/volumes/"):])
 		if method == http.MethodGet {
@@ -399,7 +412,7 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 			"Id":     n,
 			"Image":  "sha256:" + repeatChar("b", 64),
 			"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-			"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"]},
+			"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"], "User": c.Config["User"]},
 		}
 		if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
 			bodyMap["HostConfig"] = hc
@@ -619,7 +632,7 @@ func (f *fakeAgentFs) Lstat(p string) (fs.FileInfo, error) {
 	defer f.mu.Unlock()
 	clean := strings.TrimRight(p, "/")
 	if v, ok := f.files[clean]; ok {
-		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & os.ModePerm}, nil
+		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & (os.ModePerm | os.ModeType)}, nil
 	}
 	if f.dirs[clean] {
 		return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil

@@ -10,6 +10,7 @@ import (
 )
 
 func TestHeldRestoreRetainsOnlyCommittedMetadata(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	lookup := writeValidIsolatedEnv(t, root, "alice")
 	repo := t.TempDir()

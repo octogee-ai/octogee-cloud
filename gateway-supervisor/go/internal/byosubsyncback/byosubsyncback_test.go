@@ -268,9 +268,6 @@ func TestGooglePlanAndAuthHealthAndRunLoop(t *testing.T) {
 }
 
 func TestNodeStoreReaderSQLiteRoundTrip(t *testing.T) {
-	if _, err := exec.LookPath("sqlite3"); err != nil {
-		t.Skip("sqlite3 required for sqlite roundtrip test")
-	}
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agents", "main", "agent")
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
@@ -322,9 +319,6 @@ INSERT INTO auth_profile_state VALUES ('primary', '{"lastUsed":"openai:octogee-c
 }
 
 func TestSharedLoginsComeFromTheStateDatabaseThatOwnsThem(t *testing.T) {
-	if _, err := exec.LookPath("sqlite3"); err != nil {
-		t.Skip("sqlite3 is required to open OpenClaw's SQLite stores")
-	}
 	for name, tc := range map[string]struct {
 		owner, saved, want string
 	}{
@@ -359,9 +353,6 @@ INSERT INTO config_machine_state VALUES ('authProfiles.store', ` + sqlitecli.Tex
 }
 
 func TestReadAuthProfilePropagatesExecutionAndCancellationErrors(t *testing.T) {
-	if _, err := exec.LookPath("sqlite3"); err != nil {
-		t.Skip("sqlite3 required")
-	}
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agents", "main", "agent")
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
@@ -409,9 +400,6 @@ INSERT INTO auth_profile_state VALUES ('primary', '{"version":1}', 1);`
 }
 
 func TestWriteAuthProfileStoreAssignsTimestampInsideAcquiredTransaction(t *testing.T) {
-	if _, err := exec.LookPath("sqlite3"); err != nil {
-		t.Skip("sqlite3 required")
-	}
 	for _, sharedOwner := range []bool{false, true} {
 		name := "agent-db"
 		if sharedOwner {
