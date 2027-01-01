@@ -284,27 +284,6 @@ spec:
             - name: SLEEP_VM_GATEWAYS
               value: {{ join "," . | quote }}
             {{- end }}
-            {{- $sleep := .Values.sleep | default dict }}
-            {{- with $sleep.driver }}
-            - name: SLEEP_DRIVER
-              value: {{ . | quote }}
-            {{- end }}
-            {{- with $sleep.idleMs }}
-            - name: SLEEP_IDLE_MS
-              value: {{ . | quote }}
-            {{- end }}
-            {{- with $sleep.snapshotStorageConfig }}
-            - name: SLEEP_SNAPSHOT_STORAGE_CONFIG
-              value: {{ . | quote }}
-            {{- end }}
-            {{- with $sleep.snapshotGcsBucket }}
-            - name: SLEEP_SNAPSHOT_GCS_BUCKET
-              value: {{ . | quote }}
-            {{- end }}
-            {{- if $sleep.idleAllVMGateways }}
-            - name: SLEEP_ALL_VM_GATEWAYS
-              value: "true"
-            {{- end }}
             - name: GATEWAY_VM_SPEC_JSON
               value: {{ required "global.computer.vmSpec is required" $computer.vmSpec | toJson | quote }}
             {{- with .Values.freshBuilderImage }}
@@ -386,6 +365,14 @@ spec:
             {{- if and (not (kindIs "invalid" $sleep.idleMs)) (ne (toString $sleep.idleMs | trim) "") }}
             - name: SLEEP_IDLE_MS
               value: {{ toString $sleep.idleMs | trim | quote }}
+            {{- end }}
+            {{- with $sleep.snapshotStorageConfig }}
+            - name: SLEEP_SNAPSHOT_STORAGE_CONFIG
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $sleep.snapshotGcsBucket }}
+            - name: POD_SNAPSHOT_GCS_BUCKET
+              value: {{ . | quote }}
             {{- end }}
             {{- with $sleep.warmPoolHomeGcsBucket }}
             - name: WARM_POOL_HOME_GCS_BUCKET
