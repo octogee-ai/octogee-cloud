@@ -271,7 +271,7 @@ func (l *live) gcloud(t *testing.T) func(call) reply {
 			return reply{}
 		case line == "secrets list":
 			var found []string
-			for key := range l.keys {
+			for _, key := range slices.Sorted(maps.Keys(l.keys)) {
 				if strings.HasPrefix(key, "byok-") {
 					found = append(found, key)
 				}
