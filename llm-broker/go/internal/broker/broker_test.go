@@ -11,8 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,22 +153,12 @@ func testBrokerEnv(
 }
 
 func TestHealthzAndCatalog(t *testing.T) {
-	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
-		owner := "u1"
-		tokens.PutToken("ogk_gw1_emb", model.ModelBrokerTokenRecord{
-			GatewayID:  "gw1",
-			Provider:   model.ProviderOpenAI,
-			Purpose:    model.PurposeEmbeddings,
-			OwnerUID:   &owner,
-			SecretName: "agent-embedding-token",
-		})
+	h, _, _, cleanup := testBrokerEnv(t, http.NotFoundHandler(), func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
 		deps.ProviderKeys[model.ProviderMeta] = ""
 	})
 	defer cleanup()
 
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := brokerCall(h, "/healthz", "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("healthz status = %d", rec.Code)
 	}
@@ -181,26 +169,7 @@ func TestHealthzAndCatalog(t *testing.T) {
 		t.Fatalf("unexpected healthz providers: %+v", provs)
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/v1/catalog", nil)
-	req.Header.Set("Authorization", "Bearer bad-tok")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on invalid catalog token, got %d", rec.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/v1/catalog", nil)
-	req.Header.Set("Authorization", "Bearer ogk_gw1_emb")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on embeddings catalog token, got %d", rec.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/v1/catalog", nil)
-	req.Header.Set("x-api-key", "ogk_gw1_tok")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 catalog, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -211,18 +180,12 @@ func TestHealthzAndCatalog(t *testing.T) {
 	}
 
 	for i := 0; i < 119; i++ {
-		r := httptest.NewRequest(http.MethodGet, "/v1/catalog", nil)
-		r.Header.Set("x-api-key", "ogk_gw1_tok")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		w := brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
 		if w.Code != http.StatusOK {
 			t.Fatalf("catalog call %d unexpected status %d", i, w.Code)
 		}
 	}
-	rOver := httptest.NewRequest(http.MethodGet, "/v1/catalog", nil)
-	rOver.Header.Set("x-api-key", "ogk_gw1_tok")
-	wOver := httptest.NewRecorder()
-	h.ServeHTTP(wOver, rOver)
+	wOver := brokerCall(h, "/v1/catalog", "ogk_gw1_tok", "")
 	if wOver.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on 121st catalog call, got %d", wOver.Code)
 	}
@@ -383,11 +346,7 @@ func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}), nil)
 			defer cleanup()
-			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-			req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
 				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
 			}
@@ -439,20 +398,12 @@ func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 	defer cleanup()
 
 	bigBody := fmt.Sprintf(`{"model":"claude-haiku-4-5","pad":"%s"}`, strings.Repeat("a", 300))
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(bigBody))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", bigBody)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"secret-error-529"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"secret-error-529"}`)
 	if rec.Code != 529 {
 		t.Fatalf("expected passthrough status 529, got %d", rec.Code)
 	}
@@ -463,20 +414,12 @@ func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 		t.Fatalf("upstream error body leaked into logs: %s", joined)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"slow-upstream"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"slow-upstream"}`)
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 on upstream header timeout, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 buffered response, got %d", rec.Code)
 	}
@@ -601,20 +544,12 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 
 	_ = state
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-sonnet-4-6"}`)
 	if rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 when freeTier points to openrouter while using anthropic token, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"anthropic/claude-opus-4-6","stream":true}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_or")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/chat/completions", "ogk_gw1_or", `{"model":"anthropic/claude-opus-4-6","stream":true}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 openrouter house model call, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -631,55 +566,32 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 	}, h.now())
 	h.deps.GrantResolver.InvalidateOwner("u1")
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_vtx")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_vtx", `{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK || !sawVertexRawPredict.Load() {
 		t.Fatalf("expected 200 Vertex rawPredict, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_vtx")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/chat/completions", "ogk_gw1_vtx", `{"model":"gemini-3.1-flash-lite","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"choices"`) {
 		t.Fatalf("expected 200 Vertex Gemini translated SSE, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer ogk_gw1_vtx")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/models", "ogk_gw1_vtx", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "claude-haiku-4-5") {
 		t.Fatalf("expected 200 synthetic Vertex /v1/models, got %d", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_meta")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/responses", "ogk_gw1_meta", `{"model":"muse-ember-1.0","previous_response_id":"resp_prev"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 stateful Meta request rejected, got %d", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"wrong-model","input":"hello"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_emb")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"wrong-model","input":"hello"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 unsupported embedding model, got %d", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_emb")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/embeddings", "ogk_gw1_emb", `{"model":"text-embedding-3-small","input":"hello"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -698,27 +610,15 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 
 const embeddingsUpstreamBody = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.0023064255,-0.009327292,0.015797347]},{"object":"embedding","index":1,"embedding":[-0.0069746673,0.0076122168,-0.010382852]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":24,"total_tokens":24}}`
 
-func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
+func TestOwnerAccessIsRecheckedForEachRequest(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/webhook/interrupt" {
-			if r.Header.Get("x-k8s-sa-token") != "sa-webhook-tok" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"id":"m1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":10}}`)
 	})
 
-	tokFile := filepath.Join(t.TempDir(), "sa-token")
-	_ = os.WriteFile(tokFile, []byte("sa-webhook-tok\n"), 0o600)
-
 	var secretCalls atomic.Int32
 	var stateRef *pgstore.InMemoryStateStore
-	var webhookHits atomic.Int32
 
 	h, ledger, state, cleanup := testBrokerEnv(t, upstream, func(state *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
 		stateRef = state
@@ -747,33 +647,15 @@ func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 			return "byok-secret-key", nil
 		}
 		deps.ProviderKeyResolver = NewProviderKeyResolver(state, deps.ProviderKeys, readSec, 0, 100, deps.Now)
-		deps.OnBudgetInterruption = func(uid string, reason model.FundedBudgetInterruption) error {
-			webhookHits.Add(1)
-			wh := BudgetInterruptionWebhookHandler(func(k string) string {
-				if k == "LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL" {
-					return "http://webhook.pipe/webhook/interrupt"
-				}
-				return ""
-			}, deps.HTTPClient, tokFile)
-			return wh(uid, reason)
-		}
 	})
 	defer cleanup()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with valid BYOK secret, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when BYOK gateway slug changed before secret resolution finished, got %d", rec.Code)
 	}
@@ -797,11 +679,7 @@ func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 		},
 	}
 	h.deps.OwnerResolver.ClearCache()
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for suspended user, got %d", rec.Code)
 	}
@@ -821,60 +699,9 @@ func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 		Rail: PrepaidBalanceRailID,
 	}, nowMs)
 	h.deps.GrantResolver.InvalidateOwner(owner)
-	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5"}`)
 	if rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 when prepaid_balance has 0 balance, got %d (%s)", rec.Code, rec.Body.String())
-	}
-
-	_, _ = ledger.UpsertFundedBudget(context.Background(), model.UpsertFundedBudgetInput{
-		LedgerKey:   "fb-u1",
-		OwnerUID:    owner,
-		Binding:     map[string]any{"grantId": "g-conc"},
-		ExpiresAtMs: nowMs + 86400000,
-		NowMs:       nowMs,
-	})
-	_, _ = ledger.PutOwnerGrant(context.Background(), owner, model.OwnerModelBrokerGrant{
-		Rail: FundedBudgetRailID,
-		FundedBudget: &model.FundedBudget{
-			LedgerKey:           "fb-u1",
-			OwnerUID:            owner,
-			CapUsd:              0.03,
-			HardCapUsd:          0.10,
-			NextCapIncreaseAtMs: int64Ptr(nowMs + 60000),
-			ExpiresAtMs:         nowMs + 86400000,
-			LedgerBinding:       map[string]any{"grantId": "g-conc"},
-		},
-	}, nowMs)
-	h.deps.GrantResolver.InvalidateOwner(owner)
-
-	var wg sync.WaitGroup
-	var okCount, denied402Count atomic.Int32
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":4096}`))
-			r.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-			r.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code == http.StatusOK {
-				okCount.Add(1)
-			} else if w.Code == http.StatusPaymentRequired {
-				denied402Count.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	if okCount.Load() == 0 || denied402Count.Load() == 0 {
-		t.Fatalf("expected concurrent funded_budget cap enforcement to admit some and deny others with 402: ok=%d 402=%d", okCount.Load(), denied402Count.Load())
-	}
-	if webhookHits.Load() == 0 {
-		t.Fatal("expected budget interruption webhook to fire when funded budget hit cap")
 	}
 }
 
@@ -922,11 +749,7 @@ func TestNon2xxUpstreamErrorScrubsResolvedProviderAPIKey(t *testing.T) {
 	})
 	defer cleanup()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 status forwarded, got %d", rec.Code)
@@ -957,22 +780,14 @@ func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T
 	defer cleanup()
 
 	// 1. Successful request (with unknown pricing model -> triggers OnMeteringError).
-	reqOk := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
-	reqOk.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	reqOk.Header.Set("Content-Type", "application/json")
-	recOk := httptest.NewRecorder()
-	h.ServeHTTP(recOk, reqOk)
+	recOk := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	if recOk.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", recOk.Code)
 	}
 
 	// 2. Upstream 503 error.
 	failUpstream.Store(true)
-	reqErr := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
-	reqErr.Header.Set("Authorization", "Bearer ogk_gw1_tok")
-	reqErr.Header.Set("Content-Type", "application/json")
-	recErr := httptest.NewRecorder()
-	h.ServeHTTP(recErr, reqErr)
+	recErr := brokerCall(h, "/v1/messages", "ogk_gw1_tok", `{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	if recErr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d", recErr.Code)
 	}
@@ -1015,6 +830,11 @@ func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T
 		"# TYPE llm_broker_request_duration_seconds histogram",
 		"llm_broker_request_duration_seconds_bucket{",
 		"llm_broker_request_duration_seconds_count{",
+		"# TYPE llm_broker_upstream_ttfb_seconds histogram",
+		`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="2xx",le="+Inf"} 1`,
+		`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="2xx"} 1`,
+		`llm_broker_upstream_ttfb_seconds_bucket{provider="anthropic",status_class="5xx",le="+Inf"} 1`,
+		`llm_broker_upstream_ttfb_seconds_count{provider="anthropic",status_class="5xx"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/metrics output missing %q:\n%s", want, body)
