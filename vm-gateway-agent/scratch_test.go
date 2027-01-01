@@ -497,8 +497,6 @@ func TestAPermissionHelperThatCannotBeDeletedIsReportedAndTheGatewayStarts(t *te
 			b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"})
 			b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-			var logs []string
-			h.d.Log = func(line string, _ ...LogContext) { logs = append(logs, line) }
 			ran, failing := false, true
 			h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
 				if !strings.Contains(reqPath, helperName) {
@@ -531,8 +529,8 @@ func TestAPermissionHelperThatCannotBeDeletedIsReportedAndTheGatewayStarts(t *te
 			if !ran || !leftBehind() {
 				t.Fatalf("helper ran = %v, left behind = %v", ran, leftBehind())
 			}
-			if all := strings.Join(logs, "\n"); !strings.Contains(all, helperName) || !strings.Contains(all, "device is busy") {
-				t.Errorf("the helper that was left behind is not reported:\n%s", all)
+			if reports := h.logs.matching(helperName); len(reports) != 1 || !strings.Contains(reports[0], "device is busy") {
+				t.Errorf("reports of the helper that was left behind = %q, want one with the reason", reports)
 			}
 
 			failing = false
