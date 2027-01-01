@@ -110,15 +110,15 @@ func TestFrameSequences(t *testing.T) {
 		{name: "single frame at the limit", frames: [][]byte{frame(binary, "12345678")}, op: OpcodeBinary, want: "12345678"},
 		{name: "single frame over the limit", frames: [][]byte{frame(binary, "123456789")}, err: ErrMessageTooBig, reply: closing(1009, "message too large")},
 		{name: "fragments over the limit", frames: [][]byte{frame(textStart, "1234"), frame(more, "5678"), frame(last, "9")}, err: ErrMessageTooBig, reply: closing(1009, "message too large")},
-		{name: "length no message can have", frames: [][]byte{{binary, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}, err: ErrMessageTooBig},
+		{name: "length no message can have", frames: [][]byte{{binary, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}, err: ErrMessageTooBig, reply: closing(1009, "message too large")},
 		{name: "continuation without a start", frames: [][]byte{frame(last, "ab")}, err: ErrProtocol, reply: closing(1002, "unexpected continuation")},
 		{name: "new message inside a fragmented one", frames: [][]byte{frame(textStart, "ab"), frame(text, "cd")}, err: ErrProtocol, reply: closing(1002, "expected continuation")},
 		{name: "unknown data opcode", frames: [][]byte{frame(0x83, "ab")}, err: ErrProtocol, reply: closing(1002, "unknown opcode")},
 		{name: "unknown control opcode", frames: [][]byte{frame(0x8b, "ab")}, err: ErrProtocol, reply: closing(1002, "unknown opcode")},
-		{name: "fragmented ping", frames: [][]byte{frame(pingPartial, "ab")}, err: ErrProtocol},
-		{name: "ping longer than 125 bytes", frames: [][]byte{masked([]byte{ping, 126, 0, 126}, make([]byte, 126))}, err: ErrProtocol},
-		{name: "reserved bit", frames: [][]byte{frame(text|0x40, "ab")}, err: ErrProtocol},
-		{name: "unmasked frame from a client", frames: [][]byte{[]byte("\x81\x02ab")}, err: ErrProtocol},
+		{name: "fragmented ping", frames: [][]byte{frame(pingPartial, "ab")}, err: ErrProtocol, reply: closing(1002, "protocol error")},
+		{name: "ping longer than 125 bytes", frames: [][]byte{masked([]byte{ping, 126, 0, 126}, make([]byte, 126))}, err: ErrProtocol, reply: closing(1002, "protocol error")},
+		{name: "reserved bit", frames: [][]byte{frame(text|0x40, "ab")}, err: ErrProtocol, reply: closing(1002, "protocol error")},
+		{name: "unmasked frame from a client", frames: [][]byte{[]byte("\x81\x02ab")}, err: ErrProtocol, reply: closing(1002, "protocol error")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &scriptedConn{in: bytes.NewReader(slices.Concat(tc.frames...))}

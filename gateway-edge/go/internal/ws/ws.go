@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -559,7 +560,6 @@ func (c *Conn) readRawFrame() (fin bool, op Opcode, payload []byte, err error) {
 		return false, 0, nil, ErrProtocol
 	}
 	if plen > c.maxPayload {
-		_ = c.WriteClose(CloseMessageTooBig, "message too large")
 		return false, 0, nil, ErrMessageTooBig
 	}
 	var mask [4]byte
@@ -589,8 +589,13 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 	for {
 		fin, op, payload, err := c.readRawFrame()
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-				c.markClosed(CloseAbnormalClosure, "")
+			switch {
+			case errors.Is(err, ErrProtocol):
+				_ = c.WriteClose(CloseProtocolError, "protocol error")
+			case errors.Is(err, ErrMessageTooBig):
+				_ = c.WriteClose(CloseMessageTooBig, "message too large")
+			case !errors.Is(err, os.ErrDeadlineExceeded):
+				c.Terminate()
 			}
 			return 0, nil, err
 		}
