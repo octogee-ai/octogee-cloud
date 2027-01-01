@@ -241,6 +241,7 @@ func TestNamespaceProvisioningRefusals(t *testing.T) {
 		"unreadable Gitea password":      {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access latest --secret=gitea-db-password", reason: "The Gitea DB password is unreadable; nothing has been deleted"},
 		"no Terraform root":              {args: scratch + " --yes" + sha, noTerraform: true, reason: "nothing has been deleted"},
 		"declined":                       {args: scratch + sha, declined: true},
+		"longest name":                   {args: strings.Repeat("a", 63) + " --yes" + sha, reason: "Prepare non-empty agent-store-postgres-" + strings.Repeat("a", 63)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
