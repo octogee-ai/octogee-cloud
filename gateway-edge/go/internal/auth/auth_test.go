@@ -75,9 +75,10 @@ func TestUserVerificationUsesCurrentRuntimeProjection(t *testing.T) {
 			t.Fatalf("%s: %v", id, err)
 		}
 	}
-	verify("missing-proof", false)
+	// Retry the same user as each projection becomes available.
+	verify("user1", false)
 	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "first")
-	verify("missing-tenant", false)
+	verify("user1", false)
 	write("OCTOGEE_API_SA_TOKEN_PATH", "tenant")
 	verify("user1", true)
 	write("OCTOGEE_VM_USER_IDENTITY_TOKEN_PATH", "second")
