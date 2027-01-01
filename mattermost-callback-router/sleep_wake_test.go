@@ -35,7 +35,16 @@ func sleepController(t *testing.T, pn *pipeNetwork, states map[string]string, wa
 	t.Helper()
 	var gateways []gatewaySleepSummary
 	for id, state := range states {
-		gateways = append(gateways, gatewaySleepSummary{GatewayID: id, SleepState: state, SleepEpoch: 1, WakeMode: "snapshot", LastStateChangeAt: 1000})
+		gateway := gatewaySleepSummary{GatewayID: id, SleepState: state, SleepEpoch: 1, WakeMode: "snapshot", LastStateChangeAt: 1000}
+		switch id {
+		case "gw-sleep":
+			gateway.SleepEpoch = 42
+		case "gw-cold":
+			gateway.SleepEpoch, gateway.WakeMode = 7, "cold_boot"
+		case "gw-retry":
+			gateway.SleepEpoch = 3
+		}
+		gateways = append(gateways, gateway)
 	}
 	snapshot, err := json.Marshal(map[string]any{"cursor": "1", "gateways": gateways})
 	if err != nil {
