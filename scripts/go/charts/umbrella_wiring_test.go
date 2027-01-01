@@ -13,6 +13,7 @@ const provisioningURL = "http://provisioning-service.octogee-local.svc.cluster.l
 
 func TestSleepSettingsRenderedOnce(t *testing.T) {
 	t.Parallel()
+	umbrellaWith("glm-controller: {sleep: {idleAllVMGateways: true}}", vms).Refused(t, "idleSleepVMGateways")
 	chart := umbrellaWith(`glm-controller:
   sleep:
     driver: warm-pool-gcs

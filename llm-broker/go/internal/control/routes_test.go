@@ -630,6 +630,8 @@ func TestControlFinancialMutationRBACAndAudit(t *testing.T) {
 		{"octogee-glm-controller", "", "", true, true},
 		{"octogee-cron", "", "", true, false},
 		{"billing-api", "billing-api", "", true, false},
+		{"octogee-api", "octogee-api,billing-api", "billing-api", true, false},
+		{"billing-api", "octogee-api,billing-api", "billing-api", true, true},
 		{"billing-api", "octogee-api", "billing-api", false, false},
 	} {
 		cfg := deps

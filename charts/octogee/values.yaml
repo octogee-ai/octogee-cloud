@@ -420,7 +420,9 @@ llmBroker:
   gcpServiceAccount: ""
   budgetInterruptionWebhookUrl: ""
   controlAllowedServiceAccounts: []
-  # Must also be allowed above. Defaults to the platform API and fleet controller.
+  # This list replaces the platform API and fleet controller defaults. Every
+  # writer must also be allowed above. When upgrading with custom accounts,
+  # list all writers explicitly to preserve their balance and grant access.
   controlFinancialServiceAccounts: []
   controlTokenAudience: ""
   upstream:

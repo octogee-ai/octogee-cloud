@@ -358,6 +358,9 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- $sleep := .Values.sleep | default dict }}
+            {{- if $sleep.idleAllVMGateways }}
+            {{- fail "sleep.idleAllVMGateways is unsupported. Set idleSleepVMGateways to explicit gateway IDs." }}
+            {{- end }}
             {{- with $sleep.driver }}
             - name: SLEEP_DRIVER
               value: {{ . | quote }}

@@ -313,3 +313,32 @@ func TestKindRemovalKeepsARegistryInUse(t *testing.T) {
 		})
 	}
 }
+
+func TestKindResumesBucketSetup(t *testing.T) {
+	t.Parallel()
+	i, _ := newKind(t)
+	kubectl := i.tools["kubectl"]
+	listing := "  octogee-assets\tsize:0\tlogical:0\tchunk:0\n"
+	created := false
+	i.tools["kubectl"] = func(c call) reply {
+		if !c.Has("weed shell") {
+			return kubectl(c)
+		}
+		switch strings.TrimSpace(c.Stdin) {
+		case "s3.bucket.list":
+			return scripttest.Out(listing)
+		case "s3.bucket.create -name octogee-workspaces":
+			if !created {
+				created = true
+				listing += "  octogee-workspaces\tsize:0\tlogical:0\tchunk:0\n"
+				return reply{}
+			}
+		}
+		return scripttest.Fail("duplicate or unexpected bucket command: " + c.Stdin)
+	}
+	i.run(t, "up").Succeeded(t)
+	if !created {
+		t.Fatal("missing workspace bucket")
+	}
+	i.run(t, "up").Succeeded(t)
+}
