@@ -35,6 +35,7 @@ describe('projectCheckoutEnabled', () => {
 describe('project recipe catalog', () => {
   it('bounds the catalog to the recipes Preview and Publish can actually run', () => {
     expect(PROJECT_RECIPE_IDS).toEqual(['static-site', 'vite-static', 'astro-static']);
+    expect(PROJECT_RECIPE_IDS).toContain(DEFAULT_PROJECT_RECIPE);
   });
 
   it.each([

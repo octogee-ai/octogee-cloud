@@ -196,7 +196,7 @@ describe("shared gateway selection", () => {
   });
 
   it.each([
-    { gatewayId: "shared-9" }, { gatewayClass: "isolated" }, { desiredStatus: "draining" }, { ready: false },
+    { gatewayId: "shared-9" }, { gatewayId: "isolated" }, { gatewayClass: "isolated" }, { desiredStatus: "draining" }, { ready: false },
     { serving: false }, { heartbeatFresh: false }, { liveReleaseReady: false }, { assignmentCount: -1 }, { incomingMigrationCount: 0.5 },
   ])("does not accept a gateway with %j", (overrides) => {
     expect(isAcceptingSharedGateway(config, candidate("shared-0"))).toBe(true);
@@ -257,7 +257,7 @@ describe("shared gateway selection", () => {
 
 describe("initial placement capacity", () => {
   it("queues a signup while the only warm member is full and its peer is starting", () => {
-    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })]))
+    expect(select([candidate("shared-0", { assignmentCount: 4 }), candidate("shared-1", { ready: false })], { uid: "new" }))
       .toEqual({ kind: "blocked", reason: "no-accepting-shared-gateway" });
   });
   it("counts incoming migrations against the new-placement budget", () => {
