@@ -127,6 +127,7 @@ describe("native OpenClaw Voice relay", () => {
   it.each([
     [{ OPENCLAW_GATEWAY_TOKEN: "gateway-token" }, "gateway-token"],
     [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token" }, "relay-token"],
+    [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token", OPENCLAW_CONTROL_IDENTITY: "per-user" }, "relay-token"],
     [{ OCTOGEE_POD_RELAY_TOKEN: "relay-token", OPENCLAW_GATEWAY_TOKEN: "gateway-token" }, "relay-token"],
     [{ OCTOGEE_POD_RELAY_TOKEN: "  ", OPENCLAW_GATEWAY_TOKEN: " gateway-token " }, "gateway-token"],
   ])("relays to the platform origin with the credential in %j", (tokens, gatewayToken) => {
