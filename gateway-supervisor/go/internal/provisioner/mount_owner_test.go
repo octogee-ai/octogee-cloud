@@ -26,5 +26,8 @@ func TestMountWithoutAValidOwnerWritesNothing(t *testing.T) {
 		if rpc.patch != nil || len(rpc.created) != 0 {
 			t.Errorf("%s owner: the config was patched", name)
 		}
+		if rpc.reloads != 0 {
+			t.Errorf("%s owner: the gateway was told to reload its secrets %d times", name, rpc.reloads)
+		}
 	}
 }

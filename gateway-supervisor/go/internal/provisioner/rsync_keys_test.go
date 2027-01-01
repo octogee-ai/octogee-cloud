@@ -73,6 +73,8 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 		}
 	}))
 	defer broker.Close()
+	// A connection kept open to the broker would hold a fake clock still.
+	broker.Config.SetKeepAlivesEnabled(false)
 	env := map[string]string{"POD_UID": "pod-src", "OCTOGEE_API_URL": broker.URL, "FLEET_BROKER_URL": broker.URL, "OCTOGEE_API_SA_TOKEN_PATH": fixture, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": fixture}
 	lookup := func(k string) string { return env[k] }
 	pub, key := testEd25519Pair(t)
@@ -90,10 +92,10 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 		refusal    string
 	}{
 		{"idle", "keys", 200, ""}, {"finishing", "keys", 200, ""},
-		{"timeout", "keys", 409, "busy"}, {"cancel", "keys", 409, "busy"},
+		{"timeout", "keys", 409, "busy"}, {"timeout after more polls", "keys", 409, "busy"}, {"cancel", "keys", 409, "busy"},
 		{"reassigned", "keys", 409, "refused"}, {"replaced", "keys", 409, "refused"}, {"pre", "pre", 409, "refused"},
 	} {
-		t.Run(tc.kind, func(t *testing.T) {
+		run := func(t *testing.T) {
 			writeClaim := func(at int64) {
 				_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "src", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: at, OverlayAppliedAt: &at})
 				if err != nil {
@@ -103,7 +105,12 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			writeClaim(1700000000000)
 			epoch.Store(1)
 			reads.Store(0)
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			deadline := 30 * time.Second
+			if tc.kind == "timeout after more polls" {
+				deadline = 2 * time.Second
+			}
+			started := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), deadline)
 			defer cancel()
 			expiry := &deadlineNow{Context: ctx, passed: make(chan struct{})}
 			if tc.kind == "timeout" {
@@ -136,6 +143,8 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 				case "timeout":
 					close(expiry.passed)
 					return
+				case "timeout after more polls":
+					return // The request's deadline ends the wait, two seconds of polls later.
 				case "cancel":
 					cancel()
 					return
@@ -151,7 +160,15 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			if w.Code != tc.want || !alive.Load() || waited != (tc.kind != "idle" && tc.mode == "keys") || tc.want == 200 && reads.Load() < 2 || tc.kind == "finishing" && reads.Load() != 3 || refusal != tc.refusal {
 				t.Fatalf("status=%d reads=%d waited=%v refusal=%q", w.Code, reads.Load(), waited, refusal)
 			}
-		})
+			if tc.kind == "timeout after more polls" && time.Since(started) != deadline {
+				t.Fatalf("the wait ended %v in, want it to poll until the deadline %v in", time.Since(started), deadline)
+			}
+		}
+		// On a fake clock the deadline cannot pass while a poll is still due.
+		if tc.kind == "timeout after more polls" {
+			run = inBubble(run)
+		}
+		t.Run(tc.kind, run)
 	}
 }
 

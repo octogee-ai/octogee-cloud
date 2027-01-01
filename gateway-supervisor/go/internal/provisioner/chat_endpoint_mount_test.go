@@ -3,16 +3,18 @@ package provisioner
 import "testing"
 
 func TestIsolatedMountKeepsTheChatEndpointOfAnAccount(t *testing.T) {
-	patch := isolatedMountPatch(t, map[string]any{
-		"agents": map[string]any{"entries": map[string]any{}},
-		"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{
-			"alice-coach": map[string]any{"baseUrl": "https://chat.example"},
-		}}},
-	}, nil)
-	account := asMap(asMap(asMap(asMap(patch["channels"])["mattermost"])["accounts"])["alice-coach"])
-	if account["baseUrl"] != "https://chat.example" {
-		t.Errorf("coach account baseUrl = %v, want the endpoint already set on the isolated gateway", account["baseUrl"])
-	}
+	withAndWithoutACoachChannel(t, func(t *testing.T, channels []ChannelBinding) {
+		patch := isolatedMountPatchIn(t, channels, map[string]any{
+			"agents": map[string]any{"entries": map[string]any{}},
+			"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{
+				"alice-coach": map[string]any{"baseUrl": "https://chat.example"},
+			}}},
+		}, nil)
+		account := asMap(asMap(asMap(asMap(patch["channels"])["mattermost"])["accounts"])["alice-coach"])
+		if account["baseUrl"] != "https://chat.example" {
+			t.Errorf("coach account baseUrl = %v, want the endpoint already set on the isolated gateway", account["baseUrl"])
+		}
+	})
 }
 
 func TestMountedAccountBaseURL(t *testing.T) {
