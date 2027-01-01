@@ -269,6 +269,12 @@ func sleepStateKey(gatewayID string) RecordKey {
 // and pod replacement. A supervisor call cannot be retried by the transaction.
 // Leave the sleep row writable for incoming posts during the bounded RPC.
 func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
+	return s.ResumePreparationAt(ctx, gatewayID, epoch, reason, "", resume)
+}
+
+// ResumePreparationAt restores the confirmed origin when a paused
+// promoted Pod resumes before its original wake could publish it.
+func (s *Store) ResumePreparationAt(ctx context.Context, gatewayID string, epoch int64, reason, origin string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
 	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(tx *Store, root *GatewayRoot, state *GatewaySleepState, through int64) error {
 		// through caps cron catch-up only. Mattermost reconnects first,
 		// then scans from ReplayFrom with no upper cutoff. A successful
@@ -281,7 +287,7 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 		if err != nil {
 			return err
 		}
-		return tx.SleepState.AbortSleepPrep(ctx, gatewayID, epoch, at, reason)
+		return tx.SleepState.abortSleepPrep(ctx, gatewayID, epoch, at, reason, origin)
 	})
 }
 
@@ -290,15 +296,17 @@ func pausedWarmWriter(root *GatewayRoot, name, uid string) bool {
 		name != "" && uid != "" && root.EphemeralWriter["podName"] == name && root.EphemeralWriter["podUid"] == uid
 }
 
-// GuardWarmFreeze serializes a paused slot's retirement with resume, owner
+// GuardWarmFreeze serializes a warm slot's retirement with resume, owner
 // changes and lease takeover. No database locks are held while uploading.
-func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID string, stop func(context.Context) error) error {
+func (s *Store) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return s.withPreparationFence(ctx, gatewayID, epoch, SleepStateSleepingPrep, func(_ *Store, root *GatewayRoot, state *GatewaySleepState, now int64) error {
-		if !pausedWarmWriter(root, podName, podUID) ||
+		if (desired != "running" && desired != "paused") || root.DesiredStatus != desired ||
+			root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+			podName == "" || podUID == "" || root.EphemeralWriter["podName"] != podName || root.EphemeralWriter["podUid"] != podUID ||
 			state.SleepDriver != SleepDriverWarmPoolGCS || state.TransitionDeadlineAt == nil || *state.TransitionDeadlineAt <= now {
-			return errors.New("paused warm preparation or writer changed")
+			return errors.New("warm preparation or writer changed")
 		}
 		if stop == nil {
 			return nil
@@ -450,7 +458,9 @@ func (r *SleepStateRepo) BeginSleepPrep(ctx context.Context, gatewayID, owner st
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'sleeping_prep',
 			     snapshot_release = CASE WHEN sleep_driver='warm-pool-gcs' THEN
-			         (SELECT COALESCE(live_release,desired_release) FROM $schema.gateways WHERE gateway_id=$1)
+			         (SELECT COALESCE(CASE WHEN ephemeral_writer->>'warmRelease' ~ '^[1-9][0-9]{0,17}$'
+			                         THEN (ephemeral_writer->>'warmRelease')::bigint END,
+			                     live_release, desired_release) FROM $schema.gateways WHERE gateway_id=$1)
 			         ELSE snapshot_release END,
 			     next_scheduled_wake_at = NULL,
 			     sleep_epoch = sleep_epoch + 1,
@@ -520,7 +530,9 @@ func (r *SleepStateRepo) CommitSleeping(
 			 SET sleep_state = 'sleeping',
 			     snapshot_ref = NULLIF($3::text, ''),
 			     snapshot_payload_hash = NULLIF($4::text, ''),
-			     snapshot_release = CASE WHEN $5::bigint < 0 THEN NULL ELSE $5::bigint END,
+			     snapshot_release = CASE WHEN $5::bigint < 0 THEN NULL
+                      WHEN sleep_driver='warm-pool-gcs' THEN COALESCE(snapshot_release,$5::bigint)
+                      ELSE $5::bigint END,
 			     wake_mode = CASE WHEN NULLIF($3::text, '') IS NULL THEN 'cold_boot' ELSE 'snapshot' END,
 			     last_state_change_at = $6::bigint,
 			     next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $7::bigint),
@@ -550,6 +562,10 @@ func (r *SleepStateRepo) CommitSleeping(
 // expectedEpoch, clearing transition lease fields and recording reason in
 // last_sleep_error.
 func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error {
+	return r.abortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason, "")
+}
+
+func (r *SleepStateRepo) abortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason, origin string) error {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" {
 		return &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
@@ -564,6 +580,7 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
 			     replay_from_ms = NULL,
+			     active_endpoint_origin = COALESCE(NULLIF($5::text,''), active_endpoint_origin),
 			     snapshot_release = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_release END,
 			     snapshot_ref = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_ref END,
 			     snapshot_payload_hash = CASE WHEN sleep_driver='warm-pool-gcs' THEN NULL ELSE snapshot_payload_hash END,
@@ -577,7 +594,7 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			   AND sleep_state = 'sleeping_prep'
 			   AND sleep_epoch = $2::bigint
 			 RETURNING revision`,
-			gatewayID, expectedEpoch, nowMs, reason,
+			gatewayID, expectedEpoch, nowMs, reason, origin,
 		)
 		if err != nil {
 			return err
@@ -609,7 +626,7 @@ func (r *SleepStateRepo) RelinkWarmHome(ctx context.Context, row GatewaySleepSta
          WHERE gateway_id=$1 AND sleep_epoch=$2 AND revision::text=$4
            AND sleep_state='sleeping' AND sleep_driver='warm-pool-gcs'
            AND wake_mode='cold_upgrade' AND snapshot_ref IS NULL
-           AND EXISTS(SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 AND desired_status='running' AND retirement_claim IS NULL)
+           AND EXISTS(SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 AND desired_status='running' AND retirement_claim IS NULL FOR NO KEY UPDATE)
          RETURNING revision`, row.GatewayID, row.SleepEpoch, ref, row.Revision)
 	if err != nil {
 		return err

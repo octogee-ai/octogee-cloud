@@ -232,6 +232,10 @@ func (s *fakeSleepWakeStore) RelinkWarmHome(context.Context, platformstate.Gatew
 	return errors.New("unexpected legacy warm home")
 }
 
+func (s *fakeSleepWakeStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
+	return errors.New("unexpected warm freeze")
+}
+
 func (s *fakeSleepWakeStore) MarkWarmPostWake(_ context.Context, _ string, epoch int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

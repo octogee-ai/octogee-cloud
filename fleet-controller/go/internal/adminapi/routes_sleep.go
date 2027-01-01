@@ -465,6 +465,7 @@ type SleepWakeStore interface {
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
 	RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error
+	GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error
 	MarkWarmPostWake(ctx context.Context, gatewayID string, epoch int64) error
 	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
@@ -727,6 +728,10 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 
 func (s *PlatformSleepWakeStore) RelinkWarmHome(ctx context.Context, row platformstate.GatewaySleepState, ref string) error {
 	return s.Store.SleepState.RelinkWarmHome(ctx, row, ref)
+}
+
+func (s *PlatformSleepWakeStore) GuardWarmFreeze(ctx context.Context, gatewayID string, epoch int64, podName, podUID, desired string, stop func(context.Context) error) error {
+	return s.Store.GuardWarmFreeze(ctx, gatewayID, epoch, podName, podUID, desired, stop)
 }
 
 func (s *PlatformSleepWakeStore) MarkWarmPostWake(ctx context.Context, id string, epoch int64) error {
@@ -1311,7 +1316,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		// container is ignored; next_scheduled_wake_at comes from PostgreSQL.
 	}
 
-	snapRef, err := o.driver.Freeze(ctx, target)
+	snapRef, err := sleepdriver.FreezePrepared(ctx, o.driver, o.store, target)
 	if err != nil {
 		recoverPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
 		if errors.Is(err, sleepdriver.ErrSleepUnsupported) {
