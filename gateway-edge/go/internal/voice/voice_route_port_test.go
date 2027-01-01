@@ -21,6 +21,17 @@ func okNative(conn *ws.Conn, reqID, method string) {
 	_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":true,"payload":{"ok":true}}`)
 }
 
+func silentNative(conn *ws.Conn, reqID, method string) {
+	if method == "talk.session.create" {
+		okNative(conn, reqID, method)
+	}
+}
+
+func waitOutSilentNative(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { time.Sleep(30 * time.Second) })
+}
+
 func waitGrantRevoked(t *testing.T, b *fallbackBroker) {
 	t.Helper()
 	select {

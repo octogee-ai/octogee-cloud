@@ -11,7 +11,7 @@ import (
 
 func readyNativeRun(t *testing.T) (*fallbackRun, *ws.Conn) {
 	t.Helper()
-	run := startFallbackRunWith(t, newFallbackBroker(), true, true, okNative, sessionStart(""))
+	run := startFallbackRunWith(t, newFallbackBroker(), true, true, silentNative, sessionStart(""))
 	run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
 	return run, <-run.native
 }
@@ -49,6 +49,7 @@ func TestNativeVoiceFailsTheSessionOnAMalformedNativeFrame(t *testing.T) {
 
 func TestNativeVoiceIgnoresValidResponsesAndUnrelatedEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		waitOutSilentNative(t)
 		run, native := readyNativeRun(t)
 		for _, frame := range []string{
 			`{"type":"res","id":"r1","ok":true,"payload":{"sessionId":"relay-1"}}`,
@@ -65,15 +66,14 @@ func TestNativeVoiceIgnoresValidResponsesAndUnrelatedEvents(t *testing.T) {
 
 func TestNativeVoiceFailsWhenStartupEventsOverflowBeforeBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		waitOutSilentNative(t)
 		run := startFallbackRunWith(t, newFallbackBroker(), true, true, func(conn *ws.Conn, reqID, method string) {
 			if method == "talk.session.create" {
 				for i := 0; i < 101; i++ {
 					talkEvent(conn, `"type":"ready"`)
 				}
 				createdOK(conn, reqID)
-				return
 			}
-			okNative(conn, reqID, method)
 		}, sessionStart(""))
 		failed := run.waitFor(t, isFatalError)
 		if msg, _ := failed["message"].(string); !strings.Contains(msg, "startup event limit") {
