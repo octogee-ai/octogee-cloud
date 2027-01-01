@@ -1580,6 +1580,74 @@ func TestSleepWakeJoinersSeeTheOutcomeOfTheWakeTheyJoined(t *testing.T) {
 	}
 }
 
+func TestEveryCallerOfAFailedWakeGetsTheSameAnswer(t *testing.T) {
+	const id = "gw-failed-wake"
+	callers := map[string]func(*Server) *httptest.ResponseRecorder{
+		"waiting": func(srv *Server) *httptest.ResponseRecorder {
+			return postInternalSleep(srv, id+"/wake", `{"reason":"http"}`)
+		},
+		"async": func(srv *Server) *httptest.ResponseRecorder {
+			return postInternalSleep(srv, id+"/wake", `{"reason":"mattermost_post","async":true}`)
+		},
+		"operator": func(srv *Server) *httptest.ResponseRecorder {
+			return doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/"+id+"/wake", `{}`, true)
+		},
+	}
+	for first, start := range callers {
+		t.Run(first+" caller starts it", func(t *testing.T) {
+			inBegin, releaseBegin := make(chan struct{}), make(chan struct{})
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{Root: isolatedRootFixture(id, "running")},
+				sleepState: &platformstate.GatewaySleepState{
+					GatewayID: id, SleepState: platformstate.SleepStateSleeping, SleepDriver: platformstate.SleepDriverGKEPodSnapshot, SleepEpoch: 10,
+				},
+				beginWakeFn: func(context.Context, string, string, int64, int64) (int64, error) {
+					close(inBegin)
+					<-releaseBegin
+					return 0, errors.New("db write failure")
+				},
+			}
+			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: &fakeSleepDriver{}, Supervisor: &fakeSupervisorClient{}})
+			srv := NewServer(ServerDeps{
+				Namespace:         "default",
+				SleepOrchestrator: orch,
+				LeaderStatus:      func() leader.Status { return leader.Status{IsLeader: true} },
+				ReviewSleepCaller: reviewSleepRouter("default"),
+				Identity: IdentityProviderFunc{IssuerList: []string{"test-operator"}, Fn: func(context.Context, string) (VerifiedIdentity, error) {
+					return VerifiedIdentity{OwnerID: "operator:ops@example.com", Operator: true, OperatorOnly: true}, nil
+				}},
+			})
+			answers := map[string]chan *httptest.ResponseRecorder{}
+			send := func(name string, call func(*Server) *httptest.ResponseRecorder) {
+				answer := make(chan *httptest.ResponseRecorder, 1)
+				answers[name] = answer
+				go func() { answer <- call(srv) }()
+			}
+			send("first", start)
+			<-inBegin
+			for name, join := range callers {
+				send("joined "+name, join)
+			}
+			firstWaits := 1
+			if first == "async" {
+				firstWaits = 0
+			}
+			waitForFlightWaiters(t, orch, id, len(callers)+firstWaits)
+			close(releaseBegin)
+			for name, answer := range answers {
+				rec := <-answer
+				var body struct{ Error, Code string }
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if rec.Code != http.StatusBadGateway || body.Code != "wake_failed" || body.Error != "db write failure" {
+					t.Errorf("%s caller got %d %s, want 502 wake_failed", name, rec.Code, strings.TrimSpace(rec.Body.String()))
+				}
+			}
+		})
+	}
+}
+
 func TestTriggerSleepCommitFailureKeepsThePreparationAndDeletesOnlyAnUnreferencedSnapshot(t *testing.T) {
 	liveRel, owner := 1, "u1"
 	for _, tc := range []struct {
