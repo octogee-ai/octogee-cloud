@@ -186,8 +186,11 @@ func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 			}
 		}
 	}
-	if odd := checked(t, "platform-api/src/a\n'b.ts"); odd.names() != scripts+"platform-api release-artifacts" {
-		t.Errorf("a path with a line break runs %s", odd.names())
+	if both := checked(t, "platform-api/src/a\n'b.ts", "gateway-edge/go/old.go"); both.names() != scripts+"builder-users gateway-edge platform-api release-artifacts" {
+		t.Errorf("a path with a line break and a second component run %s", both.names())
+	}
+	if late := checked(t, "docs/kind.md", "pnpm-lock.yaml"); !reflect.DeepEqual(late, all) {
+		t.Errorf("a lockfile after a document runs only %s", late.names())
 	}
 	unknown := [][]string{
 		{}, {"new-component/main.go"}, {"templates/shared/AGENTS.md"}, {"core/go/store.go"}, {"shared/types/user.ts"}, {"scripts/setup-secrets.sh"},
