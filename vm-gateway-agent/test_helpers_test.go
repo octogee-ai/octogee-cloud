@@ -632,7 +632,7 @@ func (f *fakeAgentFs) Lstat(p string) (fs.FileInfo, error) {
 	defer f.mu.Unlock()
 	clean := strings.TrimRight(p, "/")
 	if v, ok := f.files[clean]; ok {
-		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & os.ModePerm}, nil
+		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & (os.ModePerm | os.ModeType)}, nil
 	}
 	if f.dirs[clean] {
 		return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
