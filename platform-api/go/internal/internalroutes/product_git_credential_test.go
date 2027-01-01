@@ -7,26 +7,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
 func TestOwnerGitCredential(t *testing.T) {
 	fake := newFakeGitTokenHost(t)
-	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{
-		APIBaseURL: fake.server.URL + "/api/v1",
-		Token:      func() string { return "fixture" },
-		AdminBasicAuth: func() *hosts.GiteaAdminBasicAuth {
-			return &hosts.GiteaAdminBasicAuth{Username: "fixture", Password: "fixture"}
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	store, d := projectFixture(t, nil)
 	store.ws = map[string]*platformstate.WorkspaceRecord{"team": {Slug: "team", OwnerUID: "u1"}}
 	now := time.UnixMilli(1_700_000_000_000)
-	d.GitHost, d.Now = git, func() time.Time { return now }
+	d.GitHost, d.Now = fake.git, func() time.Time { return now }
 	h := NewPlatformStateAPIHandler(d)
 	call := func(body string, code int, expected string) map[string]any {
 		t.Helper()
@@ -54,7 +43,7 @@ func TestOwnerGitCredential(t *testing.T) {
 	}
 
 	read := call(`{"actorUid":"u1","access":"read"}`, 200, "")
-	if read["remoteUrl"] != fake.server.URL+"/team/custom.git" || read["expiresAt"] != float64(now.UnixMilli()+fiveMinutesMs) {
+	if read["remoteUrl"] != fake.origin+"/team/custom.git" || read["expiresAt"] != float64(now.UnixMilli()+fiveMinutesMs) {
 		t.Fatalf("credential names the wrong repository or lifetime: %v %v", read["remoteUrl"], read["expiresAt"])
 	}
 	header, _ := read["authorizationHeader"].(string)

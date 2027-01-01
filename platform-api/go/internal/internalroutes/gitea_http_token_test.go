@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
@@ -25,7 +26,8 @@ type mintedGitToken struct {
 }
 
 type fakeGitTokenHost struct {
-	server *httptest.Server
+	origin string
+	git    *hosts.GiteaGitHost
 	hold   chan struct{}
 	refuse int
 
@@ -36,7 +38,7 @@ type fakeGitTokenHost struct {
 func newFakeGitTokenHost(t *testing.T) *fakeGitTokenHost {
 	t.Helper()
 	fake := &fakeGitTokenHost{}
-	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/orgs/") && strings.Contains(r.URL.Path, "/members/") {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -81,7 +83,20 @@ func newFakeGitTokenHost(t *testing.T) *fakeGitTokenHost {
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"sha1":"minted-%d"}`, serial)
 	}))
-	t.Cleanup(fake.server.Close)
+	client := server.Client()
+	fake.origin = server.URL
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{
+		APIBaseURL: fake.origin + "/api/v1",
+		HTTPClient: client,
+		Token:      func() string { return "fixture" },
+		AdminBasicAuth: func() *hosts.GiteaAdminBasicAuth {
+			return &hosts.GiteaAdminBasicAuth{Username: "fixture", Password: "fixture"}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.git = git
 	return fake
 }
 
@@ -110,19 +125,9 @@ func newGitTokenFixture(t *testing.T, now func() time.Time) *gitTokenFixture {
 		},
 	}
 	fake := newFakeGitTokenHost(t)
-	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{
-		APIBaseURL: fake.server.URL + "/api/v1",
-		Token:      func() string { return "fixture" },
-		AdminBasicAuth: func() *hosts.GiteaAdminBasicAuth {
-			return &hosts.GiteaAdminBasicAuth{Username: "fixture", Password: "fixture"}
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return &gitTokenFixture{
 		t:       t,
-		handler: NewGiteaAdminHandler(GiteaAdminDeps{GitHost: git, Store: store, Now: now}),
+		handler: NewGiteaAdminHandler(GiteaAdminDeps{GitHost: fake.git, Store: store, Now: now}),
 		host:    fake,
 		store:   store,
 	}
@@ -154,28 +159,13 @@ func (f *gitTokenFixture) issue(gatewayID, body string) hosts.GiteaHTTPToken {
 	return token
 }
 
-func TestGitHTTPTokenLivesFiveMinutes(t *testing.T) {
-	fixture := newGitTokenFixture(t, nil)
-
-	before := time.Now().UnixMilli()
-	token := fixture.issue("gw1", `{"slug":"alice"}`)
-	after := time.Now().UnixMilli()
-
-	if token.ExpiresAt < before+fiveMinutesMs || token.ExpiresAt > after+fiveMinutesMs {
-		t.Fatalf("token lives %d ms, want %d ms", token.ExpiresAt-before, fiveMinutesMs)
-	}
-}
-
 func TestGitHTTPTokenLifetimeIsNotCallerSupplied(t *testing.T) {
-	fixture := newGitTokenFixture(t, nil)
-
-	before := time.Now().UnixMilli()
-	token := fixture.issue("gw1", `{"slug":"alice","ttlSeconds":3600}`)
-	after := time.Now().UnixMilli()
-
-	if token.ExpiresAt < before+fiveMinutesMs || token.ExpiresAt > after+fiveMinutesMs {
-		t.Fatalf("token lives %d ms after a request for 3600 s, want %d ms", token.ExpiresAt-before, fiveMinutesMs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		token := newGitTokenFixture(t, nil).issue("gw1", `{"slug":"alice","ttlSeconds":3600}`)
+		if want := time.Now().UnixMilli() + fiveMinutesMs; token.ExpiresAt != want {
+			t.Fatalf("token expires at %d after a request for 3600 s, want %d", token.ExpiresAt, want)
+		}
+	})
 }
 
 func TestGitHTTPTokenIsReusedForTheSameGatewayOrganisationAndScope(t *testing.T) {
@@ -255,86 +245,73 @@ func TestFailedGitHTTPTokenMintIsNotCached(t *testing.T) {
 }
 
 func TestConcurrentGitHTTPTokenCallsShareOneMint(t *testing.T) {
-	fixture := newGitTokenFixture(t, nil)
-	hold := make(chan struct{})
-	fixture.host.hold = hold
-
-	const callers = 8
-	tokens := make([]hosts.GiteaHTTPToken, callers)
-	var done sync.WaitGroup
-	for i := range callers {
-		done.Go(func() { tokens[i] = fixture.issue("gw1", `{"slug":"alice"}`) })
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for fixture.host.mintCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
-	close(hold)
-	done.Wait()
-
-	if got := fixture.host.mintCount(); got != 1 {
-		t.Fatalf("%d concurrent calls minted %d tokens, want 1", callers, got)
-	}
-	for i, token := range tokens {
-		if token.Token != tokens[0].Token {
-			t.Fatalf("caller %d received %q, want %q", i, token.Token, tokens[0].Token)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newGitTokenFixture(t, nil)
+		fixture.host.hold = make(chan struct{})
+		const callers = 8
+		tokens := make(chan string, callers)
+		for range callers {
+			go func() {
+				out := fixture.request("gw1", `{"slug":"alice"}`)
+				var token hosts.GiteaHTTPToken
+				_ = json.Unmarshal(out.Body.Bytes(), &token)
+				tokens <- token.Token
+			}()
 		}
-	}
+		synctest.Wait()
+		close(fixture.host.hold)
+		for range callers {
+			if token := <-tokens; token != "minted-1" {
+				t.Fatalf("a caller received %q, want the shared token", token)
+			}
+		}
+		if got := fixture.host.mintCount(); got != 1 {
+			t.Fatalf("%d concurrent calls minted %d tokens, want 1", callers, got)
+		}
+	})
 }
 
 func TestGitHTTPTokenMintOutlivesTheFirstCallerLeaving(t *testing.T) {
-	fixture := newGitTokenFixture(t, nil)
-	hold := make(chan struct{})
-	fixture.host.hold = hold
-
-	leaving, leave := context.WithCancel(context.Background())
-	var first *httptest.ResponseRecorder
-	var done sync.WaitGroup
-	done.Go(func() { first = fixture.requestWithin(leaving, "gw1", `{"slug":"alice"}`) })
-	deadline := time.Now().Add(10 * time.Second)
-	for fixture.host.mintCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	var second *httptest.ResponseRecorder
-	done.Go(func() { second = fixture.request("gw1", `{"slug":"alice"}`) })
-	time.Sleep(50 * time.Millisecond)
-	leave()
-	time.Sleep(50 * time.Millisecond)
-	close(hold)
-	done.Wait()
-
-	if second.Code != http.StatusOK || fixture.host.mintCount() != 1 {
-		t.Fatalf("waiting caller answered %d %s after %d mints (first caller %d), want the shared token", second.Code, second.Body.String(), fixture.host.mintCount(), first.Code)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newGitTokenFixture(t, nil)
+		fixture.host.hold = make(chan struct{})
+		leaving, leave := context.WithCancel(t.Context())
+		defer leave()
+		go fixture.requestWithin(leaving, "gw1", `{"slug":"alice"}`)
+		synctest.Wait()
+		second := make(chan *httptest.ResponseRecorder, 1)
+		go func() { second <- fixture.request("gw1", `{"slug":"alice"}`) }()
+		synctest.Wait()
+		leave()
+		synctest.Wait()
+		close(fixture.host.hold)
+		if out := <-second; out.Code != http.StatusOK || fixture.host.mintCount() != 1 {
+			t.Fatalf("waiting caller answered %d %s after %d mints, want the shared token", out.Code, out.Body, fixture.host.mintCount())
+		}
+	})
 }
 
 func TestGitHTTPTokenCacheDropsItsOldestEntryAtCapacity(t *testing.T) {
-	fixture := newGitTokenFixture(t, nil)
 	const capacity = 4096
-	for i := range capacity {
-		slug := fmt.Sprintf("org-%d", i)
-		uid := "uid-" + slug
-		fixture.store.users[uid] = &platformstate.PlatformUserRecord{UID: uid, Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}
+	host := newFakeGitTokenHost(t)
+	now := time.UnixMilli(1_800_000_000_000)
+	cache := newScopedGitTokenCache(host.git, func() time.Time { return now })
+	issue := func(slug, want string) {
+		t.Helper()
+		if token, err := cache.issue(t.Context(), "gw1", slug, "read:repository"); err != nil || token.Token != want {
+			t.Fatalf("token for %s = (%+v, %v), want %q", slug, token, err, want)
+		}
 	}
-	request := func(i int) hosts.GiteaHTTPToken {
-		return fixture.issue("gw1", fmt.Sprintf(`{"slug":"org-%d"}`, i))
+	issue("oldest", "minted-1")
+	issue("second", "minted-2")
+	for i := 2; i < capacity; i++ {
+		// remember scans the whole cache, so filling through it would take seconds.
+		cache.serial++
+		cache.entries[fmt.Sprintf("filler-%d", i)] = scopedGitTokenEntry{token: &hosts.GiteaHTTPToken{ExpiresAt: now.UnixMilli() + fiveMinutesMs}, serial: cache.serial}
 	}
-
-	oldest := request(0)
-	for i := 1; i < capacity; i++ {
-		request(i)
-	}
-	if kept := request(0); kept.Token != oldest.Token || fixture.host.mintCount() != capacity {
-		t.Fatalf("a full cache returned %q after %d mints, want %q after %d", kept.Token, fixture.host.mintCount(), oldest.Token, capacity)
-	}
-
-	fixture.issue("gw1", `{"slug":"alice"}`)
-	newest := fixture.host.mintCount()
-	if dropped := request(0); dropped.Token == oldest.Token || fixture.host.mintCount() != newest+1 {
-		t.Fatalf("the oldest entry survived an entry past capacity: %q after %d mints", dropped.Token, fixture.host.mintCount())
-	}
-	if kept := request(capacity - 1); fixture.host.mintCount() != newest+1 {
-		t.Fatalf("a recent entry was dropped: %q after %d mints", kept.Token, fixture.host.mintCount())
-	}
+	issue("oldest", "minted-1")
+	issue("newest", "minted-3")
+	issue("second", "minted-2")
+	issue("newest", "minted-3")
+	issue("oldest", "minted-4")
 }
