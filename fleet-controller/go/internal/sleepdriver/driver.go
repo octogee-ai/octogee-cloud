@@ -317,6 +317,9 @@ func ResumeAfterFailedSleep(ctx context.Context, driver SandboxSleepDriver, supe
 		return errors.New("sleep preparation no longer owned or gateway no longer running")
 	}
 	if supervisor == nil {
+		if target.DeploymentUID != "" {
+			return errors.New("deployment sleep supervisor unavailable")
+		}
 		return nil
 	}
 	recovery, cancel := context.WithTimeout(ctx, min(remaining, 30*time.Second))
@@ -326,7 +329,7 @@ func ResumeAfterFailedSleep(ctx context.Context, driver SandboxSleepDriver, supe
 		if !ok {
 			return errors.New("deployment sleep driver unavailable")
 		}
-		if _, err := d.sleepDeployment(recovery, target); err != nil {
+		if err := d.VerifySleepDeployment(recovery, target); err != nil {
 			return err
 		}
 	}

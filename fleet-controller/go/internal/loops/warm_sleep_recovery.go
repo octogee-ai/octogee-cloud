@@ -97,8 +97,8 @@ func (r *SleepReaper) reapWarmTransition(ctx context.Context, row platformstate.
 	if !st.IsFullyStopped() {
 		// A controller may have exited before retiring the first Deployment.
 		// Recheck the owner chain under the same lock used to resume a slot.
-		if preparing && running && root.EphemeralWriter == nil && st.DeploymentExists && st.DeploymentUID != "" && st.ActivePods == 1 && readyForWake(st) && r.supervisor != nil {
-			if err := r.resumeWarmPreparation(rowCtx, row, *st.ReadyPod, st.DeploymentUID); err != nil {
+		if preparing && running && root.EphemeralWriter == nil && st.DeploymentExists && st.DeploymentUID != "" && st.ActivePods == 1 && st.ActivePod != nil && r.supervisor != nil {
+			if err := r.resumeWarmPreparation(rowCtx, row, *st.ActivePod, st.DeploymentUID); err != nil {
 				return err
 			}
 			res.ReapedPrep++
@@ -264,12 +264,14 @@ func (r *SleepReaper) resumeWarmPreparation(ctx context.Context, row platformsta
 		}
 		target := sleepdriver.GatewaySleepTarget{GatewayID: row.GatewayID, Namespace: r.namespace, PodName: pod.Name, PodUID: pod.UID, SleepEpoch: row.SleepEpoch, WakeMode: platformstate.WakeModeSnapshot, LastSeenPosts: live.LastSeenPosts}
 		if deploymentUID != "" {
-			if err := sleepdriver.PinSleepDeployment(ctx, r.driver, &target, root); err != nil {
-				return err
-			}
-			if target.DeploymentUID != deploymentUID || target.PodUID != pod.UID || target.PreviousOrigin != pod.Origin ||
+			d, ok := r.driver.(*sleepdriver.WarmPoolGCSDriver)
+			if !ok || root.EphemeralWriter != nil || root.OwnerUID == nil || root.GatewayClass != "isolated" || root.SizingTier == nil || *root.SizingTier != "s" ||
 				root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || (live.ActiveEndpointOrigin != nil && *live.ActiveEndpointOrigin != "" && *live.ActiveEndpointOrigin != pod.Origin) {
 				return errors.New("deployment changed before preparation resume")
+			}
+			target.DeploymentUID, target.PreviousOrigin = deploymentUID, pod.Origin
+			if err := d.VerifySleepDeployment(ctx, target); err != nil {
+				return err
 			}
 		}
 		resp, err := r.supervisor.PostWake(ctx, pod.Origin, target, sleepdriver.PostWakeRequest{

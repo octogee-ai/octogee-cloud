@@ -834,6 +834,16 @@ func PinSleepDeployment(ctx context.Context, driver SandboxSleepDriver, target *
 	return nil
 }
 
+// VerifySleepDeployment also accepts a quiesced Pod whose readiness
+// probe cannot succeed until its supervisor receives PostWake.
+func (d *WarmPoolGCSDriver) VerifySleepDeployment(ctx context.Context, target GatewaySleepTarget) error {
+	if target.DeploymentUID == "" || target.PreviousOrigin == "" {
+		return errors.New("missing sleep deployment identity")
+	}
+	_, err := d.sleepDeployment(ctx, target)
+	return err
+}
+
 func (d *WarmPoolGCSDriver) sleepDeployment(ctx context.Context, target GatewaySleepTarget) (GatewayWorkloadStatus, error) {
 	st, err := InspectGatewayWorkload(ctx, d.client, defaultNamespace(target.Namespace), target.GatewayID, d.edgePort)
 	if err != nil {
@@ -1014,7 +1024,12 @@ func (d *WarmPoolGCSDriver) FreezeWithGuard(ctx context.Context, target GatewayS
 		for {
 			st, err := InspectGatewayWorkload(drain, d.client, ns, target.GatewayID, d.edgePort)
 			if err != nil {
-				return SnapshotRef{}, err
+				// The delete was accepted. A transient observation failure
+				// does not mean the workload failed to drain.
+				if sleepContext(drain, d.pollInterval) != nil {
+					return SnapshotRef{}, fmt.Errorf("confirm deployment drain: %w", err)
+				}
+				continue
 			}
 			if !st.DeploymentExists && st.ActivePods == 0 {
 				break
