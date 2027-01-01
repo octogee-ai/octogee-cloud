@@ -621,6 +621,20 @@ func TestRouterAnswers502WhenTheUpstreamFails(t *testing.T) {
 	}
 }
 
+func TestRouterDialsTheNetworkWithoutADialer(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "from the gateway")
+	}))
+	defer upstream.Close()
+	router := NewRouter(RouterOptions{Namespace: "octogee", TargetOriginForGateway: func(string, string) string { return upstream.URL }})
+	defer router.CloseIdleConnections()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/g/walter-blue/workspace/github/repos", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "from the gateway" {
+		t.Fatalf("answer = %d %q", rec.Code, rec.Body)
+	}
+}
+
 func TestRouterNeverProxiesPreviewHostToLocalPort(t *testing.T) {
 	netSim := newPipeNetwork(t)
 	var seenMethod, seenURL, seenHost string
