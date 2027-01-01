@@ -56,13 +56,25 @@ func isolatedMount(t *testing.T, current any, env map[string]string) (*Lifecycle
 	}, rpc
 }
 
+var coachChannel = []ChannelBinding{{Scope: "workspace", Kind: "coach-dm", ChannelID: "dddddddddddddddddddddddddd"}}
+
 // isolatedMountPatch mounts alice, whose projects are given, and returns the config patch.
 func isolatedMountPatch(t *testing.T, current any, env map[string]string, projects ...BrokerProjectAgent) map[string]any {
 	t.Helper()
+	return isolatedMountPatchIn(t, coachChannel, current, env, projects...)
+}
+
+// withAndWithoutACoachChannel runs a mount for a user whose coach channel exists and for one whose channel is not made yet.
+func withAndWithoutACoachChannel(t *testing.T, mount func(t *testing.T, channels []ChannelBinding)) {
+	t.Run("with a coach channel", func(t *testing.T) { mount(t, coachChannel) })
+	t.Run("before the coach channel is made", func(t *testing.T) { mount(t, nil) })
+}
+
+func isolatedMountPatchIn(t *testing.T, channels []ChannelBinding, current any, env map[string]string, projects ...BrokerProjectAgent) map[string]any {
+	t.Helper()
 	l, rpc := isolatedMount(t, current, env)
 	owner := "oooooooooooooooooooooooooo"
-	snap := &BrokerUserSnapshot{Slug: "alice", CustomerMMUserID: &owner, CoachToken: "tok-coach", ProjectAgents: projects,
-		Channels: []ChannelBinding{{Scope: "workspace", Kind: "coach-dm", ChannelID: "dddddddddddddddddddddddddd"}}}
+	snap := &BrokerUserSnapshot{Slug: "alice", CustomerMMUserID: &owner, CoachToken: "tok-coach", ProjectAgents: projects, Channels: channels}
 	if err := l.applyUserMountConfigPatch(t.Context(), snap); err != nil {
 		t.Fatal(err)
 	}
