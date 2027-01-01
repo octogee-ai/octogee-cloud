@@ -58,6 +58,19 @@ func TestClientRequestsAndReplies(t *testing.T) {
 			body:  `{"gatewayId":"gw-alice","nativeBoot":true,"durableRebuildHeld":true,"completedTargetMigrationId":"mig-builder-activate-gw-alice-g1","rolledBackTargetMigrationId":"mig-2"}`,
 			reply: `{"identity":{` + identityJSON + `,"retiredTargetMigrationId":"mig-builder-activate-gw-alice-g1"}}`,
 			want:  "uid-alice alice prelaunch mig-builder-activate-gw-alice-g1"},
+		{name: "identity at a native boot", path: "/internal/fleet/builder-identity", credential: true,
+			call: func(c *Client) (any, error) {
+				id, err := c.BuilderIdentity(t.Context(), BuilderIdentityOptions{NativeBoot: true})
+				return identityResult(id), err
+			},
+			body: `{"gatewayId":"gw-alice","nativeBoot":true}`, reply: `{"identity":{` + identityJSON + `}}`, want: "uid-alice alice prelaunch "},
+		{name: "identity after a move that was not rolled back", path: "/internal/fleet/builder-identity", credential: true,
+			call: func(c *Client) (any, error) {
+				id, err := c.BuilderIdentity(t.Context(), BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true, CompletedTargetMigrationID: "mig-builder-activate-gw-alice-g1"})
+				return identityResult(id), err
+			},
+			body:  `{"gatewayId":"gw-alice","nativeBoot":true,"durableRebuildHeld":true,"completedTargetMigrationId":"mig-builder-activate-gw-alice-g1"}`,
+			reply: `{"identity":{` + identityJSON + `}}`, want: "uid-alice alice prelaunch "},
 		{name: "identity of another gateway", path: "/internal/fleet/builder-identity", credential: true,
 			call: func(c *Client) (any, error) {
 				id, err := c.BuilderIdentity(t.Context(), BuilderIdentityOptions{})
@@ -173,6 +186,9 @@ func TestClientRequestsAndReplies(t *testing.T) {
 		{name: "manifest write", path: "/internal/fleet/blob/manifest/write-url",
 			call: func(c *Client) (any, error) { return c.WorkspaceManifestWriteURL(t.Context(), "alice", "17", 42) },
 			body: `{"gatewayId":"gw-alice","slug":"alice","ifGenerationMatch":"17","size":42}`, reply: signedJSON, want: signed},
+		{name: "first manifest write", path: "/internal/fleet/blob/manifest/write-url",
+			call: func(c *Client) (any, error) { return c.WorkspaceManifestWriteURL(t.Context(), "alice", "0", 42) },
+			body: `{"gatewayId":"gw-alice","slug":"alice","ifGenerationMatch":"0","size":42}`, reply: signedJSON, want: signed},
 		{name: "project file", path: "/internal/fleet/blob/materialization/read-url", credential: true,
 			call: func(c *Client) (any, error) {
 				return c.BlobMaterializationReadURL(t.Context(), BlobMaterializationReadInput{Slug: "alice", Path: "a.png", Size: 3})
@@ -365,6 +381,37 @@ func TestClientSendsNothingWithoutItsGatewayCredential(t *testing.T) {
 	} {
 		if err := call(); err == nil || !strings.Contains(err.Error(), "token unavailable") {
 			t.Errorf("%s: error = %v, want a missing token", name, err)
+		}
+	}
+}
+
+// A computer outside the cluster has no service-account token, and the calls
+// that do not need the gateway credential still go out.
+func TestClientLeavesOutAServiceAccountTokenItDoesNotHave(t *testing.T) {
+	for name, tokenPath := range map[string]string{"no path": "", "no file": filepath.Join(t.TempDir(), "absent")} {
+		sent := 0
+		client := NewClient("gw-alice", "rev-1", ClientOptions{
+			LookupEnv: func(k string) string {
+				return map[string]string{"FLEET_BROKER_URL": "http://broker.test", "OCTOGEE_API_SA_TOKEN_PATH": tokenPath}[k]
+			},
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sent++
+				if got := r.Header.Values(K8sSATokenHeader); len(got) != 0 {
+					t.Errorf("%s: sent the token header %q", name, got)
+				}
+				return reply(http.StatusNoContent, ""), nil
+			})},
+		})
+		if err := client.SetToolchainStatus(t.Context(), "u1", "ready"); err != nil || sent != 1 {
+			t.Errorf("%s: %v after %d requests", name, err, sent)
+		}
+	}
+}
+
+func TestOtherErrorsAreNotBrokerRefusals(t *testing.T) {
+	for _, err := range []error{nil, errors.New("forbidden: " + GatewayBindingMismatchReason)} {
+		if IsRetiredVMBindingDenial(err) || IsGatewayBindingMismatch(err) || IsNotFound(err) {
+			t.Errorf("%v was taken for a refusal", err)
 		}
 	}
 }
