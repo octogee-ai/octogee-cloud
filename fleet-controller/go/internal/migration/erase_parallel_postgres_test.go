@@ -219,13 +219,18 @@ func TestPostgresParallelErasuresAllFinish(t *testing.T) {
 		go func() {
 			defer arrive()
 			for {
-				contended := running.Load() > 1
+				contended, began := running.Load() > 1, time.Now()
 				err := f.erase(e)
 				// A reader gives up after eraseLockWait, however slow the erasure it waits for is, and the
 				// controller runs its operation again. Without another erasure there is nothing to wait for.
 				if retry = contended && platformstate.SQLState(err) == "55P03"; !retry {
 					running.Add(-1)
 					results <- err
+					return
+				}
+				if waited := time.Since(began); waited < 30*time.Second {
+					running.Add(-1)
+					results <- fmt.Errorf("gave up on another erasure after %v: %w", waited, err)
 					return
 				}
 				if stuck := stalled(); stuck != nil {
@@ -329,7 +334,7 @@ func TestPostgresErasureDoesNotBlockWorkOnOtherStores(t *testing.T) {
 	select {
 	case err := <-done:
 		t.Fatalf("the erasure did not wait for a store it could not read: %v", err)
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(time.Second):
 	}
 	f.awaitReader(0, done, near, moving)
 	f.check(holder.Commit(f.ctx))
