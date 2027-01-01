@@ -40,12 +40,12 @@ func dropFixtureSchemas() error {
 		return err
 	}
 	defer pool.Close()
+	var failed error
 	for _, schema := range fixtureSchemas.idle {
-		if _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema.name+" CASCADE"); err != nil {
-			return err
-		}
+		_, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema.name+" CASCADE")
+		failed = errors.Join(failed, err)
 	}
-	return nil
+	return failed
 }
 
 func openFixturePool(ctx context.Context) (*pgxpool.Pool, error) {
@@ -151,12 +151,13 @@ func fixtureSchemaDefinition(ctx context.Context, pool *pgxpool.Pool, schema str
 	err := pool.QueryRow(ctx, strings.ReplaceAll(`WITH relation AS (SELECT * FROM pg_class WHERE relnamespace = $1::regnamespace)
 		SELECT md5(string_agg(part, E'\n' ORDER BY part)) FROM (
 			SELECT concat_ws(' ', nspowner, nspacl) FROM pg_namespace WHERE oid = $1::regnamespace
-			UNION ALL SELECT concat_ws(' ', relkind, relname, relowner, relacl, relrowsecurity, reloptions) FROM relation
+			UNION ALL SELECT concat_ws(' ', relkind, relname, relowner, relacl, relrowsecurity, relforcerowsecurity, reloptions) FROM relation
 			UNION ALL SELECT concat_ws(' ', relname, attnum, attname, atttypid, attnotnull, attacl, pg_get_expr(adbin, adrelid))
 				FROM relation JOIN pg_attribute ON attrelid = relation.oid LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attnum > 0
 			UNION ALL SELECT concat_ws(' ', relname, conname, convalidated, pg_get_constraintdef(pg_constraint.oid)) FROM relation JOIN pg_constraint ON conrelid = relation.oid
 			UNION ALL SELECT concat_ws(' ', relname, tgname, tgenabled) FROM relation JOIN pg_trigger ON tgrelid = relation.oid WHERE NOT tgisinternal
-			UNION ALL SELECT concat_ws(' ', proname, prosrc) FROM pg_proc WHERE pronamespace = $1::regnamespace
+			UNION ALL SELECT concat_ws(' ', proname, proowner, proacl, prosecdef, provolatile, proisstrict, proparallel, proconfig, prosrc) FROM pg_proc WHERE pronamespace = $1::regnamespace
+			UNION ALL SELECT concat_ws(' ', relname, polname, polcmd, polpermissive, polroles, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)) FROM relation JOIN pg_policy ON polrelid = relation.oid
 			UNION ALL SELECT pg_describe_object(classid, objid, objsubid) FROM pg_depend
 				WHERE (refclassid = 'pg_namespace'::regclass AND refobjid = $1::regnamespace) OR (refclassid = 'pg_class'::regclass AND refobjid IN (SELECT oid FROM relation))
 			UNION ALL SELECT migration::text FROM SCHEMA.platform_state_migrations migration

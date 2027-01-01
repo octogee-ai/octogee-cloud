@@ -25,14 +25,14 @@ func TestPostgresFixtureDropsAChangedSchema(t *testing.T) {
 			}
 			defer pool.Close()
 			schema, err := takeFixtureSchema(ctx, pool)
-			if err != nil {
-				t.Fatal(err)
-			}
 			defer func() {
 				if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema.name+" CASCADE"); err != nil {
 					t.Error(err)
 				}
 			}()
+			if err != nil {
+				t.Fatal(err)
+			}
 			if _, err := pool.Exec(ctx, strings.ReplaceAll(c.change, "fixtures", schema.name)); err != nil {
 				t.Fatal(err)
 			}
