@@ -22,13 +22,38 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-func signingFixture(t *testing.T) (*httptest.Server, *atomic.Int32, func(map[string]any) []string) {
-	t.Helper()
+var signingKey, otherSigningKey = sync.OnceValue(newSigningKey), sync.OnceValue(newSigningKey)
+
+func newSigningKey() *rsa.PrivateKey {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+func publicJWK(kid string, key *rsa.PrivateKey) jwk {
+	return jwk{Kid: kid, Kty: "RSA", Alg: "RS256", Use: "sig", N: base64.RawURLEncoding.EncodeToString(key.N.Bytes()), E: "AQAB"}
+}
+
+func signJWT(t *testing.T, kid string, key *rsa.PrivateKey, claims map[string]any) string {
+	t.Helper()
+	body, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding.EncodeToString
+	signed := enc([]byte(`{"alg":"RS256","kid":"`+kid+`"}`)) + "." + enc(body)
+	digest := sha256.Sum256([]byte(signed))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed + "." + enc(sig)
+}
+
+func signingFixture(t *testing.T) (*httptest.Server, *atomic.Int32, func(map[string]any) []string) {
+	t.Helper()
 	var fetches atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
@@ -36,21 +61,12 @@ func signingFixture(t *testing.T) (*httptest.Server, *atomic.Int32, func(map[str
 		}
 		fetches.Add(1)
 		w.Header().Set("Cache-Control", "public, max-age=60")
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []jwk{{Kid: "k", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []jwk{publicJWK("k", signingKey())}})
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &fetches, func(claims map[string]any) []string {
 		t.Helper()
-		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
-		body, _ := json.Marshal(claims)
-		parts := []string{header, enc(body), ""}
-		digest := sha256.Sum256([]byte(header + "." + parts[1]))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		parts[2] = enc(sig)
-		return parts
+		return strings.Split(signJWT(t, "k", signingKey(), claims), ".")
 	}
 }
 
@@ -679,160 +695,90 @@ func TestCachedRevocationCheckerPreventsStaleOverwriteAndCoalesces(t *testing.T)
 }
 
 func TestUserVerifierFromEnvRevocationConfiguration(t *testing.T) {
-	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
-	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
-	t.Setenv("USER_OIDC_AUDIENCE", "aud-1")
-	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
-	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
-
-	// Non-Google issuer without revocation provider is unaffected by FIREBASE_AUTH_EMULATOR_HOST.
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
-	t.Setenv("USER_OIDC_REVOCATION_URL", "")
-	if v, err := newUserVerifierFromEnv(nil); err != nil || v.revocationChecker != nil {
-		t.Fatalf("expected non-Google issuer with no revocation provider to pass despite emulator env, v=%+v err=%v", v, err)
-	}
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
-
-	// Legacy explicit USER_OIDC_REVOCATION_URL with empty USER_OIDC_REVOCATION_PROVIDER defaults
-	// to google-identity-toolkit for backwards compatibility during rolling upgrades.
-	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
-	legacyURLV, err := newUserVerifierFromEnv(nil)
-	if err != nil {
-		t.Fatalf("expected legacy USER_OIDC_REVOCATION_URL with empty provider to default to google-identity-toolkit, got %v", err)
-	}
-	legacyURLCached, ok := legacyURLV.revocationChecker.(*CachedRevocationChecker)
-	if !ok {
-		t.Fatalf("expected CachedRevocationChecker for legacy revocation URL, got %T", legacyURLV.revocationChecker)
-	}
-	if _, ok := legacyURLCached.inner.(*GoogleIdentityToolkitRevocationChecker); !ok {
-		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker for legacy revocation URL, got %T", legacyURLCached.inner)
-	}
-
-	// Provider=http without URL must fail closed.
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "http")
-	t.Setenv("USER_OIDC_REVOCATION_URL", "")
-	if _, err := UserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected USER_OIDC_REVOCATION_PROVIDER=http without USER_OIDC_REVOCATION_URL to be rejected")
-	}
-
-	for _, bad := range []string{
-		"http://insecure.example.test/revocation",
-		"https://user:pass@example.test/revocation",
-		"https:///missing-host",
-		"://not-a-url",
+	const (
+		secureToken = "https://securetoken.google.com/example-project"
+		custom      = "https://identity.example.test/v1/revocation"
+		google      = "google-identity-toolkit"
+		emulator    = "127.0.0.1:9099"
+	)
+	for _, tc := range []struct {
+		name                                          string
+		issuer, provider, url, emulator, checkRevoked string
+		want                                          string // refused, none, http, google, or google with a custom URL
+	}{
+		{name: "another issuer", want: "none"},
+		{name: "another issuer with the emulator", emulator: emulator, want: "none"},
+		{name: "a URL without a provider", url: custom, want: "google, custom URL"},
+		{name: "http without a URL", provider: "http", want: "refused"},
+		{name: "http", provider: "http", url: custom, want: "http"},
+		{name: "http over plain HTTP", provider: "http", url: "http://insecure.example.test/revocation", want: "refused"},
+		{name: "http with credentials in the URL", provider: "http", url: "https://user:pass@example.test/revocation", want: "refused"},
+		{name: "http without a host", provider: "http", url: "https:///missing-host", want: "refused"},
+		{name: "http with a malformed URL", provider: "http", url: "://not-a-url", want: "refused"},
+		{name: "google", provider: google, want: "google"},
+		{name: "google with a custom URL", provider: google, url: custom, want: "google, custom URL"},
+		{name: "google with the emulator", provider: google, emulator: emulator, want: "refused"},
+		{name: "google with the emulator and a custom URL", provider: google, url: custom, emulator: emulator, want: "google, custom URL"},
+		{name: "unknown provider", provider: "unknown-provider", want: "refused"},
+		{name: "a Google issuer", issuer: secureToken, want: "google"},
+		{name: "a Google issuer with the emulator", issuer: secureToken, emulator: emulator, want: "refused"},
+		{name: "a Google issuer with the emulator and no check", issuer: secureToken, emulator: emulator, checkRevoked: "false", want: "none"},
+		{name: "an unknown provider and no check", provider: "unknown-provider", checkRevoked: "false", want: "none"},
 	} {
-		t.Setenv("USER_OIDC_REVOCATION_URL", bad)
-		if _, err := UserVerifierFromEnv(nil); err == nil {
-			t.Errorf("expected invalid USER_OIDC_REVOCATION_URL %q to be rejected", bad)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.issuer == "" {
+				tc.issuer = "https://issuer.example.test"
+			}
+			for name, value := range map[string]string{
+				"USER_IDENTITY_VERIFY_URL": "", "USER_OIDC_AUDIENCE": "aud-1", "USER_OIDC_JWKS_URI": "https://jwks.example.test/keys",
+				"USER_OIDC_ISSUER": tc.issuer, "USER_OIDC_CHECK_REVOKED": tc.checkRevoked, "USER_OIDC_REVOCATION_PROVIDER": tc.provider,
+				"USER_OIDC_REVOCATION_URL": tc.url, "FIREBASE_AUTH_EMULATOR_HOST": tc.emulator,
+			} {
+				t.Setenv(name, value)
+			}
+			got := "none"
+			if v, err := newUserVerifierFromEnv(nil); err != nil {
+				got = "refused"
+			} else if v.revocationChecker != nil {
+				switch inner := v.revocationChecker.(*CachedRevocationChecker).inner.(type) {
+				case *HTTPRevocationChecker:
+					got = "http"
+				case *GoogleIdentityToolkitRevocationChecker:
+					got = "google"
+					if inner.tokenSource == nil {
+						got = "google, custom URL"
+					}
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
 	}
+}
 
-	t.Setenv("USER_OIDC_REVOCATION_URL", "https://identity.example.test/v1/revocation")
-	if _, err := UserVerifierFromEnv(nil); err != nil {
-		t.Fatalf("expected valid https USER_OIDC_REVOCATION_URL with provider=http to pass, got %v", err)
+// A custom URL is not Google's, so it must never receive the instance's own access token.
+func TestCustomGoogleRevocationURLReceivesNoBearer(t *testing.T) {
+	var authorization []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = append(authorization, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"users":[{"localId":"uid-custom","disabled":false}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	for name, value := range map[string]string{
+		"USER_IDENTITY_VERIFY_URL": "", "USER_OIDC_ISSUER": "https://issuer.example.test", "USER_OIDC_AUDIENCE": "aud-1", "USER_OIDC_JWKS_URI": "https://jwks.example.test/keys",
+		"USER_OIDC_CHECK_REVOKED": "", "USER_OIDC_REVOCATION_PROVIDER": "google-identity-toolkit", "USER_OIDC_REVOCATION_URL": srv.URL,
+	} {
+		t.Setenv(name, value)
 	}
-
-	// Opt-in Google Identity Toolkit provider works with default or explicit URL.
-	t.Setenv("USER_OIDC_REVOCATION_URL", "")
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
-	if _, err := UserVerifierFromEnv(nil); err != nil {
-		t.Fatalf("expected explicit google-identity-toolkit provider to pass, got %v", err)
-	}
-
-	// Unknown provider fails closed.
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "unknown-provider")
-	if _, err := UserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected unknown USER_OIDC_REVOCATION_PROVIDER to fail")
-	}
-
-	// Legacy Google Secure Token issuer without USER_OIDC_REVOCATION_PROVIDER defaults to
-	// google-identity-toolkit to preserve backwards compatibility during rolling upgrades.
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
-	t.Setenv("USER_OIDC_REVOCATION_URL", "")
-	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
-	t.Setenv("USER_OIDC_ISSUER", "https://securetoken.google.com/example-project")
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
-	legacyV, err := newUserVerifierFromEnv(nil)
-	if err != nil {
-		t.Fatalf("expected legacy securetoken issuer without USER_OIDC_REVOCATION_PROVIDER to default to google-identity-toolkit, got %v", err)
-	}
-	legacyCached, ok := legacyV.revocationChecker.(*CachedRevocationChecker)
-	if !ok {
-		t.Fatalf("expected CachedRevocationChecker for legacy securetoken issuer, got %T", legacyV.revocationChecker)
-	}
-	if _, ok := legacyCached.inner.(*GoogleIdentityToolkitRevocationChecker); !ok {
-		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker for legacy securetoken issuer, got %T", legacyCached.inner)
-	}
-
-	// Google Secure Token issuer with FIREBASE_AUTH_EMULATOR_HOST and no explicit URL must fail closed
-	// (never silently hit production Google Identity Toolkit).
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
-	if _, err := UserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected securetoken issuer with FIREBASE_AUTH_EMULATOR_HOST and no explicit URL to fail closed")
-	}
-
-	// Explicit USER_OIDC_CHECK_REVOKED=false allows opt-out cleanly with nil revocation checker.
-	t.Setenv("USER_OIDC_CHECK_REVOKED", "false")
 	v, err := newUserVerifierFromEnv(nil)
 	if err != nil {
-		t.Fatalf("expected securetoken issuer with USER_OIDC_CHECK_REVOKED=false to pass, got %v", err)
+		t.Fatal(err)
 	}
-	if v.revocationChecker != nil {
-		t.Fatal("expected nil revocation checker when USER_OIDC_CHECK_REVOKED=false")
-	}
-
-	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit with FIREBASE_AUTH_EMULATOR_HOST
-	// and no explicit URL must fail closed (never silently hit production Google Identity Toolkit).
-	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
-	t.Setenv("USER_OIDC_REVOCATION_URL", "")
-	if _, err := newUserVerifierFromEnv(nil); err == nil {
-		t.Fatal("expected FIREBASE_AUTH_EMULATOR_HOST without explicit USER_OIDC_REVOCATION_URL to fail closed")
-	}
-
-	// Explicit USER_OIDC_REVOCATION_PROVIDER=google-identity-toolkit without emulator enables revocation cleanly.
-	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
-	v, err = newUserVerifierFromEnv(nil)
-	if err != nil || v.revocationChecker == nil {
-		t.Fatalf("expected google-identity-toolkit revocation checker, v=%+v err=%v", v, err)
-	}
-
-	// Custom USER_OIDC_REVOCATION_URL with google-identity-toolkit must NOT attach GCE metadata bearer token.
-	var sawAuthHeader atomic.Value
-	customSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuthHeader.Store(r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"users": []map[string]any{{"localId": "uid-custom", "disabled": false}},
-		})
-	}))
-	t.Cleanup(customSrv.Close)
-
-	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "google-identity-toolkit")
-	t.Setenv("USER_OIDC_REVOCATION_URL", customSrv.URL)
-	customV, err := newUserVerifierFromEnv(nil)
-	if err != nil {
-		t.Fatalf("expected custom google-identity-toolkit URL to pass, got %v", err)
-	}
-	cachedChecker, ok := customV.revocationChecker.(*CachedRevocationChecker)
-	if !ok {
-		t.Fatalf("expected CachedRevocationChecker, got %T", customV.revocationChecker)
-	}
-	gitInner, ok := cachedChecker.inner.(*GoogleIdentityToolkitRevocationChecker)
-	if !ok {
-		t.Fatalf("expected GoogleIdentityToolkitRevocationChecker, got %T", cachedChecker.inner)
-	}
-	if gitInner.tokenSource != nil {
-		t.Fatal("expected nil tokenSource for custom google-identity-toolkit revocation URL")
-	}
-	gitInner.client = customSrv.Client()
-	if _, err := gitInner.Check(t.Context(), "tok", "uid-custom"); err != nil {
-		t.Fatalf("custom google-identity-toolkit check failed: %v", err)
-	}
-	if got, _ := sawAuthHeader.Load().(string); got != "" {
-		t.Fatalf("expected no Authorization header on custom google-identity-toolkit URL, got %q", got)
+	checker := v.revocationChecker.(*CachedRevocationChecker).inner.(*GoogleIdentityToolkitRevocationChecker)
+	checker.client = srv.Client()
+	if _, err := checker.Check(t.Context(), "tok", "uid-custom"); err != nil || len(authorization) != 1 || authorization[0] != "" {
+		t.Fatalf("check: %v, Authorization headers %q, want one empty", err, authorization)
 	}
 }
 
@@ -1025,29 +971,11 @@ func TestGoogleIdentityToolkitProjectScopedEndpointAndHeader(t *testing.T) {
 }
 
 func TestUserVerifierFromEnvInvokesOnAccountRevoked(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	jwksBody, err := json.Marshal(map[string]any{"keys": []jwk{publicJWK("k1", signingKey())}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc := base64.RawURLEncoding.EncodeToString
-	jwksBody, err := json.Marshal(map[string]any{
-		"keys": []jwk{{Kid: "k1", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sign := func(claims map[string]any) string {
-		t.Helper()
-		header := enc([]byte(`{"alg":"RS256","kid":"k1"}`))
-		body, _ := json.Marshal(claims)
-		payload := enc(body)
-		digest := sha256.Sum256([]byte(header + "." + payload))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return header + "." + payload + "." + enc(sig)
-	}
+	sign := func(claims map[string]any) string { return signJWT(t, "k1", signingKey(), claims) }
 
 	now := time.Unix(1_700_000_500, 0)
 	const (
