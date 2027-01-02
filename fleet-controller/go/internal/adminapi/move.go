@@ -289,6 +289,18 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if len(occupants) > 0 {
 				return refuse("isolated gateway is occupied")
 			}
+			// The guest can heartbeat before wakeRetained commits the provider
+			// observation. Enqueuing a move would block that commit and leave
+			// the target at zero replicas. Use placement's retryable refusal.
+			rt, err := tx.FleetRegistry.Get(ctx, m.To)
+			if err != nil {
+				return "", err
+			}
+			if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" {
+				if replicas, ok := parseJSONNumberInt64(rt.VMInstance["replicas"]); !ok || replicas != 1 {
+					return refuse("migration endpoints not settled")
+				}
+			}
 		} else {
 			return refuse("lease migration must transfer shared and isolated")
 		}
