@@ -231,3 +231,53 @@ func requestAfterUnusedLease(t *testing.T, f *heldGuestFixture) {
 		}
 	}
 }
+
+func TestPostgresCheckpointDuringPrewarm(t *testing.T) {
+	t.Parallel()
+	f := automaticReturn(t)
+	ctx := t.Context()
+	first := f.finish(f.enqueue(2), 2)
+	f.moveOwner("shared-next")
+	f.finish(f.enqueue(4), 4)
+	f.moveOwner("shared-last")
+
+	// A checkpoint from the first update can outlive both its guest release
+	// and its Shared assignment. The acknowledgement still names the return.
+	rt := f.runtime()
+	last := rt.VMHome["lastCheckpoint"].(map[string]any)
+	root, err := f.db.Gateways.GetRoot(ctx, f.id)
+	f.check(err)
+	owner, err := f.db.Users.Get(ctx, f.uid)
+	f.check(err)
+	expect := func(label string, at int64, want bool) {
+		t.Helper()
+		last["completedAt"] = at
+		ok, err := adminapi.FrozenReturn(ctx, f.db, root, rt, owner, f.now)
+		if err != nil || ok != want {
+			t.Fatalf("%s: got %v, want %v: %v", label, ok, want, err)
+		}
+	}
+	at := number(first.Output["guestVerifiedAt"]) - 1
+	expect("before update", *first.StartedAt-1, false)
+	expect("after verification", at+2, false)
+	expect("between updates", *first.CompletedAt+1, false)
+	expect("during verified update", at, true)
+	other := maps.Clone(first.Input)
+	other["generation"] = 2
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"input": other}, nil))
+	expect("different lease generation", at, false)
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"input": first.Input}, nil))
+	for _, field := range []string{"homeDiskId", "bootDiskId", "bootImageId", "instanceId", "previousInstanceId"} {
+		output := maps.Clone(first.Output)
+		output[field] = "999"
+		f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"output": output}, nil))
+		expect("changed "+field, at, false)
+	}
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"output": first.Output, "status": "failed"}, nil))
+	expect("failed update", at, false)
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"status": "succeeded"}, nil))
+	f.check(f.db.FleetRegistry.Patch(ctx, f.id, map[string]any{"vmHome": rt.VMHome}, nil))
+	f.finish(f.enqueue(3), 3)
+	f.demand()
+	f.expectWake()
+}
