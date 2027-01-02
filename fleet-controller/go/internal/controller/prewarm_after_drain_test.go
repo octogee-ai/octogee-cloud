@@ -262,21 +262,39 @@ func TestPostgresCheckpointDuringPrewarm(t *testing.T) {
 	expect("after verification", at+2, false)
 	expect("between updates", *first.CompletedAt+1, false)
 	expect("during verified update", at, true)
+
+	type rec = map[string]any
+	returned := f.op("builder-return-" + f.id + "-g3")
+	f.check(f.db.Journal.PatchOperation(ctx, returned.ID, rec{"completedAt": *returned.CutoverCommittedAt - 1}, nil))
+	expect("acknowledgement after return completion", at, false)
+	f.check(f.db.Journal.PatchOperation(ctx, returned.ID, rec{"completedAt": *returned.CompletedAt}, nil))
+	expect("acknowledgement within return", at, true)
+
+	f.check(f.db.Journal.CreateOperation(ctx, rec{
+		"id": "overlapping-update", "kind": first.Kind, "status": first.Status,
+		"createdAt": first.CreatedAt, "startedAt": *first.StartedAt, "completedAt": *first.CompletedAt,
+		"createdBy": "fixture", "gatewayId": f.id, "inputUid": f.uid,
+		"input": first.Input, "output": first.Output, "steps": []any{},
+	}))
+	expect("two matching updates", at, false)
+	f.check(f.db.Journal.PatchOperation(ctx, "overlapping-update", rec{"startedAt": platformstate.Clear, "status": "failed", "output": rec{"prewarmState": "superseded"}}, nil))
+	expect("only one matching update", at, true)
+
 	other := maps.Clone(first.Input)
 	other["generation"] = 2
-	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"input": other}, nil))
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, rec{"input": other}, nil))
 	expect("different lease generation", at, false)
-	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"input": first.Input}, nil))
-	for _, field := range []string{"homeDiskId", "bootDiskId", "bootImageId", "instanceId", "previousInstanceId"} {
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, rec{"input": first.Input}, nil))
+	for _, field := range []string{"retainedVersion", "homeDiskId", "bootDiskId", "bootImageId", "instanceId", "previousInstanceId"} {
 		output := maps.Clone(first.Output)
 		output[field] = "999"
-		f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"output": output}, nil))
+		f.check(f.db.Journal.PatchOperation(ctx, first.ID, rec{"output": output}, nil))
 		expect("changed "+field, at, false)
 	}
-	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"output": first.Output, "status": "failed"}, nil))
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, rec{"output": first.Output, "status": "failed"}, nil))
 	expect("failed update", at, false)
-	f.check(f.db.Journal.PatchOperation(ctx, first.ID, map[string]any{"status": "succeeded"}, nil))
-	f.check(f.db.FleetRegistry.Patch(ctx, f.id, map[string]any{"vmHome": rt.VMHome}, nil))
+	f.check(f.db.Journal.PatchOperation(ctx, first.ID, rec{"status": "succeeded"}, nil))
+	f.check(f.db.FleetRegistry.Patch(ctx, f.id, rec{"vmHome": rt.VMHome}, nil))
 	f.finish(f.enqueue(3), 3)
 	f.demand()
 	f.expectWake()
