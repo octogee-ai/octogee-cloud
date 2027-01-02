@@ -129,7 +129,12 @@ func frozenReturnMatch(ctx context.Context, tx *platformstate.Store, root *platf
 				return false, err
 			}
 		}
-		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || !legacy && (op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased) || !parkMatches {
+		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt > now || !legacy && (op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased) || !parkMatches {
+			return false, nil
+		}
+		// A suspended guest can publish a later checkpoint during a verified
+		// prewarm. Its acknowledgement must still identify this exact return.
+		if done > *op.CompletedAt && (!prewarmed || legacy || *op.CompletedAt < ack || rebuildMap(op.Output["nativeSourcePark"])["parked"] != "suspended") {
 			return false, nil
 		}
 		if legacy {
@@ -317,6 +322,38 @@ func prewarmedSuspendedReturn(ctx context.Context, tx *platformstate.Store, root
 	return verifyPrewarmedSuspended(ctx, tx, root, rt, owner, payload, *returnOp.CompletedAt, park, now)
 }
 
+// Match a post-return checkpoint to exactly one successful update of the
+// same retained guest. A later release can have superseded that update.
+func checkpointDuringPrewarm(ops []platformstate.OperationRecord, latest *platformstate.OperationRecord, floor, done, generation int64) bool {
+	var match *platformstate.OperationRecord
+	for i := range ops {
+		op := &ops[i]
+		if ptrStringValue(op.GatewayID) != ptrStringValue(latest.GatewayID) || op.StartedAt == nil ||
+			*op.StartedAt > done || op.CompletedAt != nil && *op.CompletedAt < done {
+			continue
+		}
+		if match != nil {
+			return false
+		}
+		match = op
+	}
+	if match == nil || match.CompletedAt == nil || *match.StartedAt < floor || *match.CompletedAt > *latest.CompletedAt ||
+		match.Status != "succeeded" || match.Output["prewarmState"] != "parked" ||
+		match.RolledBack != nil && *match.RolledBack || match.Error != nil || match.CancellationRequestedAt != nil || match.SupersededBy != nil ||
+		ptrStringValue(match.InputUID) != ptrStringValue(latest.InputUID) || match.Input["uid"] != latest.Input["uid"] ||
+		match.Input["gatewayId"] != latest.Input["gatewayId"] || match.Input["mode"] != "guest-release" || match.Input["operatorMove"] != nil ||
+		rollbackNumber(match.Input["generation"]) != generation {
+		return false
+	}
+	for _, key := range []string{"retainedVersion", "instanceId", "previousInstanceId", "homeDiskId", "bootDiskId", "bootImageId"} {
+		if match.Output[key] != latest.Output[key] {
+			return false
+		}
+	}
+	verified, ok := parseJSONNumberInt64(match.Output["guestVerifiedAt"])
+	return ok && done <= verified && verified <= *match.CompletedAt
+}
+
 func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, payload map[string]any, floorCompletedAt int64, park map[string]any, now int64) (bool, error) {
 	instance := asString(rt.VM["instanceId"])
 	started, hasStart := parseJSONNumberInt64(rt.VM["startedAt"])
@@ -394,6 +431,12 @@ func verifyPrewarmedSuspended(ctx context.Context, tx *platformstate.Store, root
 	}
 	if park["parked"] == "stopped" && (latest.Output["bootDiskId"] != park["bootDiskId"] || latest.Output["bootImageId"] != park["bootImageId"]) {
 		return false, nil
+	}
+	if park["parked"] == "suspended" {
+		done := rollbackNumber(rebuildMap(rt.VMHome["lastCheckpoint"])["completedAt"])
+		if done > floorCompletedAt && !checkpointDuringPrewarm(ops, latest, floorCompletedAt, done, pwGen) {
+			return false, nil
+		}
 	}
 	allocGen := int64(root.Allocation.Generation)
 	sameGen := pwGen == allocGen && (root.DesiredStatus == "paused" || (activeBoot != nil && root.DesiredStatus == "running" && root.UpdatedBy == activeBoot.ID))
